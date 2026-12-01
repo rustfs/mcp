@@ -25,7 +25,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: --cfg tokio_unstable
 
 concurrency:
   group: publish-${{ github.workflow }}-${{ github.ref }}
@@ -67,7 +66,7 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Run clippy
+      - name: Run clippy (default)
         run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Run clippy (io-uring)
@@ -89,8 +88,13 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Run tests
+      - name: Run tests (default)
         run: cargo test --locked --all-targets
+
+      - name: Run tests (io-uring)
+        env:
+          RUSTFLAGS: --cfg tokio_unstable
+        run: cargo test --locked --all-targets --features io-uring
 
   build:
     name: Build
@@ -106,8 +110,13 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Build release binary
+      - name: Build release binary (default)
         run: cargo build --release --locked -p rustfs-mcp
+
+      - name: Build release binary (io-uring)
+        env:
+          RUSTFLAGS: --cfg tokio_unstable
+        run: cargo build --release --locked --features io-uring -p rustfs-mcp
 
   docs:
     name: Docs
@@ -130,7 +139,7 @@ jobs:
       - name: Build docs (default)
         if: matrix.profile == 'default'
         env:
-          RUSTDOCFLAGS: --cfg docsrs --cfg tokio_unstable -D warnings
+          RUSTDOCFLAGS: --cfg docsrs -D warnings
         run: cargo +nightly doc --no-deps --locked
 
       - name: Build docs (io-uring)
@@ -139,6 +148,91 @@ jobs:
           RUSTFLAGS: --cfg tokio_unstable
           RUSTDOCFLAGS: --cfg docsrs --cfg tokio_unstable -D warnings
         run: cargo +nightly doc --no-deps --locked --features io-uring
+
+  release-binaries:
+    name: Build Release Binary (${{ matrix.target }})
+    needs: [ fmt, clippy, test, build, docs ]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            bin: rustfs-mcp
+            archive: tar.gz
+            musl: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            bin: rustfs-mcp
+            archive: tar.gz
+            musl: true
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            bin: rustfs-mcp
+            archive: tar.gz
+            musl: false
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            bin: rustfs-mcp
+            archive: tar.gz
+            musl: false
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin: rustfs-mcp.exe
+            archive: zip
+            musl: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install musl-tools and cmake
+        if: matrix.musl
+        run: sudo apt-get update && sudo apt-get install -y musl-tools cmake
+
+      - name: Build binary
+        run: cargo build --release --locked --target ${{ matrix.target }} -p rustfs-mcp
+
+      - name: Package artifact (Unix)
+        if: matrix.archive == 'tar.gz'
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+          BIN: ${{ matrix.bin }}
+        run: |
+          mkdir -p artifacts
+          cp LICENSE "target/${TARGET}/release/"
+          tar -czf "artifacts/rustfs-mcp-${TAG}-${TARGET}.tar.gz" -C "target/${TARGET}/release" "${BIN}" LICENSE
+
+      - name: Package artifact (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+          BIN: ${{ matrix.bin }}
+        run: |
+          New-Item -ItemType Directory -Force -Path artifacts | Out-Null
+          Compress-Archive -Path "target/${env:TARGET}/release/${env:BIN}", "LICENSE" -DestinationPath "artifacts/rustfs-mcp-${env:TAG}-${env:TARGET}.zip"
+
+      - name: Upload release binary artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-binary-${{ matrix.target }}
+          path: artifacts/*
+          if-no-files-found: error
 
   publish:
     name: Publish to crates.io
@@ -165,7 +259,7 @@ jobs:
     name: Create GitHub Release
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: [ publish ]
+    needs: [ publish, release-binaries ]
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
@@ -174,6 +268,19 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Download release binary artifacts
+        uses: actions/download-artifact@v6
+        with:
+          pattern: release-binary-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd release-assets
+          sha256sum *.tar.gz *.zip > SHA256SUMS
+          ls -la
 
       - name: Extract release notes from changelog
         run: |
@@ -202,4 +309,4 @@ jobs:
           else
             ARGS+=(--generate-notes)
           fi
-          gh release create "${ARGS[@]}"
+          gh release create "${ARGS[@]}" release-assets/*

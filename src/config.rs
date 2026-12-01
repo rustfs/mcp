@@ -19,7 +19,7 @@ use tracing::info;
 /// Configuration for `rustfs-mcp`.
 #[derive(Parser, Debug, Clone)]
 #[command(
-    name = "rustfs-mcp-server",
+    name = "rustfs-mcp",
     about = "RustFS MCP (Model Context Protocol) Server for S3 operations",
     version,
     long_about = r#"
@@ -34,16 +34,16 @@ ENVIRONMENT VARIABLES:
 
 EXAMPLES:
   # Using command-line arguments
-  rustfs-mcp-server --access-key-id your_key --secret-access-key your_secret
+  rustfs-mcp --access-key-id your_key --secret-access-key your_secret
 
   # Using environment variables
   export AWS_ACCESS_KEY_ID=your_key
   export AWS_SECRET_ACCESS_KEY=your_secret
-  rustfs-mcp-server
+  rustfs-mcp
 
   # Mixed usage (command-line overrides environment)
   export AWS_REGION=us-east-1
-  rustfs-mcp-server --access-key-id mykey --secret-access-key mysecret --endpoint-url http://localhost:9000
+  rustfs-mcp --access-key-id mykey --secret-access-key mysecret --endpoint-url http://localhost:9000
 "#
 )]
 pub struct Config {
@@ -76,7 +76,7 @@ pub struct Config {
     #[arg(
         long = "endpoint-url",
         env = "AWS_ENDPOINT_URL",
-        help = "Custom S3 endpoint URL (for MinIO, LocalStack, etc.)"
+        help = "Custom S3 endpoint URL (for RustFS, MinIO, LocalStack, etc.)"
     )]
     pub endpoint_url: Option<String>,
 
