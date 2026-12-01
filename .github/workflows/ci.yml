@@ -26,7 +26,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: --cfg tokio_unstable
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -68,7 +67,7 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Run clippy
+      - name: Run clippy (default)
         run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Run clippy (io-uring)
@@ -90,8 +89,13 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Run tests
+      - name: Run tests (default)
         run: cargo test --locked --all-targets
+
+      - name: Run tests (io-uring)
+        env:
+          RUSTFLAGS: --cfg tokio_unstable
+        run: cargo test --locked --all-targets --features io-uring
 
   build:
     name: Build
@@ -107,8 +111,13 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Build release binary
+      - name: Build release binary (default)
         run: cargo build --release --locked -p rustfs-mcp
+
+      - name: Build release binary (io-uring)
+        env:
+          RUSTFLAGS: --cfg tokio_unstable
+        run: cargo build --release --locked --features io-uring -p rustfs-mcp
 
   docs:
     name: Docs
@@ -131,7 +140,7 @@ jobs:
       - name: Build docs (default)
         if: matrix.profile == 'default'
         env:
-          RUSTDOCFLAGS: --cfg docsrs --cfg tokio_unstable -D warnings
+          RUSTDOCFLAGS: --cfg docsrs -D warnings
         run: cargo +nightly doc --no-deps --locked
 
       - name: Build docs (io-uring)

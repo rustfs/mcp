@@ -17,18 +17,26 @@ FROM rust:1.100.0-bookworm AS builder
 WORKDIR /build
 
 ARG ENABLE_IO_URING=1
-ENV RUSTFLAGS="--cfg tokio_unstable"
-ENV RUSTDOCFLAGS="--cfg tokio_unstable"
 
 # Copy project and build a reproducible release binary.
 COPY . .
 RUN if [ "$ENABLE_IO_URING" = "1" ]; then \
-      cargo build --release --locked -p rustfs-mcp; \
+      RUSTFLAGS="--cfg tokio_unstable" cargo build --release --locked --features io-uring -p rustfs-mcp; \
     else \
       cargo build --release --locked --no-default-features -p rustfs-mcp; \
     fi
 
 FROM debian:bookworm-slim AS runtime
+
+ARG VERSION=dev
+
+LABEL org.opencontainers.image.title="RustFS MCP Server" \
+      org.opencontainers.image.description="High-performance Model Context Protocol (MCP) server exposing 68 S3-compatible object storage tools for AI assistants." \
+      org.opencontainers.image.url="https://rustfs.com" \
+      org.opencontainers.image.source="https://github.com/rustfs/mcp" \
+      org.opencontainers.image.documentation="https://github.com/rustfs/mcp#readme" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.version="${VERSION}"
 
 WORKDIR /app
 

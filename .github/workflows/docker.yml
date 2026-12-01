@@ -16,20 +16,28 @@ name: Publish Docker Image
 
 on:
   workflow_run:
-    workflows: [ "CI", "Publish Crate", "Security Audit" ]
+    workflows: [ "CI", "Publish Crate" ]
     types: [ completed ]
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version to publish, e.g. 1.0.0"
+        description: "Release version to publish, e.g. 0.9.1"
         required: true
-        default: "1.0.0"
         type: string
+      push_latest:
+        description: "Also update the :latest tag"
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: read
   packages: write
   actions: write
+
+concurrency:
+  group: docker-${{ github.event.workflow_run.head_branch || github.ref }}
+  cancel-in-progress: false
 
 jobs:
   push-mcp-images:
@@ -41,19 +49,59 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.ref }}
 
-      - name: Normalize version
-        id: version
+      - name: Resolve version and tags
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_NAME: ${{ github.event.workflow_run.name }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          INPUT_VERSION: ${{ inputs.version || github.event.inputs.version }}
+          INPUT_PUSH_LATEST: ${{ inputs.push_latest }}
+          OWNER: ${{ github.repository_owner }}
         run: |
-          set -eux
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            RAW="${{ github.event.inputs.version }}"
+          set -euxo pipefail
+
+          PUSH_LATEST="false"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            RAW="$INPUT_VERSION"
+            if [ "${INPUT_PUSH_LATEST:-true}" = "true" ]; then
+              PUSH_LATEST="true"
+            fi
           else
-            RAW="${{ github.event.workflow_run.head_branch }}"
+            RAW="$HEAD_BRANCH"
+            if [ "$WORKFLOW_NAME" = "Publish Crate" ]; then
+              PUSH_LATEST="true"
+            fi
           fi
+
           RAW_TAG="${RAW#refs/tags/}"
           VERSION="${RAW_TAG#v}"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+          # Do not update :latest for prerelease tags (e.g. 1.0.0-rc.1)
+          if [[ "$VERSION" == *-* ]]; then
+            PUSH_LATEST="false"
+          fi
+
+          TAGS=(
+            "rustfs/mcp:${VERSION}"
+            "ghcr.io/${OWNER}/mcp:${VERSION}"
+          )
+          if [ "$PUSH_LATEST" = "true" ]; then
+            TAGS+=(
+              "rustfs/mcp:latest"
+              "ghcr.io/${OWNER}/mcp:latest"
+            )
+          fi
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          {
+            echo "tags<<EOF"
+            printf '%s\n' "${TAGS[@]}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -74,25 +122,14 @@ jobs:
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-            #      - name: Login to Quay.io
-            #        uses: docker/login-action@v3
-            #        with:
-            #          registry: quay.io
-            #          username: ${{ secrets.QUAY_USERNAME }}
-          #          password: ${{ secrets.QUAY_PASSWORD }}
-
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: |
-            rustfs/mcp:latest
-            rustfs/mcp:${{ steps.version.outputs.version }}
-            ghcr.io/${{ github.repository_owner }}/mcp:latest
-            ghcr.io/${{ github.repository_owner }}/mcp:${{ steps.version.outputs.version }}
+          tags: ${{ steps.meta.outputs.tags }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
           build-args: |
-            VERSION=${{ steps.version.outputs.version }}
+            VERSION=${{ steps.meta.outputs.version }}

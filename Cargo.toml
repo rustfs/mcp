@@ -24,15 +24,26 @@ description = "RustFS MCP (Model Context Protocol) Server"
 keywords = ["mcp", "s3", "aws", "rustfs", "server"]
 categories = ["development-tools", "web-programming"]
 documentation = "https://docs.rs/rustfs-mcp/latest/rustfs_mcp/"
+exclude = [".github/", ".dockerignore", "Dockerfile", "docs/"]
 
 [package.metadata.docs.rs]
+all-features = true
 default-target = "x86_64-unknown-linux-gnu"
 targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 rustc-args = ["--cfg", "tokio_unstable"]
 rustdoc-args = ["--cfg", "docsrs", "--cfg", "tokio_unstable"]
 
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.tar.gz"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.zip"
+pkg-fmt = "zip"
+
 [features]
-default = ["io-uring"]
+default = []
 io-uring = ["tokio/io-uring"]
 
 [[bin]]
