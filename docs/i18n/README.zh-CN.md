@@ -1,0 +1,392 @@
+[![RustFS](https://rustfs.com/images/rustfs-github.png)](https://rustfs.com)
+
+# RustFS MCP Server
+
+<p align="center">
+  <strong>面向 AI 助手的全能力 S3 对象存储管理与操作服务 —— 单一 Rust 二进制集成 68 个 MCP 工具</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/rustfs/mcp/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/rustfs/mcp/actions/workflows/ci.yml/badge.svg" /></a>
+  <a href="https://crates.io/crates/rustfs-mcp"><img alt="crates.io" src="https://img.shields.io/crates/v/rustfs-mcp.svg" /></a>
+  <a href="https://docs.rs/rustfs-mcp"><img alt="docs.rs" src="https://docs.rs/rustfs-mcp/badge.svg" /></a>
+  <a href="https://hub.docker.com/r/rustfs/mcp"><img alt="Docker Hub" src="https://img.shields.io/docker/v/rustfs/mcp?sort=semver&label=docker" /></a>
+  <a href="https://github.com/rustfs/mcp/releases"><img alt="GitHub Release" src="https://img.shields.io/github/v/release/rustfs/mcp" /></a>
+  <a href="../../LICENSE"><img alt="License" src="https://img.shields.io/crates/l/rustfs-mcp" /></a>
+  <a href="https://crates.io/crates/rustfs-mcp"><img alt="Downloads" src="https://img.shields.io/crates/d/rustfs-mcp" /></a>
+</p>
+
+<p align="center">
+  <a href="https://docs.rustfs.com/">📖 官方文档</a> ·
+  <a href="../tools.md">🛠️ 68 个工具完整参考</a> ·
+  <a href="https://github.com/rustfs/mcp/issues">🐛 问题反馈</a> ·
+  <a href="https://github.com/rustfs/rustfs/discussions">💬 社区讨论</a>
+</p>
+
+<p align="center">
+  <a href="../../README.md">English</a> ·
+  <strong>简体中文</strong> ·
+  <a href="./README.fr.md">Français</a> ·
+  <a href="./README.de.md">Deutsch</a> ·
+  <a href="./README.ja.md">日本語</a> ·
+  <a href="./README.ko.md">한국어</a> ·
+  <a href="./README.pt.md">Português</a> ·
+  <a href="./README.es.md">Español</a> ·
+  <a href="./README.ar.md">العربية</a>
+</p>
+
+---
+
+## ⚡ 快速开始
+
+### 方式一：使用 Docker 零编译接入（粘贴一段 JSON 即可）
+
+直接使用官方已发布的多架构镜像（`rustfs/mcp:latest`，支持 `linux/amd64` 与 `linux/arm64`），无需安装 Rust 工具链，也无需本地编译。将以下内容粘贴到 MCP 客户端配置中（Claude Desktop、Cursor 等）：
+
+```json
+{
+  "mcpServers": {
+    "rustfs": {
+      "command": "docker",
+      "args": [
+        "run", "--rm", "-i",
+        "-e", "AWS_ENDPOINT_URL",
+        "-e", "AWS_ACCESS_KEY_ID",
+        "-e", "AWS_SECRET_ACCESS_KEY",
+        "-e", "AWS_REGION",
+        "rustfs/mcp:latest"
+      ],
+      "env": {
+        "AWS_ENDPOINT_URL": "http://host.docker.internal:9000",
+        "AWS_ACCESS_KEY_ID": "your_access_key",
+        "AWS_SECRET_ACCESS_KEY": "your_secret_key",
+        "AWS_REGION": "us-east-1"
+      }
+    }
+  }
+}
+```
+
+> **本地服务地址提示：** 在 macOS 和 Windows 上，容器可通过 `host.docker.internal:9000` 访问宿主机运行的 RustFS/MinIO；在 Linux 上，请在 `args` 中添加 `"--network", "host"` 并将端点改为 `http://localhost:9000`。若直连 AWS S3，删除 `AWS_ENDPOINT_URL` 即可。
+
+### 方式二：通过 Cargo 安装（`crates.io`）
+
+```bash
+RUSTFLAGS="--cfg tokio_unstable" cargo install rustfs-mcp
+```
+
+随后将其添加到你的 MCP 客户端配置（Claude Desktop、Cursor 等）：
+
+```json
+{
+  "mcpServers": {
+    "rustfs": {
+      "command": "rustfs-mcp",
+      "env": {
+        "AWS_ENDPOINT_URL": "http://localhost:9000",
+        "AWS_ACCESS_KEY_ID": "your_access_key",
+        "AWS_SECRET_ACCESS_KEY": "your_secret_key",
+        "AWS_REGION": "us-east-1"
+      }
+    }
+  }
+}
+```
+
+配置完成后，直接对你的 AI 助手说：**“列出我所有的存储桶”**（或 `"list my buckets"`）。
+
+---
+
+## 🎯 为什么选择 RustFS MCP？
+
+市面上大多数 S3 MCP Server 仅封装了最基础的 `list` / `get` / `put` / `delete` 接口。**RustFS MCP Server** 则面向真实的生产级存储运维与数据操作，通过单一内存安全的 Rust 二进制提供 **15 大能力域、共 68 个 S3 工具**，并针对 **RustFS**、**AWS S3** 与 **MinIO** 三端完成兼容测试与语义对齐。
+
+| 维度 | 普通 S3 MCP Server | RustFS MCP Server |
+| --- | --- | --- |
+| **S3 能力覆盖** | 仅 5–10 个基础 CRUD 工具（列举、读写、删除） | **68 个生产工具**：生命周期管理、跨桶复制、对象锁定（WORM 合规保留与法律保留）、分段上传与服务端 `upload_part_copy`、版本控制、服务端加密（SSE-S3/KMS/DSSE）、存储桶策略与回读核验 ACL、CORS、事件通知、访问日志、静态网站、标签管理、请求者付费、预签名 URL、分段范围读与条件读 |
+| **AI Agent 安全护栏** | 几乎没有客户端安全提示 | 全量 **MCP 工具注解**（`readOnlyHint`、`destructiveHint`、`idempotentHint`）、写入前本地规则校验、ACL 与复制删除回读确认、完整 SDK 错误因果链透传（`{:#}`） |
+| **多后端兼容一致性** | 往往仅适配 AWS 或错误解析脆弱 | 面向 **RustFS**、**AWS S3** 与 **MinIO** 归一化处理后端差异（如 Object Lock 未配置语义、RustFS 站点复制规则保留、未生效 ACL 识别、空 PUT 清除配置） |
+| **部署与运行时** | 依赖 Python/Node 运行环境与庞大依赖树 | 单一原生 **Rust** 可执行文件 + 官方多架构 Docker 镜像（`linux/amd64`、`linux/arm64`），支持可选 Linux `io_uring`，采用 **Apache-2.0** 协议 |
+
+---
+
+## 📦 安装方式
+
+### 1. Docker 预构建镜像（推荐，免编译）
+
+直接从 Docker Hub 拉取官方多架构镜像（支持 `linux/amd64` 和 `linux/arm64`）：
+
+```bash
+docker pull rustfs/mcp:latest
+# 或固定具体发布版本：
+docker pull rustfs/mcp:0.9.1
+```
+
+若需要让 AI 助手通过容器上传本地文件（`upload_file`、`upload_part`）或下载对象到本地（`get_object` 的 `download` 模式），请通过 `-v` 挂载宿主机目录：
+
+```json
+{
+  "mcpServers": {
+    "rustfs": {
+      "command": "docker",
+      "args": [
+        "run", "--rm", "-i",
+        "-v", "/path/to/local/files:/data",
+        "-e", "AWS_ENDPOINT_URL",
+        "-e", "AWS_ACCESS_KEY_ID",
+        "-e", "AWS_SECRET_ACCESS_KEY",
+        "-e", "AWS_REGION",
+        "rustfs/mcp:latest"
+      ],
+      "env": {
+        "AWS_ENDPOINT_URL": "http://host.docker.internal:9000",
+        "AWS_ACCESS_KEY_ID": "your_access_key",
+        "AWS_SECRET_ACCESS_KEY": "your_secret_key",
+        "AWS_REGION": "us-east-1"
+      }
+    }
+  }
+}
+```
+
+### 2. 预编译二进制与 `cargo-binstall`
+
+从本分支之后的正式版本起，[GitHub Releases](https://github.com/rustfs/mcp/releases) 将随版本发布多平台预编译二进制压缩包与 `SHA256SUMS` 校验文件：
+
+- **Linux**：`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`（静态链接）
+- **macOS**：`aarch64-apple-darwin`（Apple Silicon）、`x86_64-apple-darwin`（Intel）
+- **Windows**：`x86_64-pc-windows-msvc`
+
+解压后将 `rustfs-mcp`（Windows 为 `rustfs-mcp.exe`）放入 `PATH`，或直接通过 [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall) 安装：
+
+```bash
+cargo binstall rustfs-mcp
+```
+
+### 3. 通过 Cargo 从 `crates.io` 安装
+
+需要 Rust 1.85+（Rust 2024 Edition）。
+
+```bash
+# 当前 crates.io 版本（v0.9.1 默认开启 io-uring，需附加 tokio_unstable 标志）：
+RUSTFLAGS="--cfg tokio_unstable" cargo install rustfs-mcp
+
+# 若希望跳过 io-uring / tokio_unstable（推荐 macOS 和 Windows 用户安装 v0.9.1 时使用）：
+cargo install rustfs-mcp --no-default-features
+```
+
+> **后续版本说明：** 在 `main` 分支及 `v0.9.1` 之后的发布版本中，`io-uring` 已调整为可选特性（`default = []`），全平台可直接执行 `cargo install rustfs-mcp`。如需在 Linux 上启用 `io_uring`，请使用 `RUSTFLAGS="--cfg tokio_unstable" cargo install rustfs-mcp --features io-uring`。
+
+### 4. 从源码构建
+
+```bash
+git clone https://github.com/rustfs/mcp.git
+cd mcp
+
+# 标准 Release 构建（全平台）
+cargo build --release -p rustfs-mcp
+
+# 可选：在 Linux 上启用 io-uring 支持
+RUSTFLAGS="--cfg tokio_unstable" cargo build --release --features io-uring -p rustfs-mcp
+
+# 生成的二进制路径：
+./target/release/rustfs-mcp
+```
+
+### 5. 本地构建 Docker 镜像
+
+`Dockerfile` 位于仓库根目录，直接运行即可：
+
+```bash
+git clone https://github.com/rustfs/mcp.git
+cd mcp
+
+# 默认启用 Linux io-uring 构建
+docker build -t rustfs/mcp .
+
+# 如需禁用 io-uring 构建
+docker build --build-arg ENABLE_IO_URING=0 -t rustfs/mcp .
+```
+
+---
+
+## 🔌 MCP 客户端配置与使用说明
+
+### 主流客户端配置文件路径
+
+| 客户端 | 配置文件路径 / 命令 |
+| --- | --- |
+| **Claude Desktop (macOS)** | `~/Library/Application Support/Claude/claude_desktop_config.json` |
+| **Claude Desktop (Windows)** | `%APPDATA%\Claude\claude_desktop_config.json` |
+| **Claude Desktop (Linux)** | `~/.config/Claude/claude_desktop_config.json` |
+| **Cursor** | `~/.cursor/mcp.json`（全局）或 `.cursor/mcp.json`（项目级） |
+| **Windsurf** | `~/.codeium/windsurf/mcp_config.json` |
+| **VS Code (Copilot MCP)** | `.vscode/mcp.json`（顶层键为 `"servers"` 且需指定 `"type": "stdio"`） |
+| **Claude Code** | `claude mcp add` 命令行（示例见下） |
+
+#### Claude Code（一行命令接入）
+
+```bash
+# 使用本地已安装的二进制
+claude mcp add rustfs \
+  -e AWS_ENDPOINT_URL=http://localhost:9000 \
+  -e AWS_ACCESS_KEY_ID=your_access_key \
+  -e AWS_SECRET_ACCESS_KEY=your_secret_key \
+  -e AWS_REGION=us-east-1 \
+  -- rustfs-mcp
+
+# 或直接使用 Docker 镜像（免编译）
+claude mcp add rustfs \
+  -e AWS_ENDPOINT_URL=http://host.docker.internal:9000 \
+  -e AWS_ACCESS_KEY_ID=your_access_key \
+  -e AWS_SECRET_ACCESS_KEY=your_secret_key \
+  -e AWS_REGION=us-east-1 \
+  -- docker run --rm -i \
+     -e AWS_ENDPOINT_URL -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_REGION \
+     rustfs/mcp:latest
+```
+
+#### VS Code（`.vscode/mcp.json`）
+
+```json
+{
+  "servers": {
+    "rustfs": {
+      "type": "stdio",
+      "command": "rustfs-mcp",
+      "env": {
+        "AWS_ENDPOINT_URL": "http://localhost:9000",
+        "AWS_ACCESS_KEY_ID": "your_access_key",
+        "AWS_SECRET_ACCESS_KEY": "your_secret_key",
+        "AWS_REGION": "us-east-1"
+      }
+    }
+  }
+}
+```
+
+#### 通过命令行参数传递配置（`env` 的替代写法）
+
+```json
+{
+  "mcpServers": {
+    "rustfs": {
+      "command": "rustfs-mcp",
+      "args": [
+        "--endpoint-url", "http://localhost:9000",
+        "--access-key-id", "your_access_key",
+        "--secret-access-key", "your_secret_key",
+        "--region", "us-east-1",
+        "--log-level", "info"
+      ]
+    }
+  }
+}
+```
+
+### 参数与环境变量说明
+
+命令行参数优先级高于环境变量。执行 `rustfs-mcp --help` 可查看全部选项。
+
+| 命令行参数 | 环境变量 | 必填 | 默认值 | 说明 |
+| --- | --- | --- | --- | --- |
+| `--access-key-id` | `AWS_ACCESS_KEY_ID` | 是 | — | S3 / AWS Access Key ID |
+| `--secret-access-key` | `AWS_SECRET_ACCESS_KEY` | 是 | — | S3 / AWS Secret Access Key |
+| `--region` | `AWS_REGION` | 否 | `us-east-1` | S3 请求签名使用的区域 |
+| `--endpoint-url` | `AWS_ENDPOINT_URL` | 否 | AWS S3 默认端点 | 自定义 S3 端点地址（RustFS、MinIO、LocalStack 等） |
+| `--force-path-style` | — | 否 | `false`（自定义端点自动开启） | 强制使用 Path-Style 寻址 |
+| `--log-level` | `RUST_LOG` | 否 | `rustfs_mcp_server=info` | 日志过滤级别（日志仅输出到 `stderr`，不干扰 MCP `stdout` 通信） |
+
+### 推荐试用 Prompt 示例
+
+- **日常巡检与检索：** “列出我所有的存储桶，检查 `prod-data` 是否开启了版本控制和加密，并查看 `reports/2026/` 下最新的 20 个对象。”
+- **生命周期治理：** “查看 `analytics-raw` 当前的生命周期规则，然后新增一条规则：将 `tmp/` 前缀下的对象在 7 天后自动过期，并在 3 天后清理未完成的分段上传。”
+- **对象锁定（WORM 合规）：** “创建一个启用 Object Lock 的存储桶 `audit-archive`，设置默认 90 天 `GOVERNANCE` 保留策略，并查询 `2026/q4.parquet` 的保留期与法律保留状态。”
+- **跨桶复制：** “读取 `prod-assets` 当前的复制规则，并配置规则将带有 `tier=critical` 标签的对象复制到 `dr-assets`。”
+- **大文件与临时分享：** “列出 `media-uploads` 中所有进行中的分段上传，中止过期未完成的任务，并为 `releases/app.tar.gz` 生成一个有效期 1 小时的预签名下载链接。”
+
+### 常见问题排查
+
+- **报错 `compile_error!: feature io-uring requires cfg tokio_unstable`**：安装 `v0.9.1` 时请执行 `RUSTFLAGS="--cfg tokio_unstable" cargo install rustfs-mcp`，或通过 `cargo install rustfs-mcp --no-default-features` 关闭 `io-uring`。
+- **Docker 容器无法访问 `http://localhost:9000`**：容器内的 `localhost` 指向容器自身。macOS/Windows 请使用 `http://host.docker.internal:9000`；Linux 请在 `args` 中添加 `"--network", "host"`。
+- **在 Docker 模式下使用本地文件路径**：调用 `upload_file`、`upload_part` 或 `get_object`（`mode: "download"`）时，需先用 `-v /本机目录:/data` 挂载目录，并在工具参数中使用 `/data/...` 路径。
+- **查看调试日志**：设置 `RUST_LOG=debug` 或 `--log-level debug`。所有日志均定向输出至 `stderr`，不会破坏 MCP 的 `stdio` JSON-RPC 协议流。
+
+---
+
+## 🛠️ 支持的 S3 工具总览（共 68 个）
+
+每个工具均带有 MCP 安全注解（`readOnlyHint`、`destructiveHint`、`idempotentHint`），帮助客户端自动决定是否弹出人工确认。全部 68 个工具的详细参数、风险提示及 RustFS / AWS S3 / MinIO 行为差异请参阅 **[`docs/tools.md`](../tools.md)**。
+
+| 能力域 | 数量 | 包含工具 |
+| --- | :---: | --- |
+| **[存储桶管理与探测](../tools.md#bucket-management--inspection)** | 5 | `list_buckets`, `create_bucket`, `delete_bucket`, `head_bucket`, `get_bucket_location` |
+| **[对象读写、复制与检查](../tools.md#object-operations--inspection)** | 10 | `list_objects`, `get_object`, `upload_file`, `upload_content`, `copy_object`, `head_object`, `get_object_attributes`, `presigned_url`, `delete_object`, `delete_objects` |
+| **[分段上传与服务端分片组装](../tools.md#multipart-uploads--server-side-assembly)** | 7 | `initiate_multipart_upload`, `upload_part`, `upload_part_copy`, `list_parts`, `list_multipart_uploads`, `complete_multipart_upload`, `abort_multipart_upload` |
+| **[版本控制](../tools.md#versioning)** | 4 | `get_bucket_versioning`, `put_bucket_versioning`, `list_object_versions`, `delete_object_versions` |
+| **[对象锁定（WORM 保留与法律保留）](../tools.md#object-lock-worm-retention--legal-hold)** | 6 | `get_bucket_lock_configuration`, `put_bucket_lock_configuration`, `get_object_retention`, `put_object_retention`, `get_object_legal_hold`, `put_object_legal_hold` |
+| **[生命周期管理](../tools.md#bucket-lifecycle)** | 3 | `get_bucket_lifecycle`, `put_bucket_lifecycle`, `delete_bucket_lifecycle` |
+| **[跨桶复制](../tools.md#cross-bucket-replication)** | 3 | `get_bucket_replication`, `put_bucket_replication`, `delete_bucket_replication` |
+| **[访问控制（策略与 ACL）](../tools.md#access-control-bucket-policies--acls)** | 7 | `get_bucket_policy`, `put_bucket_policy`, `delete_bucket_policy`, `get_bucket_acl`, `put_bucket_acl`, `get_object_acl`, `put_object_acl` |
+| **[服务端加密](../tools.md#server-side-encryption)** | 3 | `get_bucket_encryption`, `put_bucket_encryption`, `delete_bucket_encryption` |
+| **[存储桶与对象标签](../tools.md#bucket--object-tagging)** | 6 | `get_bucket_tagging`, `put_bucket_tagging`, `delete_bucket_tagging`, `get_object_tagging`, `put_object_tagging`, `delete_object_tagging` |
+| **[跨域资源共享（CORS）](../tools.md#cors)** | 3 | `get_bucket_cors`, `put_bucket_cors`, `delete_bucket_cors` |
+| **[事件通知](../tools.md#event-notifications)** | 3 | `get_bucket_notification`, `put_bucket_notification`, `delete_bucket_notification` |
+| **[服务端访问日志](../tools.md#server-access-logging)** | 3 | `get_bucket_logging`, `put_bucket_logging`, `delete_bucket_logging` |
+| **[静态网站托管](../tools.md#static-website-hosting)** | 3 | `get_bucket_website`, `put_bucket_website`, `delete_bucket_website` |
+| **[请求者付费](../tools.md#request-payment)** | 2 | `get_bucket_request_payment`, `put_bucket_request_payment` |
+
+---
+
+## 🏗️ 架构概览
+
+```text
+rustfs-mcp/
+├── src/
+│   ├── main.rs                # 入口、CLI 解析与 stdio MCP 服务启动
+│   ├── lib.rs                 # 库导出与公共 API
+│   ├── config.rs              # 配置管理与 CLI/环境变量选项
+│   ├── server/                # MCP 协议层
+│   │   ├── mod.rs             # 工具注册（rmcp tool_router）与 68 个工具处理器
+│   │   ├── requests.rs        # 工具请求结构与 JSON Schema 定义
+│   │   ├── read_mode.rs       # get_object 读取模式处理
+│   │   ├── download_mode.rs   # get_object 下载模式处理
+│   │   ├── format_error.rs    # 带完整 SDK 错误链的格式化输出
+│   │   ├── lifecycle.rs       # 生命周期规则可读摘要
+│   │   ├── object_lock.rs     # Object Lock 未配置说明生成
+│   │   ├── replication.rs     # 复制规则可读摘要
+│   │   ├── request_payment.rs # 请求者付费后端差异说明
+│   │   └── shell_quote.rs     # Shell 安全转义示例命令
+│   └── s3_client/             # S3 客户端层：按操作/领域模块化组织
+│       ├── mod.rs             # 客户端构建与操作重导出
+│       ├── fake_s3.rs         # 仅测试用：进程内可编程 S3 模拟端点
+│       ├── bucket_admin/      # head_bucket、区域、策略与请求者付费
+│       ├── acl/               # 存储桶与对象 ACL（含回读验证）
+│       ├── cors/              # 存储桶 CORS 配置
+│       ├── encryption/        # 默认服务端加密
+│       ├── lifecycle/         # 类型化生命周期规则与本地校验
+│       ├── logging/           # 服务端访问日志
+│       ├── multipart_uploads/ # 分段上传管理与 upload_part_copy
+│       ├── notification/      # 事件通知配置
+│       ├── object_lock/       # Object Lock 配置、保留期与法律保留
+│       ├── replication/       # 类型化复制规则与本地校验
+│       ├── tagging/           # 存储桶与对象标签集
+│       ├── versioning/        # 版本控制与对象版本操作
+│       ├── website/           # 静态网站配置
+│       └── …                  # 单操作模块（get_object、upload_file、presigned_url 等）
+├── docs/
+│   ├── tools.md               # 全部 68 个工具的完整参数参考手册
+│   └── i18n/                  # 多语言 README 与使用说明（8 种语言）
+├── Dockerfile                 # 根目录多阶段 Dockerfile（支持可选 io-uring）
+└── Cargo.toml                 # Crate 元数据、特性与 cargo-binstall 配置
+```
+
+---
+
+## 📄 开源协议
+
+本项目基于 [Apache License, Version 2.0](../../LICENSE) 开源 —— 完整协议文本请见 [LICENSE](../../LICENSE)。
+
+Copyright 2024–2026 RustFS, Inc.
+
+**RustFS** 是 RustFS, Inc. 的商标，其余商标归其各自所有者所有。

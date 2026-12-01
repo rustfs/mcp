@@ -1,0 +1,392 @@
+[![RustFS](https://rustfs.com/images/rustfs-github.png)](https://rustfs.com)
+
+# RustFS MCP Server
+
+<p align="center">
+  <strong>AI アシスタント向けの本格的な S3 オブジェクトストレージ管理・操作サーバー — 単一 Rust バイナリに 68 の MCP ツールを搭載</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/rustfs/mcp/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/rustfs/mcp/actions/workflows/ci.yml/badge.svg" /></a>
+  <a href="https://crates.io/crates/rustfs-mcp"><img alt="crates.io" src="https://img.shields.io/crates/v/rustfs-mcp.svg" /></a>
+  <a href="https://docs.rs/rustfs-mcp"><img alt="docs.rs" src="https://docs.rs/rustfs-mcp/badge.svg" /></a>
+  <a href="https://hub.docker.com/r/rustfs/mcp"><img alt="Docker Hub" src="https://img.shields.io/docker/v/rustfs/mcp?sort=semver&label=docker" /></a>
+  <a href="https://github.com/rustfs/mcp/releases"><img alt="GitHub Release" src="https://img.shields.io/github/v/release/rustfs/mcp" /></a>
+  <a href="../../LICENSE"><img alt="License" src="https://img.shields.io/crates/l/rustfs-mcp" /></a>
+  <a href="https://crates.io/crates/rustfs-mcp"><img alt="Downloads" src="https://img.shields.io/crates/d/rustfs-mcp" /></a>
+</p>
+
+<p align="center">
+  <a href="https://docs.rustfs.com/">📖 ドキュメント</a> ·
+  <a href="../tools.md">🛠️ 全 68 ツール詳細リファレンス</a> ·
+  <a href="https://github.com/rustfs/mcp/issues">🐛 バグ報告</a> ·
+  <a href="https://github.com/rustfs/rustfs/discussions">💬 ディスカッション</a>
+</p>
+
+<p align="center">
+  <a href="../../README.md">English</a> ·
+  <a href="./README.zh-CN.md">简体中文</a> ·
+  <a href="./README.fr.md">Français</a> ·
+  <a href="./README.de.md">Deutsch</a> ·
+  <strong>日本語</strong> ·
+  <a href="./README.ko.md">한국어</a> ·
+  <a href="./README.pt.md">Português</a> ·
+  <a href="./README.es.md">Español</a> ·
+  <a href="./README.ar.md">العربية</a>
+</p>
+
+---
+
+## ⚡ クイックスタート
+
+### 方法 1：Docker でビルド不要の即時セットアップ（JSON を 1 ブロック貼るだけ）
+
+公開済みのマルチアーキテクチャ公式イメージ（`rustfs/mcp:latest`、`linux/amd64` / `linux/arm64` 対応）を使えば、Rust ツールチェーンもビルドも不要です。MCP クライアント（Claude Desktop、Cursor など）の設定に以下を貼り付けてください：
+
+```json
+{
+  "mcpServers": {
+    "rustfs": {
+      "command": "docker",
+      "args": [
+        "run", "--rm", "-i",
+        "-e", "AWS_ENDPOINT_URL",
+        "-e", "AWS_ACCESS_KEY_ID",
+        "-e", "AWS_SECRET_ACCESS_KEY",
+        "-e", "AWS_REGION",
+        "rustfs/mcp:latest"
+      ],
+      "env": {
+        "AWS_ENDPOINT_URL": "http://host.docker.internal:9000",
+        "AWS_ACCESS_KEY_ID": "your_access_key",
+        "AWS_SECRET_ACCESS_KEY": "your_secret_key",
+        "AWS_REGION": "us-east-1"
+      }
+    }
+  }
+}
+```
+
+> **ローカル接続のヒント：** macOS / Windows では `host.docker.internal:9000` でホスト上の RustFS / MinIO に接続できます。Linux では `args` に `"--network", "host"` を追加し、`http://localhost:9000` を指定してください。AWS S3 に直接接続する場合は `AWS_ENDPOINT_URL` を省略します。
+
+### 方法 2：Cargo（`crates.io`）でインストール
+
+```bash
+RUSTFLAGS="--cfg tokio_unstable" cargo install rustfs-mcp
+```
+
+インストール後、MCP クライアント（Claude Desktop、Cursor など）の設定に以下を追加します：
+
+```json
+{
+  "mcpServers": {
+    "rustfs": {
+      "command": "rustfs-mcp",
+      "env": {
+        "AWS_ENDPOINT_URL": "http://localhost:9000",
+        "AWS_ACCESS_KEY_ID": "your_access_key",
+        "AWS_SECRET_ACCESS_KEY": "your_secret_key",
+        "AWS_REGION": "us-east-1"
+      }
+    }
+  }
+}
+```
+
+設定できたら、アシスタントに **「バケット一覧を表示して」**（または `"list my buckets"`）と話しかけてみてください。
+
+---
+
+## 🎯 なぜ RustFS MCP を選ぶのか？
+
+多くの S3 MCP サーバーは基本的な `list` / `get` / `put` / `delete` のみに留まっています。**RustFS MCP Server** は、本番運用レベルの S3 管理とデータ操作を AI エージェントに提供するために設計されており、**15 分野・全 68 ツール** をメモリ安全な単一 Rust バイナリに集約し、**RustFS**・**AWS S3**・**MinIO** の 3 バックエンドで動作検証済みです。
+
+| 比較項目 | 一般的な S3 MCP サーバー | RustFS MCP Server |
+| --- | --- | --- |
+| **S3 対応範囲** | 5〜10 個の基本 CRUD ツール（`list`, `get`, `put`, `delete`） | **68 ツール**：ライフサイクル、バケット間レプリケーション、Object Lock（WORM 保持・リーガルホールド）、マルチパートアップロード＆サーバー側 `upload_part_copy`、バージョニング、暗号化（SSE-S3/KMS/DSSE）、バケットポリシー＆リードバック検証付き ACL、CORS、イベント通知、アクセスログ、静的ウェブサイト、タグ管理、リクエスト元払い、署名付き URL、バイト範囲・条件付き取得 |
+| **AI エージェント向け安全設計** | クライアントへの安全性ヒントが乏しい | 全ツールに **MCP アノテーション**（`readOnlyHint`, `destructiveHint`, `idempotentHint`）を付与、変更前のローカル検証、ACL・レプリケーション削除後のリードバック確認、完全な SDK エラー原因チェーン（`{:#}`）を返却 |
+| **マルチバックエンド互換** | AWS 専用またはエラー解析が不安定 | **RustFS**・**AWS S3**・**MinIO** 間の仕様差を吸収（Object Lock 未設定時の統一挙動、RustFS サイトレプリケーションの残存検出、ACL 非適用サーバーの検知、空 PUT による設定クリア） |
+| **配布とランタイム** | Python/Node 実行環境と依存パッケージ群 | 単一ネイティブ **Rust** バイナリ＋公開済みマルチアーキテクチャ Docker イメージ（`linux/amd64`, `linux/arm64`）、オプションの Linux `io_uring`、**Apache-2.0** ライセンス |
+
+---
+
+## 📦 インストール方法
+
+### 1. Docker（ビルド済み公式イメージ — 推奨）
+
+Docker Hub からマルチアーキテクチャ公式イメージ（`linux/amd64`・`linux/arm64`）を取得します：
+
+```bash
+docker pull rustfs/mcp:latest
+# バージョンを固定する場合：
+docker pull rustfs/mcp:0.9.1
+```
+
+コンテナ内からローカルファイルをアップロード（`upload_file`, `upload_part`）したり、ローカルにダウンロード保存（`get_object` の `download` モード）したい場合は、ホストディレクトリをマウントしてください：
+
+```json
+{
+  "mcpServers": {
+    "rustfs": {
+      "command": "docker",
+      "args": [
+        "run", "--rm", "-i",
+        "-v", "/path/to/local/files:/data",
+        "-e", "AWS_ENDPOINT_URL",
+        "-e", "AWS_ACCESS_KEY_ID",
+        "-e", "AWS_SECRET_ACCESS_KEY",
+        "-e", "AWS_REGION",
+        "rustfs/mcp:latest"
+      ],
+      "env": {
+        "AWS_ENDPOINT_URL": "http://host.docker.internal:9000",
+        "AWS_ACCESS_KEY_ID": "your_access_key",
+        "AWS_SECRET_ACCESS_KEY": "your_secret_key",
+        "AWS_REGION": "us-east-1"
+      }
+    }
+  }
+}
+```
+
+### 2. ビルド済みバイナリ ＆ `cargo-binstall`
+
+本ブランチ以降のリリースから、[GitHub Releases](https://github.com/rustfs/mcp/releases) にて以下の各プラットフォーム向けバイナリと `SHA256SUMS` を公開します：
+
+- **Linux**：`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`（静的リンク）
+- **macOS**：`aarch64-apple-darwin`（Apple Silicon）、`x86_64-apple-darwin`（Intel）
+- **Windows**：`x86_64-pc-windows-msvc`
+
+展開した `rustfs-mcp`（または `rustfs-mcp.exe`）を `PATH` に配置するか、[`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall) でインストールできます：
+
+```bash
+cargo binstall rustfs-mcp
+```
+
+### 3. Cargo（`crates.io`）
+
+Rust 1.85 以上（Rust Edition 2024）が必要です。
+
+```bash
+# 現在の crates.io 版（v0.9.1 は io-uring が既定で有効なため tokio_unstable が必要）：
+RUSTFLAGS="--cfg tokio_unstable" cargo install rustfs-mcp
+
+# v0.9.1 を io-uring / tokio_unstable なしでインストールする場合（macOS / Windows 推奨）：
+cargo install rustfs-mcp --no-default-features
+```
+
+> **次期リリース以降の注記：** `main` ブランチおよび `v0.9.1` 以降のリリースでは `io-uring` がオプトイン（`default = []`）となるため、すべての OS で `cargo install rustfs-mcp` のみで導入できます。Linux で `io_uring` を有効化する場合は `RUSTFLAGS="--cfg tokio_unstable" cargo install rustfs-mcp --features io-uring` を使用してください。
+
+### 4. ソースからビルド
+
+```bash
+git clone https://github.com/rustfs/mcp.git
+cd mcp
+
+# 標準リリースビルド（全プラットフォーム対応）
+cargo build --release -p rustfs-mcp
+
+# オプション：Linux io-uring サポートを有効化
+RUSTFLAGS="--cfg tokio_unstable" cargo build --release --features io-uring -p rustfs-mcp
+
+# 出力バイナリ：
+./target/release/rustfs-mcp
+```
+
+### 5. Docker イメージをローカルでビルド
+
+`Dockerfile` はリポジトリのルート直下に配置されています：
+
+```bash
+git clone https://github.com/rustfs/mcp.git
+cd mcp
+
+# Linux io-uring 有効でビルド（デフォルト）
+docker build -t rustfs/mcp .
+
+# io-uring 無効でビルドする場合
+docker build --build-arg ENABLE_IO_URING=0 -t rustfs/mcp .
+```
+
+---
+
+## 🔌 MCP クライアント設定と使い方ガイド
+
+### 主要クライアントの設定ファイル場所
+
+| クライアント | 設定ファイル / コマンド |
+| --- | --- |
+| **Claude Desktop (macOS)** | `~/Library/Application Support/Claude/claude_desktop_config.json` |
+| **Claude Desktop (Windows)** | `%APPDATA%\Claude\claude_desktop_config.json` |
+| **Claude Desktop (Linux)** | `~/.config/Claude/claude_desktop_config.json` |
+| **Cursor** | `~/.cursor/mcp.json`（グローバル）または `.cursor/mcp.json`（プロジェクト） |
+| **Windsurf** | `~/.codeium/windsurf/mcp_config.json` |
+| **VS Code (Copilot MCP)** | `.vscode/mcp.json`（トップレベル `"servers"` と `"type": "stdio"` を使用） |
+| **Claude Code** | `claude mcp add` コマンド（下記参照） |
+
+#### Claude Code（ワンライナー登録）
+
+```bash
+# インストール済みバイナリを使用
+claude mcp add rustfs \
+  -e AWS_ENDPOINT_URL=http://localhost:9000 \
+  -e AWS_ACCESS_KEY_ID=your_access_key \
+  -e AWS_SECRET_ACCESS_KEY=your_secret_key \
+  -e AWS_REGION=us-east-1 \
+  -- rustfs-mcp
+
+# Docker イメージを使用（ビルド不要）
+claude mcp add rustfs \
+  -e AWS_ENDPOINT_URL=http://host.docker.internal:9000 \
+  -e AWS_ACCESS_KEY_ID=your_access_key \
+  -e AWS_SECRET_ACCESS_KEY=your_secret_key \
+  -e AWS_REGION=us-east-1 \
+  -- docker run --rm -i \
+     -e AWS_ENDPOINT_URL -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_REGION \
+     rustfs/mcp:latest
+```
+
+#### VS Code（`.vscode/mcp.json`）
+
+```json
+{
+  "servers": {
+    "rustfs": {
+      "type": "stdio",
+      "command": "rustfs-mcp",
+      "env": {
+        "AWS_ENDPOINT_URL": "http://localhost:9000",
+        "AWS_ACCESS_KEY_ID": "your_access_key",
+        "AWS_SECRET_ACCESS_KEY": "your_secret_key",
+        "AWS_REGION": "us-east-1"
+      }
+    }
+  }
+}
+```
+
+#### CLI 引数で設定を渡す方法（`env` の代替）
+
+```json
+{
+  "mcpServers": {
+    "rustfs": {
+      "command": "rustfs-mcp",
+      "args": [
+        "--endpoint-url", "http://localhost:9000",
+        "--access-key-id", "your_access_key",
+        "--secret-access-key", "your_secret_key",
+        "--region", "us-east-1",
+        "--log-level", "info"
+      ]
+    }
+  }
+}
+```
+
+### 設定オプション一覧
+
+コマンドライン引数は環境変数より優先されます。全オプションは `rustfs-mcp --help` で確認できます。
+
+| CLI オプション | 環境変数 | 必須 | デフォルト | 説明 |
+| --- | --- | --- | --- | --- |
+| `--access-key-id` | `AWS_ACCESS_KEY_ID` | はい | — | S3 / AWS アクセスキー ID |
+| `--secret-access-key` | `AWS_SECRET_ACCESS_KEY` | はい | — | S3 / AWS シークレットアクセスキー |
+| `--region` | `AWS_REGION` | いいえ | `us-east-1` | S3 リクエスト署名に使用するリージョン |
+| `--endpoint-url` | `AWS_ENDPOINT_URL` | いいえ | AWS S3 標準 | カスタム S3 エンドポイント URL（RustFS、MinIO、LocalStack など） |
+| `--force-path-style` | — | いいえ | `false`（カスタムエンドポイント時は自動有効） | パススタイル S3 アドレッシングを強制 |
+| `--log-level` | `RUST_LOG` | いいえ | `rustfs_mcp_server=info` | ログレベル（MCP `stdout` を汚さないよう `stderr` に出力） |
+
+### プロンプト活用例
+
+- **調査と一覧取得：** *「バケット一覧を表示し、`prod-data` でバージョニングと暗号化が有効か確認したうえで、`reports/2026/` 配下の最新 20 オブジェクトを教えて。」*
+- **ライフサイクル自動化：** *「`analytics-raw` のライフサイクルルールを確認し、`tmp/` 配下を 7 日後に期限切れにし、未完了マルチパートアップロードを 3 日後に中止するルールを追加して。」*
+- **Object Lock（WORM コンプライアンス）：** *「Object Lock 有効のバケット `audit-archive` を作成し、デフォルト 90 日間の `GOVERNANCE` 保持を設定して、`2026/q4.parquet` の保持期限とリーガルホールド状態を確認して。」*
+- **バケット間レプリケーション：** *「`prod-assets` の現在のレプリケーション設定を確認し、`tier=critical` タグが付いたオブジェクトを `dr-assets` に複製するルールを設定して。」*
+- **大容量ファイルと共有：** *「`media-uploads` で進行中のマルチパートアップロードを一覧表示し、古い未完了アップロードを中止して、`releases/app.tar.gz` の 1 時間有効な署名付きダウンロード URL を発行して。」*
+
+### トラブルシューティング
+
+- **`compile_error!: feature io-uring requires cfg tokio_unstable`**：`v0.9.1` では `RUSTFLAGS="--cfg tokio_unstable" cargo install rustfs-mcp` を実行するか、`cargo install rustfs-mcp --no-default-features` で `io-uring` を無効化してください。
+- **Docker から `http://localhost:9000` に接続できない**：コンテナ内の `localhost` はコンテナ自身を指します。macOS/Windows では `http://host.docker.internal:9000` を指定し、Linux では `args` に `"--network", "host"` を追加してください。
+- **Docker 利用時のローカルファイルパス**：`upload_file`、`upload_part`、`get_object`（`mode: "download"`）を使う場合は、`-v /host/dir:/data` でディレクトリをマウントし、`/data/...` を指定してください。
+- **デバッグログの確認**：`RUST_LOG=debug` または `--log-level debug` を設定してください。ログはすべて `stderr` に出力されるため MCP の `stdio` JSON-RPC 通信を妨げません。
+
+---
+
+## 🛠️ 対応 S3 ツール一覧（全 68 ツール）
+
+すべてのツールに MCP アノテーション（`readOnlyHint`, `destructiveHint`, `idempotentHint`）が付与されており、クライアントが確認ダイアログ要否を自動判定できます。全 68 ツールの詳細なパラメータ・警告・RustFS / AWS S3 / MinIO 間の挙動差については **[`docs/tools.md`](../tools.md)** をご覧ください。
+
+| カテゴリ | 数 | ツール一覧 |
+| --- | :---: | --- |
+| **[バケット管理・検査](../tools.md#bucket-management--inspection)** | 5 | `list_buckets`, `create_bucket`, `delete_bucket`, `head_bucket`, `get_bucket_location` |
+| **[オブジェクト操作・検査](../tools.md#object-operations--inspection)** | 10 | `list_objects`, `get_object`, `upload_file`, `upload_content`, `copy_object`, `head_object`, `get_object_attributes`, `presigned_url`, `delete_object`, `delete_objects` |
+| **[マルチパートアップロード＆サーバー側結合](../tools.md#multipart-uploads--server-side-assembly)** | 7 | `initiate_multipart_upload`, `upload_part`, `upload_part_copy`, `list_parts`, `list_multipart_uploads`, `complete_multipart_upload`, `abort_multipart_upload` |
+| **[バージョニング](../tools.md#versioning)** | 4 | `get_bucket_versioning`, `put_bucket_versioning`, `list_object_versions`, `delete_object_versions` |
+| **[Object Lock（WORM 保持・リーガルホールド）](../tools.md#object-lock-worm-retention--legal-hold)** | 6 | `get_bucket_lock_configuration`, `put_bucket_lock_configuration`, `get_object_retention`, `put_object_retention`, `get_object_legal_hold`, `put_object_legal_hold` |
+| **[バケットライフサイクル](../tools.md#bucket-lifecycle)** | 3 | `get_bucket_lifecycle`, `put_bucket_lifecycle`, `delete_bucket_lifecycle` |
+| **[バケット間レプリケーション](../tools.md#cross-bucket-replication)** | 3 | `get_bucket_replication`, `put_bucket_replication`, `delete_bucket_replication` |
+| **[アクセス制御（ポリシー＆ACL）](../tools.md#access-control-bucket-policies--acls)** | 7 | `get_bucket_policy`, `put_bucket_policy`, `delete_bucket_policy`, `get_bucket_acl`, `put_bucket_acl`, `get_object_acl`, `put_object_acl` |
+| **[サーバー側暗号化](../tools.md#server-side-encryption)** | 3 | `get_bucket_encryption`, `put_bucket_encryption`, `delete_bucket_encryption` |
+| **[バケット＆オブジェクトタグ管理](../tools.md#bucket--object-tagging)** | 6 | `get_bucket_tagging`, `put_bucket_tagging`, `delete_bucket_tagging`, `get_object_tagging`, `put_object_tagging`, `delete_object_tagging` |
+| **[CORS](../tools.md#cors)** | 3 | `get_bucket_cors`, `put_bucket_cors`, `delete_bucket_cors` |
+| **[イベント通知](../tools.md#event-notifications)** | 3 | `get_bucket_notification`, `put_bucket_notification`, `delete_bucket_notification` |
+| **[サーバーアクセスログ](../tools.md#server-access-logging)** | 3 | `get_bucket_logging`, `put_bucket_logging`, `delete_bucket_logging` |
+| **[静的ウェブサイトホスティング](../tools.md#static-website-hosting)** | 3 | `get_bucket_website`, `put_bucket_website`, `delete_bucket_website` |
+| **[リクエスト元払い（Request Payment）](../tools.md#request-payment)** | 2 | `get_bucket_request_payment`, `put_bucket_request_payment` |
+
+---
+
+## 🏗️ アーキテクチャ
+
+```text
+rustfs-mcp/
+├── src/
+│   ├── main.rs                # エントリーポイント、CLI 解析、stdio MCP サーバー起動
+│   ├── lib.rs                 # ライブラリエクスポートと公開 API
+│   ├── config.rs              # 設定管理および CLI・環境変数オプション
+│   ├── server/                # MCP プロトコル層
+│   │   ├── mod.rs             # ツール登録（rmcp tool_router）と 68 ツールハンドラ
+│   │   ├── requests.rs        # ツールリクエスト型定義（JSON スキーマ）
+│   │   ├── read_mode.rs       # get_object 読み込みモード処理
+│   │   ├── download_mode.rs   # get_object ダウンロードモード処理
+│   │   ├── format_error.rs    # 完全な SDK エラー原因チェーンの整形
+│   │   ├── lifecycle.rs       # ライフサイクルルールの可読サマリー生成
+│   │   ├── object_lock.rs     # Object Lock 読み取り注記
+│   │   ├── replication.rs     # レプリケーションルールの可読サマリー生成
+│   │   ├── request_payment.rs # リクエスト元払いバックエンド差異注記
+│   │   └── shell_quote.rs     # サンプルコマンド用シェルエスケープ
+│   └── s3_client/             # S3 クライアント層（操作・ドメイン別モジュール）
+│       ├── mod.rs             # クライアント構築と操作の再エクスポート
+│       ├── fake_s3.rs         # テスト専用：インプロセス S3 モックエンドポイント
+│       ├── bucket_admin/      # head_bucket、リージョン、ポリシー、リクエスト元払い
+│       ├── acl/               # バケット・オブジェクト ACL（リードバック検証付き）
+│       ├── cors/              # バケット CORS 設定
+│       ├── encryption/        # デフォルトサーバー側暗号化
+│       ├── lifecycle/         # 型付きライフサイクルルールとローカル検証
+│       ├── logging/           # サーバーアクセスログ
+│       ├── multipart_uploads/ # マルチパート管理と upload_part_copy
+│       ├── notification/      # イベント通知設定
+│       ├── object_lock/       # Object Lock 設定・保持期限・リーガルホールド
+│       ├── replication/       # 型付きレプリケーションルールとローカル検証
+│       ├── tagging/           # バケット・オブジェクトタグセット
+│       ├── versioning/        # バージョニング状態とオブジェクトバージョン
+│       ├── website/           # 静的ウェブサイト設定
+│       └── …                  # 個別操作ファイル（get_object, upload_file, presigned_url 等）
+├── docs/
+│   ├── tools.md               # 全 68 ツールの完全パラメータリファレンス
+│   └── i18n/                  # 多言語 README・利用ガイド（8 言語）
+├── Dockerfile                 # ルート配置マルチステージ Dockerfile（io-uring 対応）
+└── Cargo.toml                 # クレートメタデータ、Feature、cargo-binstall 設定
+```
+
+---
+
+## 📄 ライセンス
+
+[Apache License, Version 2.0](../../LICENSE) の下でライセンスされています。全文は [LICENSE](../../LICENSE) をご参照ください。
+
+Copyright 2024–2026 RustFS, Inc.
+
+**RustFS** は RustFS, Inc. の商標です。その他のすべての商標はそれぞれの所有者に帰属します。
