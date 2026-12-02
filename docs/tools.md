@@ -1,4 +1,4 @@
-# RustFS MCP Server — Complete Tools Reference (71 Tools)
+# RustFS MCP Server — Complete Tools Reference (72 Tools)
 
 <p>
   <a href="../README.md">← Back to README (English)</a> ·
@@ -12,7 +12,7 @@
   <a href="./i18n/README.ar.md">العربية</a>
 </p>
 
-This reference documents all **71 S3-compatible MCP tools** exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
+This reference documents all **72 S3-compatible MCP tools** exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
 
 ## MCP Tool Safety Annotations
 
@@ -27,7 +27,7 @@ Every tool carries MCP tool annotations that clients can use to decide which cal
 - **[Object Lock (WORM Retention & Legal Hold)](#object-lock-worm-retention--legal-hold)** (6): [`get_bucket_lock_configuration`](#get_bucket_lock_configuration), [`put_bucket_lock_configuration`](#put_bucket_lock_configuration), [`get_object_retention`](#get_object_retention), [`put_object_retention`](#put_object_retention), [`get_object_legal_hold`](#get_object_legal_hold), [`put_object_legal_hold`](#put_object_legal_hold)
 - **[Bucket Lifecycle](#bucket-lifecycle)** (3): [`get_bucket_lifecycle`](#get_bucket_lifecycle), [`put_bucket_lifecycle`](#put_bucket_lifecycle), [`delete_bucket_lifecycle`](#delete_bucket_lifecycle)
 - **[Cross-Bucket Replication](#cross-bucket-replication)** (3): [`get_bucket_replication`](#get_bucket_replication), [`put_bucket_replication`](#put_bucket_replication), [`delete_bucket_replication`](#delete_bucket_replication)
-- **[Access Control (Bucket Policies & ACLs)](#access-control-bucket-policies--acls)** (10): [`get_bucket_policy`](#get_bucket_policy), [`put_bucket_policy`](#put_bucket_policy), [`delete_bucket_policy`](#delete_bucket_policy), [`get_public_access_block`](#get_public_access_block), [`put_public_access_block`](#put_public_access_block), [`delete_public_access_block`](#delete_public_access_block), [`get_bucket_acl`](#get_bucket_acl), [`put_bucket_acl`](#put_bucket_acl), [`get_object_acl`](#get_object_acl), [`put_object_acl`](#put_object_acl)
+- **[Access Control (Bucket Policies & ACLs)](#access-control-bucket-policies--acls)** (11): [`get_bucket_policy`](#get_bucket_policy), [`put_bucket_policy`](#put_bucket_policy), [`delete_bucket_policy`](#delete_bucket_policy), [`get_bucket_policy_status`](#get_bucket_policy_status), [`get_public_access_block`](#get_public_access_block), [`put_public_access_block`](#put_public_access_block), [`delete_public_access_block`](#delete_public_access_block), [`get_bucket_acl`](#get_bucket_acl), [`put_bucket_acl`](#put_bucket_acl), [`get_object_acl`](#get_object_acl), [`put_object_acl`](#put_object_acl)
 - **[Server-Side Encryption](#server-side-encryption)** (3): [`get_bucket_encryption`](#get_bucket_encryption), [`put_bucket_encryption`](#put_bucket_encryption), [`delete_bucket_encryption`](#delete_bucket_encryption)
 - **[Bucket & Object Tagging](#bucket--object-tagging)** (6): [`get_bucket_tagging`](#get_bucket_tagging), [`put_bucket_tagging`](#put_bucket_tagging), [`delete_bucket_tagging`](#delete_bucket_tagging), [`get_object_tagging`](#get_object_tagging), [`put_object_tagging`](#put_object_tagging), [`delete_object_tagging`](#delete_object_tagging)
 - **[CORS](#cors)** (3): [`get_bucket_cors`](#get_bucket_cors), [`put_bucket_cors`](#put_bucket_cors), [`delete_bucket_cors`](#delete_bucket_cors)
@@ -546,6 +546,14 @@ Set the resource policy of a bucket from a JSON policy document, replacing the c
 ### `delete_bucket_policy`
 
 Remove the resource policy from a bucket. Access then falls back to the bucket's remaining access controls such as bucket or object ACLs; public ACL grants are not revoked.
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the S3 bucket
+
+### `get_bucket_policy_status`
+
+Get whether a bucket's policy grants public access. A bucket without a policy is reported as not public with `Policy set: false` instead of as a failure — AWS S3 answers `NoSuchBucketPolicy` for it, while RustFS evaluates the bucket's access and answers `IsPublic: false`. The status only covers the policy: ACLs are a separate way to share a bucket, and the response note points at `get_bucket_acl` and the public access block tools. MinIO does not implement the operation and answers `NotImplemented`.
 
 **Parameters:**
 

@@ -16,6 +16,7 @@ mod download_mode;
 mod format_error;
 mod lifecycle;
 mod object_lock;
+mod policy_status;
 mod public_access_block;
 mod read_mode;
 mod replication;
@@ -616,6 +617,62 @@ impl RustfsMcpServer {
                      **Troubleshooting steps:**\n\
                      1. Verify the bucket exists using list_buckets\n\
                      2. Check your AWS credentials and permissions",
+                    req.bucket_name, e
+                )
+            }
+        }
+    }
+
+    #[tool(
+        description = "Get whether an S3 bucket's policy grants public access. A bucket without a policy is reported as not public with a note that ACLs are a separate way to share a bucket",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn get_bucket_policy_status(
+        &self,
+        Parameters(req): Parameters<GetBucketPolicyStatusRequest>,
+    ) -> String {
+        info!(
+            "Executing get_bucket_policy_status tool for bucket: {}",
+            req.bucket_name
+        );
+
+        match self
+            .s3_client
+            .get_bucket_policy_status(&req.bucket_name)
+            .await
+        {
+            Ok(result) => {
+                info!("get_bucket_policy_status tool executed successfully");
+                format!(
+                    "✅ **Bucket policy status retrieved!**\n\n\
+                     **Bucket:** {}\n\
+                     **Policy set:** {}\n\
+                     **Is public:** {}\n\n\
+                     ℹ️ **Note:** {}",
+                    result.bucket,
+                    result.policy_set,
+                    result.is_public,
+                    policy_status::status_note(result.is_public, result.policy_set)
+                )
+            }
+            Err(e) => {
+                error!(
+                    "Failed to get policy status for bucket '{}': {:?}",
+                    req.bucket_name, e
+                );
+
+                format!(
+                    "❌ **Failed to get the policy status of S3 bucket '{}'**\n\n\
+                     **Error:** {:#}\n\n\
+                     **Possible causes:**\n\
+                     • Bucket does not exist or is not accessible\n\
+                     • The storage backend does not implement the policy status operation: MinIO does not and answers NotImplemented\n\
+                     • AWS credentials lack permission to read the bucket configuration\n\
+                     • Network connectivity issues\n\n\
+                     **Troubleshooting steps:**\n\
+                     1. Verify the bucket exists using list_buckets\n\
+                     2. Read the policy itself with get_bucket_policy\n\
+                     3. Check your AWS credentials and permissions",
                     req.bucket_name, e
                 )
             }
