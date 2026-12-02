@@ -17,6 +17,7 @@ mod download_mode;
 mod format_error;
 mod lifecycle;
 mod object_lock;
+mod ownership_controls;
 mod policy_status;
 mod public_access_block;
 mod read_mode;
@@ -870,6 +871,179 @@ impl RustfsMcpServer {
                      **Troubleshooting steps:**\n\
                      1. Verify the bucket exists using list_buckets\n\
                      2. Read the current configuration with get_public_access_block\n\
+                     3. Check your AWS credentials and permissions",
+                    req.bucket_name, e
+                )
+            }
+        }
+    }
+
+    #[tool(
+        description = "Get the ownership controls of an S3 bucket: who owns the objects uploaded to it (BucketOwnerPreferred, ObjectWriter, or BucketOwnerEnforced, which is where ACLs are off). A bucket without controls is reported as such; the note says which backends enforce the setting",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn get_bucket_ownership_controls(
+        &self,
+        Parameters(req): Parameters<GetBucketOwnershipControlsRequest>,
+    ) -> String {
+        info!(
+            "Executing get_bucket_ownership_controls tool for bucket: {}",
+            req.bucket_name
+        );
+
+        match self
+            .s3_client
+            .get_bucket_ownership_controls(&req.bucket_name)
+            .await
+        {
+            Ok(result) => {
+                info!("get_bucket_ownership_controls tool executed successfully");
+                match &result {
+                    Some(controls) => format!(
+                        "✅ **Bucket ownership controls retrieved!**\n\n\
+                         **Bucket:** {}\n\
+                         **Object ownership:** {}\n\
+                         **ACLs enabled:** {}\n\n\
+                         ℹ️ **Note:** {}",
+                        controls.bucket,
+                        controls.object_ownership.as_str(),
+                        controls.object_ownership.acls_enabled(),
+                        ownership_controls::ownership_note(controls.object_ownership)
+                    ),
+                    None => format!(
+                        "✅ **Bucket ownership controls retrieved!**\n\n\
+                         **Bucket:** {}\n\
+                         **Object ownership:** not configured\n\n\
+                         ℹ️ **Note:** {}",
+                        req.bucket_name,
+                        ownership_controls::unset_note()
+                    ),
+                }
+            }
+            Err(e) => {
+                error!(
+                    "Failed to get ownership controls for bucket '{}': {:?}",
+                    req.bucket_name, e
+                );
+
+                format!(
+                    "❌ **Failed to get the ownership controls of S3 bucket '{}'**\n\n\
+                     **Error:** {:#}\n\n\
+                     **Possible causes:**\n\
+                     • Bucket does not exist or is not accessible\n\
+                     • The storage backend does not implement ownership controls: MinIO does not and answers NotImplemented\n\
+                     • AWS credentials lack permission to read the bucket configuration\n\
+                     • Network connectivity issues\n\n\
+                     **Troubleshooting steps:**\n\
+                     1. Verify the bucket exists using list_buckets\n\
+                     2. Check your AWS credentials and permissions",
+                    req.bucket_name, e
+                )
+            }
+        }
+    }
+
+    #[tool(
+        description = "Set the ownership controls of an S3 bucket: who owns the objects uploaded to it. BucketOwnerEnforced turns ACLs off for the bucket (the default of new AWS S3 buckets); the ACL tools then have no effect there. Only AWS S3 enforces the setting; MinIO and RustFS answer NotImplemented",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn put_bucket_ownership_controls(
+        &self,
+        Parameters(req): Parameters<PutBucketOwnershipControlsRequest>,
+    ) -> String {
+        info!(
+            "Executing put_bucket_ownership_controls tool for bucket '{}': {}",
+            req.bucket_name,
+            req.object_ownership.as_str()
+        );
+
+        match self
+            .s3_client
+            .put_bucket_ownership_controls(&req.bucket_name, req.object_ownership)
+            .await
+        {
+            Ok(()) => {
+                info!("put_bucket_ownership_controls tool executed successfully");
+                format!(
+                    "✅ **Bucket ownership controls updated!**\n\n\
+                     **Bucket:** {}\n\
+                     **Object ownership:** {}\n\
+                     **ACLs enabled:** {}\n\n\
+                     ℹ️ **Note:** {}",
+                    req.bucket_name,
+                    req.object_ownership.as_str(),
+                    req.object_ownership.acls_enabled(),
+                    ownership_controls::ownership_note(req.object_ownership)
+                )
+            }
+            Err(e) => {
+                error!(
+                    "Failed to set ownership controls for bucket '{}': {:?}",
+                    req.bucket_name, e
+                );
+
+                format!(
+                    "❌ **Failed to set the ownership controls of S3 bucket '{}'**\n\n\
+                     **Error:** {:#}\n\n\
+                     **Possible causes:**\n\
+                     • Bucket does not exist or is not accessible\n\
+                     • The storage backend does not implement ownership controls: MinIO does not and answers NotImplemented\n\
+                     • AWS credentials lack permission to change the bucket configuration\n\
+                     • Network connectivity issues\n\n\
+                     **Troubleshooting steps:**\n\
+                     1. Verify the bucket exists using list_buckets\n\
+                     2. Read the current setting with get_bucket_ownership_controls\n\
+                     3. Check your AWS credentials and permissions",
+                    req.bucket_name, e
+                )
+            }
+        }
+    }
+
+    #[tool(
+        description = "Remove the ownership controls of an S3 bucket, so the bucket falls back to the ownership behavior its creation defaulted to. Only AWS S3 enforces the setting; MinIO and RustFS answer NotImplemented",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn delete_bucket_ownership_controls(
+        &self,
+        Parameters(req): Parameters<DeleteBucketOwnershipControlsRequest>,
+    ) -> String {
+        info!(
+            "Executing delete_bucket_ownership_controls tool for bucket: {}",
+            req.bucket_name
+        );
+
+        match self
+            .s3_client
+            .delete_bucket_ownership_controls(&req.bucket_name)
+            .await
+        {
+            Ok(()) => {
+                info!("delete_bucket_ownership_controls tool executed successfully");
+                format!(
+                    "✅ **Bucket ownership controls removed!**\n\n\
+                     **Bucket:** {}\n\n\
+                     ℹ️ **Note:** The bucket falls back to the ownership behavior its creation defaulted to; read the setting back with get_bucket_ownership_controls and check the bucket's ACLs before relying on who owns what.",
+                    req.bucket_name
+                )
+            }
+            Err(e) => {
+                error!(
+                    "Failed to delete ownership controls for bucket '{}': {:?}",
+                    req.bucket_name, e
+                );
+
+                format!(
+                    "❌ **Failed to delete the ownership controls of S3 bucket '{}'**\n\n\
+                     **Error:** {:#}\n\n\
+                     **Possible causes:**\n\
+                     • Bucket does not exist or is not accessible\n\
+                     • The storage backend does not implement ownership controls: MinIO does not and answers NotImplemented\n\
+                     • AWS credentials lack permission to change the bucket configuration\n\
+                     • Network connectivity issues\n\n\
+                     **Troubleshooting steps:**\n\
+                     1. Verify the bucket exists using list_buckets\n\
+                     2. Read the current setting with get_bucket_ownership_controls\n\
                      3. Check your AWS credentials and permissions",
                     req.bucket_name, e
                 )
