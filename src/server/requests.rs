@@ -174,6 +174,13 @@ pub struct DeleteBucketPolicyRequest {
     pub bucket_name: String,
 }
 
+/// Request payload for reading whether a bucket's policy grants public access.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct GetBucketPolicyStatusRequest {
+    #[schemars(description = "Name of the S3 bucket")]
+    pub bucket_name: String,
+}
+
 /// Request payload for reading a bucket's public access block configuration.
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct GetPublicAccessBlockRequest {
