@@ -95,6 +95,31 @@ pub struct Config {
         help = "Force path-style S3 addressing (automatically enabled for custom endpoints)"
     )]
     pub force_path_style: bool,
+
+    /// AWS session token for temporary (STS) credentials
+    #[arg(
+        long = "session-token",
+        env = "AWS_SESSION_TOKEN",
+        help = "AWS session token for temporary credentials (STS, IAM roles); optional"
+    )]
+    pub session_token: Option<String>,
+
+    /// Read-only mode
+    #[arg(
+        long = "read-only",
+        env = "RUSTFS_MCP_READ_ONLY",
+        help = "Run in read-only mode: only the listing and reading tools are served, everything that changes the storage is refused"
+    )]
+    pub read_only: bool,
+
+    /// Restrict the tools to these buckets
+    #[arg(
+        long = "allowed-buckets",
+        env = "RUSTFS_MCP_ALLOWED_BUCKETS",
+        value_delimiter = ',',
+        help = "Comma-separated bucket names the tools may touch (e.g. prod-data,dr-assets); every tool call naming another bucket is refused"
+    )]
+    pub allowed_buckets: Vec<String>,
 }
 
 impl Config {
@@ -134,6 +159,27 @@ impl Config {
             .expect("Secret access key should be validated")
     }
 
+    /// Return the normalized session token, treating blank strings as unset.
+    pub fn normalized_session_token(&self) -> Option<&str> {
+        self.session_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+    }
+
+    /// Return the normalized bucket allowlist with whitespace trimmed, empty
+    /// entries dropped, and duplicates removed while preserving order.
+    pub fn normalized_allowed_buckets(&self) -> Vec<String> {
+        let mut buckets = Vec::new();
+        for entry in &self.allowed_buckets {
+            let trimmed = entry.trim();
+            if !trimmed.is_empty() && !buckets.iter().any(|existing| existing == trimmed) {
+                buckets.push(trimmed.to_string());
+            }
+        }
+        buckets
+    }
+
     /// Log a redacted configuration summary.
     pub fn log_configuration(&self) {
         let access_key_display = self
@@ -148,18 +194,34 @@ impl Config {
             })
             .unwrap_or_else(|| "Not set".to_string());
 
+        let session_token_display = if self.normalized_session_token().is_some() {
+            "[HIDDEN]"
+        } else {
+            "Not set"
+        };
+
         let endpoint_display = self
             .endpoint_url
             .as_ref()
             .map(|url| format!("Custom endpoint: {url}"))
             .unwrap_or_else(|| "Default AWS endpoints".to_string());
 
+        let allowed_buckets = self.normalized_allowed_buckets();
+        let allowed_buckets_display = if allowed_buckets.is_empty() {
+            "All".to_string()
+        } else {
+            allowed_buckets.join(", ")
+        };
+
         info!("Configuration:");
         info!("  AWS Region: {}", self.region);
         info!("  AWS Access Key ID: {}", access_key_display);
         info!("  AWS Secret Access Key: [HIDDEN]");
+        info!("  AWS Session Token: {}", session_token_display);
         info!("  S3 Endpoint: {}", endpoint_display);
         info!("  Force Path Style: {}", self.force_path_style);
+        info!("  Read-Only Mode: {}", self.read_only);
+        info!("  Allowed Buckets: {}", allowed_buckets_display);
         info!("  Log Level: {}", self.log_level);
     }
 }
@@ -173,6 +235,9 @@ impl Default for Config {
             endpoint_url: None,
             log_level: "rustfs_mcp_server=info".to_string(),
             force_path_style: false,
+            session_token: None,
+            read_only: false,
+            allowed_buckets: Vec::new(),
         }
     }
 }
@@ -234,5 +299,40 @@ mod tests {
         assert!(config.access_key_id.is_none());
         assert!(config.secret_access_key.is_none());
         assert!(config.endpoint_url.is_none());
+        assert!(config.session_token.is_none());
+        assert!(!config.read_only);
+        assert!(config.allowed_buckets.is_empty());
+    }
+
+    #[test]
+    fn test_config_cli_guardrails_and_session_token() {
+        let config = Config::try_parse_from([
+            "rustfs-mcp",
+            "--access-key-id",
+            "AKIAEXAMPLE",
+            "--secret-access-key",
+            "SECRETEXAMPLE",
+            "--session-token",
+            "  FwoGZXIvYXdzE...  ",
+            "--read-only",
+            "--allowed-buckets",
+            " prod-data, , dr-assets, prod-data ",
+        ])
+        .unwrap();
+
+        assert_eq!(config.normalized_session_token(), Some("FwoGZXIvYXdzE..."));
+        assert!(config.read_only);
+        assert_eq!(
+            config.normalized_allowed_buckets(),
+            vec!["prod-data".to_string(), "dr-assets".to_string()]
+        );
+
+        let blank_token = Config {
+            session_token: Some("   ".to_string()),
+            allowed_buckets: vec![" ".to_string(), String::new()],
+            ..Config::default()
+        };
+        assert_eq!(blank_token.normalized_session_token(), None);
+        assert!(blank_token.normalized_allowed_buckets().is_empty());
     }
 }

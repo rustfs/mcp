@@ -1,0 +1,433 @@
+// Copyright 2024 RustFS Team
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The guard every tool call passes through before the tool runs: it keeps
+//! `--read-only` servers read-only and keeps tool calls inside the buckets
+//! `--allowed-buckets` names.
+
+use rmcp::model::{CallToolRequestParams, ErrorData, Tool};
+use serde_json::Value;
+
+/// The top-level request fields of this crate's tools that name a bucket. A
+/// tool call may carry several of them (a copy names a source and a
+/// destination), and every one it carries must be allowed.
+pub(super) const BUCKET_ARGUMENT_FIELDS: [&str; 4] = [
+    "bucket_name",
+    "source_bucket",
+    "destination_bucket",
+    "target_bucket",
+];
+
+/// Whether a tool only reads from the storage. The listing, reading, and
+/// S3 Select tools do; everything that writes, deletes, restores, or hands
+/// out a credential-bearing URL does not.
+///
+/// `get_object` is included here so `mode: "read"` (the default) works under
+/// `--read-only`, while `check_request` blocks `mode: "download"` because it
+/// writes to the local filesystem.
+pub(super) fn is_read_only_tool(name: &str) -> bool {
+    name.starts_with("list_")
+        || name.starts_with("get_")
+        || name.starts_with("head_")
+        || name == "select_object_content"
+}
+
+/// What the server may do, from the `--read-only` and
+/// `--allowed-buckets` options.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ToolGuard {
+    read_only: bool,
+    allowed_buckets: Option<Vec<String>>,
+}
+
+impl ToolGuard {
+    pub(crate) fn new(read_only: bool, allowed_buckets: Vec<String>) -> Self {
+        let mut normalized = Vec::new();
+        for entry in allowed_buckets {
+            let trimmed = entry.trim();
+            if !trimmed.is_empty() && !normalized.iter().any(|existing| existing == trimmed) {
+                normalized.push(trimmed.to_string());
+            }
+        }
+        let allowed_buckets = if normalized.is_empty() {
+            None
+        } else {
+            Some(normalized)
+        };
+        Self {
+            read_only,
+            allowed_buckets,
+        }
+    }
+
+    /// Whether a registered tool should be advertised to MCP clients.
+    pub(crate) fn is_tool_visible(&self, tool: &Tool) -> bool {
+        !self.read_only || is_read_only_tool(tool.name.as_ref())
+    }
+
+    /// Whether a bucket name is permitted under `--allowed-buckets`.
+    pub(crate) fn is_bucket_allowed(&self, bucket: &str) -> bool {
+        match &self.allowed_buckets {
+            None => true,
+            Some(allowed) => allowed.iter().any(|name| name == bucket),
+        }
+    }
+
+    /// The configured bucket allowlist, if any.
+    pub(crate) fn allowed_buckets(&self) -> Option<&[String]> {
+        self.allowed_buckets.as_deref()
+    }
+
+    /// Refuse a tool call that would leave the read-only tools or name a
+    /// bucket outside the allowlist. The error reaches the MCP client as
+    /// the tool call's failure, so the model can adjust its next call.
+    pub(crate) fn check_request(&self, request: &CallToolRequestParams) -> Result<(), ErrorData> {
+        if self.read_only {
+            if !is_read_only_tool(&request.name) {
+                return Err(ErrorData::invalid_params(
+                    format!(
+                        "The server runs in read-only mode (--read-only): the '{}' tool changes \
+                         the storage and is disabled. Only listing and reading tools (list_*, \
+                         get_*, head_*, select_object_content) are served.",
+                        request.name
+                    ),
+                    None,
+                ));
+            }
+
+            if request.name == "get_object"
+                && let Some(mode) = request.arguments.as_ref().and_then(|args| args.get("mode"))
+                && mode.as_str() != Some("read")
+            {
+                return Err(ErrorData::invalid_params(
+                    "The server runs in read-only mode (--read-only): 'get_object' in 'download' \
+                     mode writes to the local filesystem and is disabled. Omit 'mode' or set \
+                     'mode' to 'read' to read object content in memory.",
+                    None,
+                ));
+            }
+        }
+
+        if let (Some(allowed), Some(arguments)) =
+            (&self.allowed_buckets, request.arguments.as_ref())
+        {
+            for field in BUCKET_ARGUMENT_FIELDS {
+                let Some(bucket) = arguments.get(field) else {
+                    continue;
+                };
+                let Value::String(bucket) = bucket else {
+                    continue;
+                };
+                self.ensure_bucket_allowed(allowed, bucket)?;
+            }
+
+            // `put_bucket_replication` also names destination buckets inside
+            // `rules[].destination.bucket` (either a bucket name or an S3 ARN).
+            if request.name == "put_bucket_replication"
+                && let Some(Value::Array(rules)) = arguments.get("rules")
+            {
+                for rule in rules {
+                    let Some(destination_bucket) = rule
+                        .get("destination")
+                        .and_then(|dest| dest.get("bucket"))
+                        .and_then(Value::as_str)
+                    else {
+                        continue;
+                    };
+                    let bucket_name = destination_bucket
+                        .strip_prefix("arn:aws:s3:::")
+                        .unwrap_or(destination_bucket);
+                    if !allowed
+                        .iter()
+                        .any(|name| name == bucket_name || name == destination_bucket)
+                    {
+                        return Err(Self::disallowed_bucket_error(allowed, destination_bucket));
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn ensure_bucket_allowed(&self, allowed: &[String], bucket: &str) -> Result<(), ErrorData> {
+        if !allowed.iter().any(|name| name == bucket) {
+            return Err(Self::disallowed_bucket_error(allowed, bucket));
+        }
+        Ok(())
+    }
+
+    fn disallowed_bucket_error(allowed: &[String], bucket: &str) -> ErrorData {
+        ErrorData::invalid_params(
+            format!(
+                "The bucket '{bucket}' is not allowed on this server \
+                 (--allowed-buckets): only {} may be touched.",
+                allowed.join(", ")
+            ),
+            None,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::RustfsMcpServer;
+    use serde_json::json;
+
+    fn request(
+        name: &str,
+        arguments: Option<serde_json::Map<String, Value>>,
+    ) -> CallToolRequestParams {
+        // The struct is non-exhaustive, so the tests build it from JSON.
+        serde_json::from_value(json!({
+            "name": name,
+            "arguments": arguments,
+        }))
+        .expect("a tool call of this shape parses")
+    }
+
+    fn arguments(fields: &[(&str, &str)]) -> serde_json::Map<String, Value> {
+        let mut map = serde_json::Map::new();
+        for (field, bucket) in fields {
+            map.insert((*field).to_string(), json!(bucket));
+        }
+        map
+    }
+
+    #[test]
+    fn test_read_only_guard_keeps_the_listing_and_reading_tools() {
+        let guard = ToolGuard::new(true, Vec::new());
+
+        for tool in [
+            "list_buckets",
+            "list_objects",
+            "get_object",
+            "head_object",
+            "get_bucket_policy",
+            "select_object_content",
+        ] {
+            assert!(guard.check_request(&request(tool, None)).is_ok(), "{tool}");
+        }
+
+        // get_object is allowed in read mode, but download writes locally and is blocked.
+        assert!(
+            guard
+                .check_request(&request("get_object", Some(arguments(&[("mode", "read")]))))
+                .is_ok()
+        );
+        let download_err = guard
+            .check_request(&request(
+                "get_object",
+                Some(arguments(&[("mode", "download")])),
+            ))
+            .unwrap_err()
+            .message;
+        assert!(download_err.contains("download"), "{download_err}");
+        assert!(download_err.contains("read-only mode"), "{download_err}");
+
+        for tool in [
+            "upload_file",
+            "delete_object",
+            "put_bucket_tagging",
+            "presigned_url",
+            "create_bucket",
+            "restore_object",
+        ] {
+            let error = guard
+                .check_request(&request(tool, None))
+                .unwrap_err()
+                .message;
+            assert!(error.contains("read-only mode"), "{tool}: {error}");
+            assert!(error.contains(&format!("'{tool}'")), "{tool}: {error}");
+        }
+    }
+
+    #[test]
+    fn test_read_only_guard_matches_registered_tool_annotations() {
+        let guard = ToolGuard::new(true, Vec::new());
+        let router = RustfsMcpServer::tool_router();
+
+        for tool in router.list_all() {
+            let is_annotated_read_only = tool
+                .annotations
+                .as_ref()
+                .and_then(|a| a.read_only_hint)
+                .unwrap_or(false);
+            let name = tool.name.as_ref();
+
+            if is_annotated_read_only {
+                assert!(
+                    guard.is_tool_visible(&tool),
+                    "read-only tool '{name}' must remain visible under --read-only"
+                );
+                assert!(
+                    guard.check_request(&request(name, None)).is_ok(),
+                    "read-only tool '{name}' must be allowed under --read-only"
+                );
+            } else if name == "get_object" {
+                assert!(guard.is_tool_visible(&tool));
+                assert!(guard.check_request(&request(name, None)).is_ok());
+            } else {
+                assert!(
+                    !guard.is_tool_visible(&tool),
+                    "mutating tool '{name}' must be hidden under --read-only"
+                );
+                assert!(
+                    guard.check_request(&request(name, None)).is_err(),
+                    "mutating tool '{name}' must be refused under --read-only"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_bucket_allowlist_checks_every_bucket_argument() {
+        let guard = ToolGuard::new(
+            false,
+            vec![
+                " prod-data ".to_string(),
+                "".to_string(),
+                "dr-assets".to_string(),
+                "prod-data".to_string(),
+            ],
+        );
+
+        // A call naming an allowed bucket goes through.
+        assert!(
+            guard
+                .check_request(&request(
+                    "put_bucket_tagging",
+                    Some(arguments(&[("bucket_name", "prod-data")]))
+                ))
+                .is_ok()
+        );
+
+        // A copy naming two buckets is refused unless both are allowed.
+        let error = guard
+            .check_request(&request(
+                "copy_object",
+                Some(arguments(&[
+                    ("source_bucket", "prod-data"),
+                    ("destination_bucket", "other"),
+                ])),
+            ))
+            .unwrap_err()
+            .message;
+        assert!(
+            error.contains("The bucket 'other' is not allowed"),
+            "{error}"
+        );
+        assert!(error.contains("prod-data, dr-assets"), "{error}");
+
+        assert!(
+            guard
+                .check_request(&request(
+                    "copy_object",
+                    Some(arguments(&[
+                        ("source_bucket", "prod-data"),
+                        ("destination_bucket", "dr-assets")
+                    ],))
+                ))
+                .is_ok()
+        );
+
+        // Nested replication destination buckets (both plain name and S3 ARN) are checked too.
+        let replication_allowed: serde_json::Map<String, Value> = serde_json::from_value(json!({
+            "bucket_name": "prod-data",
+            "role": "arn:aws:iam::123456789012:role/repl",
+            "rules": [
+                {
+                    "status": "enabled",
+                    "destination": { "bucket": "arn:aws:s3:::dr-assets" }
+                }
+            ]
+        }))
+        .unwrap();
+        assert!(
+            guard
+                .check_request(&request(
+                    "put_bucket_replication",
+                    Some(replication_allowed)
+                ))
+                .is_ok()
+        );
+
+        let replication_denied: serde_json::Map<String, Value> = serde_json::from_value(json!({
+            "bucket_name": "prod-data",
+            "role": "arn:aws:iam::123456789012:role/repl",
+            "rules": [
+                {
+                    "status": "enabled",
+                    "destination": { "bucket": "arn:aws:s3:::rogue-bucket" }
+                }
+            ]
+        }))
+        .unwrap();
+        let repl_err = guard
+            .check_request(&request("put_bucket_replication", Some(replication_denied)))
+            .unwrap_err()
+            .message;
+        assert!(
+            repl_err.contains("The bucket 'arn:aws:s3:::rogue-bucket' is not allowed"),
+            "{repl_err}"
+        );
+
+        // A call without bucket arguments is not the guard's business.
+        assert!(guard.check_request(&request("list_buckets", None)).is_ok());
+
+        // An empty or whitespace-only allowlist allows everything.
+        let guard = ToolGuard::new(false, vec!["  ".to_string()]);
+        assert!(guard.allowed_buckets().is_none());
+        assert!(
+            guard
+                .check_request(&request(
+                    "delete_bucket",
+                    Some(arguments(&[("bucket_name", "anything")]))
+                ))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn test_bucket_argument_fields_cover_every_tool_schema() {
+        const NON_BUCKET_NAME_FIELDS: [&str; 4] = [
+            "bucket_key_enabled",
+            "bucket_region",
+            "max_buckets",
+            "restrict_public_buckets",
+        ];
+
+        let router = RustfsMcpServer::tool_router();
+        for tool in router.list_all() {
+            let Some(properties) = tool
+                .input_schema
+                .get("properties")
+                .and_then(Value::as_object)
+            else {
+                continue;
+            };
+            for field in properties.keys() {
+                if field.contains("bucket") && !NON_BUCKET_NAME_FIELDS.contains(&field.as_str()) {
+                    assert!(
+                        BUCKET_ARGUMENT_FIELDS.contains(&field.as_str()),
+                        "tool '{}' defines bucket field '{}' missing from BUCKET_ARGUMENT_FIELDS",
+                        tool.name,
+                        field
+                    );
+                }
+            }
+        }
+    }
+}
