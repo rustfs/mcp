@@ -1,4 +1,4 @@
-# RustFS MCP Server — Complete Tools Reference (74 Tools)
+# RustFS MCP Server — Complete Tools Reference (75 Tools)
 
 <p>
   <a href="../README.md">← Back to README (English)</a> ·
@@ -12,7 +12,7 @@
   <a href="./i18n/README.ar.md">العربية</a>
 </p>
 
-This reference documents all **74 S3-compatible MCP tools** exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
+This reference documents all **75 S3-compatible MCP tools** exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
 
 ## MCP Tool Safety Annotations
 
@@ -21,7 +21,7 @@ Every tool carries MCP tool annotations that clients can use to decide which cal
 ## Categories
 
 - **[Bucket Management & Inspection](#bucket-management--inspection)** (5): [`list_buckets`](#list_buckets), [`create_bucket`](#create_bucket), [`delete_bucket`](#delete_bucket), [`head_bucket`](#head_bucket), [`get_bucket_location`](#get_bucket_location)
-- **[Object Operations & Inspection](#object-operations--inspection)** (10): [`list_objects`](#list_objects), [`get_object`](#get_object), [`upload_file`](#upload_file), [`upload_content`](#upload_content), [`copy_object`](#copy_object), [`head_object`](#head_object), [`get_object_attributes`](#get_object_attributes), [`presigned_url`](#presigned_url), [`delete_object`](#delete_object), [`delete_objects`](#delete_objects)
+- **[Object Operations & Inspection](#object-operations--inspection)** (11): [`list_objects`](#list_objects), [`get_object`](#get_object), [`upload_file`](#upload_file), [`upload_content`](#upload_content), [`copy_object`](#copy_object), [`head_object`](#head_object), [`get_object_attributes`](#get_object_attributes), [`restore_object`](#restore_object), [`presigned_url`](#presigned_url), [`delete_object`](#delete_object), [`delete_objects`](#delete_objects)
 - **[Multipart Uploads & Server-Side Assembly](#multipart-uploads--server-side-assembly)** (7): [`initiate_multipart_upload`](#initiate_multipart_upload), [`upload_part`](#upload_part), [`upload_part_copy`](#upload_part_copy), [`list_parts`](#list_parts), [`list_multipart_uploads`](#list_multipart_uploads), [`complete_multipart_upload`](#complete_multipart_upload), [`abort_multipart_upload`](#abort_multipart_upload)
 - **[Versioning](#versioning)** (4): [`get_bucket_versioning`](#get_bucket_versioning), [`put_bucket_versioning`](#put_bucket_versioning), [`list_object_versions`](#list_object_versions), [`delete_object_versions`](#delete_object_versions)
 - **[Object Lock (WORM Retention & Legal Hold)](#object-lock-worm-retention--legal-hold)** (6): [`get_bucket_lock_configuration`](#get_bucket_lock_configuration), [`put_bucket_lock_configuration`](#put_bucket_lock_configuration), [`get_object_retention`](#get_object_retention), [`put_object_retention`](#put_object_retention), [`get_object_legal_hold`](#get_object_legal_hold), [`put_object_legal_hold`](#put_object_legal_hold)
@@ -189,6 +189,22 @@ Get the attributes of an object version without downloading its content: ETag, t
 - `version_id` (string, optional): Version ID to read the attributes of a specific version (default: the current version)
 
 Reports the checksums the storage backend recorded for the object (uploads through this server send a CRC32 checksum by default; a `COMPOSITE` value combines the part checksums and validates the whole object) and the part details it reports, with the size of every part. Part details follow S3's pagination markers, so objects with more than 1,000 parts report every part; buckets without them may report none even for multipart objects.
+
+### `restore_object`
+
+Request the restore of an archived object version: the storage backend retrieves the archived copy in the background and keeps it readable for the given number of days, after which only the archive remains. Requesting the restore again refreshes the copy. An object that was never archived answers `InvalidObjectState`, and a finished restore answers `RestoreAlreadyFinished`.
+
+The days are validated locally first (1-30, the range S3 keeps; RustFS answers a restore without days with a malformed request error). `head_object` reports the restore state of an archived version — whether the retrieve is still running and until when the retrieved copy stays available — read from the `x-amz-restore` header when the storage backend sends it.
+
+**WARNING: The retrieval bills per retrieved GiB on AWS S3, and the tiers trade speed for cost — check the tier before restoring large archives!**
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the S3 bucket
+- `object_key` (string): S3 object key of the archived object
+- `version_id` (string, optional): Version ID of the archived version to restore
+- `days` (integer): How many days the retrieved copy stays readable, between 1 and 30
+- `tier` (string, optional): Retrieval tier: `"Expedited"` (minutes on AWS S3, archives up to 250 MB, most expensive), `"Standard"` (hours, the default), or `"Bulk"` (half a day or more, cheapest)
 
 ### `presigned_url`
 

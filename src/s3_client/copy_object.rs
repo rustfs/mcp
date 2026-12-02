@@ -307,6 +307,8 @@ mod tests {
             object_lock_mode: None,
             object_lock_retain_until: None,
             object_lock_legal_hold: None,
+            restore_in_progress: None,
+            restore_expiry: None,
         };
 
         // Overrides take precedence; unspecified fields fall back to the source.

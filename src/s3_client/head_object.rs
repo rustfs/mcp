@@ -40,6 +40,54 @@ pub struct HeadObjectResult {
     pub object_lock_retain_until: Option<String>,
     /// Legal hold status of the version, when the storage backend reports one.
     pub object_lock_legal_hold: Option<super::ObjectLockLegalHoldStatus>,
+    /// Whether a restore of the archived version is still running, when
+    /// the storage backend reports one (`x-amz-restore`).
+    pub restore_in_progress: Option<bool>,
+    /// ISO 8601 timestamp until which the retrieved copy of an archived
+    /// version stays available, when the storage backend reports one.
+    pub restore_expiry: Option<String>,
+}
+
+/// Parse the `x-amz-restore` header, e.g.
+/// `ongoing-request="false", expiry-date="Fri, 23 Dec 2026 00:00:00 GMT"`.
+/// The expiry keeps the raw string of the header: S3 spells it in the
+/// RFC 7231 date format, not in ISO 8601 like the rest of the metadata.
+pub(crate) fn parse_restore_header(header: &str) -> (Option<bool>, Option<String>) {
+    let mut in_progress = None;
+    let mut expiry = None;
+
+    for part in split_header_parameters(header) {
+        let part = part.trim();
+        if let Some(value) = part.strip_prefix("ongoing-request=") {
+            in_progress = Some(value.trim_matches('"').eq_ignore_ascii_case("true"));
+        } else if let Some(value) = part.strip_prefix("expiry-date=") {
+            expiry = Some(value.trim_matches('"').to_string());
+        }
+    }
+
+    (in_progress, expiry)
+}
+
+/// Split a header of `key="value"` parameters at its commas. A comma inside
+/// a quoted value — the RFC 7231 date format spells one — does not split.
+fn split_header_parameters(header: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+
+    for (index, character) in header.char_indices() {
+        match character {
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => {
+                parts.push(&header[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&header[start..]);
+
+    parts
 }
 
 impl S3Client {
@@ -81,6 +129,13 @@ impl S3Client {
             .and_then(super::ObjectLockRetentionMode::from_sdk_head);
         let object_lock_retain_until = super::iso8601(response.object_lock_retain_until_date());
 
+        // An archived version reports its restore state in the same
+        // response, as a header of parameters.
+        let (restore_in_progress, restore_expiry) = response
+            .restore()
+            .map(parse_restore_header)
+            .unwrap_or((None, None));
+
         let result = HeadObjectResult {
             bucket: bucket_name.to_string(),
             key: object_key.to_string(),
@@ -100,6 +155,8 @@ impl S3Client {
             object_lock_legal_hold: response
                 .object_lock_legal_hold_status()
                 .and_then(super::ObjectLockLegalHoldStatus::from_sdk),
+            restore_in_progress,
+            restore_expiry,
         };
 
         debug!(
@@ -137,6 +194,8 @@ mod tests {
             object_lock_mode: Some(crate::s3_client::ObjectLockRetentionMode::Compliance),
             object_lock_retain_until: Some("2030-01-01T00:00:00Z".to_string()),
             object_lock_legal_hold: Some(crate::s3_client::ObjectLockLegalHoldStatus::On),
+            restore_in_progress: Some(false),
+            restore_expiry: Some("Fri, 23 Dec 2026 00:00:00 GMT".to_string()),
         };
 
         let json = serde_json::to_string(&result).unwrap();
@@ -161,5 +220,90 @@ mod tests {
             deserialized.object_lock_legal_hold,
             Some(crate::s3_client::ObjectLockLegalHoldStatus::On)
         );
+        assert_eq!(deserialized.restore_in_progress, Some(false));
+        assert_eq!(
+            deserialized.restore_expiry.as_deref(),
+            Some("Fri, 23 Dec 2026 00:00:00 GMT")
+        );
+    }
+
+    #[test]
+    fn test_parse_restore_header_reads_both_parameters() {
+        let (in_progress, expiry) = parse_restore_header(
+            "ongoing-request=\"false\", expiry-date=\"Fri, 23 Dec 2026 00:00:00 GMT\"",
+        );
+        assert_eq!(in_progress, Some(false));
+        assert_eq!(expiry.as_deref(), Some("Fri, 23 Dec 2026 00:00:00 GMT"));
+
+        // A running restore has no expiry yet, in either parameter order.
+        let (in_progress, expiry) = parse_restore_header("ongoing-request=\"true\"");
+        assert_eq!(in_progress, Some(true));
+        assert_eq!(expiry, None);
+
+        let (in_progress, expiry) = parse_restore_header(
+            "expiry-date=\"Wed, 21 Oct 2026 07:28:00 GMT\", ongoing-request=\"false\"",
+        );
+        assert_eq!(in_progress, Some(false));
+        assert_eq!(expiry.as_deref(), Some("Wed, 21 Oct 2026 07:28:00 GMT"));
+
+        // A header without the parameters parses to nothing.
+        let (in_progress, expiry) = parse_restore_header("unexpected");
+        assert_eq!(in_progress, None);
+        assert_eq!(expiry, None);
+    }
+
+    /// The restore state arrives in the HEAD answer's `x-amz-restore`
+    /// header, the way the backends send it for an archived version.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_head_reports_the_restore_state() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            if request.key == "restored.txt" {
+                // A completed restore: not ongoing, with an expiry.
+                Answer::with_headers(
+                    200,
+                    "",
+                    vec![
+                        ("etag", "\"archived\""),
+                        (
+                            "x-amz-restore",
+                            "ongoing-request=\"false\", expiry-date=\"Fri, 23 Dec 2026 00:00:00 GMT\"",
+                        ),
+                    ],
+                )
+            } else if request.key == "restoring.txt" {
+                // A restore still running: no expiry yet.
+                Answer::with_headers(200, "", vec![("x-amz-restore", "ongoing-request=\"true\"")])
+            } else {
+                // A regular object: no restore header at all.
+                Answer::with_headers(200, "", vec![("etag", "\"plain\"")])
+            }
+        });
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        let head = client
+            .head_object("bucket", "restored.txt", None)
+            .await
+            .unwrap();
+        assert_eq!(head.restore_in_progress, Some(false));
+        assert_eq!(
+            head.restore_expiry.as_deref(),
+            Some("Fri, 23 Dec 2026 00:00:00 GMT")
+        );
+
+        let head = client
+            .head_object("bucket", "restoring.txt", None)
+            .await
+            .unwrap();
+        assert_eq!(head.restore_in_progress, Some(true));
+        assert_eq!(head.restore_expiry, None);
+
+        let head = client
+            .head_object("bucket", "plain.txt", None)
+            .await
+            .unwrap();
+        assert_eq!(head.restore_in_progress, None);
+        assert_eq!(head.restore_expiry, None);
     }
 }

@@ -792,6 +792,27 @@ pub struct HeadObjectRequest {
     pub version_id: Option<String>,
 }
 
+/// Request payload for restoring an archived object version.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct RestoreObjectRequest {
+    #[schemars(description = "Name of the S3 bucket")]
+    pub bucket_name: String,
+    #[schemars(description = "S3 object key (path/filename in the bucket)")]
+    pub object_key: String,
+    #[serde(default)]
+    #[schemars(description = "Optional version ID of the archived version to restore")]
+    pub version_id: Option<String>,
+    #[schemars(
+        description = "How many days the retrieved copy stays readable, between 1 and 30, after which only the archive remains"
+    )]
+    pub days: i32,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional retrieval tier: \"Expedited\" (minutes on AWS S3, archives up to 250 MB, most expensive), \"Standard\" (hours, the default), or \"Bulk\" (half a day or more, cheapest)"
+    )]
+    pub tier: Option<crate::s3_client::RestoreTier>,
+}
+
 /// Request payload for reading an object's tags.
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct GetObjectTaggingRequest {
