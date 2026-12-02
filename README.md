@@ -295,6 +295,9 @@ Command-line arguments take precedence over environment variables. Run `rustfs-m
 | `--region` | `AWS_REGION` | No | `us-east-1` | Region used for S3 request signing |
 | `--endpoint-url` | `AWS_ENDPOINT_URL` | No | AWS S3 default | Custom S3 endpoint URL (RustFS, MinIO, LocalStack, etc.) |
 | `--force-path-style` | — | No | `false` (auto-enabled for custom endpoints) | Force path-style S3 addressing |
+| `--session-token` | `AWS_SESSION_TOKEN` | No | — | Session token for temporary (STS / IAM role) credentials |
+| `--read-only` | `RUSTFS_MCP_READ_ONLY` | No | `false` | Serve only the listing and reading tools (`list_*`, `get_*`, `head_*`); every tool that changes the storage answers an error |
+| `--allowed-buckets` | `RUSTFS_MCP_ALLOWED_BUCKETS` | No | — | Comma-separated bucket names the tools may touch (e.g. `prod-data,dr-assets`); a call naming another bucket answers an error |
 | `--log-level` | `RUST_LOG` | No | `rustfs_mcp_server=info` | Tracing filter (logs write to `stderr` so `stdout` stays clean for MCP stdio) |
 
 ### Example Prompts to Try

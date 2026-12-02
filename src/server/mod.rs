@@ -15,6 +15,7 @@
 mod accelerate;
 mod download_mode;
 mod format_error;
+mod guard;
 mod lifecycle;
 mod object_lock;
 mod ownership_controls;
@@ -54,6 +55,7 @@ pub struct RustfsMcpServer {
     s3_client: S3Client,
     _config: Config,
     tool_router: ToolRouter<Self>,
+    guard: guard::ToolGuard,
 }
 
 #[tool_router(router = tool_router)]
@@ -62,12 +64,26 @@ impl RustfsMcpServer {
     pub async fn new(config: Config) -> Result<Self> {
         info!("Creating RustFS MCP Server");
 
+        let allowed_buckets = config.normalized_allowed_buckets();
+        if config.read_only {
+            info!("Server runs in read-only mode");
+        }
+        if !allowed_buckets.is_empty() {
+            info!(
+                "Server is restricted to buckets: {}",
+                allowed_buckets.join(", ")
+            );
+        }
+
         let s3_client = S3Client::new(&config).await?;
+
+        let guard = guard::ToolGuard::new(config.read_only, allowed_buckets);
 
         Ok(Self {
             s3_client,
             _config: config,
             tool_router: Self::tool_router(),
+            guard,
         })
     }
 
@@ -1285,10 +1301,21 @@ impl RustfsMcpServer {
         };
 
         match self.s3_client.list_buckets(&options).await {
-            Ok(page) => {
+            Ok(mut page) => {
+                if self.guard.allowed_buckets().is_some() {
+                    page.buckets
+                        .retain(|bucket| self.guard.is_bucket_allowed(&bucket.name));
+                }
+
                 debug!("Successfully retrieved {} buckets", page.buckets.len());
 
                 if page.buckets.is_empty() {
+                    if let Some(allowed) = self.guard.allowed_buckets() {
+                        return format!(
+                            "No S3 buckets found matching the --allowed-buckets allowlist ({}).",
+                            allowed.join(", ")
+                        );
+                    }
                     return "No S3 buckets found. The AWS credentials may not have access to any buckets, no buckets match the prefix, or no buckets exist in this account.".to_string();
                 }
 
@@ -1315,6 +1342,12 @@ impl RustfsMcpServer {
                     if let Some(ref token) = page.next_continuation_token {
                         result_text.push_str(&format!("**next_continuation_token:** {token}\n"));
                     }
+                }
+                if let Some(allowed) = self.guard.allowed_buckets() {
+                    result_text.push_str(&format!(
+                        "Note: Filtered by --allowed-buckets ({}).\n",
+                        allowed.join(", ")
+                    ));
                 }
                 result_text.push_str(
                     "Note: Only buckets accessible with the current AWS credentials are shown.",
@@ -5891,6 +5924,41 @@ fn acl_update_text(result: crate::s3_client::AclUpdate, target: &str, policy_too
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for RustfsMcpServer {
+    /// Hide mutating tools from `tools/list` when `--read-only` is active.
+    async fn list_tools(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::ListToolsResult, ErrorData> {
+        let tools = self
+            .tool_router
+            .list_all()
+            .into_iter()
+            .filter(|tool| self.guard.is_tool_visible(tool))
+            .collect();
+        Ok(rmcp::model::ListToolsResult::with_all_items(tools))
+    }
+
+    fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
+        self.tool_router
+            .get(name)
+            .filter(|tool| self.guard.is_tool_visible(tool))
+            .cloned()
+    }
+
+    /// The guard runs before any tool: in read-only mode only the listing
+    /// and reading tools are served, and every bucket a call names must be
+    /// on the allowlist.
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, ErrorData> {
+        self.guard.check_request(&request)?;
+        let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        self.tool_router.call(tcc).await
+    }
+
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_instructions(
@@ -6314,5 +6382,70 @@ mod tests {
             ]
         );
         assert!(sorted_tags(&std::collections::HashMap::new()).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_read_only_server_hides_mutating_tools_in_get_tool() {
+        let config = Config {
+            access_key_id: Some("test_key".to_string()),
+            secret_access_key: Some("test_secret".to_string()),
+            endpoint_url: Some("http://127.0.0.1:9000".to_string()),
+            force_path_style: true,
+            read_only: true,
+            ..Config::default()
+        };
+
+        let server = RustfsMcpServer::new(config).await.unwrap();
+        assert!(server.get_tool("list_buckets").is_some());
+        assert!(server.get_tool("select_object_content").is_some());
+        assert!(server.get_tool("get_object").is_some());
+        assert!(server.get_tool("upload_file").is_none());
+        assert!(server.get_tool("delete_bucket").is_none());
+        assert!(server.get_tool("presigned_url").is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_list_buckets_filters_by_allowed_buckets() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|_| {
+            Answer::ok(
+                r#"<ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+                    <Owner><ID>owner</ID><DisplayName>owner</DisplayName></Owner>
+                    <Buckets>
+                        <Bucket><Name>prod-data</Name></Bucket>
+                        <Bucket><Name>secret-bucket</Name></Bucket>
+                        <Bucket><Name>dr-assets</Name></Bucket>
+                    </Buckets>
+                </ListAllMyBucketsResult>"#,
+            )
+        });
+
+        let config = Config {
+            access_key_id: Some("test_key".to_string()),
+            secret_access_key: Some("test_secret".to_string()),
+            endpoint_url: Some(endpoint.endpoint().to_string()),
+            force_path_style: true,
+            allowed_buckets: vec!["prod-data".to_string(), "dr-assets".to_string()],
+            ..Config::default()
+        };
+
+        let server = RustfsMcpServer::new(config).await.unwrap();
+        let output = server
+            .list_buckets(Parameters(ListBucketsRequest {
+                prefix: None,
+                max_buckets: None,
+                continuation_token: None,
+                bucket_region: None,
+            }))
+            .await;
+
+        assert!(output.contains("prod-data"), "{output}");
+        assert!(output.contains("dr-assets"), "{output}");
+        assert!(!output.contains("secret-bucket"), "{output}");
+        assert!(
+            output.contains("Filtered by --allowed-buckets (prod-data, dr-assets)"),
+            "{output}"
+        );
     }
 }
