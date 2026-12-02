@@ -174,6 +174,45 @@ pub struct DeleteBucketPolicyRequest {
     pub bucket_name: String,
 }
 
+/// Request payload for reading a bucket's public access block configuration.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct GetPublicAccessBlockRequest {
+    #[schemars(description = "Name of the S3 bucket")]
+    pub bucket_name: String,
+}
+
+/// Request payload for setting the public access block configuration of a bucket.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct PutPublicAccessBlockRequest {
+    #[schemars(description = "Name of the S3 bucket")]
+    pub bucket_name: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Reject new ACLs that grant public access and object/bucket puts that carry a public ACL (default false)"
+    )]
+    pub block_public_acls: Option<bool>,
+    #[serde(default)]
+    #[schemars(
+        description = "Ignore public ACLs on existing objects and buckets while authorizing requests (default false)"
+    )]
+    pub ignore_public_acls: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Reject bucket policies that grant public access (default false)")]
+    pub block_public_policy: Option<bool>,
+    #[serde(default)]
+    #[schemars(
+        description = "Restrict access to the bucket to authorized users and service principals only, whatever the bucket policy allows (default false)"
+    )]
+    pub restrict_public_buckets: Option<bool>,
+}
+
+/// Request payload for removing a bucket's public access block configuration.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct DeletePublicAccessBlockRequest {
+    #[schemars(description = "Name of the S3 bucket")]
+    pub bucket_name: String,
+}
+
 /// Request payload for reading a bucket's request payment configuration.
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct GetBucketRequestPaymentRequest {
