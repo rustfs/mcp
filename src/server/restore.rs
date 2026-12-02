@@ -40,8 +40,8 @@ pub(super) fn restore_note(days: i32, tier: RestoreTier) -> String {
          copy is in place, the version is readable for {days} days and its HEAD reports the \
          expiry (restore_expiry on head_object), after which only the archive remains. \
          Requesting the restore again refreshes the copy. An object that was never archived \
-         answers InvalidObjectState instead of starting a retrieve, and a finished one answers \
-         RestoreAlreadyFinished."
+         answers InvalidObjectState instead of starting a retrieve, and one already being \
+         restored answers RestoreAlreadyInProgress."
     )
 }
 
@@ -60,7 +60,7 @@ mod tests {
             assert!(note.contains(expected), "{tier:?}: {note}");
             assert!(note.contains("for 7 days"), "{note}");
             assert!(note.contains("InvalidObjectState"), "{note}");
-            assert!(note.contains("RestoreAlreadyFinished"), "{note}");
+            assert!(note.contains("RestoreAlreadyInProgress"), "{note}");
             assert!(note.contains("restore_expiry on head_object"), "{note}");
         }
     }

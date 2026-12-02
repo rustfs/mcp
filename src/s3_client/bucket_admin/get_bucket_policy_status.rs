@@ -221,8 +221,8 @@ mod backend_tests {
         let endpoint = FakeS3::start(|request| match request.bucket.as_str() {
             // An answer without the status element is a failure, not a private bucket.
             "empty" => Answer::ok("<NotAStatus/>"),
-            // MinIO does not implement the operation.
-            "minio" => Answer::error(
+            // A backend that does not implement policyStatus answers NotImplemented.
+            "unsupported" => Answer::error(
                 501,
                 "NotImplemented",
                 "A header or query you provided implies functionality that is not implemented",
@@ -239,9 +239,14 @@ mod backend_tests {
         );
         assert!(error.contains("error parsing XML"), "{error}");
 
-        let error = shown(client.get_bucket_policy_status("minio").await.unwrap_err());
+        let error = shown(
+            client
+                .get_bucket_policy_status("unsupported")
+                .await
+                .unwrap_err(),
+        );
         assert!(
-            error.starts_with("Failed to get the policy status of bucket 'minio'"),
+            error.starts_with("Failed to get the policy status of bucket 'unsupported'"),
             "{error}"
         );
         assert!(error.contains("NotImplemented"), "{error}");

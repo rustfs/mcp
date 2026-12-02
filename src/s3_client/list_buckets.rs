@@ -53,6 +53,9 @@ impl S3Client {
             request = request.prefix(prefix);
         }
         if let Some(max_buckets) = options.max_buckets {
+            if !(1..=10_000).contains(&max_buckets) {
+                anyhow::bail!("max_buckets must be between 1 and 10000, got {max_buckets}");
+            }
             request = request.max_buckets(max_buckets);
         }
         if let Some(token) = &options.continuation_token {
@@ -95,5 +98,64 @@ impl S3Client {
             page.is_truncated
         );
         Ok(page)
+    }
+}
+
+#[cfg(test)]
+mod backend_tests {
+    use super::*;
+    use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_list_buckets_validates_max_buckets_and_passes_filters() {
+        let endpoint = FakeS3::start(|_| {
+            Answer::ok(
+                "<ListAllMyBucketsResult>\
+                 <Buckets><Bucket><Name>prod-a</Name></Bucket></Buckets>\
+                 <ContinuationToken>next-page-token</ContinuationToken>\
+                 </ListAllMyBucketsResult>",
+            )
+        });
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        for bad in [0, -1, 10_001] {
+            let err = client
+                .list_buckets(&ListBucketsOptions {
+                    max_buckets: Some(bad),
+                    ..ListBucketsOptions::default()
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("max_buckets must be between"),
+                "{err}"
+            );
+        }
+        assert!(endpoint.requests().is_empty());
+
+        let page = client
+            .list_buckets(&ListBucketsOptions {
+                prefix: Some("prod-".to_string()),
+                max_buckets: Some(50),
+                continuation_token: Some("tok-1".to_string()),
+                bucket_region: Some("us-east-1".to_string()),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(page.buckets.len(), 1);
+        assert_eq!(page.buckets[0].name, "prod-a");
+        assert!(page.is_truncated);
+        assert_eq!(
+            page.next_continuation_token.as_deref(),
+            Some("next-page-token")
+        );
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].query("prefix"), Some("prod-"));
+        assert_eq!(requests[0].query("max-buckets"), Some("50"));
+        assert_eq!(requests[0].query("continuation-token"), Some("tok-1"));
+        assert_eq!(requests[0].query("bucket-region"), Some("us-east-1"));
     }
 }

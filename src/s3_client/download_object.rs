@@ -44,6 +44,14 @@ impl S3Client {
             request = request.range(range);
         }
 
+        if let Some(if_match) = &options.if_match {
+            request = request.if_match(if_match);
+        }
+
+        if let Some(if_none_match) = &options.if_none_match {
+            request = request.if_none_match(if_none_match);
+        }
+
         if let Some(if_modified_since) = &options.if_modified_since {
             request = request.if_modified_since(
                 aws_sdk_s3::primitives::DateTime::from_str(
@@ -109,5 +117,40 @@ impl S3Client {
         );
 
         Ok((total_bytes, absolute_path))
+    }
+}
+
+#[cfg(test)]
+mod backend_tests {
+    use super::*;
+    use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_download_sends_etag_precondition_headers() {
+        let endpoint = FakeS3::start(|_| Answer::ok("hello"));
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "rustfs-mcp-download-test-{}.txt",
+            std::process::id()
+        ));
+        let path = tmp.to_string_lossy().to_string();
+
+        let options = GetObjectOptions {
+            if_match: Some("\"etag-1\"".to_string()),
+            if_none_match: Some("\"etag-2\"".to_string()),
+            ..GetObjectOptions::default()
+        };
+        let (bytes, _) = client
+            .download_object_to_file("bucket", "doc.txt", &path, options)
+            .await
+            .unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(bytes, 5);
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].header("if-match"), Some("\"etag-1\""));
+        assert_eq!(requests[0].header("if-none-match"), Some("\"etag-2\""));
     }
 }
