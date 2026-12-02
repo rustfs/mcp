@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod accelerate;
 mod download_mode;
 mod format_error;
 mod lifecycle;
@@ -975,6 +976,116 @@ impl RustfsMcpServer {
                      **Troubleshooting steps:**\n\
                      1. Verify the bucket exists using list_buckets\n\
                      2. Read the current setting with get_bucket_request_payment\n\
+                     3. Check your AWS credentials and permissions",
+                    req.bucket_name, e
+                )
+            }
+        }
+    }
+
+    #[tool(
+        description = "Get the transfer acceleration configuration of an S3 bucket: whether requests can use the acceleration endpoints. A bucket that never had a configuration is reported as such. Only AWS S3 serves acceleration endpoints; the note says when the storage backend only stores the setting",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn get_bucket_accelerate_configuration(
+        &self,
+        Parameters(req): Parameters<GetBucketAccelerateConfigurationRequest>,
+    ) -> String {
+        info!(
+            "Executing get_bucket_accelerate_configuration tool for bucket: {}",
+            req.bucket_name
+        );
+
+        match self
+            .s3_client
+            .get_bucket_accelerate_configuration(&req.bucket_name)
+            .await
+        {
+            Ok(result) => {
+                info!("get_bucket_accelerate_configuration tool executed successfully");
+                let (status_line, note) = match result.status {
+                    Some(status) => (status.as_str().to_string(), accelerate::status_note(status)),
+                    None => ("not configured".to_string(), accelerate::unset_note()),
+                };
+                format!(
+                    "✅ **Bucket accelerate configuration retrieved!**\n\n\
+                     **Bucket:** {}\n\
+                     **Status:** {}\n\n\
+                     ℹ️ **Note:** {}",
+                    result.bucket, status_line, note
+                )
+            }
+            Err(e) => {
+                error!(
+                    "Failed to get accelerate configuration for bucket '{}': {:?}",
+                    req.bucket_name, e
+                );
+
+                format!(
+                    "❌ **Failed to get the accelerate configuration of S3 bucket '{}'**\n\n\
+                     **Error:** {:#}\n\n\
+                     **Possible causes:**\n\
+                     • Bucket does not exist or is not accessible\n\
+                     • The storage backend does not implement transfer acceleration: MinIO does not and answers NotImplemented\n\
+                     • AWS credentials lack permission to read the bucket configuration\n\
+                     • Network connectivity issues\n\n\
+                     **Troubleshooting steps:**\n\
+                     1. Verify the bucket exists using list_buckets\n\
+                     2. Check your AWS credentials and permissions",
+                    req.bucket_name, e
+                )
+            }
+        }
+    }
+
+    #[tool(
+        description = "Set the transfer acceleration status of an S3 bucket: Enabled or Suspended. Enabling acceleration on AWS S3 routes transfers over the AWS edge network and bills accelerated data-transfer charges; RustFS stores the setting without serving acceleration endpoints, and MinIO answers NotImplemented",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn put_bucket_accelerate_configuration(
+        &self,
+        Parameters(req): Parameters<PutBucketAccelerateConfigurationRequest>,
+    ) -> String {
+        info!(
+            "Executing put_bucket_accelerate_configuration tool for bucket '{}': status {}",
+            req.bucket_name,
+            req.status.as_str()
+        );
+
+        match self
+            .s3_client
+            .put_bucket_accelerate_configuration(&req.bucket_name, req.status)
+            .await
+        {
+            Ok(()) => {
+                info!("put_bucket_accelerate_configuration tool executed successfully");
+                format!(
+                    "✅ **Bucket accelerate configuration updated!**\n\n\
+                     **Bucket:** {}\n\
+                     **Status:** {}\n\n\
+                     ℹ️ **Note:** {}",
+                    req.bucket_name,
+                    req.status.as_str(),
+                    accelerate::status_note(req.status)
+                )
+            }
+            Err(e) => {
+                error!(
+                    "Failed to set accelerate configuration for bucket '{}': {:?}",
+                    req.bucket_name, e
+                );
+
+                format!(
+                    "❌ **Failed to set the accelerate configuration of S3 bucket '{}'**\n\n\
+                     **Error:** {:#}\n\n\
+                     **Possible causes:**\n\
+                     • Bucket does not exist or is not accessible\n\
+                     • The storage backend does not implement transfer acceleration: MinIO does not and answers NotImplemented\n\
+                     • AWS credentials lack permission to change the bucket configuration\n\
+                     • Network connectivity issues\n\n\
+                     **Troubleshooting steps:**\n\
+                     1. Verify the bucket exists using list_buckets\n\
+                     2. Read the current setting with get_bucket_accelerate_configuration\n\
                      3. Check your AWS credentials and permissions",
                     req.bucket_name, e
                 )

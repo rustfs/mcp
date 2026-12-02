@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod abort_multipart;
+mod accelerate;
 mod acl;
 mod bucket_admin;
 mod bucket_probe;
@@ -55,6 +56,7 @@ mod website;
 
 // Re-export the operation-specific types so external paths
 // (`rustfs_mcp::s3_client::*`) stay stable across the split.
+pub use accelerate::*;
 pub use acl::*;
 pub use bucket_admin::*;
 pub use complete_multipart::*;
