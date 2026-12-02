@@ -78,6 +78,8 @@ impl RecordedRequest {
 pub(crate) struct Answer {
     status: u16,
     body: String,
+    /// Extra headers of the answer, by name as the backends spell them.
+    headers: Vec<(String, String)>,
 }
 
 impl Answer {
@@ -86,6 +88,7 @@ impl Answer {
         Self {
             status: 200,
             body: body.into(),
+            headers: Vec::new(),
         }
     }
 
@@ -98,6 +101,23 @@ impl Answer {
                  <Error><Code>{code}</Code><Message>{message}</Message>\
                  <RequestId>request-id</RequestId><HostId>host-id</HostId></Error>"
             ),
+            headers: Vec::new(),
+        }
+    }
+
+    /// An answer with extra headers, for the metadata a HEAD carries.
+    pub(crate) fn with_headers(
+        status: u16,
+        body: impl Into<String>,
+        headers: impl IntoIterator<Item = (&'static str, &'static str)>,
+    ) -> Self {
+        Self {
+            status,
+            body: body.into(),
+            headers: headers
+                .into_iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect(),
         }
     }
 }
@@ -106,6 +126,7 @@ impl Answer {
 pub(crate) const OK: Answer = Answer {
     status: 200,
     body: String::new(),
+    headers: Vec::new(),
 };
 
 /// The fake endpoint: live from `start` until dropped.
@@ -231,11 +252,17 @@ fn serve(
     write!(
         stream,
         "HTTP/1.1 {} {}\r\n\
-         Content-Type: application/xml\r\n\
-         Content-Length: {}\r\n\
-         Connection: close\r\n\r\n{}",
+         Content-Type: application/xml\r\n",
         response.status,
-        reason(response.status),
+        reason(response.status)
+    )?;
+    for (name, value) in &response.headers {
+        write!(stream, "{name}: {value}\r\n")?;
+    }
+    write!(
+        stream,
+        "Content-Length: {}\r\n\
+         Connection: close\r\n\r\n{}",
         body.len(),
         body
     )?;

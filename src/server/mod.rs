@@ -23,6 +23,7 @@ mod read_mode;
 mod replication;
 mod request_payment;
 mod requests;
+mod restore;
 mod shell_quote;
 
 // Re-export the request types so external paths (`rustfs_mcp::server::*`)
@@ -3474,6 +3475,21 @@ impl RustfsMcpServer {
                     result_text.push_str(&format!("**Legal Hold:** {}\n", status.as_str()));
                 }
 
+                // The restore state belongs to an archived version, so it is
+                // only reported when the storage backend sent it along.
+                if let Some(in_progress) = result.restore_in_progress {
+                    result_text.push_str("**Restore:** ");
+                    result_text.push_str(if in_progress {
+                        "retrieving the archived copy"
+                    } else {
+                        "archived copy retrieved"
+                    });
+                    if let Some(ref expiry) = result.restore_expiry {
+                        result_text.push_str(&format!(", available until {expiry}"));
+                    }
+                    result_text.push('\n');
+                }
+
                 if !result.user_metadata.is_empty() {
                     result_text.push_str("\n**User Metadata:**\n");
                     for (key, value) in &result.user_metadata {
@@ -3505,6 +3521,77 @@ impl RustfsMcpServer {
                      2. Check your AWS credentials and permissions\n\
                      3. Ensure the bucket name and object key are correct\n\
                      4. Check if the bucket has versioning enabled",
+                    req.bucket_name, req.object_key, e
+                )
+            }
+        }
+    }
+
+    #[tool(
+        description = "Request the restore of an archived S3 object version: the storage backend retrieves the archived copy in the background and keeps it readable for the given number of days (1-30). The retrieve bills per retrieved GiB on AWS S3; the tiers trade speed for cost. An object that was never archived answers InvalidObjectState",
+        annotations(idempotent_hint = true)
+    )]
+    pub async fn restore_object(
+        &self,
+        Parameters(req): Parameters<RestoreObjectRequest>,
+    ) -> String {
+        info!(
+            "Executing restore_object tool: s3://{}/{} for {} days",
+            req.bucket_name, req.object_key, req.days
+        );
+
+        match self
+            .s3_client
+            .restore_object(
+                &req.bucket_name,
+                &req.object_key,
+                req.version_id.as_deref(),
+                req.days,
+                req.tier,
+            )
+            .await
+        {
+            Ok(result) => {
+                info!("restore_object tool executed successfully");
+                let mut result_text = format!(
+                    "✅ **Object restore requested!**\n\n\
+                     **S3 Location:** s3://{}/{}\n\
+                     **Days:** {}\n\
+                     **Tier:** {}\n",
+                    result.bucket,
+                    result.key,
+                    result.days,
+                    result.tier.as_str()
+                );
+                if let Some(ref version_id) = result.version_id {
+                    result_text.push_str(&format!("**Version ID:** {version_id}\n"));
+                }
+                result_text.push_str(&format!(
+                    "\nℹ️ **Note:** {}",
+                    restore::restore_note(result.days, result.tier)
+                ));
+                result_text
+            }
+            Err(e) => {
+                error!(
+                    "Failed to request the restore of s3://{}/{}: {:?}",
+                    req.bucket_name, req.object_key, e
+                );
+
+                format!(
+                    "❌ **Failed to request the restore of s3://'{}/{}'**\n\n\
+                     **Error:** {:#}\n\n\
+                     **Possible causes:**\n\
+                     • Object or version does not exist in the specified bucket\n\
+                     • The object is not archived, so there is nothing to retrieve: the storage backend answers InvalidObjectState\n\
+                     • The restore already finished: the storage backend answers RestoreAlreadyFinished\n\
+                     • The retrieval tier is not valid for the object's storage class on AWS S3 (Expedited is for archives the S3 Standard - Infrequent Access and Glacier tiers answer)\n\
+                     • AWS credentials lack permission to restore objects\n\
+                     • Network connectivity issues\n\n\
+                     **Troubleshooting steps:**\n\
+                     1. Verify the object exists using list_objects\n\
+                     2. Read the restore state with head_object\n\
+                     3. Check your AWS credentials and permissions",
                     req.bucket_name, req.object_key, e
                 )
             }
