@@ -1,4 +1,4 @@
-# RustFS MCP Server — Complete Tools Reference (72 Tools)
+# RustFS MCP Server — Complete Tools Reference (74 Tools)
 
 <p>
   <a href="../README.md">← Back to README (English)</a> ·
@@ -12,7 +12,7 @@
   <a href="./i18n/README.ar.md">العربية</a>
 </p>
 
-This reference documents all **72 S3-compatible MCP tools** exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
+This reference documents all **74 S3-compatible MCP tools** exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
 
 ## MCP Tool Safety Annotations
 
@@ -35,6 +35,7 @@ Every tool carries MCP tool annotations that clients can use to decide which cal
 - **[Server Access Logging](#server-access-logging)** (3): [`get_bucket_logging`](#get_bucket_logging), [`put_bucket_logging`](#put_bucket_logging), [`delete_bucket_logging`](#delete_bucket_logging)
 - **[Static Website Hosting](#static-website-hosting)** (3): [`get_bucket_website`](#get_bucket_website), [`put_bucket_website`](#put_bucket_website), [`delete_bucket_website`](#delete_bucket_website)
 - **[Request Payment](#request-payment)** (2): [`get_bucket_request_payment`](#get_bucket_request_payment), [`put_bucket_request_payment`](#put_bucket_request_payment)
+- **[Transfer Acceleration](#transfer-acceleration)** (2): [`get_bucket_accelerate_configuration`](#get_bucket_accelerate_configuration), [`put_bucket_accelerate_configuration`](#put_bucket_accelerate_configuration)
 
 ---
 
@@ -894,3 +895,26 @@ Set who pays for the requests to a bucket. Only AWS S3 enforces the setting: wit
 
 - `bucket_name` (string): Name of the S3 bucket
 - `payer` (string): `"BucketOwner"` (the default) or `"Requester"`
+
+---
+
+## Transfer Acceleration
+
+### `get_bucket_accelerate_configuration`
+
+Get the transfer acceleration configuration of a bucket: whether requests can use the bucket's acceleration endpoints. A bucket that never had a configuration is reported as "not configured" instead of as a failure — AWS S3 and RustFS answer the read with an empty configuration. Only AWS S3 serves acceleration endpoints; RustFS stores the setting without serving them, and MinIO does not implement the setting and answers `NotImplemented`.
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the S3 bucket
+
+### `put_bucket_accelerate_configuration`
+
+Set the transfer acceleration status of a bucket: `Enabled` or `Suspended`.
+
+**WARNING: Enabling transfer acceleration on AWS S3 routes transfers over the AWS edge network and bills accelerated data-transfer charges on top of storage!**
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the S3 bucket
+- `status` (string): Acceleration status to set: `"Enabled"` lets requests use the bucket's acceleration endpoints, `"Suspended"` stops using them while keeping the endpoints reserved

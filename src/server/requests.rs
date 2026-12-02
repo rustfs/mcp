@@ -238,6 +238,24 @@ pub struct PutBucketRequestPaymentRequest {
     pub payer: crate::s3_client::BucketPayer,
 }
 
+/// Request payload for reading a bucket's transfer acceleration configuration.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct GetBucketAccelerateConfigurationRequest {
+    #[schemars(description = "Name of the S3 bucket")]
+    pub bucket_name: String,
+}
+
+/// Request payload for setting the transfer acceleration status of a bucket.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct PutBucketAccelerateConfigurationRequest {
+    #[schemars(description = "Name of the S3 bucket")]
+    pub bucket_name: String,
+    #[schemars(
+        description = "Acceleration status to set: \"Enabled\" lets requests use the bucket's acceleration endpoints (on AWS S3, billed accelerated data-transfer charges on top of storage), \"Suspended\" stops using them while keeping the endpoints reserved"
+    )]
+    pub status: crate::s3_client::BucketAccelerateStatus,
+}
+
 /// Request payload for deleting a bucket.
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct DeleteBucketRequest {
