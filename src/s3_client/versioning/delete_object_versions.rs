@@ -60,6 +60,7 @@ impl S3Client {
         &self,
         bucket_name: &str,
         versions: &[ObjectVersion],
+        bypass_governance_retention: bool,
     ) -> Result<DeleteObjectVersionsResult> {
         info!(
             "Batch deleting {} object version(s) from bucket '{}'",
@@ -107,6 +108,7 @@ impl S3Client {
             .client
             .delete_objects()
             .bucket(bucket_name)
+            .bypass_governance_retention(bypass_governance_retention)
             .delete(delete)
             .send()
             .await

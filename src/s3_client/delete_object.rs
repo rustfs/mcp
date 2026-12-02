@@ -24,6 +24,7 @@ impl S3Client {
         bucket_name: &str,
         object_key: &str,
         version_id: Option<&str>,
+        bypass_governance_retention: bool,
     ) -> Result<()> {
         info!("Deleting object: s3://{}/{}", bucket_name, object_key);
 
@@ -32,6 +33,10 @@ impl S3Client {
             .delete_object()
             .bucket(bucket_name)
             .key(object_key);
+
+        if bypass_governance_retention {
+            request = request.bypass_governance_retention(true);
+        }
 
         if let Some(version_id) = version_id {
             request = request.version_id(version_id);
@@ -46,5 +51,40 @@ impl S3Client {
             object_key, bucket_name
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod backend_tests {
+    use super::*;
+    use crate::s3_client::fake_s3::{Answer, FakeS3, OK};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_delete_sends_the_bypass_flag_and_version() {
+        let endpoint = FakeS3::start(|_| OK);
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        client
+            .delete_object("locked", "doc.txt", Some("v1"), true)
+            .await
+            .unwrap();
+        client
+            .delete_object("locked", "doc.txt", None, false)
+            .await
+            .unwrap();
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method, "DELETE");
+        assert_eq!(requests[0].query("versionId"), Some("v1"));
+        assert_eq!(
+            requests[0].header("x-amz-bypass-governance-retention"),
+            Some("true")
+        );
+        assert_eq!(
+            requests[1].header("x-amz-bypass-governance-retention"),
+            None
+        );
+        assert_eq!(requests[1].query("versionId"), None);
     }
 }

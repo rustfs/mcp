@@ -45,6 +45,25 @@ pub struct ListObjectsRequest {
     pub start_after: Option<String>,
 }
 
+/// Request payload for listing the accessible buckets.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct ListBucketsRequest {
+    #[serde(default)]
+    #[schemars(description = "Optional prefix: only buckets whose names begin with it are listed")]
+    pub prefix: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional maximum number of buckets to return per page")]
+    pub max_buckets: Option<i32>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional token from a previous truncated response's next_continuation_token, to fetch the next page"
+    )]
+    pub continuation_token: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional region: only buckets in it are listed")]
+    pub bucket_region: Option<String>,
+}
+
 /// Request payload for uploading a file to S3.
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct UploadFileRequest {
@@ -80,6 +99,26 @@ pub struct UploadFileRequest {
     #[serde(default)]
     #[schemars(description = "Optional content language header (e.g. en-US)")]
     pub content_language: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional KMS key ID to encrypt the object with when server_side_encryption is aws:kms or aws:kms:dsse"
+    )]
+    pub kms_key_id: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional URL-encoded tag set to store on the object, e.g. tier=critical&env=prod"
+    )]
+    pub tagging: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional ETag or wildcard; the write only replaces the object if its ETag matches, otherwise it fails with a precondition error"
+    )]
+    pub if_match: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional ETag or wildcard; `*` only creates the object if none exists yet, which keeps a write from overwriting one"
+    )]
+    pub if_none_match: Option<String>,
 }
 
 /// Request payload for uploading inline content to S3.
@@ -121,6 +160,26 @@ pub struct UploadContentRequest {
     #[serde(default)]
     #[schemars(description = "Optional content language header (e.g. en-US)")]
     pub content_language: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional KMS key ID to encrypt the object with when server_side_encryption is aws:kms or aws:kms:dsse"
+    )]
+    pub kms_key_id: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional URL-encoded tag set to store on the object, e.g. tier=critical&env=prod"
+    )]
+    pub tagging: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional ETag or wildcard; the write only replaces the object if its ETag matches, otherwise it fails with a precondition error"
+    )]
+    pub if_match: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional ETag or wildcard; `*` only creates the object if none exists yet, which keeps a write from overwriting one"
+    )]
+    pub if_none_match: Option<String>,
 }
 
 /// Request payload for creating a bucket.
@@ -341,6 +400,11 @@ pub struct ListObjectVersionsRequest {
 pub struct DeleteObjectVersionsRequest {
     #[schemars(description = "Name of the S3 bucket")]
     pub bucket_name: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Delete GOVERNANCE-retained versions even before their retention expires; needs the bypass permission and does not touch COMPLIANCE retention (default false)"
+    )]
+    pub bypass_governance_retention: Option<bool>,
     #[schemars(
         description = "Object versions to delete permanently (key + version ID pairs from list_object_versions; delete markers count as versions; up to 1000 per request)"
     )]
@@ -466,6 +530,16 @@ pub struct GetObjectRequest {
     pub range: Option<String>,
     #[serde(default)]
     #[schemars(
+        description = "Optional ETag or wildcard; the read succeeds only if the object's ETag matches, otherwise it fails with a precondition error"
+    )]
+    pub if_match: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional ETag or wildcard; the read succeeds only if the object's ETag differs, otherwise it fails with a not-modified error"
+    )]
+    pub if_none_match: Option<String>,
+    #[serde(default)]
+    #[schemars(
         description = "Optional ISO 8601 timestamp; the read succeeds only if the object was modified after this time, otherwise it fails with a not-modified error"
     )]
     pub if_modified_since: Option<String>,
@@ -579,6 +653,11 @@ pub struct DeleteObjectRequest {
     #[serde(default)]
     #[schemars(description = "Optional version ID for versioned objects")]
     pub version_id: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Delete a GOVERNANCE-retained version even before its retention expires; needs the bypass permission and does not touch COMPLIANCE retention (default false)"
+    )]
+    pub bypass_governance_retention: Option<bool>,
 }
 
 /// Request payload for reading a bucket's access control policy.
@@ -638,6 +717,11 @@ pub struct DeleteObjectsRequest {
     pub bucket_name: String,
     #[schemars(description = "Object keys to delete permanently (up to 1000 keys per request)")]
     pub object_keys: Vec<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Delete GOVERNANCE-retained versions even before their retention expires; needs the bypass permission and does not touch COMPLIANCE retention (default false)"
+    )]
+    pub bypass_governance_retention: Option<bool>,
 }
 
 /// Request payload for reading a bucket's notification configuration.
@@ -694,6 +778,32 @@ pub struct CopyObjectRequest {
         description = "Optional version ID of the source object; copies that specific version instead of the latest one (find version IDs with list_object_versions)"
     )]
     pub source_version_id: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional user metadata key-value pairs to store on the copy instead of the source's metadata (x-amz-*, applied with REPLACE metadata directive)"
+    )]
+    pub metadata: Option<std::collections::HashMap<String, String>>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional content disposition header override (e.g. attachment; filename=x)"
+    )]
+    pub content_disposition: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional content encoding header override (e.g. gzip)")]
+    pub content_encoding: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional content language header override (e.g. en-US)")]
+    pub content_language: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Copy only if the source object's ETag matches; the copy fails with a precondition error otherwise"
+    )]
+    pub copy_source_if_match: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Copy only if the source object's ETag differs; the copy fails with a precondition error otherwise"
+    )]
+    pub copy_source_if_none_match: Option<String>,
 }
 
 /// Request payload for reading a bucket's website configuration.
@@ -967,6 +1077,24 @@ pub struct DeleteBucketTaggingRequest {
 /// Request payload for generating a presigned URL.
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct PresignUrlRequest {
+    #[serde(default)]
+    #[schemars(description = "Optional version ID to sign a download of a specific version")]
+    pub version_id: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional content type: for put, the URL only accepts uploads that send exactly this Content-Type header"
+    )]
+    pub content_type: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional Content-Type the download answers with, without changing the stored object"
+    )]
+    pub response_content_type: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional Content-Disposition the download answers with, e.g. attachment; filename=report.pdf, so a browser saves it under another name"
+    )]
+    pub response_content_disposition: Option<String>,
     #[schemars(description = "Name of the S3 bucket")]
     pub bucket_name: String,
     #[schemars(description = "S3 object key (path/filename in the bucket)")]
@@ -1167,6 +1295,8 @@ mod tests {
             object_key: "test-key".to_string(),
             version_id: None,
             range: None,
+            if_match: None,
+            if_none_match: None,
             if_modified_since: None,
             if_unmodified_since: None,
             mode: default_operation_mode(),
@@ -1192,6 +1322,8 @@ mod tests {
             object_key: "test-key".to_string(),
             version_id: Some("version123".to_string()),
             range: Some("bytes=0-1023".to_string()),
+            if_match: None,
+            if_none_match: None,
             if_modified_since: Some("2026-11-24T00:00:00Z".to_string()),
             if_unmodified_since: None,
             mode: GetObjectMode::Download,

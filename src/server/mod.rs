@@ -44,7 +44,8 @@ use tracing::{debug, error, info};
 
 use crate::config::Config;
 use crate::s3_client::{
-    CopyObjectOptions, ListObjectsOptions, PresignMethod, S3Client, UploadFileOptions,
+    CopyObjectOptions, ListBucketsOptions, ListObjectsOptions, PresignMethod, S3Client,
+    UploadFileOptions,
 };
 use shell_quote::shell_single_quote;
 
@@ -1273,20 +1274,27 @@ impl RustfsMcpServer {
         description = "List all S3 buckets accessible with the configured credentials",
         annotations(read_only_hint = true)
     )]
-    pub async fn list_buckets(&self) -> String {
+    pub async fn list_buckets(&self, Parameters(req): Parameters<ListBucketsRequest>) -> String {
         info!("Executing list_buckets tool");
 
-        match self.s3_client.list_buckets().await {
-            Ok(buckets) => {
-                debug!("Successfully retrieved {} buckets", buckets.len());
+        let options = ListBucketsOptions {
+            prefix: req.prefix.clone(),
+            max_buckets: req.max_buckets,
+            continuation_token: req.continuation_token.clone(),
+            bucket_region: req.bucket_region.clone(),
+        };
 
-                if buckets.is_empty() {
-                    return "No S3 buckets found. The AWS credentials may not have access to any buckets, or no buckets exist in this account.".to_string();
+        match self.s3_client.list_buckets(&options).await {
+            Ok(page) => {
+                debug!("Successfully retrieved {} buckets", page.buckets.len());
+
+                if page.buckets.is_empty() {
+                    return "No S3 buckets found. The AWS credentials may not have access to any buckets, no buckets match the prefix, or no buckets exist in this account.".to_string();
                 }
 
-                let mut result_text = format!("Found {} S3 bucket(s):\n\n", buckets.len());
+                let mut result_text = format!("Found {} S3 bucket(s):\n\n", page.buckets.len());
 
-                for (index, bucket) in buckets.iter().enumerate() {
+                for (index, bucket) in page.buckets.iter().enumerate() {
                     result_text.push_str(&format!("{}. **{}**", index + 1, bucket.name));
 
                     if let Some(ref creation_date) = bucket.creation_date {
@@ -1296,7 +1304,18 @@ impl RustfsMcpServer {
                 }
 
                 result_text.push_str("---\n");
-                result_text.push_str(&format!("Total buckets: {}\n", buckets.len()));
+                result_text.push_str(&format!(
+                    "Total buckets on this page: {}\n",
+                    page.buckets.len()
+                ));
+                if page.is_truncated {
+                    result_text.push_str(
+                        "The listing was truncated: pass the next_continuation_token below as continuation_token to fetch the next page.\n",
+                    );
+                    if let Some(ref token) = page.next_continuation_token {
+                        result_text.push_str(&format!("**next_continuation_token:** {token}\n"));
+                    }
+                }
                 result_text.push_str(
                     "Note: Only buckets accessible with the current AWS credentials are shown.",
                 );
@@ -2301,7 +2320,11 @@ impl RustfsMcpServer {
 
         match self
             .s3_client
-            .delete_object_versions(&req.bucket_name, &req.versions)
+            .delete_object_versions(
+                &req.bucket_name,
+                &req.versions,
+                req.bypass_governance_retention.unwrap_or(false),
+            )
             .await
         {
             Ok(result) => {
@@ -2921,9 +2944,13 @@ impl RustfsMcpServer {
             cache_control: req.cache_control.clone(),
             metadata: req.metadata.clone(),
             server_side_encryption: req.server_side_encryption.clone(),
+            ssekms_key_id: req.kms_key_id.clone(),
+            tagging: req.tagging.clone(),
             content_disposition: req.content_disposition.clone(),
             content_encoding: req.content_encoding.clone(),
             content_language: req.content_language.clone(),
+            if_match: req.if_match.clone(),
+            if_none_match: req.if_none_match.clone(),
         };
 
         match self
@@ -3038,9 +3065,13 @@ impl RustfsMcpServer {
             cache_control: req.cache_control.clone(),
             metadata: req.metadata.clone(),
             server_side_encryption: req.server_side_encryption.clone(),
+            ssekms_key_id: req.kms_key_id.clone(),
+            tagging: req.tagging.clone(),
             content_disposition: req.content_disposition.clone(),
             content_encoding: req.content_encoding.clone(),
             content_language: req.content_language.clone(),
+            if_match: req.if_match.clone(),
+            if_none_match: req.if_none_match.clone(),
         };
 
         match self
@@ -3116,7 +3147,12 @@ impl RustfsMcpServer {
 
         match self
             .s3_client
-            .delete_object(&req.bucket_name, &req.object_key, req.version_id.as_deref())
+            .delete_object(
+                &req.bucket_name,
+                &req.object_key,
+                req.version_id.as_deref(),
+                req.bypass_governance_retention.unwrap_or(false),
+            )
             .await
         {
             Ok(_) => {
@@ -3192,7 +3228,11 @@ impl RustfsMcpServer {
 
         match self
             .s3_client
-            .delete_objects(&req.bucket_name, &req.object_keys)
+            .delete_objects(
+                &req.bucket_name,
+                &req.object_keys,
+                req.bypass_governance_retention.unwrap_or(false),
+            )
             .await
         {
             Ok(result) => {
@@ -3501,6 +3541,12 @@ impl RustfsMcpServer {
             storage_class: req.storage_class.clone(),
             cache_control: req.cache_control.clone(),
             source_version_id: req.source_version_id.clone(),
+            metadata: req.metadata.clone(),
+            content_disposition: req.content_disposition.clone(),
+            content_encoding: req.content_encoding.clone(),
+            content_language: req.content_language.clone(),
+            copy_source_if_match: req.copy_source_if_match.clone(),
+            copy_source_if_none_match: req.copy_source_if_none_match.clone(),
         };
 
         match self
@@ -3632,6 +3678,9 @@ impl RustfsMcpServer {
                 }
                 if let Some(ref storage_class) = result.storage_class {
                     result_text.push_str(&format!("**Storage Class:** {storage_class}\n"));
+                }
+                if let Some(ref sse) = result.server_side_encryption {
+                    result_text.push_str(&format!("**Server-Side Encryption:** {sse}\n"));
                 }
                 if let Some(ref version_id) = result.version_id {
                     result_text.push_str(&format!("**Version ID:** {version_id}\n"));
@@ -4355,6 +4404,10 @@ impl RustfsMcpServer {
                 &req.object_key,
                 req.method,
                 expires_in_secs,
+                req.version_id.as_deref(),
+                req.content_type.as_deref(),
+                req.response_content_type.as_deref(),
+                req.response_content_disposition.as_deref(),
             )
             .await
         {

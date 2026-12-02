@@ -25,6 +25,8 @@ impl RustfsMcpServer {
             range: req.range.clone(),
             if_modified_since: req.if_modified_since.clone(),
             if_unmodified_since: req.if_unmodified_since.clone(),
+            if_match: req.if_match.clone(),
+            if_none_match: req.if_none_match.clone(),
             max_content_size: Some(req.max_content_size),
         };
 

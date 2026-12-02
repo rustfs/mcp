@@ -128,7 +128,7 @@ Upload a local file to S3 with automatic MIME type detection.
 - `content_type` (string, optional): Content type (auto-detected if not provided)
 - `storage_class` (string, optional): S3 storage class
 - `cache_control` (string, optional): Cache control header
-- `metadata` (object, optional): User metadata key-value pairs (x-amz-meta-*)
+
 - `server_side_encryption` (string, optional): Server-side encryption (e.g. AES256, aws:kms)
 - `content_disposition` (string, optional): Content disposition header
 - `content_encoding` (string, optional): Content encoding header (e.g. gzip)
@@ -146,7 +146,7 @@ Upload text content held in memory — notes, JSON, code — straight to S3 with
 - `content_type` (string, optional): Content type (detected from the object key extension, falling back to `text/plain`)
 - `storage_class` (string, optional): S3 storage class
 - `cache_control` (string, optional): Cache control header
-- `metadata` (object, optional): User metadata key-value pairs (x-amz-meta-*)
+
 - `server_side_encryption` (string, optional): Server-side encryption (e.g. AES256, aws:kms)
 - `content_disposition` (string, optional): Content disposition header
 - `content_encoding` (string, optional): Content encoding header (e.g. gzip)
@@ -171,7 +171,7 @@ Copy an object server-side within the same bucket or across buckets, without dow
 
 ### `head_object`
 
-Retrieve metadata (size, ETag, content type, storage class, version, user metadata, Object Lock retention and legal hold) for an S3 object without downloading its content.
+Retrieve metadata (size, ETag, content type, storage class, server-side encryption, version, user metadata, Object Lock retention and legal hold, restore state) for an S3 object without downloading its content.
 
 **Parameters:**
 
@@ -250,6 +250,7 @@ Permanently delete a single object from an S3 bucket, optionally a specific vers
 
 - `bucket_name` (string): Name of the S3 bucket
 - `object_key` (string): S3 object key to delete
+- `bypass_governance_retention` (boolean, optional): Delete a GOVERNANCE-retained version even before its retention expires; needs the bypass permission and does not touch COMPLIANCE retention (default false)
 - `version_id` (string, optional): Version ID for versioned objects
 
 ### `delete_objects`
@@ -279,6 +280,12 @@ Start a multipart upload for a large file and get an upload ID for the subsequen
 - `storage_class` (string, optional): S3 storage class
 - `cache_control` (string, optional): Cache control header
 - `metadata` (object, optional): User metadata key-value pairs (x-amz-meta-*)
+- `server_side_encryption` (string, optional): Server-side encryption applied to every part and the final object (e.g. `AES256` or `aws:kms`)
+- `kms_key_id` (string, optional): KMS key to encrypt with when `server_side_encryption` is `aws:kms` or `aws:kms:dsse`
+- `tagging` (string, optional): URL-encoded tag set to store on the object once it is assembled, e.g. `tier=critical`
+- `content_disposition` (string, optional): Content disposition header of the final object (e.g. `attachment; filename=x`)
+- `content_encoding` (string, optional): Content encoding header of the final object (e.g. `gzip`)
+- `content_language` (string, optional): Content language header of the final object (e.g. `en-US`)
 
 ### `upload_part`
 

@@ -63,6 +63,12 @@ impl S3Client {
         if let Some(sse) = &options.server_side_encryption {
             request = request.server_side_encryption(sse.as_str().into());
         }
+        if let Some(kms_key_id) = &options.ssekms_key_id {
+            request = request.ssekms_key_id(kms_key_id);
+        }
+        if let Some(tagging) = &options.tagging {
+            request = request.tagging(tagging);
+        }
         if let Some(content_disposition) = &options.content_disposition {
             request = request.content_disposition(content_disposition);
         }
