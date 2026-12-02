@@ -104,17 +104,19 @@ impl S3Client {
             .build()
             .context("Failed to build the batch delete request")?;
 
-        let response = self
+        let mut request = self
             .client
             .delete_objects()
             .bucket(bucket_name)
-            .bypass_governance_retention(bypass_governance_retention)
-            .delete(delete)
-            .send()
-            .await
-            .context(format!(
-                "Failed to batch delete object versions in bucket '{bucket_name}'"
-            ))?;
+            .delete(delete);
+
+        if bypass_governance_retention {
+            request = request.bypass_governance_retention(true);
+        }
+
+        let response = request.send().await.context(format!(
+            "Failed to batch delete object versions in bucket '{bucket_name}'"
+        ))?;
 
         let deleted: Vec<DeletedObjectVersion> = response
             .deleted()
@@ -147,5 +149,45 @@ impl S3Client {
             deleted,
             errors,
         })
+    }
+}
+
+#[cfg(test)]
+mod backend_tests {
+    use super::*;
+    use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_delete_object_versions_sends_bypass_header_only_when_requested() {
+        let endpoint = FakeS3::start(|_| {
+            Answer::ok(
+                "<DeleteResult><Deleted><Key>a.txt</Key><VersionId>v1</VersionId></Deleted></DeleteResult>",
+            )
+        });
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+        let versions = vec![ObjectVersion {
+            key: "a.txt".to_string(),
+            version_id: "v1".to_string(),
+        }];
+
+        client
+            .delete_object_versions("bucket", &versions, false)
+            .await
+            .unwrap();
+        client
+            .delete_object_versions("bucket", &versions, true)
+            .await
+            .unwrap();
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0].header("x-amz-bypass-governance-retention"),
+            None
+        );
+        assert_eq!(
+            requests[1].header("x-amz-bypass-governance-retention"),
+            Some("true")
+        );
     }
 }

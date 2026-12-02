@@ -18,7 +18,7 @@ use tracing::{debug, info};
 
 use super::S3Client;
 use super::types::{UploadFileOptions, UploadResult};
-use super::upload_options::apply_put_object_options;
+use super::upload_options::{apply_put_object_options, validate_upload_options};
 
 /// Largest payload accepted by [`S3Client::upload_content`]. Larger content
 /// must be written to a local file and sent with [`S3Client::upload_file`].
@@ -45,6 +45,7 @@ impl S3Client {
             object_key
         );
 
+        validate_upload_options(&options)?;
         ensure_inline_size(content.len())?;
 
         let content_type = resolve_content_type(options.content_type.as_deref(), object_key);

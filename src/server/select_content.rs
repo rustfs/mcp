@@ -49,9 +49,9 @@ pub(super) fn result_note(result: &SelectContentResult, cap: i64) -> String {
     }
 
     note.push_str(
-        "S3 Select runs on the storage backend: RustFS answers it for CSV, JSON, and Parquet \
-         objects, and compressed ones (gzip, bzip2). AWS S3 answers it but has deprecated the \
-         service for new customers. MinIO does not implement it and answers NotImplemented.",
+        "S3 Select runs on the storage backend: RustFS and MinIO support it for CSV, JSON, and \
+         Parquet objects (including gzip and bzip2 compression), while AWS S3 has deprecated the \
+         feature for new customers.",
     );
 
     note
@@ -84,7 +84,7 @@ mod tests {
         assert!(note.contains("stopped at the 1000 byte cap"), "{note}");
         assert!(note.contains("narrow the expression"), "{note}");
         assert!(note.contains("5242880"), "{note}");
-        assert!(note.contains("MinIO does not implement it"), "{note}");
+        assert!(note.contains("RustFS and MinIO support it"), "{note}");
 
         let complete = result(
             false,
@@ -100,7 +100,7 @@ mod tests {
         assert!(note.contains("returned 10 bytes"), "{note}");
         assert!(note.contains("2048 bytes were read"), "{note}");
         assert!(
-            note.contains("RustFS answers it for CSV, JSON, and Parquet"),
+            note.contains("RustFS and MinIO support it for CSV, JSON, and Parquet"),
             "{note}"
         );
 

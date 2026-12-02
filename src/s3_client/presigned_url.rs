@@ -67,6 +67,26 @@ impl S3Client {
             );
         }
 
+        match method {
+            PresignMethod::Get => {
+                if content_type.is_some() {
+                    anyhow::bail!(
+                        "content_type applies only to PUT presigned URLs; use response_content_type to override the Content-Type of a GET download"
+                    );
+                }
+            }
+            PresignMethod::Put => {
+                if version_id.is_some()
+                    || response_content_type.is_some()
+                    || response_content_disposition.is_some()
+                {
+                    anyhow::bail!(
+                        "version_id, response_content_type, and response_content_disposition apply only to GET presigned URLs"
+                    );
+                }
+            }
+        }
+
         let presigning_config = aws_sdk_s3::presigning::PresigningConfig::builder()
             .expires_in(std::time::Duration::from_secs(expires_in_secs))
             .build()
@@ -151,5 +171,86 @@ mod tests {
         assert_eq!(deserialized.method, "GET");
         assert_eq!(deserialized.expires_in_secs, 3600);
         assert!(deserialized.url.contains("X-Amz-Signature"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_presigned_url_rejects_method_mismatched_options_and_signs_valid_ones() {
+        let client = S3Client::for_endpoint("http://127.0.0.1:9000");
+
+        // GET rejects content_type.
+        let err = client
+            .presigned_url(
+                "bucket",
+                "file.bin",
+                PresignMethod::Get,
+                300,
+                None,
+                Some("application/pdf"),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("PUT presigned URLs"), "{err}");
+
+        // PUT rejects GET-only options.
+        for (version, rct, rcd) in [
+            (Some("v1"), None, None),
+            (None, Some("text/plain"), None),
+            (None, None, Some("attachment; filename=a.txt")),
+        ] {
+            let err = client
+                .presigned_url(
+                    "bucket",
+                    "file.bin",
+                    PresignMethod::Put,
+                    300,
+                    version,
+                    None,
+                    rct,
+                    rcd,
+                )
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("GET presigned URLs"), "{err}");
+        }
+
+        // Valid GET options land in the signed query string.
+        let get = client
+            .presigned_url(
+                "bucket",
+                "file.bin",
+                PresignMethod::Get,
+                300,
+                Some("v2"),
+                None,
+                Some("application/pdf"),
+                Some("attachment; filename=report.pdf"),
+            )
+            .await
+            .unwrap();
+        assert!(get.url.contains("versionId=v2"), "{}", get.url);
+        assert!(get.url.contains("response-content-type="), "{}", get.url);
+        assert!(
+            get.url.contains("response-content-disposition="),
+            "{}",
+            get.url
+        );
+
+        // Valid PUT with content_type signs the content-type header.
+        let put = client
+            .presigned_url(
+                "bucket",
+                "file.bin",
+                PresignMethod::Put,
+                300,
+                None,
+                Some("application/json"),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(put.url.contains("content-type"), "{}", put.url);
     }
 }

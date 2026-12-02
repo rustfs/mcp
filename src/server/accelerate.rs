@@ -42,9 +42,9 @@ pub(super) fn status_note(status: BucketAccelerateStatus) -> String {
 
 /// What "never configured" means for the requests to a bucket.
 pub(super) fn unset_note() -> String {
-    "This bucket has never had an acceleration configuration, which means transfer \
-     acceleration is not enabled. AWS S3 and RustFS answer the read with an empty \
-     configuration; set one with put_bucket_accelerate_configuration."
+    "This bucket has no acceleration configuration set, which means transfer acceleration is not \
+     enabled. AWS S3, RustFS, and MinIO answer the read with an empty configuration (MinIO \
+     rejects writes with NotImplemented); set one with put_bucket_accelerate_configuration."
         .to_string()
 }
 

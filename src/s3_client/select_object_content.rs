@@ -189,16 +189,35 @@ impl SelectEvent {
     }
 }
 
+/// Trim a byte slice to the longest valid UTF-8 prefix of at most `max_len`
+/// bytes, avoiding mid-codepoint splits when truncating multi-byte text.
+fn trim_to_utf8_boundary(bytes: &[u8], max_len: usize) -> &[u8] {
+    if bytes.len() <= max_len {
+        return bytes;
+    }
+    let mut end = max_len;
+    // Walk back past any UTF-8 continuation bytes (`10xxxxxx`), and if the
+    // leading byte itself starts a multi-byte sequence that doesn't fit,
+    // drop that incomplete character too.
+    while end > 0 && (bytes[end] & 0b1100_0000) == 0b1000_0000 {
+        end -= 1;
+    }
+    if end < max_len && std::str::from_utf8(&bytes[..end]).is_err() {
+        return &bytes[..max_len];
+    }
+    &bytes[..end]
+}
+
 /// One step of the record collection: fold an event into the records,
 /// giving up once they pass the cap. `Some(truncated)` ends the loop.
 fn collect_event(event: SelectEvent, records: &mut Vec<u8>, cap: usize) -> Option<bool> {
     match event {
         SelectEvent::Records(bytes) => {
             if records.len() + bytes.len() > cap {
-                // Keep the bytes that still fit, then stop collecting: the
-                // rest of the answer is of no use to a truncated reader.
+                // Keep the bytes that still fit without splitting a UTF-8
+                // character mid-sequence, then stop collecting.
                 let remaining = cap.saturating_sub(records.len());
-                records.extend_from_slice(&bytes[..remaining.min(bytes.len())]);
+                records.extend_from_slice(trim_to_utf8_boundary(&bytes, remaining));
                 return Some(true);
             }
             records.extend_from_slice(&bytes);
@@ -236,13 +255,13 @@ fn input_serialization(
                         .unwrap_or_else(|| ",".to_string()),
                 );
             if let Some(header_info) = &csv_options.file_header_info {
-                csv = csv.file_header_info(match header_info.as_str() {
+                csv = csv.file_header_info(match header_info.to_ascii_lowercase().as_str() {
                     "use" => FileHeaderInfo::Use,
                     "none" => FileHeaderInfo::None,
                     "ignore" => FileHeaderInfo::Ignore,
-                    other => {
+                    _ => {
                         return Err(anyhow::anyhow!(
-                            "Invalid file_header_info '{other}': the first row is named by \
+                            "Invalid file_header_info '{header_info}': the first row is named by \
                              \"use\", absent with \"none\", or skipped with \"ignore\""
                         ));
                     }
@@ -276,7 +295,7 @@ fn output_serialization(output_format: SelectOutputFormat) -> OutputSerializatio
         SelectOutputFormat::Csv => OutputSerialization::builder()
             .csv(
                 CsvOutput::builder()
-                    .quote_fields(aws_sdk_s3::types::QuoteFields::from("ASNEEDED"))
+                    .quote_fields(aws_sdk_s3::types::QuoteFields::Asneeded)
                     .build(),
             )
             .build(),
@@ -500,6 +519,33 @@ mod tests {
         );
         assert_eq!(collect_event(SelectEvent::Ignored, &mut records, 8), None);
         assert!(records.is_empty());
+
+        // Truncating multi-byte UTF-8 text stops on a valid character boundary.
+        let mut records = Vec::new();
+        assert_eq!(
+            collect_event(
+                SelectEvent::Records("a中文".as_bytes().to_vec()),
+                &mut records,
+                3
+            ),
+            Some(true)
+        );
+        assert_eq!(std::str::from_utf8(&records).unwrap(), "a");
+
+        // Case-insensitive CSV file_header_info is accepted.
+        let upper = SelectCsvOptions {
+            field_delimiter: None,
+            file_header_info: Some("USE".to_string()),
+        };
+        assert!(
+            input_serialization(
+                SelectInputFormat::Csv,
+                SelectCompression::None,
+                Some(&upper),
+                None
+            )
+            .is_ok()
+        );
     }
 
     #[test]

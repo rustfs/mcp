@@ -12,9 +12,29 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use anyhow::Result;
 use aws_sdk_s3::operation::put_object::builders::PutObjectFluentBuilder;
 
 use super::types::UploadFileOptions;
+
+/// Validate upload options locally before sending a request to S3.
+///
+/// A KMS key ID only applies when server-side encryption is `aws:kms` or
+/// `aws:kms:dsse`; passing one without KMS encryption fails with
+/// `InvalidArgument` on S3.
+pub(super) fn validate_upload_options(options: &UploadFileOptions) -> Result<()> {
+    if options.ssekms_key_id.is_some()
+        && !matches!(
+            options.server_side_encryption.as_deref(),
+            Some("aws:kms" | "aws:kms:dsse")
+        )
+    {
+        anyhow::bail!(
+            "kms_key_id requires server_side_encryption to be \"aws:kms\" or \"aws:kms:dsse\""
+        );
+    }
+    Ok(())
+}
 
 /// Apply the object-level upload options — storage class, standard content
 /// headers, server-side encryption, and user metadata — to a `PutObject`
@@ -77,6 +97,31 @@ mod backend_tests {
     use super::*;
     use crate::s3_client::S3Client;
     use crate::s3_client::fake_s3::{FakeS3, OK};
+
+    #[test]
+    fn test_validate_upload_options_rejects_kms_key_without_kms_sse() {
+        let missing_sse = UploadFileOptions {
+            ssekms_key_id: Some("key-123".to_string()),
+            ..UploadFileOptions::default()
+        };
+        assert!(validate_upload_options(&missing_sse).is_err());
+
+        let aes_with_kms_key = UploadFileOptions {
+            server_side_encryption: Some("AES256".to_string()),
+            ssekms_key_id: Some("key-123".to_string()),
+            ..UploadFileOptions::default()
+        };
+        assert!(validate_upload_options(&aes_with_kms_key).is_err());
+
+        for sse in ["aws:kms", "aws:kms:dsse"] {
+            let valid = UploadFileOptions {
+                server_side_encryption: Some(sse.to_string()),
+                ssekms_key_id: Some("key-123".to_string()),
+                ..UploadFileOptions::default()
+            };
+            assert!(validate_upload_options(&valid).is_ok(), "{sse}");
+        }
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_conditional_and_encrypted_writes_travel_as_headers() {

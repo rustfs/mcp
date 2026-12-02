@@ -44,9 +44,14 @@ Every tool carries MCP tool annotations that clients can use to decide which cal
 
 ### `list_buckets`
 
-List all S3 buckets accessible with the configured credentials.
+List S3 buckets accessible with the configured credentials, with optional prefix/region filtering and pagination. A truncated page returns `next_continuation_token` for fetching the next page.
 
-**Parameters:** None
+**Parameters:**
+
+- `prefix` (string, optional): Only buckets whose names begin with this prefix are listed
+- `max_buckets` (integer, optional): Maximum number of buckets to return per page (1-10000)
+- `continuation_token` (string, optional): Token from a previous truncated response's `next_continuation_token`
+- `bucket_region` (string, optional): Only buckets in this region are listed
 
 ### `create_bucket`
 
@@ -110,6 +115,8 @@ Retrieve an object from S3 with two operation modes: read content directly or do
 - `object_key` (string): S3 object key
 - `version_id` (string, optional): Version ID for versioned objects
 - `range` (string, optional): Byte range to read, e.g. `bytes=0-1023` (partial read, both modes)
+- `if_match` (string, optional): ETag or wildcard; succeeds only if the object's ETag matches (both modes)
+- `if_none_match` (string, optional): ETag or wildcard; succeeds only if the object's ETag differs (both modes)
 - `if_modified_since` (string, optional): ISO 8601 timestamp; succeeds only if the object was modified after this time
 - `if_unmodified_since` (string, optional): ISO 8601 timestamp; succeeds only if the object was not modified after this time
 - `mode` (string, optional): Operation mode - "read" (default) returns content directly, "download" saves to local file
@@ -128,11 +135,15 @@ Upload a local file to S3 with automatic MIME type detection.
 - `content_type` (string, optional): Content type (auto-detected if not provided)
 - `storage_class` (string, optional): S3 storage class
 - `cache_control` (string, optional): Cache control header
-
-- `server_side_encryption` (string, optional): Server-side encryption (e.g. AES256, aws:kms)
+- `metadata` (object, optional): User metadata key-value pairs (`x-amz-meta-*`)
+- `server_side_encryption` (string, optional): Server-side encryption (e.g. `AES256`, `aws:kms`, `aws:kms:dsse`)
+- `kms_key_id` (string, optional): KMS key ID to encrypt the object with (requires `server_side_encryption` of `aws:kms` or `aws:kms:dsse`)
+- `tagging` (string, optional): URL-encoded tag set to store on the object (e.g. `tier=critical&env=prod`)
 - `content_disposition` (string, optional): Content disposition header
 - `content_encoding` (string, optional): Content encoding header (e.g. gzip)
 - `content_language` (string, optional): Content language header (e.g. en-US)
+- `if_match` (string, optional): ETag; replaces the object only if its ETag matches (`412 PreconditionFailed` otherwise)
+- `if_none_match` (string, optional): `*` creates the object only if no object exists at that key (`412 PreconditionFailed` otherwise)
 
 ### `upload_content`
 
@@ -146,11 +157,15 @@ Upload text content held in memory — notes, JSON, code — straight to S3 with
 - `content_type` (string, optional): Content type (detected from the object key extension, falling back to `text/plain`)
 - `storage_class` (string, optional): S3 storage class
 - `cache_control` (string, optional): Cache control header
-
-- `server_side_encryption` (string, optional): Server-side encryption (e.g. AES256, aws:kms)
+- `metadata` (object, optional): User metadata key-value pairs (`x-amz-meta-*`)
+- `server_side_encryption` (string, optional): Server-side encryption (e.g. `AES256`, `aws:kms`, `aws:kms:dsse`)
+- `kms_key_id` (string, optional): KMS key ID to encrypt the object with (requires `server_side_encryption` of `aws:kms` or `aws:kms:dsse`)
+- `tagging` (string, optional): URL-encoded tag set to store on the object (e.g. `tier=critical&env=prod`)
 - `content_disposition` (string, optional): Content disposition header
 - `content_encoding` (string, optional): Content encoding header (e.g. gzip)
 - `content_language` (string, optional): Content language header (e.g. en-US)
+- `if_match` (string, optional): ETag; replaces the object only if its ETag matches (`412 PreconditionFailed` otherwise)
+- `if_none_match` (string, optional): `*` creates the object only if no object exists at that key (`412 PreconditionFailed` otherwise)
 
 Use `upload_file` for content larger than 5 MB or for binary data.
 
@@ -168,6 +183,12 @@ Copy an object server-side within the same bucket or across buckets, without dow
 - `storage_class` (string, optional): S3 storage class override (does not affect metadata)
 - `cache_control` (string, optional): Cache control header override (source headers and user metadata are preserved unless overridden)
 - `source_version_id` (string, optional): Version ID of the source object; copies that specific version instead of the latest one (find version IDs with `list_object_versions`)
+- `metadata` (object, optional): User metadata key-value pairs to store on the copy instead of the source's metadata (applied with `REPLACE` metadata directive)
+- `content_disposition` (string, optional): Content disposition header override (e.g. `attachment; filename=x`)
+- `content_encoding` (string, optional): Content encoding header override (e.g. `gzip`)
+- `content_language` (string, optional): Content language header override (e.g. `en-US`)
+- `copy_source_if_match` (string, optional): Copy only if the source object's ETag matches (`412 PreconditionFailed` otherwise)
+- `copy_source_if_none_match` (string, optional): Copy only if the source object's ETag differs (`412 PreconditionFailed` otherwise)
 
 ### `head_object`
 
@@ -193,9 +214,9 @@ Reports the checksums the storage backend recorded for the object (uploads throu
 
 ### `restore_object`
 
-Request the restore of an archived object version: the storage backend retrieves the archived copy in the background and keeps it readable for the given number of days, after which only the archive remains. Requesting the restore again refreshes the copy. An object that was never archived answers `InvalidObjectState`, and a finished restore answers `RestoreAlreadyFinished`.
+Request the restore of an archived object version: the storage backend retrieves the archived copy in the background and keeps it readable for the given number of days, after which only the archive remains. Requesting the restore again refreshes the expiry of an already-restored copy. An object that was never archived answers `InvalidObjectState`, and one already being restored answers `RestoreAlreadyInProgress`.
 
-The days are validated locally first (1-30, the range S3 keeps; RustFS answers a restore without days with a malformed request error). `head_object` reports the restore state of an archived version — whether the retrieve is still running and until when the retrieved copy stays available — read from the `x-amz-restore` header when the storage backend sends it.
+`days` is validated locally first (at least 1; RustFS and AWS S3 reject non-positive values), and the retrieval tier is sent inside `GlacierJobParameters`. `head_object` reports the restore state of an archived version — whether the retrieve is still running and until when the retrieved copy stays available — read from the `x-amz-restore` header when the storage backend sends it.
 
 **WARNING: The retrieval bills per retrieved GiB on AWS S3, and the tiers trade speed for cost — check the tier before restoring large archives!**
 
@@ -204,14 +225,14 @@ The days are validated locally first (1-30, the range S3 keeps; RustFS answers a
 - `bucket_name` (string): Name of the S3 bucket
 - `object_key` (string): S3 object key of the archived object
 - `version_id` (string, optional): Version ID of the archived version to restore
-- `days` (integer): How many days the retrieved copy stays readable, between 1 and 30
-- `tier` (string, optional): Retrieval tier: `"Expedited"` (minutes on AWS S3, archives up to 250 MB, most expensive), `"Standard"` (hours, the default), or `"Bulk"` (half a day or more, cheapest)
+- `days` (integer): How many days the retrieved copy stays readable (at least 1)
+- `tier` (string, optional): Retrieval tier: `"Expedited"` (minutes on AWS S3 Glacier Flexible Retrieval / Intelligent-Tiering Archive, archives up to 250 MB, most expensive), `"Standard"` (hours, the default), or `"Bulk"` (half a day or more, cheapest)
 
 ### `select_object_content`
 
-Run a SQL query against an object on the storage backend, without downloading it: the query reads CSV, JSON, and Parquet objects (optionally gzip or bzip2 compressed) server-side and returns only the records the expression produced. This is the S3 Select operation — RustFS answers it fully, AWS S3 answers it but has deprecated the service for new customers, and MinIO does not implement it and answers `NotImplemented`.
+Run a SQL query against an object on the storage backend, without downloading it: the query reads CSV, JSON, and Parquet objects (optionally gzip or bzip2 compressed) server-side and returns only the records the expression produced. RustFS and MinIO support S3 Select; AWS S3 has deprecated the service for new customers.
 
-The parameters are validated locally before anything is sent (non-empty SQL expression, the formats, an output cap between 1024 and 5242880 bytes, a scan range only for uncompressed CSV). Records that pass the cap are cut off and reported as truncated, with the note suggesting a narrower expression, a higher `max_output_bytes`, or a scan range. The answer includes what the query touched (`bytes_scanned` / `bytes_processed` / `bytes_returned`).
+The parameters are validated locally before anything is sent (non-empty SQL expression, valid formats, an output cap between 1024 and 5242880 bytes, and a complete `scan_range_start` + `scan_range_end` pair for uncompressed CSV only). Records that pass the cap are cut off on a valid UTF-8 boundary and reported as truncated, with the note suggesting a narrower expression, a higher `max_output_bytes`, or a scan range. The answer includes what the query touched (`bytes_scanned` / `bytes_processed` / `bytes_returned`).
 
 **Parameters:**
 
@@ -221,10 +242,10 @@ The parameters are validated locally before anything is sent (non-empty SQL expr
 - `input_format` (string): Format the object is stored in: `"csv"`, `"json"`, or `"parquet"`
 - `input_compression` (string, optional): Compression the object is stored with: `"none"` (the default), `"gzip"`, or `"bzip2"`
 - `csv_field_delimiter` (string, optional): CSV only: character separating the fields of a row (default `,`)
-- `csv_file_header_info` (string, optional): CSV only: `"use"` names the columns (the default), `"none"` means no header row, `"ignore"` skips it
+- `csv_file_header_info` (string, optional): CSV only: `"use"` names the columns (the default), `"none"` means no header row, `"ignore"` skips it (case-insensitive)
 - `json_type` (string, optional): JSON only: `"lines"` (one JSON value per line, the default) or `"document"`
 - `output_format` (string, optional): `"csv"` or `"json"` (default: what the object is stored in, CSV for Parquet)
-- `scan_range_start` / `scan_range_end` (integer, optional): Uncompressed CSV only: first/last byte of the range the query scans
+- `scan_range_start` / `scan_range_end` (integer, optional): Uncompressed CSV only: first/last byte of the range the query scans (must be provided together)
 - `max_output_bytes` (integer, optional): Cap on the records the tool keeps, in bytes (1024-5242880, default 1048576)
 
 ### `presigned_url`
@@ -235,8 +256,12 @@ Generate a time-limited presigned URL for an S3 object, allowing download or upl
 
 - `bucket_name` (string): Name of the S3 bucket
 - `object_key` (string): S3 object key
-- `method` (string, optional): Operation the URL grants - "get" (download, default) or "put" (upload)
+- `method` (string, optional): Operation the URL grants - `"get"` (download, default) or `"put"` (upload)
 - `expires_in_secs` (number, optional): URL validity in seconds, 1-604800 (default: 3600)
+- `version_id` (string, optional): `get` only: sign a download of a specific object version
+- `content_type` (string, optional): `put` only: bind the URL to uploads that send this exact `Content-Type` header (included in the printed `curl` example)
+- `response_content_type` (string, optional): `get` only: override the `Content-Type` header returned on download without modifying the object
+- `response_content_disposition` (string, optional): `get` only: override the `Content-Disposition` header returned on download (e.g. `attachment; filename=report.pdf`)
 
 **WARNING: Anyone holding the URL can perform the granted operation until it expires — share it carefully!**
 
@@ -250,8 +275,8 @@ Permanently delete a single object from an S3 bucket, optionally a specific vers
 
 - `bucket_name` (string): Name of the S3 bucket
 - `object_key` (string): S3 object key to delete
-- `bypass_governance_retention` (boolean, optional): Delete a GOVERNANCE-retained version even before its retention expires; needs the bypass permission and does not touch COMPLIANCE retention (default false)
 - `version_id` (string, optional): Version ID for versioned objects
+- `bypass_governance_retention` (boolean, optional): Delete a GOVERNANCE-retained version even before its retention expires; needs `s3:BypassGovernanceRetention` and does not touch COMPLIANCE retention (default false)
 
 ### `delete_objects`
 
@@ -263,6 +288,7 @@ Permanently delete multiple objects (up to 1,000 per request) from an S3 bucket 
 
 - `bucket_name` (string): Name of the S3 bucket
 - `object_keys` (string[]): Object keys to delete (max 1000)
+- `bypass_governance_retention` (boolean, optional): Delete GOVERNANCE-retained versions even before their retention expires; needs `s3:BypassGovernanceRetention` and does not touch COMPLIANCE retention (default false)
 
 ---
 
@@ -404,6 +430,7 @@ Permanently delete specific object versions or delete markers (up to 1,000 per r
 
 - `bucket_name` (string): Name of the S3 bucket
 - `versions` (array): Object versions to delete, each with a `key` and a `version_id` from `list_object_versions` (max 1000)
+- `bypass_governance_retention` (boolean, optional): Delete GOVERNANCE-retained versions even before their retention expires; needs `s3:BypassGovernanceRetention` and does not touch COMPLIANCE retention (default false)
 
 ---
 
@@ -598,7 +625,7 @@ Remove the resource policy from a bucket. Access then falls back to the bucket's
 
 ### `get_bucket_policy_status`
 
-Get whether a bucket's policy grants public access. A bucket without a policy is reported as not public with `Policy set: false` instead of as a failure — AWS S3 answers `NoSuchBucketPolicy` for it, while RustFS evaluates the bucket's access and answers `IsPublic: false`. The status only covers the policy: ACLs are a separate way to share a bucket, and the response note points at `get_bucket_acl` and the public access block tools. MinIO does not implement the operation and answers `NotImplemented`.
+Get whether a bucket's policy grants public access. A bucket without a policy is reported as not public with `Policy set: false` instead of as a failure — AWS S3 answers `NoSuchBucketPolicy` for it, while RustFS and MinIO evaluate the bucket's policy access and answer `IsPublic: false`. The status only covers the policy: ACLs are a separate way to share a bucket, and the response note points at `get_bucket_acl` and the public access block tools.
 
 **Parameters:**
 
@@ -608,7 +635,7 @@ Get whether a bucket's policy grants public access. A bucket without a policy is
 
 Get the public access block configuration of a bucket: the four settings that keep public ACLs and public policies out (`BlockPublicACLs`, `IgnorePublicACLs`, `BlockPublicPolicy`, `RestrictPublicBuckets`).
 
-A bucket without a configuration is reported as "not configured" instead of as a failure, whether the storage backend answers the S3-standard `404 NoSuchPublicAccessBlockConfiguration` (AWS S3, MinIO) or the same error code under a server-error status (RustFS). The note names the backend that enforces each setting: AWS S3 enforces all four; RustFS enforces the policy-side ones (`BlockPublicPolicy` makes its `put_bucket_policy` answer AccessDenied for a policy that allows public principals, and `RestrictPublicBuckets` makes its authorization deny public access) and only stores the ACL-side ones.
+A bucket without a configuration is reported as "not configured" instead of as a failure, whether the storage backend answers the S3-standard `404 NoSuchPublicAccessBlockConfiguration` (AWS S3) or the same error code under a server-error status (RustFS). MinIO does not implement the subresource and answers `NotImplemented`. The note names the backend that enforces each setting: AWS S3 enforces all four; RustFS enforces the policy-side ones (`BlockPublicPolicy` makes its `put_bucket_policy` answer AccessDenied for a policy that allows public principals, and `RestrictPublicBuckets` makes its authorization deny public access) and only stores the ACL-side ones.
 
 **Parameters:**
 
@@ -946,7 +973,7 @@ Set who pays for the requests to a bucket. Only AWS S3 enforces the setting: wit
 
 ### `get_bucket_accelerate_configuration`
 
-Get the transfer acceleration configuration of a bucket: whether requests can use the bucket's acceleration endpoints. A bucket that never had a configuration is reported as "not configured" instead of as a failure — AWS S3 and RustFS answer the read with an empty configuration. Only AWS S3 serves acceleration endpoints; RustFS stores the setting without serving them, and MinIO does not implement the setting and answers `NotImplemented`.
+Get the transfer acceleration configuration of a bucket: whether requests can use the bucket's acceleration endpoints. A bucket without a configuration is reported as "not configured" instead of as a failure — AWS S3, RustFS, and MinIO answer the read with an empty configuration. Only AWS S3 serves acceleration endpoints; RustFS stores the setting without serving them, and MinIO answers `NotImplemented` on writes (`put_bucket_accelerate_configuration`).
 
 **Parameters:**
 

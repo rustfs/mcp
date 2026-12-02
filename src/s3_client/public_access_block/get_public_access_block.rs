@@ -18,10 +18,11 @@ use tracing::debug;
 
 use super::super::S3Client;
 
-/// The error code AWS S3 and MinIO answer with for a bucket without a
-/// public access block configuration. RustFS answers with the same code but
-/// a server-error status, so the code is what the read decides on, not the
-/// status.
+/// The error code AWS S3 answers with for a bucket without a public access
+/// block configuration (`404 NoSuchPublicAccessBlockConfiguration`). RustFS
+/// answers with the same code under a server-error status, so the read
+/// matches the code instead of the status; MinIO does not implement the
+/// subresource and answers `NotImplemented`.
 const UNSET_PUBLIC_ACCESS_BLOCK_ERROR_CODE: &str = "NoSuchPublicAccessBlockConfiguration";
 
 /// The four public access block settings of a bucket. Every setting is
@@ -103,10 +104,11 @@ impl S3Client {
     /// Read a bucket's public access block configuration.
     ///
     /// A bucket without a configuration is returned with settings of
-    /// `None`. AWS S3 and MinIO answer a missing configuration with
+    /// `None`. AWS S3 answers a missing configuration with
     /// `404 NoSuchPublicAccessBlockConfiguration`; RustFS answers with the
     /// same code under a server-error status, so the read matches the code
     /// and confirms the bucket exists before reporting "not configured".
+    /// MinIO answers `NotImplemented` for the subresource.
     pub async fn get_public_access_block(
         &self,
         bucket_name: &str,
