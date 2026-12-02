@@ -1,4 +1,4 @@
-# RustFS MCP Server — Complete Tools Reference (76 Tools)
+# RustFS MCP Server — Complete Tools Reference (79 Tools)
 
 <p>
   <a href="../README.md">← Back to README (English)</a> ·
@@ -12,7 +12,7 @@
   <a href="./i18n/README.ar.md">العربية</a>
 </p>
 
-This reference documents all **76 S3-compatible MCP tools** exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
+This reference documents all **79 S3-compatible MCP tools** exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
 
 ## MCP Tool Safety Annotations
 
@@ -36,6 +36,7 @@ Every tool carries MCP tool annotations that clients can use to decide which cal
 - **[Static Website Hosting](#static-website-hosting)** (3): [`get_bucket_website`](#get_bucket_website), [`put_bucket_website`](#put_bucket_website), [`delete_bucket_website`](#delete_bucket_website)
 - **[Request Payment](#request-payment)** (2): [`get_bucket_request_payment`](#get_bucket_request_payment), [`put_bucket_request_payment`](#put_bucket_request_payment)
 - **[Transfer Acceleration](#transfer-acceleration)** (2): [`get_bucket_accelerate_configuration`](#get_bucket_accelerate_configuration), [`put_bucket_accelerate_configuration`](#put_bucket_accelerate_configuration)
+- **[Bucket Ownership Controls](#bucket-ownership-controls)** (3): [`get_bucket_ownership_controls`](#get_bucket_ownership_controls), [`put_bucket_ownership_controls`](#put_bucket_ownership_controls), [`delete_bucket_ownership_controls`](#delete_bucket_ownership_controls)
 
 ---
 
@@ -954,3 +955,32 @@ Set the transfer acceleration status of a bucket: `Enabled` or `Suspended`.
 
 - `bucket_name` (string): Name of the S3 bucket
 - `status` (string): Acceleration status to set: `"Enabled"` lets requests use the bucket's acceleration endpoints, `"Suspended"` stops using them while keeping the endpoints reserved
+
+---
+
+## Bucket Ownership Controls
+
+### `get_bucket_ownership_controls`
+
+Get the ownership controls of a bucket: who owns the objects uploaded to it — `BucketOwnerPreferred` (the bucket owner unless the upload carries an ACL saying otherwise), `ObjectWriter` (the uploading account), or `BucketOwnerEnforced` (the bucket owner always, with ACLs disabled). A bucket without ownership controls is reported as "not configured" instead of as a failure, with the bucket confirmed to exist first. The note says what each setting means for the ACL tools: under `BucketOwnerEnforced` they change nothing, and sharing is done with the bucket policy instead. MinIO and RustFS do not implement the setting and answer `NotImplemented`.
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the S3 bucket
+
+### `put_bucket_ownership_controls`
+
+Set who owns the objects uploaded to a bucket, replacing the current setting. Under `BucketOwnerEnforced`, ACL puts are rejected on AWS S3 and ACL grants stop affecting access there — the default of new AWS S3 buckets.
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the S3 bucket
+- `object_ownership` (string): `"BucketOwnerPreferred"`, `"ObjectWriter"`, or `"BucketOwnerEnforced"`
+
+### `delete_bucket_ownership_controls`
+
+Remove the ownership controls from a bucket, so it falls back to the ownership behavior its creation defaulted to. The response suggests reading the setting back and checking the bucket's ACLs before relying on who owns what.
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the S3 bucket

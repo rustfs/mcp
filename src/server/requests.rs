@@ -220,6 +220,31 @@ pub struct DeletePublicAccessBlockRequest {
     pub bucket_name: String,
 }
 
+/// Request payload for reading a bucket's ownership controls.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct GetBucketOwnershipControlsRequest {
+    #[schemars(description = "Name of the S3 bucket")]
+    pub bucket_name: String,
+}
+
+/// Request payload for setting who owns the objects uploaded to a bucket.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct PutBucketOwnershipControlsRequest {
+    #[schemars(description = "Name of the S3 bucket")]
+    pub bucket_name: String,
+    #[schemars(
+        description = "Who owns the objects uploaded to the bucket: \"BucketOwnerPreferred\" (the bucket owner unless the upload carries an ACL saying otherwise), \"ObjectWriter\" (the uploading account), or \"BucketOwnerEnforced\" (the bucket owner always, with ACLs disabled - the default of new AWS S3 buckets)"
+    )]
+    pub object_ownership: crate::s3_client::BucketObjectOwnership,
+}
+
+/// Request payload for removing a bucket's ownership controls.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct DeleteBucketOwnershipControlsRequest {
+    #[schemars(description = "Name of the S3 bucket")]
+    pub bucket_name: String,
+}
+
 /// Request payload for reading a bucket's request payment configuration.
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct GetBucketRequestPaymentRequest {
