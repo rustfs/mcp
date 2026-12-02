@@ -16,6 +16,7 @@ mod download_mode;
 mod format_error;
 mod lifecycle;
 mod object_lock;
+mod public_access_block;
 mod read_mode;
 mod replication;
 mod request_payment;
@@ -615,6 +616,201 @@ impl RustfsMcpServer {
                      **Troubleshooting steps:**\n\
                      1. Verify the bucket exists using list_buckets\n\
                      2. Check your AWS credentials and permissions",
+                    req.bucket_name, e
+                )
+            }
+        }
+    }
+
+    #[tool(
+        description = "Get the public access block configuration of an S3 bucket: the four settings that keep public ACLs and public policies out. A bucket without a configuration is reported as such; the note says which backends enforce each setting",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn get_public_access_block(
+        &self,
+        Parameters(req): Parameters<GetPublicAccessBlockRequest>,
+    ) -> String {
+        info!(
+            "Executing get_public_access_block tool for bucket: {}",
+            req.bucket_name
+        );
+
+        match self
+            .s3_client
+            .get_public_access_block(&req.bucket_name)
+            .await
+        {
+            Ok(result) => {
+                info!("get_public_access_block tool executed successfully");
+                match &result.settings {
+                    Some(settings) => {
+                        let active = settings.active_settings();
+                        let summary = if active.is_empty() {
+                            "configuration set with all four settings off".to_string()
+                        } else {
+                            active.join(", ")
+                        };
+                        format!(
+                            "✅ **Bucket public access block retrieved!**\n\n\
+                             **Bucket:** {}\n\
+                             **Settings:** {}\n\
+                             • BlockPublicACLs: {}\n\
+                             • IgnorePublicACLs: {}\n\
+                             • BlockPublicPolicy: {}\n\
+                             • RestrictPublicBuckets: {}\n\n\
+                             ℹ️ **Note:** {}",
+                            result.bucket,
+                            summary,
+                            settings.block_public_acls,
+                            settings.ignore_public_acls,
+                            settings.block_public_policy,
+                            settings.restrict_public_buckets,
+                            public_access_block::settings_note(settings)
+                        )
+                    }
+                    None => format!(
+                        "✅ **Bucket public access block retrieved!**\n\n\
+                         **Bucket:** {}\n\
+                         **Settings:** not configured\n\n\
+                         ℹ️ **Note:** {}",
+                        result.bucket,
+                        public_access_block::unset_note()
+                    ),
+                }
+            }
+            Err(e) => {
+                error!(
+                    "Failed to get public access block configuration for bucket '{}': {:?}",
+                    req.bucket_name, e
+                );
+
+                format!(
+                    "❌ **Failed to get the public access block configuration of S3 bucket '{}'**\n\n\
+                     **Error:** {:#}\n\n\
+                     **Possible causes:**\n\
+                     • Bucket does not exist or is not accessible\n\
+                     • AWS credentials lack permission to read the bucket configuration\n\
+                     • Network connectivity issues\n\n\
+                     **Troubleshooting steps:**\n\
+                     1. Verify the bucket exists using list_buckets\n\
+                     2. Check your AWS credentials and permissions",
+                    req.bucket_name, e
+                )
+            }
+        }
+    }
+
+    #[tool(
+        description = "Set the public access block configuration of an S3 bucket, replacing the current one: BlockPublicACLs, IgnorePublicACLs, BlockPublicPolicy, and RestrictPublicBuckets. BlockPublicPolicy and RestrictPublicBuckets are enforced on AWS S3 and RustFS; the ACL-side settings are enforced on AWS S3 and only stored on RustFS",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn put_public_access_block(
+        &self,
+        Parameters(req): Parameters<PutPublicAccessBlockRequest>,
+    ) -> String {
+        let settings = crate::s3_client::PublicAccessBlockSettings {
+            block_public_acls: req.block_public_acls.unwrap_or(false),
+            ignore_public_acls: req.ignore_public_acls.unwrap_or(false),
+            block_public_policy: req.block_public_policy.unwrap_or(false),
+            restrict_public_buckets: req.restrict_public_buckets.unwrap_or(false),
+        };
+
+        info!(
+            "Executing put_public_access_block tool for bucket '{}': settings {:?}",
+            req.bucket_name, settings
+        );
+
+        match self
+            .s3_client
+            .put_public_access_block(&req.bucket_name, settings)
+            .await
+        {
+            Ok(()) => {
+                info!("put_public_access_block tool executed successfully");
+                format!(
+                    "✅ **Bucket public access block updated!**\n\n\
+                     **Bucket:** {}\n\
+                     • BlockPublicACLs: {}\n\
+                     • IgnorePublicACLs: {}\n\
+                     • BlockPublicPolicy: {}\n\
+                     • RestrictPublicBuckets: {}\n\n\
+                     ℹ️ **Note:** {}",
+                    req.bucket_name,
+                    settings.block_public_acls,
+                    settings.ignore_public_acls,
+                    settings.block_public_policy,
+                    settings.restrict_public_buckets,
+                    public_access_block::settings_note(&settings)
+                )
+            }
+            Err(e) => {
+                error!(
+                    "Failed to set public access block configuration for bucket '{}': {:?}",
+                    req.bucket_name, e
+                );
+
+                format!(
+                    "❌ **Failed to set the public access block configuration of S3 bucket '{}'**\n\n\
+                     **Error:** {:#}\n\n\
+                     **Possible causes:**\n\
+                     • Bucket does not exist or is not accessible\n\
+                     • AWS credentials lack permission to change the bucket configuration\n\
+                     • Network connectivity issues\n\n\
+                     **Troubleshooting steps:**\n\
+                     1. Verify the bucket exists using list_buckets\n\
+                     2. Read the current configuration with get_public_access_block\n\
+                     3. Check your AWS credentials and permissions",
+                    req.bucket_name, e
+                )
+            }
+        }
+    }
+
+    #[tool(
+        description = "Remove the public access block configuration of an S3 bucket, so public access is again whatever the bucket's ACLs and policy grant",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn delete_public_access_block(
+        &self,
+        Parameters(req): Parameters<DeletePublicAccessBlockRequest>,
+    ) -> String {
+        info!(
+            "Executing delete_public_access_block tool for bucket: {}",
+            req.bucket_name
+        );
+
+        match self
+            .s3_client
+            .delete_public_access_block(&req.bucket_name)
+            .await
+        {
+            Ok(()) => {
+                info!("delete_public_access_block tool executed successfully");
+                format!(
+                    "✅ **Bucket public access block removed!**\n\n\
+                     **Bucket:** {}\n\n\
+                     ℹ️ **Note:** {}",
+                    req.bucket_name,
+                    public_access_block::delete_note()
+                )
+            }
+            Err(e) => {
+                error!(
+                    "Failed to delete public access block configuration for bucket '{}': {:?}",
+                    req.bucket_name, e
+                );
+
+                format!(
+                    "❌ **Failed to delete the public access block configuration of S3 bucket '{}'**\n\n\
+                     **Error:** {:#}\n\n\
+                     **Possible causes:**\n\
+                     • Bucket does not exist or is not accessible\n\
+                     • AWS credentials lack permission to change the bucket configuration\n\
+                     • Network connectivity issues\n\n\
+                     **Troubleshooting steps:**\n\
+                     1. Verify the bucket exists using list_buckets\n\
+                     2. Read the current configuration with get_public_access_block\n\
+                     3. Check your AWS credentials and permissions",
                     req.bucket_name, e
                 )
             }
