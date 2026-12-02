@@ -1,4 +1,4 @@
-# RustFS MCP Server — Complete Tools Reference (75 Tools)
+# RustFS MCP Server — Complete Tools Reference (76 Tools)
 
 <p>
   <a href="../README.md">← Back to README (English)</a> ·
@@ -12,7 +12,7 @@
   <a href="./i18n/README.ar.md">العربية</a>
 </p>
 
-This reference documents all **75 S3-compatible MCP tools** exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
+This reference documents all **76 S3-compatible MCP tools** exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
 
 ## MCP Tool Safety Annotations
 
@@ -21,7 +21,7 @@ Every tool carries MCP tool annotations that clients can use to decide which cal
 ## Categories
 
 - **[Bucket Management & Inspection](#bucket-management--inspection)** (5): [`list_buckets`](#list_buckets), [`create_bucket`](#create_bucket), [`delete_bucket`](#delete_bucket), [`head_bucket`](#head_bucket), [`get_bucket_location`](#get_bucket_location)
-- **[Object Operations & Inspection](#object-operations--inspection)** (11): [`list_objects`](#list_objects), [`get_object`](#get_object), [`upload_file`](#upload_file), [`upload_content`](#upload_content), [`copy_object`](#copy_object), [`head_object`](#head_object), [`get_object_attributes`](#get_object_attributes), [`restore_object`](#restore_object), [`presigned_url`](#presigned_url), [`delete_object`](#delete_object), [`delete_objects`](#delete_objects)
+- **[Object Operations & Inspection](#object-operations--inspection)** (12): [`list_objects`](#list_objects), [`get_object`](#get_object), [`upload_file`](#upload_file), [`upload_content`](#upload_content), [`copy_object`](#copy_object), [`head_object`](#head_object), [`get_object_attributes`](#get_object_attributes), [`restore_object`](#restore_object), [`select_object_content`](#select_object_content), [`presigned_url`](#presigned_url), [`delete_object`](#delete_object), [`delete_objects`](#delete_objects)
 - **[Multipart Uploads & Server-Side Assembly](#multipart-uploads--server-side-assembly)** (7): [`initiate_multipart_upload`](#initiate_multipart_upload), [`upload_part`](#upload_part), [`upload_part_copy`](#upload_part_copy), [`list_parts`](#list_parts), [`list_multipart_uploads`](#list_multipart_uploads), [`complete_multipart_upload`](#complete_multipart_upload), [`abort_multipart_upload`](#abort_multipart_upload)
 - **[Versioning](#versioning)** (4): [`get_bucket_versioning`](#get_bucket_versioning), [`put_bucket_versioning`](#put_bucket_versioning), [`list_object_versions`](#list_object_versions), [`delete_object_versions`](#delete_object_versions)
 - **[Object Lock (WORM Retention & Legal Hold)](#object-lock-worm-retention--legal-hold)** (6): [`get_bucket_lock_configuration`](#get_bucket_lock_configuration), [`put_bucket_lock_configuration`](#put_bucket_lock_configuration), [`get_object_retention`](#get_object_retention), [`put_object_retention`](#put_object_retention), [`get_object_legal_hold`](#get_object_legal_hold), [`put_object_legal_hold`](#put_object_legal_hold)
@@ -205,6 +205,26 @@ The days are validated locally first (1-30, the range S3 keeps; RustFS answers a
 - `version_id` (string, optional): Version ID of the archived version to restore
 - `days` (integer): How many days the retrieved copy stays readable, between 1 and 30
 - `tier` (string, optional): Retrieval tier: `"Expedited"` (minutes on AWS S3, archives up to 250 MB, most expensive), `"Standard"` (hours, the default), or `"Bulk"` (half a day or more, cheapest)
+
+### `select_object_content`
+
+Run a SQL query against an object on the storage backend, without downloading it: the query reads CSV, JSON, and Parquet objects (optionally gzip or bzip2 compressed) server-side and returns only the records the expression produced. This is the S3 Select operation — RustFS answers it fully, AWS S3 answers it but has deprecated the service for new customers, and MinIO does not implement it and answers `NotImplemented`.
+
+The parameters are validated locally before anything is sent (non-empty SQL expression, the formats, an output cap between 1024 and 5242880 bytes, a scan range only for uncompressed CSV). Records that pass the cap are cut off and reported as truncated, with the note suggesting a narrower expression, a higher `max_output_bytes`, or a scan range. The answer includes what the query touched (`bytes_scanned` / `bytes_processed` / `bytes_returned`).
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the S3 bucket
+- `object_key` (string): S3 object key to query
+- `expression` (string): SQL expression, e.g. `SELECT * FROM S3Object s WHERE s._1 > 100` (CSV columns are `s._1`, `s._2`, ... — with a header row, the column names)
+- `input_format` (string): Format the object is stored in: `"csv"`, `"json"`, or `"parquet"`
+- `input_compression` (string, optional): Compression the object is stored with: `"none"` (the default), `"gzip"`, or `"bzip2"`
+- `csv_field_delimiter` (string, optional): CSV only: character separating the fields of a row (default `,`)
+- `csv_file_header_info` (string, optional): CSV only: `"use"` names the columns (the default), `"none"` means no header row, `"ignore"` skips it
+- `json_type` (string, optional): JSON only: `"lines"` (one JSON value per line, the default) or `"document"`
+- `output_format` (string, optional): `"csv"` or `"json"` (default: what the object is stored in, CSV for Parquet)
+- `scan_range_start` / `scan_range_end` (integer, optional): Uncompressed CSV only: first/last byte of the range the query scans
+- `max_output_bytes` (integer, optional): Cap on the records the tool keeps, in bytes (1024-5242880, default 1048576)
 
 ### `presigned_url`
 
