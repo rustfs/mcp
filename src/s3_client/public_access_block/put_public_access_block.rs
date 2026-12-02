@@ -22,7 +22,7 @@ impl S3Client {
     /// Set the public access block configuration of a bucket, replacing
     /// whatever configuration is there. A configuration of all-`false`
     /// settings is what the S3 default looks like; use
-    /// [`delete_public_access_block`](super::delete_public_access_block::S3Client::delete_public_access_block)
+    /// [`delete_public_access_block`](Self::delete_public_access_block)
     /// to remove the configuration instead.
     pub async fn put_public_access_block(
         &self,
