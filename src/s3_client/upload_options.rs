@@ -47,6 +47,22 @@ pub(super) fn apply_put_object_options(
         request = request.server_side_encryption(sse.as_str().into());
     }
 
+    if let Some(kms_key_id) = &options.ssekms_key_id {
+        request = request.ssekms_key_id(kms_key_id);
+    }
+
+    if let Some(tagging) = &options.tagging {
+        request = request.tagging(tagging);
+    }
+
+    if let Some(if_match) = &options.if_match {
+        request = request.if_match(if_match);
+    }
+
+    if let Some(if_none_match) = &options.if_none_match {
+        request = request.if_none_match(if_none_match);
+    }
+
     if let Some(metadata_map) = &options.metadata {
         for (key, value) in metadata_map {
             request = request.metadata(key, value);
@@ -54,4 +70,53 @@ pub(super) fn apply_put_object_options(
     }
 
     request
+}
+
+#[cfg(test)]
+mod backend_tests {
+    use super::*;
+    use crate::s3_client::S3Client;
+    use crate::s3_client::fake_s3::{Answer, FakeS3, OK};
+    use std::collections::HashMap;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_conditional_and_encrypted_writes_travel_as_headers() {
+        let endpoint = FakeS3::start(|_| OK);
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        let options = UploadFileOptions {
+            server_side_encryption: Some("aws:kms".to_string()),
+            ssekms_key_id: Some("key-123".to_string()),
+            tagging: Some("tier=critical".to_string()),
+            if_none_match: Some("*".to_string()),
+            ..UploadFileOptions::default()
+        };
+        let request = client.client.put_object().bucket("bucket").key("doc.txt");
+        let request = apply_put_object_options(request, &options);
+        request.send().await.unwrap();
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].header("x-amz-server-side-encryption"),
+            Some("aws:kms")
+        );
+        assert_eq!(
+            requests[0].header("x-amz-server-side-encryption-aws-kms-key-id"),
+            Some("key-123")
+        );
+        assert_eq!(requests[0].header("x-amz-tagging"), Some("tier=critical"));
+        assert_eq!(requests[0].header("if-none-match"), Some("*"));
+
+        // An if-match write sends its header as well.
+        let options = UploadFileOptions {
+            if_match: Some("\"etag-1\"".to_string()),
+            ..UploadFileOptions::default()
+        };
+        let request = client.client.put_object().bucket("bucket").key("doc.txt");
+        let request = apply_put_object_options(request, &options);
+        request.send().await.unwrap();
+        let requests = endpoint.requests();
+        assert_eq!(requests[1].header("if-match"), Some("\"etag-1\""));
+    }
 }

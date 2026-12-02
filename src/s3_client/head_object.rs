@@ -32,6 +32,9 @@ pub struct HeadObjectResult {
     pub content_disposition: Option<String>,
     pub content_language: Option<String>,
     pub storage_class: Option<String>,
+    /// How the version is encrypted at rest, when the storage backend
+    /// reports it (AES256, aws:kms, ...).
+    pub server_side_encryption: Option<String>,
     pub version_id: Option<String>,
     pub user_metadata: std::collections::HashMap<String, String>,
     /// Retention mode of the version, when it carries a retention period.
@@ -148,6 +151,9 @@ impl S3Client {
             content_disposition: response.content_disposition().map(|cd| cd.to_string()),
             content_language: response.content_language().map(|cl| cl.to_string()),
             storage_class: response.storage_class().map(|sc| sc.as_str().to_string()),
+            server_side_encryption: response
+                .server_side_encryption()
+                .map(|sse| sse.as_str().to_string()),
             version_id: response.version_id().map(|v| v.to_string()),
             user_metadata: response.metadata().cloned().unwrap_or_default(),
             object_lock_mode,
@@ -186,6 +192,7 @@ mod tests {
             content_disposition: Some("attachment".to_string()),
             content_language: Some("en-US".to_string()),
             storage_class: Some("STANDARD".to_string()),
+            server_side_encryption: Some("AES256".to_string()),
             version_id: Some("v1".to_string()),
             user_metadata: std::collections::HashMap::from([(
                 "author".to_string(),

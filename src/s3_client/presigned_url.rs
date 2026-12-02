@@ -44,12 +44,17 @@ impl S3Client {
     ///
     /// The URL embeds SigV4 authentication in its query string, so the
     /// caller can perform the operation without credentials until it expires.
+    #[allow(clippy::too_many_arguments)]
     pub async fn presigned_url(
         &self,
         bucket_name: &str,
         object_key: &str,
         method: PresignMethod,
         expires_in_secs: u64,
+        version_id: Option<&str>,
+        content_type: Option<&str>,
+        response_content_type: Option<&str>,
+        response_content_disposition: Option<&str>,
     ) -> Result<PresignedUrlResult> {
         info!(
             "Generating presigned {:?} URL for s3://{}/{} (expires in {}s)",
@@ -68,26 +73,32 @@ impl S3Client {
             .context("Failed to build presigning config")?;
 
         let presigned = match method {
-            PresignMethod::Get => self
-                .client
-                .get_object()
-                .bucket(bucket_name)
-                .key(object_key)
-                .presigned(presigning_config)
-                .await
-                .context(format!(
+            PresignMethod::Get => {
+                let mut request = self.client.get_object().bucket(bucket_name).key(object_key);
+                if let Some(version_id) = version_id {
+                    request = request.version_id(version_id);
+                }
+                if let Some(content_type) = response_content_type {
+                    request = request.response_content_type(content_type);
+                }
+                if let Some(disposition) = response_content_disposition {
+                    request = request.response_content_disposition(disposition);
+                }
+                request.presigned(presigning_config).await.context(format!(
                     "Failed to generate presigned URL for s3://{bucket_name}/{object_key}"
-                ))?,
-            PresignMethod::Put => self
-                .client
-                .put_object()
-                .bucket(bucket_name)
-                .key(object_key)
-                .presigned(presigning_config)
-                .await
-                .context(format!(
+                ))?
+            }
+            PresignMethod::Put => {
+                let mut request = self.client.put_object().bucket(bucket_name).key(object_key);
+                if let Some(content_type) = content_type {
+                    // Signing the type binds the URL to uploads that send
+                    // exactly it.
+                    request = request.content_type(content_type);
+                }
+                request.presigned(presigning_config).await.context(format!(
                     "Failed to generate presigned URL for s3://{bucket_name}/{object_key}"
-                ))?,
+                ))?
+            }
         };
 
         let method_label = match method {

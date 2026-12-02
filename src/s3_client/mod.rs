@@ -70,6 +70,7 @@ pub use encryption::*;
 pub use head_object::*;
 pub use initiate_multipart::*;
 pub use lifecycle::*;
+pub use list_buckets::{BucketListPage, ListBucketsOptions};
 pub use list_parts::*;
 pub use logging::*;
 pub use multipart_uploads::*;

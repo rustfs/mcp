@@ -28,6 +28,16 @@ pub struct CopyObjectOptions {
     /// Copy this specific version of the source object (the latest one when
     /// unset), e.g. to roll back to an earlier version.
     pub source_version_id: Option<String>,
+    /// User metadata to store on the copy instead of the source's.
+    pub metadata: Option<std::collections::HashMap<String, String>>,
+    pub content_disposition: Option<String>,
+    pub content_encoding: Option<String>,
+    pub content_language: Option<String>,
+    /// Copy only when the source object's ETag matches; the copy answers
+    /// PreconditionFailed otherwise.
+    pub copy_source_if_match: Option<String>,
+    /// Copy only when the source object's ETag differs.
+    pub copy_source_if_none_match: Option<String>,
 }
 
 /// Result payload for server-side object copy.
@@ -71,10 +81,22 @@ fn effective_copy_metadata(
             .cache_control
             .clone()
             .or_else(|| source.cache_control.clone()),
-        content_encoding: source.content_encoding.clone(),
-        content_disposition: source.content_disposition.clone(),
-        content_language: source.content_language.clone(),
-        user_metadata: source.user_metadata.clone(),
+        content_encoding: options
+            .content_encoding
+            .clone()
+            .or_else(|| source.content_encoding.clone()),
+        content_disposition: options
+            .content_disposition
+            .clone()
+            .or_else(|| source.content_disposition.clone()),
+        content_language: options
+            .content_language
+            .clone()
+            .or_else(|| source.content_language.clone()),
+        user_metadata: options
+            .metadata
+            .clone()
+            .unwrap_or_else(|| source.user_metadata.clone()),
     }
 }
 
@@ -153,11 +175,25 @@ impl S3Client {
             .key(destination_key)
             .copy_source(copy_source);
 
-        // Content-type/cache-control overrides require the REPLACE directive,
-        // which resets all metadata. Storage class, however, is applied
-        // independently of the directive and does not affect metadata.
+        // The source conditionals apply whatever the metadata directives do.
+        if let Some(if_match) = &options.copy_source_if_match {
+            request = request.copy_source_if_match(if_match);
+        }
+        if let Some(if_none_match) = &options.copy_source_if_none_match {
+            request = request.copy_source_if_none_match(if_none_match);
+        }
+
+        // Metadata overrides require the REPLACE directive, which resets all
+        // metadata. Storage class, however, is applied independently of the
+        // directive and does not affect metadata.
         let mut effective = None;
-        if options.content_type.is_some() || options.cache_control.is_some() {
+        if options.content_type.is_some()
+            || options.cache_control.is_some()
+            || options.metadata.is_some()
+            || options.content_disposition.is_some()
+            || options.content_encoding.is_some()
+            || options.content_language.is_some()
+        {
             // Read the source version's current headers so that anything not
             // overridden is preserved instead of being reset by REPLACE.
             let source_meta = self
@@ -299,6 +335,7 @@ mod tests {
             content_disposition: Some("attachment".to_string()),
             content_language: Some("en-US".to_string()),
             storage_class: Some("STANDARD".to_string()),
+            server_side_encryption: None,
             version_id: None,
             user_metadata: std::collections::HashMap::from([(
                 "owner".to_string(),
@@ -317,6 +354,12 @@ mod tests {
             cache_control: None,
             storage_class: Some("REDUCED_REDUNDANCY".to_string()),
             source_version_id: None,
+            metadata: None,
+            content_disposition: None,
+            content_encoding: None,
+            content_language: None,
+            copy_source_if_match: None,
+            copy_source_if_none_match: None,
         };
         let effective = effective_copy_metadata(&options, &source);
 

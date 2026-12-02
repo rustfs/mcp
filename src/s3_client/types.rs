@@ -59,10 +59,22 @@ pub struct UploadFileOptions {
     pub metadata: Option<std::collections::HashMap<String, String>>,
     pub storage_class: Option<String>,
     pub server_side_encryption: Option<String>,
+    /// KMS key to encrypt the object with when the encryption is
+    /// aws:kms or aws:kms:dsse.
+    pub ssekms_key_id: Option<String>,
+    /// URL-encoded tag set to store on the object, e.g. `tier=critical`.
+    pub tagging: Option<String>,
     pub cache_control: Option<String>,
     pub content_disposition: Option<String>,
     pub content_encoding: Option<String>,
     pub content_language: Option<String>,
+    /// Overwrite the object only if its ETag matches this one (or this
+    /// wildcard); the write answers PreconditionFailed otherwise.
+    pub if_match: Option<String>,
+    /// Write the object only if no object is there yet with `*`, or its
+    /// ETag differs from this one; the write answers PreconditionFailed
+    /// otherwise.
+    pub if_none_match: Option<String>,
 }
 
 /// Options for reading/downloading an object from S3.
@@ -72,6 +84,12 @@ pub struct GetObjectOptions {
     pub range: Option<String>,
     pub if_modified_since: Option<String>,
     pub if_unmodified_since: Option<String>,
+    /// Read the object only if its ETag matches this one; the read
+    /// answers PreconditionFailed otherwise.
+    pub if_match: Option<String>,
+    /// Read the object only if its ETag differs from this one; the read
+    /// answers NotModified otherwise.
+    pub if_none_match: Option<String>,
     pub max_content_size: Option<usize>,
 }
 

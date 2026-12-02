@@ -38,6 +38,14 @@ impl S3Client {
             request = request.range(range);
         }
 
+        if let Some(if_match) = &options.if_match {
+            request = request.if_match(if_match);
+        }
+
+        if let Some(if_none_match) = &options.if_none_match {
+            request = request.if_none_match(if_none_match);
+        }
+
         if let Some(if_modified_since) = &options.if_modified_since {
             request = request.if_modified_since(
                 aws_sdk_s3::primitives::DateTime::from_str(
