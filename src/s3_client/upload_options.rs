@@ -76,8 +76,7 @@ pub(super) fn apply_put_object_options(
 mod backend_tests {
     use super::*;
     use crate::s3_client::S3Client;
-    use crate::s3_client::fake_s3::{Answer, FakeS3, OK};
-    use std::collections::HashMap;
+    use crate::s3_client::fake_s3::{FakeS3, OK};
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_conditional_and_encrypted_writes_travel_as_headers() {
