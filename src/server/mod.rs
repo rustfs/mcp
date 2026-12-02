@@ -24,6 +24,7 @@ mod replication;
 mod request_payment;
 mod requests;
 mod restore;
+mod select_content;
 mod shell_quote;
 
 // Re-export the request types so external paths (`rustfs_mcp::server::*`)
@@ -3591,6 +3592,101 @@ impl RustfsMcpServer {
                      **Troubleshooting steps:**\n\
                      1. Verify the object exists using list_objects\n\
                      2. Read the restore state with head_object\n\
+                     3. Check your AWS credentials and permissions",
+                    req.bucket_name, req.object_key, e
+                )
+            }
+        }
+    }
+
+    #[tool(
+        description = "Run a SQL query against an S3 object on the storage backend, without downloading it: reads CSV, JSON, and Parquet objects (optionally gzip or bzip2 compressed) and returns the records the query produced, capped in size. RustFS answers S3 Select; AWS S3 has deprecated it; MinIO answers NotImplemented",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn select_object_content(
+        &self,
+        Parameters(req): Parameters<SelectObjectContentRequest>,
+    ) -> String {
+        info!(
+            "Executing select_object_content tool: s3://{}/{}",
+            req.bucket_name, req.object_key
+        );
+
+        let csv_options = req.csv_field_delimiter.is_some() || req.csv_file_header_info.is_some();
+        let csv_options = if csv_options {
+            Some(crate::s3_client::SelectCsvOptions {
+                field_delimiter: req.csv_field_delimiter.clone(),
+                file_header_info: req.csv_file_header_info.clone(),
+            })
+        } else {
+            None
+        };
+
+        match self
+            .s3_client
+            .select_object_content(
+                &req.bucket_name,
+                &req.object_key,
+                &req.expression,
+                req.input_format,
+                req.input_compression
+                    .unwrap_or(crate::s3_client::SelectCompression::None),
+                &csv_options,
+                req.json_type,
+                req.output_format,
+                match (req.scan_range_start, req.scan_range_end) {
+                    (Some(start), Some(end)) => Some((start, end)),
+                    _ => None,
+                },
+                req.max_output_bytes,
+            )
+            .await
+        {
+            Ok(result) => {
+                info!("select_object_content tool executed successfully");
+                let cap = req
+                    .max_output_bytes
+                    .unwrap_or(crate::s3_client::SELECT_DEFAULT_OUTPUT_BYTES);
+                let truncated_line = if result.truncated {
+                    "**Truncated:** yes\n"
+                } else {
+                    "**Truncated:** no\n"
+                };
+                format!(
+                    "✅ **Select query finished!**\n\n\
+                     **S3 Location:** s3://{}/{}\n\
+                     **Expression:** `{}`\n\
+                     {}\
+                     **Records ({} bytes):**\n\
+                     ```\n{}\n```\n\n\
+                     ℹ️ **Note:** {}",
+                    result.bucket,
+                    result.key,
+                    result.expression,
+                    truncated_line,
+                    result.records.len(),
+                    result.records,
+                    select_content::result_note(&result, cap)
+                )
+            }
+            Err(e) => {
+                error!(
+                    "Failed to run the select query on s3://{}/{}: {:?}",
+                    req.bucket_name, req.object_key, e
+                );
+
+                format!(
+                    "❌ **Failed to run the select query on s3://{}/{}**\n\n\
+                     **Error:** {:#}\n\n\
+                     **Possible causes:**\n\
+                     • Object does not exist in the specified bucket\n\
+                     • The expression is not valid SQL for the object's format, or the object is not in the input_format the request named\n\
+                     • The storage backend does not implement S3 Select: MinIO does not and answers NotImplemented\n\
+                     • AWS credentials lack permission to read this object\n\
+                     • Network connectivity issues\n\n\
+                     **Troubleshooting steps:**\n\
+                     1. Verify the object exists and its format with head_object\n\
+                     2. Try a simpler expression, e.g. SELECT * FROM S3Object LIMIT 10\n\
                      3. Check your AWS credentials and permissions",
                     req.bucket_name, req.object_key, e
                 )

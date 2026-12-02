@@ -813,6 +813,61 @@ pub struct RestoreObjectRequest {
     pub tier: Option<crate::s3_client::RestoreTier>,
 }
 
+/// Request payload for running a SQL query against an object.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct SelectObjectContentRequest {
+    #[schemars(description = "Name of the S3 bucket")]
+    pub bucket_name: String,
+    #[schemars(description = "S3 object key (path/filename in the bucket)")]
+    pub object_key: String,
+    #[schemars(
+        description = "SQL expression to run against the object, e.g. \"SELECT * FROM S3Object s WHERE s._1 > 100\" (CSV columns are s._1, s._2, ... with a header row: the names of the columns)"
+    )]
+    pub expression: String,
+    #[schemars(description = "Format the object is stored in: \"csv\", \"json\", or \"parquet\"")]
+    pub input_format: crate::s3_client::SelectInputFormat,
+    #[serde(default)]
+    #[schemars(
+        description = "Compression the object is stored with: \"none\" (the default), \"gzip\", or \"bzip2\""
+    )]
+    pub input_compression: Option<crate::s3_client::SelectCompression>,
+    #[serde(default)]
+    #[schemars(
+        description = "CSV objects only: character separating the fields of a row (default \",\")"
+    )]
+    pub csv_field_delimiter: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "CSV objects only: how the first row is laid out: \"use\" names the columns (the default), \"none\" means no header row, \"ignore\" skips it"
+    )]
+    pub csv_file_header_info: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "JSON objects only: \"lines\" (one JSON value per line, the default) or \"document\" (one JSON document)"
+    )]
+    pub json_type: Option<crate::s3_client::SelectJsonType>,
+    #[serde(default)]
+    #[schemars(
+        description = "Format the results are rendered in: \"csv\" or \"json\" (default: what the object is stored in, CSV for Parquet)"
+    )]
+    pub output_format: Option<crate::s3_client::SelectOutputFormat>,
+    #[serde(default)]
+    #[schemars(
+        description = "Uncompressed CSV objects only: first byte of the range the query scans"
+    )]
+    pub scan_range_start: Option<i64>,
+    #[serde(default)]
+    #[schemars(
+        description = "Uncompressed CSV objects only: last byte of the range the query scans (after scan_range_start)"
+    )]
+    pub scan_range_end: Option<i64>,
+    #[serde(default)]
+    #[schemars(
+        description = "Cap on the records the tool keeps, in bytes (1024-5242880, default 1048576). A query returning more is cut off and reported as truncated"
+    )]
+    pub max_output_bytes: Option<i64>,
+}
+
 /// Request payload for reading an object's tags.
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct GetObjectTaggingRequest {

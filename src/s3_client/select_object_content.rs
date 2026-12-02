@@ -1,0 +1,758 @@
+// Copyright 2024 RustFS Team
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use anyhow::{Context, Result};
+use aws_sdk_s3::types::{
+    CompressionType, CsvInput, CsvOutput, FileHeaderInfo, InputSerialization, JsonInput,
+    JsonOutput, JsonType, OutputSerialization, ParquetInput, ScanRange,
+};
+use serde::{Deserialize, Serialize};
+use tracing::{debug, info};
+
+use super::S3Client;
+
+/// The highest cap on the records a select keeps in its answer. A query on
+/// a large object can return far more than a tool response should carry,
+/// so the records stop being collected at the cap and the answer says so.
+pub const SELECT_MAX_OUTPUT_BYTES_LIMIT: i64 = 5 * 1_048_576;
+/// The lowest cap worth asking for.
+pub const SELECT_MIN_OUTPUT_BYTES_LIMIT: i64 = 1_024;
+/// The cap a caller that leaves it out gets.
+pub const SELECT_DEFAULT_OUTPUT_BYTES: i64 = 1_048_576;
+
+/// The format the object is stored in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub enum SelectInputFormat {
+    /// Character-separated values.
+    #[serde(rename = "csv")]
+    Csv,
+    /// A JSON document or one JSON value per line.
+    #[serde(rename = "json")]
+    Json,
+    /// Parquet columns.
+    #[serde(rename = "parquet")]
+    Parquet,
+}
+
+impl SelectInputFormat {
+    /// The name S3 uses for the format.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Csv => "csv",
+            Self::Json => "json",
+            Self::Parquet => "parquet",
+        }
+    }
+}
+
+/// The compression the object is stored with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub enum SelectCompression {
+    #[serde(rename = "none")]
+    None,
+    #[serde(rename = "gzip")]
+    Gzip,
+    #[serde(rename = "bzip2")]
+    Bzip2,
+}
+
+/// The format the query results are rendered in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub enum SelectOutputFormat {
+    #[serde(rename = "csv")]
+    Csv,
+    #[serde(rename = "json")]
+    Json,
+}
+
+impl SelectOutputFormat {
+    /// The name S3 uses for the format.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Csv => "csv",
+            Self::Json => "json",
+        }
+    }
+
+    /// The format an omitting caller gets: what the object is stored in,
+    /// or CSV for a Parquet object, which never reads back as Parquet.
+    pub fn default_for(input_format: SelectInputFormat) -> Self {
+        match input_format {
+            SelectInputFormat::Csv | SelectInputFormat::Parquet => Self::Csv,
+            SelectInputFormat::Json => Self::Json,
+        }
+    }
+}
+
+/// How the rows of a CSV object are laid out.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectCsvOptions {
+    /// The character separating the fields of a row; `,` when left out.
+    #[serde(default)]
+    pub field_delimiter: Option<String>,
+    /// Whether the first row names the columns (`use`, the default), the
+    /// object has no header row (`none`), or the first row is data the
+    /// query must skip (`ignore`).
+    #[serde(default)]
+    pub file_header_info: Option<String>,
+}
+
+/// How a JSON object is laid out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub enum SelectJsonType {
+    /// One JSON value per line.
+    #[serde(rename = "lines")]
+    Lines,
+    /// The whole object is one JSON document.
+    #[serde(rename = "document")]
+    Document,
+}
+
+/// The per-record statistics the storage backend reports for a query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectStats {
+    pub bytes_scanned: Option<i64>,
+    pub bytes_processed: Option<i64>,
+    pub bytes_returned: Option<i64>,
+}
+
+/// Result payload for a select query.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelectContentResult {
+    pub bucket: String,
+    pub key: String,
+    /// The SQL expression the storage backend ran.
+    pub expression: String,
+    /// The records the query returned, as text.
+    pub records: String,
+    /// Whether the records stopped arriving at the output cap rather than
+    /// at the end of the query.
+    pub truncated: bool,
+    /// What the query touched, when the storage backend reports it.
+    pub stats: Option<SelectStats>,
+}
+
+/// One event of the select answer stream, reduced to what the tool keeps.
+/// Public so the collection loop can run against synthesized events in the
+/// tests: the wire framing of a select answer is binary and not worth
+/// faking end to end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SelectEvent {
+    Records(Vec<u8>),
+    Stats(SelectStats),
+    End,
+    /// Anything else (progress, continuation) the answer may carry.
+    Ignored,
+}
+
+impl SelectEvent {
+    /// Reduce an SDK event. The SDK models them behind a cloned enum, so
+    /// the mapping lives here instead of in the loop.
+    pub(crate) fn from_sdk(
+        event: aws_sdk_s3::types::SelectObjectContentEventStream,
+    ) -> Result<Self> {
+        match event {
+            aws_sdk_s3::types::SelectObjectContentEventStream::Records(records) => {
+                Ok(Self::Records(
+                    records
+                        .payload()
+                        .map(|payload| payload.as_ref().to_vec())
+                        .unwrap_or_default(),
+                ))
+            }
+            aws_sdk_s3::types::SelectObjectContentEventStream::Stats(stats) => {
+                stats.details().map_or_else(
+                    || Ok(Self::Ignored),
+                    |details| {
+                        Ok(Self::Stats(SelectStats {
+                            bytes_scanned: details.bytes_scanned(),
+                            bytes_processed: details.bytes_processed(),
+                            bytes_returned: details.bytes_returned(),
+                        }))
+                    },
+                )
+            }
+            aws_sdk_s3::types::SelectObjectContentEventStream::End(_) => Ok(Self::End),
+            _ => Ok(Self::Ignored),
+        }
+    }
+}
+
+/// One step of the record collection: fold an event into the records,
+/// giving up once they pass the cap. `Some(truncated)` ends the loop.
+fn collect_event(event: SelectEvent, records: &mut Vec<u8>, cap: usize) -> Option<bool> {
+    match event {
+        SelectEvent::Records(bytes) => {
+            if records.len() + bytes.len() > cap {
+                // Keep the bytes that still fit, then stop collecting: the
+                // rest of the answer is of no use to a truncated reader.
+                let remaining = cap.saturating_sub(records.len());
+                records.extend_from_slice(&bytes[..remaining.min(bytes.len())]);
+                return Some(true);
+            }
+            records.extend_from_slice(&bytes);
+            None
+        }
+        SelectEvent::Stats(_) | SelectEvent::Ignored => None,
+        // The end event arrives last; the loop decides whether the answer
+        // was complete from the records it kept.
+        SelectEvent::End => None,
+    }
+}
+
+/// The input serialization of a select request. The CSV header setting is
+/// validated here: an unknown spelling fails before anything is sent.
+fn input_serialization(
+    input_format: SelectInputFormat,
+    compression: SelectCompression,
+    csv_options: Option<&SelectCsvOptions>,
+    json_type: Option<SelectJsonType>,
+) -> Result<InputSerialization> {
+    let compression = match compression {
+        SelectCompression::None => CompressionType::None,
+        SelectCompression::Gzip => CompressionType::Gzip,
+        SelectCompression::Bzip2 => CompressionType::Bzip2,
+    };
+
+    match input_format {
+        SelectInputFormat::Csv => {
+            let csv_options = csv_options.cloned().unwrap_or_default();
+            let mut csv = CsvInput::builder()
+                .allow_quoted_record_delimiter(true)
+                .field_delimiter(
+                    csv_options
+                        .field_delimiter
+                        .unwrap_or_else(|| ",".to_string()),
+                );
+            if let Some(header_info) = &csv_options.file_header_info {
+                csv = csv.file_header_info(match header_info.as_str() {
+                    "use" => FileHeaderInfo::Use,
+                    "none" => FileHeaderInfo::None,
+                    "ignore" => FileHeaderInfo::Ignore,
+                    other => {
+                        return Err(anyhow::anyhow!(
+                            "Invalid file_header_info '{other}': the first row is named by \
+                             \"use\", absent with \"none\", or skipped with \"ignore\""
+                        ));
+                    }
+                });
+            }
+            Ok(InputSerialization::builder()
+                .csv(csv.build())
+                .compression_type(compression)
+                .build())
+        }
+        SelectInputFormat::Json => {
+            let json_type = match json_type.unwrap_or(SelectJsonType::Lines) {
+                SelectJsonType::Lines => JsonType::Lines,
+                SelectJsonType::Document => JsonType::Document,
+            };
+            Ok(InputSerialization::builder()
+                .json(JsonInput::builder().r#type(json_type).build())
+                .compression_type(compression)
+                .build())
+        }
+        SelectInputFormat::Parquet => Ok(InputSerialization::builder()
+            .parquet(ParquetInput::builder().build())
+            .compression_type(compression)
+            .build()),
+    }
+}
+
+/// The output serialization of a select request.
+fn output_serialization(output_format: SelectOutputFormat) -> OutputSerialization {
+    match output_format {
+        SelectOutputFormat::Csv => OutputSerialization::builder()
+            .csv(
+                CsvOutput::builder()
+                    .quote_fields(aws_sdk_s3::types::QuoteFields::from("ASNEEDED"))
+                    .build(),
+            )
+            .build(),
+        SelectOutputFormat::Json => OutputSerialization::builder()
+            .json(JsonOutput::builder().build())
+            .build(),
+    }
+}
+
+impl S3Client {
+    /// Run a SQL query against an object on the storage backend, keeping
+    /// the records the query returns up to a cap of bytes.
+    ///
+    /// The parameters are validated locally first — a non-empty SQL
+    /// expression, the formats, a scan range that makes sense — so a
+    /// mistake fails before any request is sent. The scan range works on
+    /// CSV objects only, the way S3 defines it.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn select_object_content(
+        &self,
+        bucket_name: &str,
+        object_key: &str,
+        expression: &str,
+        input_format: SelectInputFormat,
+        compression: SelectCompression,
+        csv_options: &Option<SelectCsvOptions>,
+        json_type: Option<SelectJsonType>,
+        output_format: Option<SelectOutputFormat>,
+        scan_range: Option<(i64, i64)>,
+        max_output_bytes: Option<i64>,
+    ) -> Result<SelectContentResult> {
+        info!(
+            "Running a select query on s3://{}/{} ({:?} input)",
+            bucket_name, object_key, input_format
+        );
+
+        if expression.trim().is_empty() {
+            return Err(anyhow::anyhow!(
+                "Invalid select expression: the SQL expression must not be empty"
+            ));
+        }
+
+        let max_output_bytes = max_output_bytes.unwrap_or(SELECT_DEFAULT_OUTPUT_BYTES);
+        if !(SELECT_MIN_OUTPUT_BYTES_LIMIT..=SELECT_MAX_OUTPUT_BYTES_LIMIT)
+            .contains(&max_output_bytes)
+        {
+            return Err(anyhow::anyhow!(
+                "Invalid max_output_bytes {max_output_bytes}: the cap stays between \
+                 {SELECT_MIN_OUTPUT_BYTES_LIMIT} and {SELECT_MAX_OUTPUT_BYTES_LIMIT} bytes"
+            ));
+        }
+
+        if let Some((start, end)) = scan_range {
+            if start < 0 || end <= start {
+                return Err(anyhow::anyhow!(
+                    "Invalid scan range ({start}, {end}): the end must come after the start, \
+                     and neither may be negative"
+                ));
+            }
+            if input_format != SelectInputFormat::Csv {
+                return Err(anyhow::anyhow!(
+                    "A scan range works on CSV objects only, and this object is read as {:?}",
+                    input_format
+                ));
+            }
+            if compression != SelectCompression::None {
+                return Err(anyhow::anyhow!(
+                    "A scan range works on uncompressed objects only, and this object is read as \
+                     compressed"
+                ));
+            }
+        }
+
+        let output_format =
+            output_format.unwrap_or_else(|| SelectOutputFormat::default_for(input_format));
+        let input_serialization =
+            input_serialization(input_format, compression, csv_options.as_ref(), json_type)?;
+
+        let mut request = self
+            .client
+            .select_object_content()
+            .bucket(bucket_name)
+            .key(object_key)
+            .expression(expression)
+            .expression_type(aws_sdk_s3::types::ExpressionType::Sql)
+            .input_serialization(input_serialization)
+            .output_serialization(output_serialization(output_format));
+
+        if let Some((start, end)) = scan_range {
+            request = request.scan_range(ScanRange::builder().start(start).end(end).build());
+        }
+
+        let response = request.send().await.context(format!(
+            "Failed to run the select query on s3://{bucket_name}/{object_key}"
+        ))?;
+
+        // The records arrive as an event stream; collect them until the
+        // query ends or the cap cuts the collection short.
+        let mut payload = response.payload;
+        let mut records = Vec::new();
+        let mut stats = None;
+        let mut truncated = false;
+        let mut reached_end = false;
+
+        loop {
+            let Some(event) = payload.recv().await.map_err(|err| {
+                anyhow::Error::new(err).context(format!(
+                    "Failed to read the select answer of s3://{bucket_name}/{object_key}"
+                ))
+            })?
+            else {
+                break;
+            };
+
+            match SelectEvent::from_sdk(event).with_context(|| {
+                format!("Failed to read the select answer of s3://{bucket_name}/{object_key}")
+            })? {
+                SelectEvent::Stats(details) => stats = Some(details),
+                SelectEvent::End => {
+                    reached_end = true;
+                    break;
+                }
+                other => {
+                    if collect_event(other, &mut records, max_output_bytes as usize) == Some(true) {
+                        truncated = true;
+                        // The answer is of no further use to a truncated
+                        // reader; dropping the receiver closes the stream.
+                        break;
+                    }
+                }
+            }
+        }
+
+        // The query stopped mid-answer: that is a truncation, unless it
+        // ended on its own or never returned anything at all.
+        let truncated = truncated || (!reached_end && !records.is_empty());
+        let result = SelectContentResult {
+            bucket: bucket_name.to_string(),
+            key: object_key.to_string(),
+            expression: expression.to_string(),
+            records: String::from_utf8_lossy(&records).into_owned(),
+            truncated,
+            stats,
+        };
+        debug!(
+            "Select returned {} bytes (truncated: {})",
+            result.records.len(),
+            result.truncated
+        );
+
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aws_sdk_s3::types::Stats;
+
+    /// The error and everything behind it, the way a tool response shows it.
+    fn shown(error: anyhow::Error) -> String {
+        format!("{error:#}")
+    }
+
+    #[test]
+    fn test_output_format_defaults_to_what_the_object_stored() {
+        assert_eq!(
+            SelectOutputFormat::default_for(SelectInputFormat::Csv),
+            SelectOutputFormat::Csv
+        );
+        assert_eq!(
+            SelectOutputFormat::default_for(SelectInputFormat::Json),
+            SelectOutputFormat::Json
+        );
+        // A Parquet object never reads back as Parquet.
+        assert_eq!(
+            SelectOutputFormat::default_for(SelectInputFormat::Parquet),
+            SelectOutputFormat::Csv
+        );
+        assert_eq!(SelectOutputFormat::Json.as_str(), "json");
+        assert_eq!(SelectInputFormat::Parquet.as_str(), "parquet");
+    }
+
+    #[test]
+    fn test_collect_event_folds_records_and_stops_at_the_cap() {
+        let mut records = Vec::new();
+
+        // Records fold until the cap is hit.
+        assert_eq!(
+            collect_event(SelectEvent::Records(b"a,b\n".to_vec()), &mut records, 8),
+            None
+        );
+        assert_eq!(records, b"a,b\n");
+        // A record that fits exactly is kept whole.
+        assert_eq!(
+            collect_event(SelectEvent::Records(b"c,d\n".to_vec()), &mut records, 8),
+            None
+        );
+        assert_eq!(records, b"a,b\nc,d\n");
+
+        // The record that would pass the cap keeps what fits, then stops.
+        assert_eq!(
+            collect_event(SelectEvent::Records(b"e,f,g\n".to_vec()), &mut records, 8),
+            Some(true)
+        );
+        assert_eq!(records, b"a,b\nc,d\n");
+
+        // Stats and ignored events never touch the records.
+        let mut records = Vec::new();
+        assert_eq!(
+            collect_event(
+                SelectEvent::Stats(SelectStats {
+                    bytes_scanned: Some(1),
+                    bytes_processed: None,
+                    bytes_returned: None,
+                }),
+                &mut records,
+                8
+            ),
+            None
+        );
+        assert_eq!(collect_event(SelectEvent::Ignored, &mut records, 8), None);
+        assert!(records.is_empty());
+    }
+
+    #[test]
+    fn test_events_reduce_from_the_sdk_values() {
+        let records = aws_sdk_s3::types::RecordsEvent::builder()
+            .payload(aws_sdk_s3::primitives::Blob::new(b"name\nada\n".to_vec()))
+            .build();
+        let event = SelectEvent::from_sdk(
+            aws_sdk_s3::types::SelectObjectContentEventStream::Records(records),
+        )
+        .unwrap();
+        assert_eq!(event, SelectEvent::Records(b"name\nada\n".to_vec()));
+
+        let stats = Stats::builder()
+            .bytes_scanned(1024)
+            .bytes_processed(512)
+            .bytes_returned(9)
+            .build();
+        let event =
+            SelectEvent::from_sdk(aws_sdk_s3::types::SelectObjectContentEventStream::Stats(
+                aws_sdk_s3::types::StatsEvent::builder()
+                    .details(stats)
+                    .build(),
+            ))
+            .unwrap();
+        assert_eq!(
+            event,
+            SelectEvent::Stats(SelectStats {
+                bytes_scanned: Some(1024),
+                bytes_processed: Some(512),
+                bytes_returned: Some(9),
+            })
+        );
+
+        let end = aws_sdk_s3::types::SelectObjectContentEventStream::End(
+            aws_sdk_s3::types::EndEvent::builder().build(),
+        );
+        assert_eq!(SelectEvent::from_sdk(end).unwrap(), SelectEvent::End);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_validation_refuses_bad_parameters_before_sending() {
+        let endpoint = crate::s3_client::fake_s3::FakeS3::start(|_| crate::s3_client::fake_s3::OK);
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        let csv_options = Some(SelectCsvOptions {
+            field_delimiter: None,
+            file_header_info: None,
+        });
+
+        // An empty expression is refused without a request.
+        let error = shown(
+            client
+                .select_object_content(
+                    "data",
+                    "log.csv",
+                    "  ",
+                    SelectInputFormat::Csv,
+                    SelectCompression::None,
+                    &csv_options,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_err(),
+        );
+        assert!(error.starts_with("Invalid select expression:"), "{error}");
+
+        // The output cap keeps its bounds.
+        let error = shown(
+            client
+                .select_object_content(
+                    "data",
+                    "log.csv",
+                    "SELECT * FROM S3Object",
+                    SelectInputFormat::Csv,
+                    SelectCompression::None,
+                    &csv_options,
+                    None,
+                    None,
+                    None,
+                    Some(1),
+                )
+                .await
+                .unwrap_err(),
+        );
+        assert!(error.starts_with("Invalid max_output_bytes 1:"), "{error}");
+        let error = shown(
+            client
+                .select_object_content(
+                    "data",
+                    "log.csv",
+                    "SELECT * FROM S3Object",
+                    SelectInputFormat::Csv,
+                    SelectCompression::None,
+                    &csv_options,
+                    None,
+                    None,
+                    None,
+                    Some(SELECT_MAX_OUTPUT_BYTES_LIMIT + 1),
+                )
+                .await
+                .unwrap_err(),
+        );
+        assert!(error.contains("the cap stays between"), "{error}");
+
+        // A scan range is for uncompressed CSV only.
+        let error = shown(
+            client
+                .select_object_content(
+                    "data",
+                    "log.json",
+                    "SELECT * FROM S3Object",
+                    SelectInputFormat::Json,
+                    SelectCompression::None,
+                    &None,
+                    None,
+                    None,
+                    Some((0, 100)),
+                    None,
+                )
+                .await
+                .unwrap_err(),
+        );
+        assert!(
+            error.contains("A scan range works on CSV objects only"),
+            "{error}"
+        );
+        let error = shown(
+            client
+                .select_object_content(
+                    "data",
+                    "log.csv.gz",
+                    "SELECT * FROM S3Object",
+                    SelectInputFormat::Csv,
+                    SelectCompression::Gzip,
+                    &csv_options,
+                    None,
+                    None,
+                    Some((0, 100)),
+                    None,
+                )
+                .await
+                .unwrap_err(),
+        );
+        assert!(error.contains("uncompressed objects only"), "{error}");
+        let error = shown(
+            client
+                .select_object_content(
+                    "data",
+                    "log.csv",
+                    "SELECT * FROM S3Object",
+                    SelectInputFormat::Csv,
+                    SelectCompression::None,
+                    &csv_options,
+                    None,
+                    None,
+                    Some((100, 50)),
+                    None,
+                )
+                .await
+                .unwrap_err(),
+        );
+        assert!(
+            error.starts_with("Invalid scan range (100, 50):"),
+            "{error}"
+        );
+
+        // An unknown CSV header spelling is refused before anything is sent.
+        let bad_csv = Some(SelectCsvOptions {
+            field_delimiter: None,
+            file_header_info: Some("guess".to_string()),
+        });
+        let error = shown(
+            client
+                .select_object_content(
+                    "data",
+                    "log.csv",
+                    "SELECT * FROM S3Object",
+                    SelectInputFormat::Csv,
+                    SelectCompression::None,
+                    &bad_csv,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_err(),
+        );
+        assert!(
+            error.starts_with("Invalid file_header_info 'guess':"),
+            "{error}"
+        );
+
+        // Not one request went out for any of it.
+        assert!(endpoint.requests().is_empty());
+    }
+
+    /// The select request against an endpoint that closes the answer
+    /// stream right away, so the wire shape is checked while the query
+    /// comes back empty.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_select_addresses_the_object_with_the_query_document() {
+        let endpoint = crate::s3_client::fake_s3::FakeS3::start(|_| crate::s3_client::fake_s3::OK);
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        let csv_options = Some(SelectCsvOptions {
+            field_delimiter: Some(";".to_string()),
+            file_header_info: Some("none".to_string()),
+        });
+        let result = client
+            .select_object_content(
+                "data",
+                "log.csv",
+                "SELECT s._2 FROM S3Object s",
+                SelectInputFormat::Csv,
+                SelectCompression::Gzip,
+                &csv_options,
+                None,
+                Some(SelectOutputFormat::Json),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.records, "");
+        assert!(!result.truncated);
+        assert_eq!(result.expression, "SELECT s._2 FROM S3Object s");
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.bucket, "data");
+        assert_eq!(request.key, "log.csv");
+        assert!(request.has("select"));
+        let body = request.body_text();
+        assert!(
+            body.contains("<Expression>SELECT s._2 FROM S3Object s</Expression>"),
+            "{body}"
+        );
+        assert!(
+            body.contains("<ExpressionType>SQL</ExpressionType>"),
+            "{body}"
+        );
+        assert!(body.contains("<CSV><FileHeaderInfo>NONE</FileHeaderInfo><FieldDelimiter>;</FieldDelimiter><AllowQuotedRecordDelimiter>true</AllowQuotedRecordDelimiter></CSV>"), "{body}");
+        assert!(
+            body.contains("<CompressionType>GZIP</CompressionType>"),
+            "{body}"
+        );
+        assert!(body.contains("<JSON>"), "{body}");
+    }
+}
