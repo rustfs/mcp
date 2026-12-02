@@ -31,127 +31,36 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  fmt:
-    name: Rustfmt
+  verify-tag:
+    name: Verify Release Tag
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-  clippy:
-    name: Clippy
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
-
-      - name: Run clippy (default)
-        run: cargo clippy --all-targets --locked -- -D warnings
-
-      - name: Run clippy (io-uring)
+      - name: Verify tag matches Cargo.toml version
         env:
-          RUSTFLAGS: --cfg tokio_unstable
-        run: cargo clippy --all-targets --locked --features io-uring -- -D warnings
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          TAG_VERSION="${TAG#v}"
+          CRATE_VERSION="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          echo "Tag version:   ${TAG_VERSION}"
+          echo "Crate version: ${CRATE_VERSION}"
+          if [ "${TAG_VERSION}" != "${CRATE_VERSION}" ]; then
+            echo "::error::Tag ${TAG} does not match Cargo.toml version ${CRATE_VERSION}"
+            exit 1
+          fi
 
-  test:
-    name: Test
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
-
-      - name: Run tests (default)
-        run: cargo test --locked --all-targets
-
-      - name: Run tests (io-uring)
-        env:
-          RUSTFLAGS: --cfg tokio_unstable
-        run: cargo test --locked --all-targets --features io-uring
-
-  build:
-    name: Build
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
-
-      - name: Build release binary (default)
-        run: cargo build --release --locked -p rustfs-mcp
-
-      - name: Build release binary (io-uring)
-        env:
-          RUSTFLAGS: --cfg tokio_unstable
-        run: cargo build --release --locked --features io-uring -p rustfs-mcp
-
-  docs:
-    name: Docs
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        profile: [ default, io-uring ]
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@nightly
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
-
-      - name: Build docs (default)
-        if: matrix.profile == 'default'
-        env:
-          RUSTDOCFLAGS: --cfg docsrs -D warnings
-        run: cargo +nightly doc --no-deps --locked
-
-      - name: Build docs (io-uring)
-        if: matrix.profile == 'io-uring'
-        env:
-          RUSTFLAGS: --cfg tokio_unstable
-          RUSTDOCFLAGS: --cfg docsrs --cfg tokio_unstable -D warnings
-        run: cargo +nightly doc --no-deps --locked --features io-uring
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
 
   release-binaries:
     name: Build Release Binary (${{ matrix.target }})
-    needs: [ fmt, clippy, test, build, docs ]
+    needs: [ verify-tag, ci ]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -212,6 +121,7 @@ jobs:
           TARGET: ${{ matrix.target }}
           BIN: ${{ matrix.bin }}
         run: |
+          set -euo pipefail
           mkdir -p artifacts
           cp LICENSE "target/${TARGET}/release/"
           tar -czf "artifacts/rustfs-mcp-${TAG}-${TARGET}.tar.gz" -C "target/${TARGET}/release" "${BIN}" LICENSE
@@ -238,7 +148,7 @@ jobs:
     name: Publish to crates.io
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: [ fmt, clippy, test, build, docs ]
+    needs: [ verify-tag, ci ]
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
       - name: Checkout repository
@@ -278,12 +188,14 @@ jobs:
 
       - name: Generate SHA256SUMS
         run: |
+          set -euo pipefail
           cd release-assets
           sha256sum *.tar.gz *.zip > SHA256SUMS
           ls -la
 
       - name: Extract release notes from changelog
         run: |
+          set -euo pipefail
           VERSION="${TAG#v}"
           awk -v ver="$VERSION" '
             $0 ~ "^## " ver " " { found = 1; next }
@@ -300,6 +212,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           ARGS=("${TAG}" --title "rustfs-mcp ${TAG}")
           if [[ "${TAG}" == *-* ]]; then
             ARGS+=(--prerelease)

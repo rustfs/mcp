@@ -34,13 +34,17 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: audit-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   security-audit:
     name: Security Audit
-    runs-on: ubicloud-standard-2
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - name: Checkout repository
@@ -53,6 +57,7 @@ jobs:
 
       - name: Run security audit
         run: |
+          set -o pipefail
           cargo audit -D warnings --json | tee audit-results.json
 
       - name: Upload audit results
@@ -61,11 +66,13 @@ jobs:
         with:
           name: security-audit-results-${{ github.run_number }}
           path: audit-results.json
+          if-no-files-found: ignore
           retention-days: 30
 
   dependency-review:
     name: Dependency Review
-    runs-on: ubicloud-standard-2
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     if: github.event_name == 'pull_request'
     permissions:
       contents: read
@@ -78,4 +85,4 @@ jobs:
         uses: actions/dependency-review-action@v4
         with:
           fail-on-severity: moderate
-          comment-summary-in-pr: true
+          comment-summary-in-pr: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
