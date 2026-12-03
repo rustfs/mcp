@@ -70,17 +70,19 @@ impl S3Client {
             .build()
             .context("Failed to build batch delete request")?;
 
-        let response = self
+        let mut request = self
             .client
             .delete_objects()
             .bucket(bucket_name)
-            .bypass_governance_retention(bypass_governance_retention)
-            .delete(delete)
-            .send()
-            .await
-            .context(format!(
-                "Failed to batch delete objects in bucket '{bucket_name}'"
-            ))?;
+            .delete(delete);
+
+        if bypass_governance_retention {
+            request = request.bypass_governance_retention(true);
+        }
+
+        let response = request.send().await.context(format!(
+            "Failed to batch delete objects in bucket '{bucket_name}'"
+        ))?;
 
         let deleted: Vec<String> = response
             .deleted()
@@ -134,5 +136,34 @@ mod tests {
         assert_eq!(deserialized.deleted.len(), 2);
         assert_eq!(deserialized.errors.len(), 1);
         assert_eq!(deserialized.errors[0].key, "locked.txt");
+    }
+}
+
+#[cfg(test)]
+mod backend_tests {
+    use super::*;
+    use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_delete_objects_sends_bypass_header_only_when_requested() {
+        let endpoint = FakeS3::start(|_| {
+            Answer::ok("<DeleteResult><Deleted><Key>a.txt</Key></Deleted></DeleteResult>")
+        });
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+        let keys = vec!["a.txt".to_string()];
+
+        client.delete_objects("bucket", &keys, false).await.unwrap();
+        client.delete_objects("bucket", &keys, true).await.unwrap();
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0].header("x-amz-bypass-governance-retention"),
+            None
+        );
+        assert_eq!(
+            requests[1].header("x-amz-bypass-governance-retention"),
+            Some("true")
+        );
     }
 }

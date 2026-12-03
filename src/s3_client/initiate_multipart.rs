@@ -18,6 +18,7 @@ use tracing::info;
 
 use super::S3Client;
 use super::types::UploadFileOptions;
+use super::upload_options::validate_upload_options;
 
 /// Result payload for multipart upload initiation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,6 +40,8 @@ impl S3Client {
             "Initiating multipart upload: s3://{}/{}",
             bucket_name, object_key
         );
+
+        validate_upload_options(&options)?;
 
         let mut request = self
             .client

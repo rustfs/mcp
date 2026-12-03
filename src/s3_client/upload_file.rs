@@ -19,7 +19,7 @@ use tracing::{debug, info};
 
 use super::S3Client;
 use super::types::{UploadFileOptions, UploadResult};
-use super::upload_options::apply_put_object_options;
+use super::upload_options::{apply_put_object_options, validate_upload_options};
 
 impl S3Client {
     /// Upload a local file to S3.
@@ -34,6 +34,8 @@ impl S3Client {
             "Starting file upload: '{}' -> s3://{}/{}",
             local_path, bucket_name, object_key
         );
+
+        validate_upload_options(&options)?;
 
         let path = Path::new(local_path);
         let canonical_path = path

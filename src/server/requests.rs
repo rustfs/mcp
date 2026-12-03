@@ -938,7 +938,7 @@ pub struct RestoreObjectRequest {
     #[schemars(description = "Optional version ID of the archived version to restore")]
     pub version_id: Option<String>,
     #[schemars(
-        description = "How many days the retrieved copy stays readable, between 1 and 30, after which only the archive remains"
+        description = "How many days the retrieved copy stays readable (at least 1), after which only the archive remains"
     )]
     pub days: i32,
     #[serde(default)]
@@ -1162,6 +1162,32 @@ pub struct InitiateMultipartUploadRequest {
         description = "Optional user metadata key-value pairs stored with the final object (x-amz-meta-*)"
     )]
     pub metadata: Option<std::collections::HashMap<String, String>>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional server-side encryption applied to every part and the final object (e.g. AES256 or aws:kms)"
+    )]
+    pub server_side_encryption: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional KMS key ID to encrypt with when server_side_encryption is aws:kms or aws:kms:dsse"
+    )]
+    pub kms_key_id: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional URL-encoded tag set to store on the object once it is assembled, e.g. tier=critical"
+    )]
+    pub tagging: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional content disposition header of the final object (e.g. attachment; filename=x)"
+    )]
+    pub content_disposition: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional content encoding header of the final object (e.g. gzip)")]
+    pub content_encoding: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional content language header of the final object (e.g. en-US)")]
+    pub content_language: Option<String>,
 }
 
 /// A part recorded for multipart upload completion.

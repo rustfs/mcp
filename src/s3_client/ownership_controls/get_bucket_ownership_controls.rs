@@ -19,9 +19,17 @@ use tracing::debug;
 use super::super::S3Client;
 
 /// The error code AWS S3 answers with for a bucket without ownership
-/// controls. Some implementations also answer with it for a bucket that
-/// does not exist.
-const UNSET_OWNERSHIP_CONTROLS_ERROR_CODE: &str = "NoSuchOwnershipControlsError";
+/// controls (`OwnershipControlsNotFoundError`), plus a legacy alias accepted
+/// in case an S3-compatible backend spells it that way.
+const UNSET_OWNERSHIP_CONTROLS_ERROR_CODE: &str = "OwnershipControlsNotFoundError";
+const LEGACY_UNSET_OWNERSHIP_CONTROLS_ERROR_CODE: &str = "NoSuchOwnershipControlsError";
+
+fn is_unset_ownership_controls_error(code: Option<&str>) -> bool {
+    matches!(
+        code,
+        Some(UNSET_OWNERSHIP_CONTROLS_ERROR_CODE | LEGACY_UNSET_OWNERSHIP_CONTROLS_ERROR_CODE)
+    )
+}
 
 /// Who owns the objects uploaded to a bucket, and what ACLs are worth there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -94,7 +102,7 @@ impl S3Client {
     ///
     /// A bucket without ownership controls is reported as such instead of
     /// a failure, with the bucket confirmed to exist first: AWS S3
-    /// answers `NoSuchOwnershipControlsError` for both.
+    /// answers `OwnershipControlsNotFoundError` for a bucket without them.
     pub async fn get_bucket_ownership_controls(
         &self,
         bucket_name: &str,
@@ -113,10 +121,10 @@ impl S3Client {
         {
             Ok(response) => response,
             Err(err)
-                if err
-                    .as_service_error()
-                    .and_then(aws_sdk_s3::error::ProvideErrorMetadata::code)
-                    == Some(UNSET_OWNERSHIP_CONTROLS_ERROR_CODE) =>
+                if is_unset_ownership_controls_error(
+                    err.as_service_error()
+                        .and_then(aws_sdk_s3::error::ProvideErrorMetadata::code),
+                ) =>
             {
                 if !self.bucket_is_reachable(bucket_name).await {
                     return Err(anyhow::anyhow!(
@@ -256,13 +264,13 @@ mod backend_tests {
                 // AWS S3 answers a bucket without controls with a 404.
                 ("GET", "unset") => Answer::error(
                     404,
-                    "NoSuchOwnershipControlsError",
+                    "OwnershipControlsNotFoundError",
                     "The bucket ownership controls were not found",
                 ),
                 // A missing bucket answers with the same code.
                 (_, "absent") => Answer::error(
                     404,
-                    "NoSuchOwnershipControlsError",
+                    "OwnershipControlsNotFoundError",
                     "The bucket ownership controls were not found",
                 ),
                 // MinIO does not implement the setting.

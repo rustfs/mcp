@@ -95,9 +95,11 @@ impl S3Client {
     /// `days` days, after which the copy is dropped and only the archive
     /// remains. Restoring an already-restored version refreshes the copy.
     ///
-    /// The days are validated locally first: S3 keeps them between 1 and
-    /// 30, and RustFS answers a restore without days with a malformed
-    /// request error.
+    /// The days are validated locally first: `days` must be at least 1
+    /// (both AWS S3 and RustFS reject non-positive values). For regular
+    /// archive restores, S3 expects the retrieval tier inside
+    /// `GlacierJobParameters` rather than on the top-level `Tier` element
+    /// (which is reserved for SELECT restore requests).
     pub async fn restore_object(
         &self,
         bucket_name: &str,
@@ -111,18 +113,22 @@ impl S3Client {
             bucket_name, object_key, days, tier
         );
 
-        if !(1..=30).contains(&days) {
+        if days < 1 {
             return Err(anyhow::anyhow!(
-                "Invalid restore days {}: the restored copy stays available between 1 and 30 days",
-                days
+                "Invalid restore days {days}: the restored copy must stay available for at least 1 day"
             ));
         }
 
         let tier = tier.unwrap_or_else(RestoreTier::default_tier);
 
+        let glacier_job_parameters = aws_sdk_s3::types::GlacierJobParameters::builder()
+            .tier(tier.to_sdk())
+            .build()
+            .context("Failed to build GlacierJobParameters for restore request")?;
+
         let restore_request = aws_sdk_s3::types::RestoreRequest::builder()
             .days(days)
-            .tier(tier.to_sdk())
+            .glacier_job_parameters(glacier_job_parameters)
             .build();
 
         let mut request = self
@@ -255,17 +261,26 @@ mod backend_tests {
             "{body}"
         );
         assert!(body.contains("<Days>7</Days>"), "{body}");
-        assert!(body.contains("<Tier>Bulk</Tier>"), "{body}");
+        assert!(
+            body.contains("<GlacierJobParameters><Tier>Bulk</Tier></GlacierJobParameters>"),
+            "{body}"
+        );
 
-        // The tier defaults to Standard when the caller leaves it out.
+        // The tier defaults to Standard when the caller leaves it out, and
+        // retention windows longer than 30 days are accepted.
         client
-            .restore_object("archive", "tape/2026.bak", None, 1, None)
+            .restore_object("archive", "tape/2026.bak", None, 90, None)
             .await
             .unwrap();
         let requests = endpoint.requests();
         assert_eq!(requests.len(), 2);
         assert!(!requests[1].has("versionId"));
-        assert!(requests[1].body_text().contains("<Tier>Standard</Tier>"));
+        assert!(requests[1].body_text().contains("<Days>90</Days>"));
+        assert!(
+            requests[1]
+                .body_text()
+                .contains("<GlacierJobParameters><Tier>Standard</Tier></GlacierJobParameters>")
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -273,7 +288,7 @@ mod backend_tests {
         let endpoint = FakeS3::start(|_| OK);
         let client = S3Client::for_endpoint(endpoint.endpoint());
 
-        for days in [0, 31, -1] {
+        for days in [0, -1, -30] {
             let error = shown(
                 client
                     .restore_object("archive", "tape.bak", None, days, None)
@@ -295,11 +310,11 @@ mod backend_tests {
         let endpoint =
             FakeS3::start(
                 |request| match (request.method.as_str(), request.bucket.as_str()) {
-                    // The archive copy is already retrieved.
-                    (_, "done") => Answer::error(
+                    // A restore is already running for the archive copy.
+                    (_, "inflight") => Answer::error(
                         409,
-                        "RestoreAlreadyFinished",
-                        "The restore is already finished.",
+                        "RestoreAlreadyInProgress",
+                        "Object restore is already in progress.",
                     ),
                     // The object is not archived at all.
                     (_, "hot") => Answer::error(
@@ -317,7 +332,7 @@ mod backend_tests {
         let client = S3Client::for_endpoint(endpoint.endpoint());
 
         for (bucket, code) in [
-            ("done", "RestoreAlreadyFinished"),
+            ("inflight", "RestoreAlreadyInProgress"),
             ("hot", "InvalidObjectState"),
             ("absent", "NoSuchKey"),
         ] {

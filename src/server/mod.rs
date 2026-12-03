@@ -15,6 +15,7 @@
 mod accelerate;
 mod download_mode;
 mod format_error;
+mod guard;
 mod lifecycle;
 mod object_lock;
 mod ownership_controls;
@@ -54,6 +55,7 @@ pub struct RustfsMcpServer {
     s3_client: S3Client,
     _config: Config,
     tool_router: ToolRouter<Self>,
+    guard: guard::ToolGuard,
 }
 
 #[tool_router(router = tool_router)]
@@ -62,12 +64,26 @@ impl RustfsMcpServer {
     pub async fn new(config: Config) -> Result<Self> {
         info!("Creating RustFS MCP Server");
 
+        let allowed_buckets = config.normalized_allowed_buckets();
+        if config.read_only {
+            info!("Server runs in read-only mode");
+        }
+        if !allowed_buckets.is_empty() {
+            info!(
+                "Server is restricted to buckets: {}",
+                allowed_buckets.join(", ")
+            );
+        }
+
         let s3_client = S3Client::new(&config).await?;
+
+        let guard = guard::ToolGuard::new(config.read_only, allowed_buckets);
 
         Ok(Self {
             s3_client,
             _config: config,
             tool_router: Self::tool_router(),
+            guard,
         })
     }
 
@@ -671,7 +687,7 @@ impl RustfsMcpServer {
                      **Error:** {:#}\n\n\
                      **Possible causes:**\n\
                      • Bucket does not exist or is not accessible\n\
-                     • The storage backend does not implement the policy status operation: MinIO does not and answers NotImplemented\n\
+                     • The storage backend does not implement the policy status operation\n\
                      • AWS credentials lack permission to read the bucket configuration\n\
                      • Network connectivity issues\n\n\
                      **Troubleshooting steps:**\n\
@@ -1203,7 +1219,7 @@ impl RustfsMcpServer {
                      **Error:** {:#}\n\n\
                      **Possible causes:**\n\
                      • Bucket does not exist or is not accessible\n\
-                     • The storage backend does not implement transfer acceleration: MinIO does not and answers NotImplemented\n\
+                     • The storage backend does not implement reading transfer acceleration\n\
                      • AWS credentials lack permission to read the bucket configuration\n\
                      • Network connectivity issues\n\n\
                      **Troubleshooting steps:**\n\
@@ -1285,10 +1301,21 @@ impl RustfsMcpServer {
         };
 
         match self.s3_client.list_buckets(&options).await {
-            Ok(page) => {
+            Ok(mut page) => {
+                if self.guard.allowed_buckets().is_some() {
+                    page.buckets
+                        .retain(|bucket| self.guard.is_bucket_allowed(&bucket.name));
+                }
+
                 debug!("Successfully retrieved {} buckets", page.buckets.len());
 
                 if page.buckets.is_empty() {
+                    if let Some(allowed) = self.guard.allowed_buckets() {
+                        return format!(
+                            "No S3 buckets found matching the --allowed-buckets allowlist ({}).",
+                            allowed.join(", ")
+                        );
+                    }
                     return "No S3 buckets found. The AWS credentials may not have access to any buckets, no buckets match the prefix, or no buckets exist in this account.".to_string();
                 }
 
@@ -1315,6 +1342,12 @@ impl RustfsMcpServer {
                     if let Some(ref token) = page.next_continuation_token {
                         result_text.push_str(&format!("**next_continuation_token:** {token}\n"));
                     }
+                }
+                if let Some(allowed) = self.guard.allowed_buckets() {
+                    result_text.push_str(&format!(
+                        "Note: Filtered by --allowed-buckets ({}).\n",
+                        allowed.join(", ")
+                    ));
                 }
                 result_text.push_str(
                     "Note: Only buckets accessible with the current AWS credentials are shown.",
@@ -3752,8 +3785,8 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Request the restore of an archived S3 object version: the storage backend retrieves the archived copy in the background and keeps it readable for the given number of days (1-30). The retrieve bills per retrieved GiB on AWS S3; the tiers trade speed for cost. An object that was never archived answers InvalidObjectState",
-        annotations(idempotent_hint = true)
+        description = "Request the restore of an archived S3 object version: the storage backend retrieves the archived copy in the background and keeps it readable for the given number of days (at least 1). The retrieve bills per retrieved GiB on AWS S3; the tiers trade speed for cost. An object that was never archived answers InvalidObjectState",
+        annotations(destructive_hint = false, idempotent_hint = true)
     )]
     pub async fn restore_object(
         &self,
@@ -3803,13 +3836,13 @@ impl RustfsMcpServer {
                 );
 
                 format!(
-                    "❌ **Failed to request the restore of s3://'{}/{}'**\n\n\
+                    "❌ **Failed to request the restore of s3://{}/{}**\n\n\
                      **Error:** {:#}\n\n\
                      **Possible causes:**\n\
                      • Object or version does not exist in the specified bucket\n\
                      • The object is not archived, so there is nothing to retrieve: the storage backend answers InvalidObjectState\n\
-                     • The restore already finished: the storage backend answers RestoreAlreadyFinished\n\
-                     • The retrieval tier is not valid for the object's storage class on AWS S3 (Expedited is for archives the S3 Standard - Infrequent Access and Glacier tiers answer)\n\
+                     • A restore for this object is already in progress: the storage backend answers RestoreAlreadyInProgress\n\
+                     • The retrieval tier is not valid for the object's storage class on AWS S3 (Expedited applies to S3 Glacier Flexible Retrieval and S3 Intelligent-Tiering Archive, not Glacier Deep Archive)\n\
                      • AWS credentials lack permission to restore objects\n\
                      • Network connectivity issues\n\n\
                      **Troubleshooting steps:**\n\
@@ -3823,7 +3856,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Run a SQL query against an S3 object on the storage backend, without downloading it: reads CSV, JSON, and Parquet objects (optionally gzip or bzip2 compressed) and returns the records the query produced, capped in size. RustFS answers S3 Select; AWS S3 has deprecated it; MinIO answers NotImplemented",
+        description = "Run a SQL query against an S3 object on the storage backend, without downloading it: reads CSV, JSON, and Parquet objects (optionally gzip or bzip2 compressed) and returns the records the query produced, capped in size. RustFS and MinIO support S3 Select; AWS S3 has deprecated it for new customers",
         annotations(read_only_hint = true)
     )]
     pub async fn select_object_content(
@@ -3834,6 +3867,18 @@ impl RustfsMcpServer {
             "Executing select_object_content tool: s3://{}/{}",
             req.bucket_name, req.object_key
         );
+
+        let scan_range = match (req.scan_range_start, req.scan_range_end) {
+            (Some(start), Some(end)) => Some((start, end)),
+            (None, None) => None,
+            _ => {
+                return format!(
+                    "❌ **Failed to run the select query on s3://{}/{}**\n\n\
+                     **Error:** Both scan_range_start and scan_range_end must be provided together to scan a byte range.",
+                    req.bucket_name, req.object_key
+                );
+            }
+        };
 
         let csv_options = req.csv_field_delimiter.is_some() || req.csv_file_header_info.is_some();
         let csv_options = if csv_options {
@@ -3857,10 +3902,7 @@ impl RustfsMcpServer {
                 &csv_options,
                 req.json_type,
                 req.output_format,
-                match (req.scan_range_start, req.scan_range_end) {
-                    (Some(start), Some(end)) => Some((start, end)),
-                    _ => None,
-                },
+                scan_range,
                 req.max_output_bytes,
             )
             .await
@@ -3904,7 +3946,7 @@ impl RustfsMcpServer {
                      **Possible causes:**\n\
                      • Object does not exist in the specified bucket\n\
                      • The expression is not valid SQL for the object's format, or the object is not in the input_format the request named\n\
-                     • The storage backend does not implement S3 Select: MinIO does not and answers NotImplemented\n\
+                     • The storage backend does not support S3 Select or the requested format/compression\n\
                      • AWS credentials lack permission to read this object\n\
                      • Network connectivity issues\n\n\
                      **Troubleshooting steps:**\n\
@@ -4448,9 +4490,16 @@ impl RustfsMcpServer {
                         ));
                     }
                     PresignMethod::Put => {
-                        result_text.push_str(
-                            "\n**Upload example:**\n```\ncurl -X PUT --upload-file '<local-file>' \"<url>\"\n```",
-                        );
+                        if let Some(ref content_type) = req.content_type {
+                            result_text.push_str(&format!(
+                                "\n**Upload example:**\n```\ncurl -X PUT -H {} --upload-file '<local-file>' \"<url>\"\n```",
+                                shell_single_quote(&format!("Content-Type: {content_type}"))
+                            ));
+                        } else {
+                            result_text.push_str(
+                                "\n**Upload example:**\n```\ncurl -X PUT --upload-file '<local-file>' \"<url>\"\n```",
+                            );
+                        }
                     }
                 }
 
@@ -4947,6 +4996,12 @@ impl RustfsMcpServer {
             storage_class: req.storage_class.clone(),
             cache_control: req.cache_control.clone(),
             metadata: req.metadata.clone(),
+            server_side_encryption: req.server_side_encryption.clone(),
+            ssekms_key_id: req.kms_key_id.clone(),
+            tagging: req.tagging.clone(),
+            content_disposition: req.content_disposition.clone(),
+            content_encoding: req.content_encoding.clone(),
+            content_language: req.content_language.clone(),
             ..UploadFileOptions::default()
         };
 
@@ -5891,6 +5946,41 @@ fn acl_update_text(result: crate::s3_client::AclUpdate, target: &str, policy_too
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for RustfsMcpServer {
+    /// Hide mutating tools from `tools/list` when `--read-only` is active.
+    async fn list_tools(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::ListToolsResult, ErrorData> {
+        let tools = self
+            .tool_router
+            .list_all()
+            .into_iter()
+            .filter(|tool| self.guard.is_tool_visible(tool))
+            .collect();
+        Ok(rmcp::model::ListToolsResult::with_all_items(tools))
+    }
+
+    fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
+        self.tool_router
+            .get(name)
+            .filter(|tool| self.guard.is_tool_visible(tool))
+            .cloned()
+    }
+
+    /// The guard runs before any tool: in read-only mode only the listing
+    /// and reading tools are served, and every bucket a call names must be
+    /// on the allowlist.
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, ErrorData> {
+        self.guard.check_request(&request)?;
+        let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        self.tool_router.call(tcc).await
+    }
+
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_instructions(
@@ -6133,6 +6223,34 @@ mod tests {
     }
 
     #[test]
+    fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
+        let router = RustfsMcpServer::tool_router();
+        assert_eq!(router.list_all().len(), 79);
+
+        for name in [
+            "get_public_access_block",
+            "get_bucket_policy_status",
+            "get_bucket_accelerate_configuration",
+            "select_object_content",
+            "get_bucket_ownership_controls",
+        ] {
+            assert_eq!(hints(name), (Some(true), None, None), "{name}");
+        }
+
+        for name in [
+            "put_public_access_block",
+            "delete_public_access_block",
+            "put_bucket_accelerate_configuration",
+            "put_bucket_ownership_controls",
+            "delete_bucket_ownership_controls",
+        ] {
+            assert_eq!(hints(name), (None, Some(true), Some(true)), "{name}");
+        }
+
+        assert_eq!(hints("restore_object"), (None, Some(false), Some(true)));
+    }
+
+    #[test]
     fn test_acl_update_text_reports_an_unconfirmed_acl_as_such() {
         // RustFS 1.0.6 answers ACL requests with success but reports a grant
         // whose grantee carries no ID afterwards.
@@ -6314,5 +6432,70 @@ mod tests {
             ]
         );
         assert!(sorted_tags(&std::collections::HashMap::new()).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_read_only_server_hides_mutating_tools_in_get_tool() {
+        let config = Config {
+            access_key_id: Some("test_key".to_string()),
+            secret_access_key: Some("test_secret".to_string()),
+            endpoint_url: Some("http://127.0.0.1:9000".to_string()),
+            force_path_style: true,
+            read_only: true,
+            ..Config::default()
+        };
+
+        let server = RustfsMcpServer::new(config).await.unwrap();
+        assert!(server.get_tool("list_buckets").is_some());
+        assert!(server.get_tool("select_object_content").is_some());
+        assert!(server.get_tool("get_object").is_some());
+        assert!(server.get_tool("upload_file").is_none());
+        assert!(server.get_tool("delete_bucket").is_none());
+        assert!(server.get_tool("presigned_url").is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_list_buckets_filters_by_allowed_buckets() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|_| {
+            Answer::ok(
+                r#"<ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+                    <Owner><ID>owner</ID><DisplayName>owner</DisplayName></Owner>
+                    <Buckets>
+                        <Bucket><Name>prod-data</Name></Bucket>
+                        <Bucket><Name>secret-bucket</Name></Bucket>
+                        <Bucket><Name>dr-assets</Name></Bucket>
+                    </Buckets>
+                </ListAllMyBucketsResult>"#,
+            )
+        });
+
+        let config = Config {
+            access_key_id: Some("test_key".to_string()),
+            secret_access_key: Some("test_secret".to_string()),
+            endpoint_url: Some(endpoint.endpoint().to_string()),
+            force_path_style: true,
+            allowed_buckets: vec!["prod-data".to_string(), "dr-assets".to_string()],
+            ..Config::default()
+        };
+
+        let server = RustfsMcpServer::new(config).await.unwrap();
+        let output = server
+            .list_buckets(Parameters(ListBucketsRequest {
+                prefix: None,
+                max_buckets: None,
+                continuation_token: None,
+                bucket_region: None,
+            }))
+            .await;
+
+        assert!(output.contains("prod-data"), "{output}");
+        assert!(output.contains("dr-assets"), "{output}");
+        assert!(!output.contains("secret-bucket"), "{output}");
+        assert!(
+            output.contains("Filtered by --allowed-buckets (prod-data, dr-assets)"),
+            "{output}"
+        );
     }
 }

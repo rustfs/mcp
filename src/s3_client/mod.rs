@@ -28,7 +28,7 @@ mod detect_file_type;
 mod download_object;
 mod encryption;
 #[cfg(test)]
-mod fake_s3;
+pub(crate) mod fake_s3;
 mod get_object;
 mod head_object;
 mod health_check;
@@ -116,7 +116,14 @@ impl S3Client {
             debug!("Using custom endpoint: {}", endpoint);
         }
 
-        let credentials = Credentials::new(access_key, secret_key, None, None, "rustfs-mcp-server");
+        let session_token = config.normalized_session_token().map(str::to_string);
+        let credentials = Credentials::new(
+            access_key,
+            secret_key,
+            session_token,
+            None,
+            "rustfs-mcp-server",
+        );
 
         let mut config_builder = S3Config::builder()
             .credentials_provider(credentials)
@@ -198,6 +205,41 @@ mod tests {
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0].method, "HEAD");
         assert_eq!(requests[0].bucket, "locked");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_session_token_sent_as_security_token_header() {
+        let endpoint = FakeS3::start(|_| OK);
+
+        let config_with_token = Config {
+            access_key_id: Some("ASIAEXAMPLE".to_string()),
+            secret_access_key: Some("secret".to_string()),
+            session_token: Some("sts-session-token-123".to_string()),
+            endpoint_url: Some(endpoint.endpoint().to_string()),
+            force_path_style: true,
+            ..Config::default()
+        };
+        let client_with_token = S3Client::new(&config_with_token).await.unwrap();
+        assert!(client_with_token.bucket_is_reachable("prod").await);
+
+        let config_blank_token = Config {
+            access_key_id: Some("AKIAEXAMPLE".to_string()),
+            secret_access_key: Some("secret".to_string()),
+            session_token: Some("   ".to_string()),
+            endpoint_url: Some(endpoint.endpoint().to_string()),
+            force_path_style: true,
+            ..Config::default()
+        };
+        let client_blank_token = S3Client::new(&config_blank_token).await.unwrap();
+        assert!(client_blank_token.bucket_is_reachable("prod").await);
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0].header("x-amz-security-token"),
+            Some("sts-session-token-123")
+        );
+        assert_eq!(requests[1].header("x-amz-security-token"), None);
     }
 
     #[tokio::test]
