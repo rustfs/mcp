@@ -2,6 +2,56 @@
 
 All notable changes to this project will be documented in this file.
 
+## 0.9.2 - 2026-12-03
+
+Eleven new S3 tools expand the surface to 79 tools across 17 domains (Public Access Block, bucket policy status, Transfer Acceleration, Glacier/archive restore, S3 Select, and Bucket Ownership Controls), existing object and presigned URL tools gain conditional-write/KMS/tag/governance-bypass/versioning parity, runtime safety guardrails (`--read-only`, `--allowed-buckets`, and STS `--session-token`) arrive for production deployments, and Linux `io-uring` is now opt-in so `cargo install rustfs-mcp` works out of the box on every platform.
+
+### Added
+
+- Bucket Public Access Block tools: `get_public_access_block`, `put_public_access_block`, and `delete_public_access_block` to inspect, configure, and remove the four S3 public access block flags (`block_public_acls`, `ignore_public_acls`, `block_public_policy`, `restrict_public_buckets`), reporting unset buckets cleanly on AWS S3 and RustFS and noting MinIO's `NotImplemented` response
+- Bucket policy status tool: `get_bucket_policy_status` to check whether a bucket's policy grants public access (`is_public`), reporting buckets without a policy as private across AWS S3, RustFS, and MinIO
+- Transfer Acceleration tools: `get_bucket_accelerate_configuration` and `put_bucket_accelerate_configuration` (`Enabled` / `Suspended`), with backend behavior notes across AWS S3, RustFS, and MinIO
+- Archive restore tool & `head_object` restore reporting: `restore_object` submits Glacier/archive restore requests with `days >= 1` and optional retrieval tier (`Standard`, `Bulk`, `Expedited` inside `GlacierJobParameters`) and optional `version_id`, handling `202 Accepted`, `200 OK`, and `409 RestoreAlreadyInProgress`; `head_object` now parses and reports `x-amz-restore` (`ongoing-request` and `expiry-date`)
+- S3 Select tool: `select_object_content` runs SQL queries (`SELECT ... FROM S3Object`) over CSV, JSON, and Parquet objects (including `GZIP`/`BZIP2` compression, optional byte `scan_range_start`/`scan_range_end`, `version_id`, and UTF-8-safe truncation at `max_output_bytes`), supported on RustFS and MinIO
+- Bucket Ownership Controls tools: `get_bucket_ownership_controls`, `put_bucket_ownership_controls` (`BucketOwnerEnforced`, `BucketOwnerPreferred`, `ObjectWriter`), and `delete_bucket_ownership_controls`, handling `OwnershipControlsNotFoundError` cleanly on AWS S3
+- Parameter parity across existing tools:
+  - `upload_file`, `upload_content`, and `initiate_multipart_upload`: `kms_key_id`, `tagging`, and (`upload_file`/`upload_content`) conditional writes via `if_match` and `if_none_match` (`*` to prevent overwriting existing keys), with local validation requiring `server_side_encryption` of `aws:kms` or `aws:kms:dsse` when `kms_key_id` is set
+  - `copy_object`: `server_side_encryption`, `kms_key_id`, `tagging`, `tagging_directive` (`COPY` / `REPLACE`), and source conditional headers (`copy_source_if_match`, `copy_source_if_none_match`, `copy_source_if_modified_since`, `copy_source_if_unmodified_since`)
+  - `delete_object`, `delete_objects`, and `delete_object_versions`: `bypass_governance_retention` (only transmitted when `true`)
+  - `get_object`: `if_match`, `if_none_match`, `if_modified_since`, `if_unmodified_since`, and `version_id` in both `read` and `download` modes
+  - `head_object`: `part_number` (reports `parts_count`) and conditional read headers (`if_match`, `if_none_match`, `if_modified_since`, `if_unmodified_since`)
+  - `list_buckets`: `prefix`, `max_buckets` (validated `1..=10000`), `continuation_token`, and `bucket_region`
+  - `presigned_url`: `version_id`, `response_content_type`, and `response_content_disposition` for GET URLs; signed `content_type` (with matching `-H 'Content-Type: ...'` in the `curl` example) for PUT URLs, rejecting method-mismatched options locally
+- Temporary STS credentials and runtime safety guardrails:
+  - `--session-token` / `AWS_SESSION_TOKEN`: supports temporary STS / IAM role credentials (`X-Amz-Security-Token`), treating blank values as unset and never logging the token
+  - `--read-only` / `RUSTFS_MCP_READ_ONLY`: hides mutating tools from `tools/list` and `get_tool` and rejects mutating calls (including `get_object` in `download` mode) while permitting `list_*`, `get_*`, `head_*`, `select_object_content`, and `get_object` in `read` mode
+  - `--allowed-buckets` / `RUSTFS_MCP_ALLOWED_BUCKETS`: comma-separated bucket allowlist enforced across top-level bucket parameters, nested `put_bucket_replication` destinations, and `list_buckets` output
+- Prebuilt multi-platform GitHub Release binaries (`linux-musl` x86_64/arm64, macOS arm64/x86_64, Windows x86_64) with `SHA256SUMS`, `cargo-binstall` metadata, and native multi-arch Docker builds (`linux/amd64`, `linux/arm64`)
+
+### Changed
+
+- `io-uring` Cargo feature is now opt-in (`default = []`) rather than enabled by default, so plain `cargo install rustfs-mcp` and `cargo build --release` work without `RUSTFLAGS="--cfg tokio_unstable"` on Linux, macOS, and Windows; Linux users can still opt in with `--features io-uring`
+
+### Fixed
+
+- Forward `if_match` and `if_none_match` headers in `download_object` (`get_object` download mode)
+- Forward all six upload options (`server_side_encryption`, `kms_key_id`, `tagging`, `content_disposition`, `content_encoding`, `content_language`) in `initiate_multipart_upload`
+- Only send `x-amz-bypass-governance-retention` when `bypass_governance_retention` is `true` on `delete_objects` and `delete_object_versions`
+- Send `restore_object` retrieval tier in `GlacierJobParameters` (AWS S3 wire requirement), accept any `days >= 1`, fix `RestoreAlreadyInProgress` error handling, and set `restore_object` annotations to non-destructive/idempotent
+- Guard UTF-8 character boundaries when truncating `select_object_content` output, accept case-insensitive `file_header_info`, reject half-specified scan ranges, and use `QuoteFields::Asneeded`
+- Match AWS S3's `OwnershipControlsNotFoundError` in `get_bucket_ownership_controls`
+- Remove accidental `*.md` rule from `.gitignore` and fix unused test imports in `s3_client` tests
+
+### Documentation
+
+- Overhaul `README.md` with Docker / `cargo-binstall` / `crates.io` quick start, MCP client setup guides, runtime guardrail options, and the 79-tool / 17-domain reference table
+- Update `docs/tools.md` for all 79 tools and new parameters, with verified AWS S3 / RustFS / MinIO compatibility notes
+- Add and synchronize localized README guides across 8 additional languages (`docs/i18n/README.{zh-CN,fr,de,ja,ko,pt,es,ar}.md`)
+
+### Dependencies
+
+- Upgrade `aws-sdk-s3` to `1.163.0`, `rmcp` to `3.12.1`, `rustls` to `0.23.47`, `cc` to `1.12.0`, and `pin-project-lite` to `0.2.19` (replacing yanked `0.2.18`), and refresh GitHub Actions workflows
+
 ## 0.9.1 - 2026-11-28
 
 Bucket replication and request payment tools join the S3 surface, Object Lock reads report the same "not configured" semantics on all three backends — AWS S3, MinIO, and RustFS — matching the S3-standard error codes RustFS now answers with (rustfs/rustfs#9654), and every tool response surfaces the full SDK error chain.

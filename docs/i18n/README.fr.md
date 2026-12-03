@@ -3,7 +3,7 @@
 # RustFS MCP Server
 
 <p align="center">
-  <strong>Administration S3 complète et opérations objet pour assistants IA — 68 outils MCP dans un seul binaire Rust</strong>
+  <strong>Administration S3 complète et opérations objet pour assistants IA — 79 outils MCP dans un seul binaire Rust</strong>
 </p>
 
 <p align="center">
@@ -18,7 +18,7 @@
 
 <p align="center">
   <a href="https://docs.rustfs.com/">📖 Documentation</a> ·
-  <a href="../tools.md">🛠️ Référence des 68 outils</a> ·
+  <a href="../tools.md">🛠️ Référence des 79 outils</a> ·
   <a href="https://github.com/rustfs/mcp/issues">🐛 Signalements de bugs</a> ·
   <a href="https://github.com/rustfs/rustfs/discussions">💬 Discussions</a>
 </p>
@@ -72,7 +72,7 @@ Utilisez l'image Docker multi-architecture officielle (`rustfs/mcp:latest`, comp
 ### Option 2 : Installer via Cargo (`crates.io`)
 
 ```bash
-RUSTFLAGS="--cfg tokio_unstable" cargo install rustfs-mcp
+cargo install rustfs-mcp
 ```
 
 Ajoutez ensuite le serveur à la configuration de votre client MCP (Claude Desktop, Cursor, etc.) :
@@ -99,14 +99,14 @@ Demandez ensuite à votre assistant : **« Liste mes buckets »** (ou `"list my 
 
 ## 🎯 Pourquoi choisir RustFS MCP ?
 
-La plupart des serveurs MCP S3 se limitent à des commandes basiques `list` / `get` / `put` / `delete`. **RustFS MCP Server** fournit aux agents IA une véritable surface d'administration et d'exploitation S3 en production — **68 outils répartis en 15 domaines** — dans un binaire Rust unique, sûr en mémoire et testé contre **RustFS**, **AWS S3** et **MinIO**.
+La plupart des serveurs MCP S3 se limitent à des commandes basiques `list` / `get` / `put` / `delete`. **RustFS MCP Server** fournit aux agents IA une véritable surface d'administration et d'exploitation S3 en production — **79 outils répartis en 17 domaines** — dans un binaire Rust unique, sûr en mémoire et testé contre **RustFS**, **AWS S3** et **MinIO**.
 
 | Capacité | Serveurs MCP S3 classiques | RustFS MCP Server |
 | --- | --- | --- |
-| **Couverture S3** | 5 à 10 opérations CRUD de base (`list`, `get`, `put`, `delete`) | **68 outils** : Cycle de vie (Lifecycle), Réplication inter-buckets, Object Lock (WORM & Legal Hold), Upload multipart et `upload_part_copy` côté serveur, Versioning, Chiffrement (SSE-S3/KMS/DSSE), Stratégies de bucket et ACL vérifiées par relecture, CORS, Notifications d'événements, Journaux d'accès, Sites statiques, Tagging, Request Payment, URL présignées, Lectures partielles et conditionnelles |
-| **Sécurité pour agents IA** | Indications minimales ou absentes | **Annotations d'outils MCP complètes** (`readOnlyHint`, `destructiveHint`, `idempotentHint`), validation locale avant mutation, vérification par relecture des ACL et suppressions de réplication, et chaîne complète d'erreurs SDK (`{:#}`) |
-| **Parité multi-backends** | Souvent limité à AWS ou analyse d'erreurs fragile | Comportement normalisé sur **RustFS**, **AWS S3** et **MinIO** (états « non configuré » d'Object Lock, règles de réplication de site RustFS, détection d'ACL non appliquées, réinitialisation par PUT vide) |
-| **Déploiement & Runtime** | Environnement Python/Node et arbre de dépendances | Binaire natif **Rust** unique + image Docker multi-arch publiée (`linux/amd64`, `linux/arm64`), `io_uring` Linux optionnel, licence **Apache-2.0** |
+| **Couverture S3** | 5 à 10 opérations CRUD de base (`list`, `get`, `put`, `delete`) | **79 outils** : Public Access Block et statut de stratégie, Bucket Ownership Controls, Transfer Acceleration, Restauration Glacier et S3 Select, Cycle de vie (Lifecycle), Réplication inter-buckets, Object Lock (WORM & Legal Hold), Upload multipart et `upload_part_copy` côté serveur, Versioning, Chiffrement (SSE-S3/KMS/DSSE), Stratégies de bucket et ACL vérifiées par relecture, CORS, Notifications d'événements, Journaux d'accès, Sites statiques, Tagging, Request Payment, URL présignées, Écritures conditionnelles et lectures partielles |
+| **Sécurité et garde-fous IA** | Indications minimales ou absentes | **Annotations d'outils MCP complètes** (`readOnlyHint`, `destructiveHint`, `idempotentHint`), mode `--read-only` et liste blanche `--allowed-buckets` côté serveur, prise en charge des jetons STS temporaires (`--session-token`), validation locale avant mutation, vérification par relecture des ACL et suppressions de réplication, et chaîne complète d'erreurs SDK (`{:#}`) |
+| **Parité multi-backends** | Souvent limité à AWS ou analyse d'erreurs fragile | Comportement normalisé sur **RustFS**, **AWS S3** et **MinIO** — gère proprement les spécificités de chaque backend (états « non configuré » d'Object Lock / Public Access Block / Ownership Controls, conservation des règles de réplication de site RustFS, détection d'ACL non appliquées, réinitialisation par PUT vide) |
+| **Déploiement & Runtime** | Environnement Python/Node et arbre de dépendances | Binaire natif **Rust** unique + archives précompilées (`cargo-binstall`) + image Docker multi-arch publiée (`linux/amd64`, `linux/arm64`), `io_uring` Linux optionnel, licence **Apache-2.0** |
 
 ---
 
@@ -119,7 +119,7 @@ Téléchargez l'image officielle multi-architecture depuis Docker Hub (`linux/am
 ```bash
 docker pull rustfs/mcp:latest
 # Ou épinglez une version précise :
-docker pull rustfs/mcp:0.9.1
+docker pull rustfs/mcp:0.9.2
 ```
 
 Pour permettre à votre assistant de téléverser des fichiers locaux (`upload_file`, `upload_part`) ou d'enregistrer des téléchargements (`get_object` en mode `download`) depuis le conteneur, montez un dossier hôte :
@@ -151,7 +151,7 @@ Pour permettre à votre assistant de téléverser des fichiers locaux (`upload_f
 
 ### 2. Binaires précompilés & `cargo-binstall`
 
-À partir des versions publiées depuis cette branche, les archives précompilées et `SHA256SUMS` sont disponibles sur [GitHub Releases](https://github.com/rustfs/mcp/releases) pour :
+Les archives précompilées et `SHA256SUMS` sont publiées sur [GitHub Releases](https://github.com/rustfs/mcp/releases) pour :
 
 - **Linux** : `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` (binaires statiques)
 - **macOS** : `aarch64-apple-darwin` (Apple Silicon), `x86_64-apple-darwin` (Intel)
@@ -168,14 +168,12 @@ cargo binstall rustfs-mcp
 Nécessite Rust 1.85+ (édition Rust 2024).
 
 ```bash
-# Version actuelle sur crates.io (v0.9.1 active io-uring par défaut et requiert tokio_unstable) :
-RUSTFLAGS="--cfg tokio_unstable" cargo install rustfs-mcp
+# Installation standard (fonctionne immédiatement sous Linux, macOS et Windows) :
+cargo install rustfs-mcp
 
-# Ou installer v0.9.1 sans io-uring / tokio_unstable (recommandé sous macOS et Windows) :
-cargo install rustfs-mcp --no-default-features
+# Optionnel : activer le support io-uring sous Linux :
+RUSTFLAGS="--cfg tokio_unstable" cargo install rustfs-mcp --features io-uring
 ```
-
-> **Note pour les prochaines versions :** Sur `main` et les versions postérieures à `v0.9.1`, `io-uring` est optionnel (`default = []`) : un simple `cargo install rustfs-mcp` fonctionne immédiatement sur toutes les plateformes. Pour activer `io_uring` sous Linux : `RUSTFLAGS="--cfg tokio_unstable" cargo install rustfs-mcp --features io-uring`.
 
 ### 4. Compiler depuis les sources
 
@@ -277,6 +275,8 @@ claude mcp add rustfs \
         "--access-key-id", "your_access_key",
         "--secret-access-key", "your_secret_key",
         "--region", "us-east-1",
+        "--read-only",
+        "--allowed-buckets", "prod-data,dr-assets",
         "--log-level", "info"
       ]
     }
@@ -292,42 +292,46 @@ Les arguments CLI priment sur les variables d'environnement. Exécutez `rustfs-m
 | --- | --- | --- | --- | --- |
 | `--access-key-id` | `AWS_ACCESS_KEY_ID` | Oui | — | Clé d'accès S3 / AWS (Access Key ID) |
 | `--secret-access-key` | `AWS_SECRET_ACCESS_KEY` | Oui | — | Clé secrète S3 / AWS (Secret Access Key) |
+| `--session-token` | `AWS_SESSION_TOKEN` | Non | — | Jeton de session temporaire AWS STS / IAM optionnel |
 | `--region` | `AWS_REGION` | Non | `us-east-1` | Région utilisée pour la signature des requêtes S3 |
 | `--endpoint-url` | `AWS_ENDPOINT_URL` | Non | AWS S3 par défaut | URL d'endpoint S3 personnalisé (RustFS, MinIO, LocalStack, etc.) |
 | `--force-path-style` | — | Non | `false` (auto-activé pour les endpoints personnalisés) | Force l'adressage S3 en mode path-style |
+| `--read-only` | `RUSTFS_MCP_READ_ONLY` | Non | `false` | Masque et bloque tous les outils de mutation (y compris `get_object` en mode `download`) ; seuls les appels de lecture, listage et S3 Select sont servis |
+| `--allowed-buckets` | `RUSTFS_MCP_ALLOWED_BUCKETS` | Non | Tous les buckets | Liste blanche de buckets séparés par des virgules appliquée aux arguments d'outils, aux destinations de réplication et à la sortie de `list_buckets` |
 | `--log-level` | `RUST_LOG` | Non | `rustfs_mcp_server=info` | Filtre de journaux (écrits sur `stderr` pour préserver `stdout` MCP stdio) |
 
 ### Exemples de prompts à essayer
 
-- **Exploration et audit :** *« Liste mes buckets, vérifie si le versioning et le chiffrement sont activés sur `prod-data`, puis affiche les 20 objets les plus récents sous `reports/2026/`. »*
-- **Automatisation du cycle de vie :** *« Inspecte les règles de cycle de vie de `analytics-raw`, puis ajoute une règle expirant les objets sous `tmp/` après 7 jours et abandonnant les uploads multipart incomplets après 3 jours. »*
+- **Exploration et audit de sécurité :** *« Liste mes buckets, vérifie Public Access Block, le statut public de la stratégie, le versioning et le chiffrement sur `prod-data`, puis affiche les 20 objets les plus récents sous `reports/2026/`. »*
+- **Interroger les données sur place (S3 Select) :** *« Utilise S3 Select pour renvoyer les 10 premières lignes d'erreur (`level = 'ERROR'`) depuis `logs/2026-12-01.csv.gz` dans `app-logs`. »*
+- **Cycle de vie et restauration d'archives :** *« Inspecte les règles de cycle de vie de `analytics-raw`, ajoute une règle expirant les objets sous `tmp/` après 7 jours et demande une restauration `Standard` de 7 jours pour `archive/2024.parquet`. »*
 - **Object Lock (conformité WORM) :** *« Crée un bucket `audit-archive` avec Object Lock activé, définis une rétention par défaut `GOVERNANCE` de 90 jours et vérifie la rétention ainsi que le legal hold de `2026/q4.parquet`. »*
 - **Réplication inter-buckets :** *« Lis la configuration de réplication de `prod-assets` et ajoute une règle répliquant les objets tagués `tier=critical` vers `dr-assets`. »*
 - **Gros fichiers et partage :** *« Liste les uploads multipart en cours dans `media-uploads`, annule ceux qui sont obsolètes et génère une URL présignée de téléchargement valable 1 heure pour `releases/app.tar.gz`. »*
 
 ### Dépannage
 
-- **`compile_error!: feature io-uring requires cfg tokio_unstable`** : Pour `v0.9.1`, utilisez `RUSTFLAGS="--cfg tokio_unstable" cargo install rustfs-mcp`, ou désactivez `io-uring` via `cargo install rustfs-mcp --no-default-features`.
+- **`compile_error!: feature io-uring requires cfg tokio_unstable`** : Se produit uniquement lorsque vous activez `--features io-uring` (ou installez l'ancienne `v0.9.1`). Passez `RUSTFLAGS="--cfg tokio_unstable"` lors de la compilation avec `--features io-uring`, ou omettez cette fonctionnalité pour une compilation standard.
 - **Docker ne parvient pas à joindre `http://localhost:9000`** : Dans un conteneur, `localhost` désigne le conteneur lui-même. Utilisez `http://host.docker.internal:9000` sous macOS/Windows, ou ajoutez `"--network", "host"` dans `args` sous Linux.
 - **Chemins de fichiers locaux avec Docker** : Pour `upload_file`, `upload_part` ou `get_object` (`mode: "download"`), montez votre dossier local dans le conteneur (ex. `-v /Users/vous/fichiers:/data`) et référencez `/data/...`.
 - **Journaux de débogage** : Définissez `RUST_LOG=debug` ou `--log-level debug`. Tous les journaux sont envoyés sur `stderr` sans jamais perturber le flux JSON-RPC `stdio`.
 
 ---
 
-## 🛠️ Outils S3 pris en charge (68 outils)
+## 🛠️ Outils S3 pris en charge (79 outils)
 
-Chaque outil inclut des annotations MCP (`readOnlyHint`, `destructiveHint`, `idempotentHint`) afin que votre client sache quand demander une confirmation. Consultez **[`docs/tools.md`](../tools.md)** pour la référence complète des paramètres, avertissements et spécificités RustFS / AWS S3 / MinIO des 68 outils.
+Chaque outil inclut des annotations MCP (`readOnlyHint`, `destructiveHint`, `idempotentHint`) afin que votre client sache quand demander une confirmation. Consultez **[`docs/tools.md`](../tools.md)** pour la référence complète des paramètres, avertissements et spécificités RustFS / AWS S3 / MinIO des 79 outils.
 
 | Domaine | Nb | Outils |
 | --- | :---: | --- |
 | **[Gestion et inspection des buckets](../tools.md#bucket-management--inspection)** | 5 | `list_buckets`, `create_bucket`, `delete_bucket`, `head_bucket`, `get_bucket_location` |
-| **[Opérations et inspection des objets](../tools.md#object-operations--inspection)** | 10 | `list_objects`, `get_object`, `upload_file`, `upload_content`, `copy_object`, `head_object`, `get_object_attributes`, `presigned_url`, `delete_object`, `delete_objects` |
+| **[Opérations et inspection des objets](../tools.md#object-operations--inspection)** | 12 | `list_objects`, `get_object`, `upload_file`, `upload_content`, `copy_object`, `head_object`, `get_object_attributes`, `restore_object`, `select_object_content`, `presigned_url`, `delete_object`, `delete_objects` |
 | **[Uploads multipart et assemblage côté serveur](../tools.md#multipart-uploads--server-side-assembly)** | 7 | `initiate_multipart_upload`, `upload_part`, `upload_part_copy`, `list_parts`, `list_multipart_uploads`, `complete_multipart_upload`, `abort_multipart_upload` |
 | **[Gestion des versions (Versioning)](../tools.md#versioning)** | 4 | `get_bucket_versioning`, `put_bucket_versioning`, `list_object_versions`, `delete_object_versions` |
 | **[Object Lock (WORM et Legal Hold)](../tools.md#object-lock-worm-retention--legal-hold)** | 6 | `get_bucket_lock_configuration`, `put_bucket_lock_configuration`, `get_object_retention`, `put_object_retention`, `get_object_legal_hold`, `put_object_legal_hold` |
 | **[Cycle de vie des buckets](../tools.md#bucket-lifecycle)** | 3 | `get_bucket_lifecycle`, `put_bucket_lifecycle`, `delete_bucket_lifecycle` |
 | **[Réplication inter-buckets](../tools.md#cross-bucket-replication)** | 3 | `get_bucket_replication`, `put_bucket_replication`, `delete_bucket_replication` |
-| **[Contrôle d'accès (Stratégies & ACL)](../tools.md#access-control-bucket-policies--acls)** | 7 | `get_bucket_policy`, `put_bucket_policy`, `delete_bucket_policy`, `get_bucket_acl`, `put_bucket_acl`, `get_object_acl`, `put_object_acl` |
+| **[Contrôle d'accès (Stratégies, Public Access Block & ACL)](../tools.md#access-control-bucket-policies--acls)** | 11 | `get_bucket_policy`, `put_bucket_policy`, `delete_bucket_policy`, `get_bucket_policy_status`, `get_public_access_block`, `put_public_access_block`, `delete_public_access_block`, `get_bucket_acl`, `put_bucket_acl`, `get_object_acl`, `put_object_acl` |
 | **[Chiffrement côté serveur](../tools.md#server-side-encryption)** | 3 | `get_bucket_encryption`, `put_bucket_encryption`, `delete_bucket_encryption` |
 | **[Balisage (Tagging) buckets & objets](../tools.md#bucket--object-tagging)** | 6 | `get_bucket_tagging`, `put_bucket_tagging`, `delete_bucket_tagging`, `get_object_tagging`, `put_object_tagging`, `delete_object_tagging` |
 | **[CORS](../tools.md#cors)** | 3 | `get_bucket_cors`, `put_bucket_cors`, `delete_bucket_cors` |
@@ -335,6 +339,8 @@ Chaque outil inclut des annotations MCP (`readOnlyHint`, `destructiveHint`, `ide
 | **[Journaux d'accès serveur](../tools.md#server-access-logging)** | 3 | `get_bucket_logging`, `put_bucket_logging`, `delete_bucket_logging` |
 | **[Hébergement de site statique](../tools.md#static-website-hosting)** | 3 | `get_bucket_website`, `put_bucket_website`, `delete_bucket_website` |
 | **[Paiement par le demandeur](../tools.md#request-payment)** | 2 | `get_bucket_request_payment`, `put_bucket_request_payment` |
+| **[Accélération de transfert (Transfer Acceleration)](../tools.md#transfer-acceleration)** | 2 | `get_bucket_accelerate_configuration`, `put_bucket_accelerate_configuration` |
+| **[Contrôles de propriété de bucket (Ownership Controls)](../tools.md#bucket-ownership-controls)** | 3 | `get_bucket_ownership_controls`, `put_bucket_ownership_controls`, `delete_bucket_ownership_controls` |
 
 ---
 
@@ -343,42 +349,52 @@ Chaque outil inclut des annotations MCP (`readOnlyHint`, `destructiveHint`, `ide
 ```text
 rustfs-mcp/
 ├── src/
-│   ├── main.rs                # Point d'entrée, analyse CLI et démarrage MCP stdio
-│   ├── lib.rs                 # Exports de bibliothèque et API publique
-│   ├── config.rs              # Gestion de configuration et options CLI/env
-│   ├── server/                # Couche protocole MCP
-│   │   ├── mod.rs             # Enregistrement (rmcp tool_router) et 68 gestionnaires d'outils
-│   │   ├── requests.rs        # Types de requêtes d'outils (schémas JSON)
-│   │   ├── read_mode.rs       # Mode lecture de get_object
-│   │   ├── download_mode.rs   # Mode téléchargement de get_object
-│   │   ├── format_error.rs    # Formatage d'erreurs avec chaîne causale SDK complète
-│   │   ├── lifecycle.rs       # Résumés lisibles des règles de cycle de vie
-│   │   ├── object_lock.rs     # Notes de lecture Object Lock
-│   │   ├── replication.rs     # Résumés lisibles des règles de réplication
-│   │   ├── request_payment.rs # Notes spécifiques aux backends pour Request Payment
-│   │   └── shell_quote.rs     # Échappement shell pour commandes d'exemple
-│   └── s3_client/             # Couche S3 : un module par opération/domaine S3
-│       ├── mod.rs             # Construction du client et ré-exports
-│       ├── fake_s3.rs         # Tests uniquement : endpoint S3 simulé en mémoire
-│       ├── bucket_admin/      # head_bucket, région, stratégies, request payment
-│       ├── acl/               # ACL de bucket et d'objet (vérifiées par relecture)
-│       ├── cors/              # Configuration CORS
-│       ├── encryption/        # Chiffrement côté serveur par défaut
-│       ├── lifecycle/         # Règles de cycle de vie typées et validation locale
-│       ├── logging/           # Journaux d'accès serveur
-│       ├── multipart_uploads/ # Gestion multipart et upload_part_copy
-│       ├── notification/      # Configurations de notifications d'événements
-│       ├── object_lock/       # Configuration Object Lock, rétention et legal hold
-│       ├── replication/       # Règles de réplication typées et validation locale
-│       ├── tagging/           # Jeux de tags de bucket et d'objet
-│       ├── versioning/        # État du versioning et versions d'objets
-│       ├── website/           # Configuration de site web statique
-│       └── …                  # Fichiers par opération (get_object, upload_file, presigned_url, …)
+│   ├── main.rs                    # Point d'entrée, analyse CLI et démarrage MCP stdio
+│   ├── lib.rs                     # Exports de bibliothèque et API publique
+│   ├── config.rs                  # Gestion de configuration, jeton STS et options garde-fous CLI/env
+│   ├── server/                    # Couche protocole MCP
+│   │   ├── mod.rs                 # Enregistrement (rmcp tool_router) et 79 gestionnaires d'outils
+│   │   ├── guard.rs               # Application à l'exécution de --read-only et --allowed-buckets
+│   │   ├── requests.rs            # Types de requêtes d'outils (schémas JSON)
+│   │   ├── read_mode.rs           # Mode lecture de get_object
+│   │   ├── download_mode.rs       # Mode téléchargement de get_object
+│   │   ├── format_error.rs        # Formatage d'erreurs avec chaîne causale SDK complète
+│   │   ├── accelerate.rs          # Notes de réponse pour Transfer Acceleration
+│   │   ├── lifecycle.rs           # Résumés lisibles des règles de cycle de vie
+│   │   ├── object_lock.rs         # Notes de lecture Object Lock
+│   │   ├── ownership_controls.rs  # Notes de réponse pour Bucket Ownership Controls
+│   │   ├── policy_status.rs       # Notes sur le statut public des stratégies de bucket
+│   │   ├── public_access_block.rs # Résumés et notes Public Access Block
+│   │   ├── replication.rs         # Résumés lisibles des règles de réplication
+│   │   ├── request_payment.rs     # Notes spécifiques aux backends pour Request Payment
+│   │   ├── restore.rs             # Notes de restauration Glacier/archives
+│   │   ├── select_content.rs      # Formatage des réponses S3 Select
+│   │   └── shell_quote.rs         # Échappement shell pour commandes d'exemple
+│   └── s3_client/                 # Couche S3 : un module par opération/domaine S3
+│       ├── mod.rs                 # Construction du client (jetons STS inclus) et ré-exports
+│       ├── fake_s3.rs             # Tests uniquement : endpoint S3 simulé en mémoire
+│       ├── accelerate/            # Configuration Transfer Acceleration de bucket
+│       ├── acl/                   # ACL de bucket et d'objet (vérifiées par relecture)
+│       ├── bucket_admin/          # head_bucket, région, stratégies, statut de stratégie, request payment
+│       ├── cors/                  # Configuration CORS
+│       ├── encryption/            # Chiffrement côté serveur par défaut
+│       ├── lifecycle/             # Règles de cycle de vie typées et validation locale
+│       ├── logging/               # Journaux d'accès serveur
+│       ├── multipart_uploads/     # Gestion multipart et upload_part_copy
+│       ├── notification/          # Configurations de notifications d'événements
+│       ├── object_lock/           # Configuration Object Lock, rétention et legal hold
+│       ├── ownership_controls/    # Configuration Bucket Ownership Controls
+│       ├── public_access_block/   # Configuration Bucket Public Access Block
+│       ├── replication/           # Règles de réplication typées et validation locale
+│       ├── tagging/               # Jeux de tags de bucket et d'objet
+│       ├── versioning/            # État du versioning et versions d'objets
+│       ├── website/               # Configuration de site web statique
+│       └── …                      # Fichiers par opération (get_object, restore_object, select_object_content, …)
 ├── docs/
-│   ├── tools.md               # Référence complète des paramètres des 68 outils
-│   └── i18n/                  # README et guides d'utilisation multilingues (8 langues)
-├── Dockerfile                 # Dockerfile multi-étapes à la racine (io-uring optionnel)
-└── Cargo.toml                 # Métadonnées du crate, fonctionnalités et config cargo-binstall
+│   ├── tools.md                   # Référence complète des paramètres des 79 outils
+│   └── i18n/                      # README et guides d'utilisation multilingues (8 langues)
+├── Dockerfile                     # Dockerfile multi-étapes à la racine (io-uring optionnel)
+└── Cargo.toml                     # Métadonnées du crate, fonctionnalités et config cargo-binstall
 ```
 
 ---
