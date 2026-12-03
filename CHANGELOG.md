@@ -50,7 +50,7 @@ Eleven new S3 tools expand the surface to 79 tools across 17 domains (Public Acc
 
 ### Dependencies
 
-- Upgrade `aws-sdk-s3` to `1.163.0`, `rustls` to `0.23.47`, `cc` to `1.12.0`, and refresh GitHub Actions workflows
+- Upgrade `aws-sdk-s3` to `1.163.0`, `rmcp` to `3.12.1`, `rustls` to `0.23.47`, `cc` to `1.12.0`, and `pin-project-lite` to `0.2.19` (replacing yanked `0.2.18`), and refresh GitHub Actions workflows
 
 ## 0.9.1 - 2026-11-28
 
