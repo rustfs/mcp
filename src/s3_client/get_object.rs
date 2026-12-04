@@ -28,6 +28,16 @@ impl S3Client {
     ) -> Result<GetObjectResult> {
         info!("Getting object: s3://{}/{}", bucket_name, object_key);
 
+        // An SSE-C read only travels as the pair — `AES256` with the key it
+        // was written under — and the pair is validated before anything is
+        // sent, so a half-specified pair or a misspelled algorithm fails
+        // locally instead of leaving as an unencrypted GET.
+        let sse_key_md5 = super::validate_sse_customer_pair(
+            options.sse_customer_algorithm.as_deref(),
+            options.sse_customer_key.as_deref(),
+        )?
+        .or(options.sse_customer_key_md5);
+
         let mut request = self.client.get_object().bucket(bucket_name).key(object_key);
 
         if let Some(version_id) = &options.version_id {
@@ -97,13 +107,16 @@ impl S3Client {
 
         // An SSE-C-encrypted object only answers reads that carry the key
         // it was written with.
-        if let (Some(algorithm), Some(key)) =
-            (&options.sse_customer_algorithm, &options.sse_customer_key)
-        {
+        if let Some(key) = &options.sse_customer_key {
             request = request
-                .sse_customer_algorithm(algorithm.as_str())
+                .sse_customer_algorithm(
+                    options
+                        .sse_customer_algorithm
+                        .as_deref()
+                        .unwrap_or("AES256"),
+                )
                 .sse_customer_key(key);
-            if let Some(key_md5) = &options.sse_customer_key_md5 {
+            if let Some(key_md5) = &sse_key_md5 {
                 request = request.sse_customer_key_md5(key_md5);
             }
         }
@@ -221,5 +234,125 @@ mod override_tests {
             "the expires override reaches the query string"
         );
         assert_eq!(request.header("x-amz-checksum-mode"), Some("ENABLED"));
+    }
+}
+
+/// SSE-C reads travel as the validated pair, or they do not travel at all.
+#[cfg(test)]
+mod sse_c_tests {
+    use super::*;
+    use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+    /// The base64-encoded 32-byte key `01234567890123456789012345678901`.
+    const SSE_KEY: &str = "MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MEA=";
+    /// Its MD5, base64-encoded.
+    const SSE_KEY_MD5: &str = "V3TvT/tj7W6+pjtmO2Hfkw==";
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_sse_c_pair_travels_as_headers_with_locally_computed_md5() {
+        let endpoint = FakeS3::start(|_| Answer::ok("hello"));
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        client
+            .get_object(
+                "bucket",
+                "doc.txt",
+                GetObjectOptions {
+                    sse_customer_algorithm: Some("AES256".to_string()),
+                    sse_customer_key: Some(SSE_KEY.to_string()),
+                    ..GetObjectOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let request = &endpoint.requests()[0];
+        assert_eq!(
+            request.header("x-amz-server-side-encryption-customer-algorithm"),
+            Some("AES256")
+        );
+        assert_eq!(
+            request.header("x-amz-server-side-encryption-customer-key"),
+            Some(SSE_KEY)
+        );
+        assert_eq!(
+            request.header("x-amz-server-side-encryption-customer-key-md5"),
+            Some(SSE_KEY_MD5)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_half_specified_and_misspelled_sse_c_reads_fail_before_sending() {
+        let endpoint = FakeS3::start(|_| Answer::ok("hello"));
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        async fn refuse(
+            label: &str,
+            client: &S3Client,
+            endpoint: &FakeS3,
+            options: GetObjectOptions,
+        ) -> String {
+            let error = client
+                .get_object("bucket", "doc.txt", options)
+                .await
+                .expect_err(label)
+                .to_string();
+            assert_eq!(
+                endpoint.requests().len(),
+                0,
+                "{label}: nothing may reach the endpoint"
+            );
+            error
+        }
+
+        let error = refuse(
+            "key without algorithm",
+            &client,
+            &endpoint,
+            GetObjectOptions {
+                sse_customer_key: Some(SSE_KEY.to_string()),
+                ..GetObjectOptions::default()
+            },
+        )
+        .await;
+        assert!(error.contains("go together"), "{error}");
+
+        let error = refuse(
+            "algorithm without key",
+            &client,
+            &endpoint,
+            GetObjectOptions {
+                sse_customer_algorithm: Some("AES256".to_string()),
+                ..GetObjectOptions::default()
+            },
+        )
+        .await;
+        assert!(error.contains("go together"), "{error}");
+
+        let error = refuse(
+            "non-AES256 algorithm",
+            &client,
+            &endpoint,
+            GetObjectOptions {
+                sse_customer_algorithm: Some("aws:kms".to_string()),
+                sse_customer_key: Some(SSE_KEY.to_string()),
+                ..GetObjectOptions::default()
+            },
+        )
+        .await;
+        assert!(error.contains("AES256"), "{error}");
+
+        let error = refuse(
+            "key that does not decode to 32 bytes",
+            &client,
+            &endpoint,
+            GetObjectOptions {
+                sse_customer_algorithm: Some("AES256".to_string()),
+                sse_customer_key: Some("c2hvcnQ=".to_string()),
+                ..GetObjectOptions::default()
+            },
+        )
+        .await;
+        assert!(error.contains("32 bytes"), "{error}");
     }
 }

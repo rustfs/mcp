@@ -131,9 +131,9 @@ Retrieve an object from S3 with two operation modes: read content directly or do
 - `response_cache_control` (string, optional): Override the `Cache-Control` this read answers with (read mode)
 - `response_content_disposition` (string, optional): Override the `Content-Disposition` this read answers with, e.g. `attachment; filename=x` (read mode)
 - `response_content_encoding` (string, optional): Override the `Content-Encoding` this read answers with (read mode)
-- `checksum_mode` (boolean, optional): Ask the storage backend to report the checksum the object was stored with (default false)
-- `sse_customer_algorithm` (string, optional): `AES256` (exact spelling); `sse_customer_key` goes with it
-- `sse_customer_key` (string, optional): The base64-encoded 32-byte key an SSE-C-encrypted object was written with; the key's MD5 is computed locally and a bad key fails before the request
+- `checksum_mode` (boolean, optional): Ask the storage backend to report the checksum the object was stored with (read mode; default false)
+- `sse_customer_algorithm` (string, optional): `AES256` (exact spelling); goes together with `sse_customer_key` (both modes; half-specified pairs and non-`AES256` algorithms fail locally)
+- `sse_customer_key` (string, optional): The base64-encoded 32-byte key an SSE-C-encrypted object was written with; the key's MD5 is computed locally and a bad key fails before the request (both modes)
 
 ### `upload_file`
 
