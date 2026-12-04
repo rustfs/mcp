@@ -876,7 +876,7 @@ Remove every notification rule from a bucket. Object events of the bucket are th
 
 - `bucket_name` (string): Name of the S3 bucket
 
-The configuration is cleared with an empty `put_bucket_notification_configuration` request instead of S3's own DELETE operation, which some S3-compatible servers do not support.
+The current configuration is read first: a bucket that delivers no notifications is reported as such and nothing is sent — some storage backends refuse even an empty notification write (RustFS refuses every notification request until a target is configured on the server). A bucket whose notifications are managed by EventBridge is refused for the same reason as in `get_bucket_notification`: putting rules back over it would disable EventBridge. The configuration is cleared with an empty `put_bucket_notification_configuration` request instead of S3's own DELETE operation, which some S3-compatible servers do not support.
 
 ---
 
@@ -910,7 +910,7 @@ Disable server access logging for a bucket. Logs that were already written stay 
 
 - `bucket_name` (string): Name of the S3 bucket
 
-The configuration is cleared with an empty `put_bucket_logging` request instead of S3's own DELETE operation, which some S3-compatible servers do not support.
+The current configuration is read first: a bucket that records no access logs is reported as such and nothing is sent. The configuration is cleared with an empty `put_bucket_logging` request instead of S3's own DELETE operation, which some S3-compatible servers do not support.
 
 ---
 
