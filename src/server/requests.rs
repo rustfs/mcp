@@ -2555,3 +2555,90 @@ pub struct AdminBucketUsageRequest {
     )]
     pub max_entries: Option<u32>,
 }
+
+/// Request payload naming one IAM identity by its access key.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminAccessKeyRequest {
+    #[schemars(description = "Access key of the IAM user or service account")]
+    pub access_key: String,
+}
+
+/// Request payload for creating or updating an IAM user.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminAddUserRequest {
+    #[schemars(description = "Access key (name) of the IAM user to create or update")]
+    pub user_name: String,
+    #[schemars(
+        description = "Secret key for the user (at least 8 characters); shown in this call only"
+    )]
+    pub secret_key: String,
+    #[serde(default)]
+    #[schemars(description = "User status: enabled (default) or disabled")]
+    pub status: Option<String>,
+}
+
+/// Request payload for attaching a canned policy to a user or group.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminSetUserPolicyRequest {
+    #[schemars(description = "Name of the canned policy to attach")]
+    pub policy_name: String,
+    #[schemars(description = "Name of the user or group the policy is attached to")]
+    pub user_or_group: String,
+    #[serde(default)]
+    #[schemars(description = "Set true when user_or_group names a group (default: false)")]
+    pub is_group: bool,
+}
+
+/// Request payload naming one IAM group.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminGroupRequest {
+    #[schemars(description = "Name of the IAM group")]
+    pub group: String,
+}
+
+/// Request payload naming one canned policy.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminPolicyNameRequest {
+    #[schemars(description = "Name of the canned policy")]
+    pub name: String,
+}
+
+/// Request payload for storing a canned policy document.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminAddPolicyRequest {
+    #[schemars(description = "Name of the canned policy to create or replace")]
+    pub name: String,
+    #[schemars(
+        description = "The policy document as a JSON object (Version + Statement), e.g. {\"Version\":\"2012-10-17\",\"Statement\":[...]}"
+    )]
+    pub policy: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+/// Request payload for creating a service account.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminAddServiceAccountRequest {
+    #[serde(default)]
+    #[schemars(
+        description = "User the service account is created for (default: the calling admin)"
+    )]
+    pub target_user: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional display name of the service account")]
+    pub name: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional description of the service account")]
+    pub description: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional inline session policy as a JSON object that narrows the account below the target user's permissions"
+    )]
+    pub policy: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+}
+
+/// Request payload listing service accounts.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminListServiceAccountsRequest {
+    #[serde(default)]
+    #[schemars(description = "User whose service accounts are listed (default: all)")]
+    pub user: Option<String>,
+}

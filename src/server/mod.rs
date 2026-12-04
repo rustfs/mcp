@@ -6333,6 +6333,585 @@ impl RustfsMcpServer {
         ];
         Self::admin_json_answer("Account info retrieved!", fields, &value)
     }
+    #[tool(
+        description = "Admin: list the IAM users with their status and attached policy. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_list_users(&self) -> String {
+        let value = match self.admin_get("/rustfs/admin/v3/list-users").await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to list the IAM users", e),
+        };
+        let mut lines = String::new();
+        if let Some(users) = value.as_object() {
+            for (name, info) in users {
+                let status = info.get("status").and_then(|v| v.as_str()).unwrap_or("?");
+                let policy = info
+                    .get("policyName")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-");
+                lines.push_str(&format!("• {name}: {status}, policy: {policy}\n"));
+            }
+        }
+        let fields = vec![("Users", users_count(&value))];
+        let mut text = Self::admin_json_answer("IAM users listed!", fields, &value);
+        if !lines.is_empty() {
+            text.push_str(&format!("\n**Users:**\n{lines}"));
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: show one IAM user's status, attached policy, and groups. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_get_user(
+        &self,
+        Parameters(req): Parameters<AdminAccessKeyRequest>,
+    ) -> String {
+        let path = format!(
+            "/rustfs/admin/v3/user-info?accessKey={}",
+            urlencoding::encode(&req.access_key)
+        );
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to read the IAM user '{}'", req.access_key),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Access Key", req.access_key.clone()),
+            (
+                "Status",
+                value
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Policy",
+                value
+                    .get("policyName")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("none (inherits only)")
+                    .to_string(),
+            ),
+            (
+                "Groups",
+                value
+                    .get("memberOf")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "[]".into()),
+            ),
+            (
+                "Updated At",
+                value
+                    .get("updatedAt")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+        ];
+        Self::admin_json_answer("IAM user retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: create an IAM user (or update one) with a secret key and enabled/disabled status. The secret travels in the tool call - share it carefully. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_add_user(&self, Parameters(req): Parameters<AdminAddUserRequest>) -> String {
+        let path = format!(
+            "/rustfs/admin/v3/add-user?accessKey={}",
+            urlencoding::encode(&req.user_name)
+        );
+        let body = serde_json::json!({
+            "secretKey": req.secret_key,
+            "status": req.status.as_deref().unwrap_or("enabled"),
+        });
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.put_json(&path, &body).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to create the IAM user '{}'", req.user_name),
+                    e,
+                );
+            }
+        };
+        let note = format!(
+            "The user '{}' is created (or updated) with status {}. Attach a policy with \
+             admin_set_user_policy - without one the user can do nothing. The secret key \
+             was provided in this call: store it now, it is not shown again.",
+            req.user_name,
+            req.status.as_deref().unwrap_or("enabled")
+        );
+        Self::admin_json_answer("IAM user created!", vec![("Note", note)], &value)
+    }
+
+    #[tool(
+        description = "Admin: delete an IAM user. The user's service accounts are not deleted with it. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_delete_user(
+        &self,
+        Parameters(req): Parameters<AdminAccessKeyRequest>,
+    ) -> String {
+        let path = format!(
+            "/rustfs/admin/v3/remove-user?accessKey={}",
+            urlencoding::encode(&req.access_key)
+        );
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.delete_json(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to delete the IAM user '{}'", req.access_key),
+                    e,
+                );
+            }
+        };
+        let fields = vec![("Deleted", format!("IAM user {}", req.access_key))];
+        Self::admin_json_answer("IAM user deleted!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: attach a canned policy to a user or group, replacing the identity's previous policy mapping. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_set_user_policy(
+        &self,
+        Parameters(req): Parameters<AdminSetUserPolicyRequest>,
+    ) -> String {
+        let path = format!(
+            "/rustfs/admin/v3/set-user-or-group-policy?policyName={}&userOrGroup={}&isGroup={}",
+            urlencoding::encode(&req.policy_name),
+            urlencoding::encode(&req.user_or_group),
+            req.is_group,
+        );
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.put_empty(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to attach policy '{}' to '{}'",
+                        req.policy_name, req.user_or_group
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Policy", req.policy_name.clone()),
+            (
+                "Attached To",
+                format!(
+                    "{} ({})",
+                    req.user_or_group,
+                    if req.is_group { "group" } else { "user" }
+                ),
+            ),
+        ];
+        Self::admin_json_answer("Policy attached!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: list the IAM groups with their status and policy. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_list_groups(&self) -> String {
+        let value = match self.admin_get("/rustfs/admin/v3/groups").await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to list the IAM groups", e),
+        };
+        let mut lines = String::new();
+        if let Some(groups) = value.as_array() {
+            for group in groups {
+                let name = group.as_str().unwrap_or("?");
+                lines.push_str(&format!("• {name}\n"));
+            }
+        }
+        let fields = vec![("Groups", group_count(&value))];
+        let mut text = Self::admin_json_answer("IAM groups listed!", fields, &value);
+        if !lines.is_empty() {
+            text.push_str(&format!("\n**Groups:**\n{lines}"));
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: show one IAM group's members, status, and attached policy. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_get_group(&self, Parameters(req): Parameters<AdminGroupRequest>) -> String {
+        let path = format!(
+            "/rustfs/admin/v3/group?group={}",
+            urlencoding::encode(&req.group)
+        );
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to read the IAM group '{}'", req.group),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Group", req.group.clone()),
+            (
+                "Status",
+                value
+                    .get("groupStatus")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Policy",
+                value
+                    .get("policy")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "none".into()),
+            ),
+            (
+                "Members",
+                value
+                    .get("members")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "[]".into()),
+            ),
+        ];
+        Self::admin_json_answer("IAM group retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: list the canned (custom) IAM policies by name. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_list_policies(&self) -> String {
+        let value = match self
+            .admin_get("/rustfs/admin/v3/list-canned-policies")
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to list the IAM policies", e),
+        };
+        let mut lines = String::new();
+        if let Some(policies) = value.as_object() {
+            for name in policies.keys() {
+                lines.push_str(&format!("• {name}\n"));
+            }
+        }
+        let fields = vec![("Policies", policy_count(&value))];
+        let mut text = Self::admin_json_answer("IAM policies listed!", fields, &value);
+        if !lines.is_empty() {
+            text.push_str(&format!("\n**Policies:**\n{lines}"));
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: show one canned IAM policy document. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_get_policy(
+        &self,
+        Parameters(req): Parameters<AdminPolicyNameRequest>,
+    ) -> String {
+        let path = format!(
+            "/rustfs/admin/v3/info-canned-policy?name={}",
+            urlencoding::encode(&req.name)
+        );
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to read the IAM policy '{}'", req.name),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Policy", req.name.clone()),
+            (
+                "Document",
+                value
+                    .pointer("/policy")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+        ];
+        Self::admin_json_answer("IAM policy retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: create or replace a canned IAM policy from a JSON policy document (Version + Statement). Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_add_policy(
+        &self,
+        Parameters(req): Parameters<AdminAddPolicyRequest>,
+    ) -> String {
+        let path = format!(
+            "/rustfs/admin/v3/add-canned-policy?name={}",
+            urlencoding::encode(&req.name)
+        );
+        let document = match serde_json::to_value(&req.policy) {
+            Ok(document) => document,
+            Err(e) => return Self::admin_error("Failed to encode the policy document", e.into()),
+        };
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.put_json(&path, &document).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to store the IAM policy '{}'", req.name),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Policy", req.name.clone()),
+            (
+                "Document",
+                serde_json::to_string(&req.policy).unwrap_or_else(|_| "?".into()),
+            ),
+        ];
+        Self::admin_json_answer("IAM policy stored!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: delete a canned IAM policy. Identities the policy was attached to lose its permissions. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_delete_policy(
+        &self,
+        Parameters(req): Parameters<AdminPolicyNameRequest>,
+    ) -> String {
+        let path = format!(
+            "/rustfs/admin/v3/remove-canned-policy?name={}",
+            urlencoding::encode(&req.name)
+        );
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.delete_json(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to delete the IAM policy '{}'", req.name),
+                    e,
+                );
+            }
+        };
+        let fields = vec![("Deleted", format!("IAM policy {}", req.name))];
+        Self::admin_json_answer("IAM policy deleted!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: create a service account (access key) for a user, optionally with its own inline session policy. The credentials are shown once, when they are created. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = false)
+    )]
+    pub async fn admin_add_service_account(
+        &self,
+        Parameters(req): Parameters<AdminAddServiceAccountRequest>,
+    ) -> String {
+        let mut body = serde_json::Map::new();
+        if let Some(target) = &req.target_user {
+            body.insert(
+                "targetUser".into(),
+                serde_json::Value::String(target.clone()),
+            );
+        }
+        if let Some(name) = &req.name {
+            body.insert("name".into(), serde_json::Value::String(name.clone()));
+        }
+        if let Some(description) = &req.description {
+            body.insert(
+                "description".into(),
+                serde_json::Value::String(description.clone()),
+            );
+        }
+        if let Some(policy) = &req.policy {
+            match serde_json::to_value(policy) {
+                Ok(policy) => {
+                    body.insert("policy".into(), policy);
+                }
+                Err(e) => {
+                    return Self::admin_error("Failed to encode the session policy", e.into());
+                }
+            }
+        }
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin
+            .put_json(
+                "/rustfs/admin/v3/add-service-account",
+                &serde_json::Value::Object(body),
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to create the service account", e),
+        };
+        let credentials = value.pointer("/credentials");
+        let fields = vec![
+            (
+                "Access Key",
+                credentials
+                    .and_then(|c| c.get("accessKey"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Secret Key",
+                credentials
+                    .and_then(|c| c.get("secretKey"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "For User",
+                req.target_user
+                    .clone()
+                    .unwrap_or_else(|| "the caller".into()),
+            ),
+        ];
+        let mut text = Self::admin_json_answer("Service account created!", fields, &value);
+        text.push_str(
+            "\n⚠️ **Note:** The credentials are shown only here - store them now. They carry \
+             the target user's permissions (narrowed by the session policy when one was \
+             given) and can be passed to another rustfs-mcp instance with `--session-token`.",
+        );
+        text
+    }
+
+    #[tool(
+        description = "Admin: list the service accounts of one user (or all of them) with their status and parent user. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_list_service_accounts(
+        &self,
+        Parameters(req): Parameters<AdminListServiceAccountsRequest>,
+    ) -> String {
+        let mut path = "/rustfs/admin/v3/list-service-accounts".to_string();
+        if let Some(user) = &req.user {
+            path.push_str(&format!("?user={}", urlencoding::encode(user)));
+        }
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to list the service accounts", e),
+        };
+        let mut lines = String::new();
+        if let Some(accounts) = value.get("accounts").and_then(|v| v.as_array()) {
+            for account in accounts {
+                let access_key = account
+                    .get("accessKey")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                let parent = account
+                    .get("parentUser")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                let status = account
+                    .get("accountStatus")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                let name = account.get("name").and_then(|v| v.as_str()).unwrap_or("-");
+                lines.push_str(&format!(
+                    "• {access_key}: parent {parent}, {status}, name: {name}\n"
+                ));
+            }
+        }
+        let fields = vec![(
+            "Service Accounts",
+            value
+                .get("accounts")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len().to_string())
+                .unwrap_or_else(|| "0".into()),
+        )];
+        let mut text = Self::admin_json_answer("Service accounts listed!", fields, &value);
+        if !lines.is_empty() {
+            text.push_str(&format!("\n**Accounts:**\n{lines}"));
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: delete a service account (access key). What it could reach stays untouched - only the key stops working. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_delete_service_account(
+        &self,
+        Parameters(req): Parameters<AdminAccessKeyRequest>,
+    ) -> String {
+        let path = format!(
+            "/rustfs/admin/v3/delete-service-account?accessKey={}",
+            urlencoding::encode(&req.access_key)
+        );
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.delete_json(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to delete the service account '{}'", req.access_key),
+                    e,
+                );
+            }
+        };
+        let fields = vec![("Deleted", format!("service account {}", req.access_key))];
+        Self::admin_json_answer("Service account deleted!", fields, &value)
+    }
+}
+
+/// The number of entries a list answer carries, for the summary line.
+fn users_count(value: &serde_json::Value) -> String {
+    value
+        .as_object()
+        .map(|o| o.len().to_string())
+        .unwrap_or_else(|| "?".into())
+}
+
+/// The number of groups a list answer carries.
+fn group_count(value: &serde_json::Value) -> String {
+    value
+        .as_array()
+        .map(|a| a.len().to_string())
+        .unwrap_or_else(|| "?".into())
+}
+
+/// The number of policies a list answer carries.
+fn policy_count(value: &serde_json::Value) -> String {
+    value
+        .as_object()
+        .map(|o| o.len().to_string())
+        .unwrap_or_else(|| "?".into())
 }
 
 /// Tags sorted by key, so tool output does not depend on hash order.
@@ -6736,7 +7315,7 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 86);
+        assert_eq!(router.list_all().len(), 100);
 
         // The credential-minting tool is not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
@@ -6751,6 +7330,13 @@ mod tests {
             "admin_runtime_capabilities",
             "admin_bucket_usage",
             "admin_account_info",
+            "admin_list_users",
+            "admin_get_user",
+            "admin_list_groups",
+            "admin_get_group",
+            "admin_list_policies",
+            "admin_get_policy",
+            "admin_list_service_accounts",
         ] {
             assert_eq!(hints(name), (Some(true), None, None), "{name}");
         }

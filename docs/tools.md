@@ -1,4 +1,4 @@
-# RustFS MCP Server — Complete Tools Reference (86 Tools)
+# RustFS MCP Server — Complete Tools Reference (100 Tools)
 
 <p>
   <a href="../README.md">← Back to README (English)</a> ·
@@ -12,7 +12,7 @@
   <a href="./i18n/README.ar.md">العربية</a>
 </p>
 
-This reference documents all **86 tools** (80 S3-compatible, 6 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
+This reference documents all **100 tools** (80 S3-compatible, 20 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
 
 ## MCP Tool Safety Annotations
 
@@ -39,6 +39,7 @@ Every tool carries MCP tool annotations that clients can use to decide which cal
 - **[Bucket Ownership Controls](#bucket-ownership-controls)** (3): [`get_bucket_ownership_controls`](#get_bucket_ownership_controls), [`put_bucket_ownership_controls`](#put_bucket_ownership_controls), [`delete_bucket_ownership_controls`](#delete_bucket_ownership_controls)
 - **[Temporary Credentials (STS)](#temporary-credentials-sts)** (1): [`assume_role`](#assume_role)
 - **[Admin (RustFS, behind --enable-admin)](#admin-rustfs-behind---enable-admin)** (6): [`admin_server_info`](#admin_server_info), [`admin_storage_info`](#admin_storage_info), [`admin_cluster_usage`](#admin_cluster_usage), [`admin_runtime_capabilities`](#admin_runtime_capabilities), [`admin_bucket_usage`](#admin_bucket_usage), [`admin_account_info`](#admin_account_info)
+- **[Admin IAM (RustFS, behind --enable-admin)](#admin-iam-rustfs-behind---enable-admin)** (14): [`admin_list_users`](#admin_list_users), [`admin_get_user`](#admin_get_user), [`admin_add_user`](#admin_add_user), [`admin_delete_user`](#admin_delete_user), [`admin_set_user_policy`](#admin_set_user_policy), [`admin_list_groups`](#admin_list_groups), [`admin_get_group`](#admin_get_group), [`admin_list_policies`](#admin_list_policies), [`admin_get_policy`](#admin_get_policy), [`admin_add_policy`](#admin_add_policy), [`admin_delete_policy`](#admin_delete_policy), [`admin_add_service_account`](#admin_add_service_account), [`admin_list_service_accounts`](#admin_list_service_accounts), [`admin_delete_service_account`](#admin_delete_service_account)
 
 ---
 
@@ -1123,3 +1124,124 @@ Per-prefix usage of one bucket: object counts and sizes under a prefix, with the
 Who the configured credentials belong to: access key, identity type, admin status, attached policies, and groups.
 
 **Parameters:** none
+---
+
+## Admin IAM (RustFS, behind --enable-admin)
+
+Fourteen tools manage the IAM surface through the RustFS admin API (users, groups, canned policies, service accounts). Like the observability tools they are hidden and refused without `--enable-admin`, need admin-grade credentials and a plain-HTTP `--endpoint-url`, and render the raw JSON alongside the curated fields. A user without an attached policy can do nothing: create with `admin_add_user`, then attach with `admin_set_user_policy`.
+
+### `admin_list_users`
+
+List the IAM users with their status and attached policy.
+
+**Parameters:** none
+
+### `admin_get_user`
+
+Show one IAM user's status, attached policy, groups, and update time.
+
+**Parameters:**
+
+- `access_key` (string): Access key of the user
+
+### `admin_add_user`
+
+Create an IAM user, or update an existing one, with a secret key and enabled/disabled status. The secret travels in this call and is not shown again.
+
+**WARNING: Without an attached policy the user can do nothing; with a policy it acts with that identity - share the secret carefully!**
+
+**Parameters:**
+
+- `user_name` (string): Access key (name) of the user
+- `secret_key` (string): Secret key (at least 8 characters)
+- `status` (string, optional): `enabled` (default) or `disabled`
+
+### `admin_delete_user`
+
+Delete an IAM user. The user's service accounts are not deleted with it.
+
+**Parameters:**
+
+- `access_key` (string): Access key of the user
+
+### `admin_set_user_policy`
+
+Attach a canned policy to a user or group, replacing the identity's previous mapping.
+
+**Parameters:**
+
+- `policy_name` (string): Name of the canned policy
+- `user_or_group` (string): Name of the user or group
+- `is_group` (boolean, optional): `true` when naming a group (default false)
+
+### `admin_list_groups`
+
+List the IAM groups.
+
+**Parameters:** none
+
+### `admin_get_group`
+
+Show one group's members, status, and attached policy.
+
+**Parameters:**
+
+- `group` (string): Name of the group
+
+### `admin_list_policies`
+
+List the canned (custom) policy names.
+
+**Parameters:** none
+
+### `admin_get_policy`
+
+Show one canned policy document.
+
+**Parameters:**
+
+- `name` (string): Name of the policy
+
+### `admin_add_policy`
+
+Create or replace a canned policy from a JSON document (`Version` + `Statement`).
+
+**Parameters:**
+
+- `name` (string): Name of the policy
+- `policy` (object): The policy document
+
+### `admin_delete_policy`
+
+Delete a canned policy. Attached identities lose its permissions.
+
+**Parameters:**
+
+- `name` (string): Name of the policy
+
+### `admin_add_service_account`
+
+Create a service account (access key) for a user, optionally narrowed by an inline session policy. The credentials are shown only here, at creation.
+
+**Parameters:**
+
+- `target_user` (string, optional): User the account is created for (default: the calling admin)
+- `name` (string, optional): Display name
+- `description` (string, optional): Description
+- `policy` (object, optional): Inline session policy (`Version` + `Statement`)
+
+### `admin_list_service_accounts`
+
+List service accounts of one user, or all of them.
+
+**Parameters:**
+
+- `user` (string, optional): Parent user (default: all)
+
+### `admin_delete_service_account`
+
+Delete a service account: the key stops working; what it could reach stays untouched.
+
+**Parameters:**
+
+- `access_key` (string): Access key of the service account
