@@ -58,6 +58,14 @@ pub struct RustfsMcpServer {
     guard: guard::ToolGuard,
 }
 
+impl RustfsMcpServer {
+    /// The configuration the server was built with, for the tools that
+    /// mint credentials with the caller's own identity.
+    pub(crate) fn config(&self) -> &Config {
+        &self._config
+    }
+}
+
 #[tool_router(router = tool_router)]
 impl RustfsMcpServer {
     /// Build a server instance from validated configuration.
@@ -4487,6 +4495,96 @@ impl RustfsMcpServer {
     }
 
     #[tool(
+        description = "Mint temporary STS credentials (AssumeRole) valid for 15 minutes to 12 hours. The credentials inherit the caller's permissions, optionally narrowed by an inline session policy; RustFS derives the role from the calling user and ignores the role ARN. Not available in read-only mode",
+        annotations(destructive_hint = false)
+    )]
+    pub async fn assume_role(&self, Parameters(req): Parameters<AssumeRoleRequest>) -> String {
+        info!(
+            "Executing assume_role tool for {} second(s)",
+            req.duration_seconds
+        );
+
+        let duration_seconds = req.duration_seconds;
+        if !(crate::s3_client::MIN_DURATION_SECONDS..=crate::s3_client::MAX_DURATION_SECONDS)
+            .contains(&duration_seconds)
+        {
+            return format!(
+                "❌ **Invalid duration_seconds {}**\n\n\
+                 The credentials stay valid for 900-43200 seconds (15 minutes to 12 hours) \
+                 — adjust duration_seconds and try again.",
+                duration_seconds
+            );
+        }
+
+        let role_arn = req
+            .role_arn
+            .clone()
+            .unwrap_or_else(|| crate::s3_client::DEFAULT_ROLE_ARN.to_string());
+        let role_session_name = req
+            .role_session_name
+            .clone()
+            .unwrap_or_else(|| crate::s3_client::DEFAULT_SESSION_NAME.to_string());
+        let policy_json = req
+            .policy
+            .as_ref()
+            .map(|policy| serde_json::to_string(policy).expect("a map serializes"));
+        if let Some(policy) = &policy_json
+            && serde_json::from_str::<serde_json::Value>(policy).is_err()
+        {
+            return "❌ **Invalid policy**\n\n\
+                 The inline session policy must be a JSON policy document \
+                 (an object with Version and Statement)."
+                .to_string();
+        }
+
+        match crate::s3_client::assume_role(
+            self.config(),
+            duration_seconds,
+            &role_arn,
+            &role_session_name,
+            policy_json.as_deref(),
+        )
+        .await
+        {
+            Ok(credentials) => {
+                info!("assume_role tool executed successfully");
+                let mut result_text = format!(
+                    "✅ **Temporary credentials minted!**\n\n\
+                     **Access Key ID:** {}\n\
+                     **Secret Access Key:** {}\n\
+                     **Session Token:** {}\n",
+                    credentials.access_key_id,
+                    credentials.secret_access_key,
+                    credentials.session_token
+                );
+                if let Some(ref expiration) = credentials.expiration {
+                    result_text.push_str(&format!("**Valid Until:** {expiration}\n"));
+                }
+                result_text.push_str(
+                    "\nℹ️ **Note:** The credentials carry this caller's permissions (narrowed \
+                     by the session policy when one was given) until they expire — share them \
+                     carefully. Pass them to another rustfs-mcp instance with \
+                     `--session-token` or the `AWS_SESSION_TOKEN` environment variable.",
+                );
+                result_text
+            }
+            Err(e) => {
+                error!("Failed to assume role: {:?}", e);
+                format!(
+                    "❌ **Failed to mint temporary credentials**\n\n\
+                     **Error:** {:#}\n\n\
+                     **Possible causes:**\n\
+                     • The storage backend does not serve the STS query API on its endpoint\n\
+                     • The caller's policy does not allow sts:AssumeRole\n\
+                     • An inline session policy is malformed or refused\n\
+                     • AWS credentials lack permission or the endpoint is unreachable",
+                    e
+                )
+            }
+        }
+    }
+
+    #[tool(
         description = "Generate a presigned URL for an S3 object: 'get' URLs grant temporary download access, 'put' URLs grant temporary upload access, without embedding AWS credentials in the client",
         annotations(destructive_hint = false, idempotent_hint = true)
     )]
@@ -6295,7 +6393,11 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 79);
+        assert_eq!(router.list_all().len(), 80);
+
+        // The credential-minting tool is not read-only and not idempotent:
+        // a second call mints a fresh, independently expiring credential.
+        assert_eq!(hints("assume_role"), (None, Some(false), None));
 
         for name in [
             "get_public_access_block",
