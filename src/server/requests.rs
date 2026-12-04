@@ -2642,3 +2642,21 @@ pub struct AdminListServiceAccountsRequest {
     #[schemars(description = "User whose service accounts are listed (default: all)")]
     pub user: Option<String>,
 }
+
+/// Request payload naming one bucket for an admin read or write.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminBucketRequest {
+    #[schemars(description = "Name of the S3 bucket")]
+    pub bucket_name: String,
+}
+
+/// Request payload for setting a bucket quota.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminSetBucketQuotaRequest {
+    #[schemars(description = "Name of the S3 bucket")]
+    pub bucket_name: String,
+    #[schemars(
+        description = "Hard quota in bytes, e.g. 1073741824 for 1 GiB; writes past it answer a quota-exceeded error"
+    )]
+    pub quota: i64,
+}

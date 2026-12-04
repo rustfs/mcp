@@ -6015,6 +6015,15 @@ impl RustfsMcpServer {
         admin.get_json(path).await
     }
 
+    async fn admin_put(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> anyhow::Result<serde_json::Value> {
+        let admin = self.admin()?;
+        admin.put_json(path, body).await
+    }
+
     /// Render one admin read: the curated fields, then the raw JSON the
     /// backend answered with, so the caller can read anything the summary
     /// leaves out.
@@ -6888,6 +6897,321 @@ impl RustfsMcpServer {
         let fields = vec![("Deleted", format!("service account {}", req.access_key))];
         Self::admin_json_answer("Service account deleted!", fields, &value)
     }
+    #[tool(
+        description = "Admin: show the hard quota of one bucket (limit, current usage) as configured on the server. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_get_bucket_quota(
+        &self,
+        Parameters(req): Parameters<AdminBucketRequest>,
+    ) -> String {
+        let path = format!("/rustfs/admin/v3/quota/{}", req.bucket_name);
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to read the quota of bucket '{}'", req.bucket_name),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Bucket", req.bucket_name.clone()),
+            (
+                "Quota (bytes)",
+                value
+                    .get("quota")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "none (unlimited)".into()),
+            ),
+            (
+                "Current Usage (bytes)",
+                value
+                    .get("size")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Quota Type",
+                value
+                    .get("quota_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+        ];
+        Self::admin_json_answer("Bucket quota retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: set the hard quota of one bucket in bytes; writes past it answer a quota-exceeded error. RustFS supports hard quotas only. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_set_bucket_quota(
+        &self,
+        Parameters(req): Parameters<AdminSetBucketQuotaRequest>,
+    ) -> String {
+        if req.quota <= 0 {
+            return "❌ **Invalid quota {}**\n\n\
+                 The hard quota is a positive number of bytes - remove the quota with \
+                 admin_delete_bucket_quota instead of setting zero."
+                .replace("{}", &req.quota.to_string());
+        }
+        let path = format!("/rustfs/admin/v3/quota/{}", req.bucket_name);
+        let body = serde_json::json!({ "quota": req.quota, "quotatype": "hard" });
+        let value = match self.admin_put(&path, &body).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to set the quota of bucket '{}'", req.bucket_name),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Bucket", req.bucket_name.clone()),
+            ("Quota (bytes)", req.quota.to_string()),
+            (
+                "Reload",
+                value
+                    .get("metadata_reload")
+                    .and_then(|v| v.get("status"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+        ];
+        let mut text = Self::admin_json_answer("Bucket quota set!", fields, &value);
+        text.push_str(
+            "\nℹ️ **Note:** Writes past the quota answer a quota-exceeded error. The very \
+             first write after the quota changes can answer one `SlowDown` while the server \
+             reloads the metadata - SDK clients retry it automatically.",
+        );
+        text
+    }
+
+    #[tool(
+        description = "Admin: remove the hard quota of one bucket, so its storage is limited only by the cluster. Existing objects stay in place. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_delete_bucket_quota(
+        &self,
+        Parameters(req): Parameters<AdminBucketRequest>,
+    ) -> String {
+        let path = format!("/rustfs/admin/v3/quota/{}", req.bucket_name);
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.delete_json(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to remove the quota of bucket '{}'", req.bucket_name),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Bucket", req.bucket_name.clone()),
+            ("Quota", "removed (unlimited)".to_string()),
+        ];
+        Self::admin_json_answer("Bucket quota removed!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: show the quota statistics of one bucket (limit vs current usage and the percentage used). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_bucket_quota_stats(
+        &self,
+        Parameters(req): Parameters<AdminBucketRequest>,
+    ) -> String {
+        let path = format!("/rustfs/admin/v3/quota-stats/{}", req.bucket_name);
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to read the quota statistics of bucket '{}'",
+                        req.bucket_name
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Bucket", req.bucket_name.clone()),
+            (
+                "Quota (bytes)",
+                value
+                    .get("quota_limit")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "none (unlimited)".into()),
+            ),
+            (
+                "Current Usage (bytes)",
+                value
+                    .get("current_usage")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Remaining (bytes)",
+                value
+                    .get("remaining_quota")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "unlimited".into()),
+            ),
+            (
+                "Used (%)",
+                value
+                    .get("usage_percentage")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+        ];
+        Self::admin_json_answer("Bucket quota statistics retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: list the remote replication targets configured on the server (the ARNs bucket replication rules point at). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_list_remote_targets(&self) -> String {
+        let value = match self.admin_get("/rustfs/admin/v3/list-remote-targets").await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to list the remote targets", e),
+        };
+        let mut lines = String::new();
+        if let Some(targets) = value.as_array() {
+            for target in targets {
+                let arn = target.get("arn").and_then(|v| v.as_str()).unwrap_or("?");
+                let endpoint = target
+                    .get("endpoint")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                let bucket = target
+                    .get("targetBucket")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                lines.push_str(&format!("• {arn} → {endpoint}/{bucket}\n"));
+            }
+        }
+        let fields = vec![(
+            "Remote Targets",
+            value
+                .as_array()
+                .map(|a| a.len().to_string())
+                .unwrap_or_else(|| "?".into()),
+        )];
+        let mut text = Self::admin_json_answer("Remote targets listed!", fields, &value);
+        if !lines.is_empty() {
+            text.push_str(&format!("\n**Targets:**\n{lines}"));
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: list the notification targets configured on the server (webhook, Kafka, AMQP, ...) that bucket notification rules deliver into. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_list_notification_targets(&self) -> String {
+        let value = match self.admin_get("/rustfs/admin/v3/target/list").await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to list the notification targets", e),
+        };
+        let enabled = value
+            .get("notify_enabled")
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "?".into());
+        let mut lines = String::new();
+        if let Some(endpoints) = value
+            .get("notification_endpoints")
+            .and_then(|v| v.as_array())
+        {
+            for endpoint in endpoints {
+                let arn = endpoint.get("arn").and_then(|v| v.as_str()).unwrap_or("?");
+                let kind = endpoint
+                    .get("target_type")
+                    .or_else(|| endpoint.get("type"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                lines.push_str(&format!("• {arn} ({kind})\n"));
+            }
+        }
+        let fields = vec![("Notify Enabled", enabled)];
+        let mut text = Self::admin_json_answer("Notification targets listed!", fields, &value);
+        if !lines.is_empty() {
+            text.push_str(&format!("\n**Endpoints:**\n{lines}"));
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: list the ARNs of the notification targets configured on the server, for use in put_bucket_notification rules. Needs --enable-admin and admin-grade credentials; the notify module must be enabled on the server (RUSTFS_NOTIFY_ENABLE=true)",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_list_notification_arns(&self) -> String {
+        let value = match self.admin_get("/rustfs/admin/v3/target/arns").await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to list the notification ARNs", e),
+        };
+        let mut lines = String::new();
+        if let Some(arns) = value.as_array() {
+            for entry in arns {
+                if let Some(arn) = entry.as_str() {
+                    lines.push_str(&format!("• {arn}\n"));
+                } else {
+                    lines.push_str(&format!("• {}\n", entry));
+                }
+            }
+        }
+        let fields = vec![(
+            "ARNs",
+            value
+                .as_array()
+                .map(|a| a.len().to_string())
+                .unwrap_or_else(|| "?".into()),
+        )];
+        let mut text = Self::admin_json_answer("Notification ARNs listed!", fields, &value);
+        if !lines.is_empty() {
+            text.push_str(&format!("\n**ARNs:**\n{lines}"));
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: list the remote storage tiers configured on the server that lifecycle transition rules move cold objects to (S3, MinIO, GCS, Azure, ...). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_list_tiers(&self) -> String {
+        let value = match self.admin_get("/rustfs/admin/v3/tier").await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to list the storage tiers", e),
+        };
+        let mut lines = String::new();
+        if let Some(tiers) = value.as_array() {
+            for tier in tiers {
+                let name = tier.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+                let kind = tier.get("type").and_then(|v| v.as_str()).unwrap_or("?");
+                let bucket = tier.get("bucket").and_then(|v| v.as_str()).unwrap_or("?");
+                lines.push_str(&format!("• {name} ({kind}) → {bucket}\n"));
+            }
+        }
+        let fields = vec![(
+            "Tiers",
+            value
+                .as_array()
+                .map(|a| a.len().to_string())
+                .unwrap_or_else(|| "?".into()),
+        )];
+        let mut text = Self::admin_json_answer("Storage tiers listed!", fields, &value);
+        if !lines.is_empty() {
+            text.push_str(&format!("\n**Tiers:**\n{lines}"));
+        }
+        text
+    }
 }
 
 /// The number of entries a list answer carries, for the summary line.
@@ -7315,7 +7639,7 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 100);
+        assert_eq!(router.list_all().len(), 108);
 
         // The credential-minting tool is not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
@@ -7337,6 +7661,12 @@ mod tests {
             "admin_list_policies",
             "admin_get_policy",
             "admin_list_service_accounts",
+            "admin_get_bucket_quota",
+            "admin_bucket_quota_stats",
+            "admin_list_remote_targets",
+            "admin_list_notification_targets",
+            "admin_list_notification_arns",
+            "admin_list_tiers",
         ] {
             assert_eq!(hints(name), (Some(true), None, None), "{name}");
         }
