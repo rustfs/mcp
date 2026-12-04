@@ -157,6 +157,13 @@ impl AdminClient {
             .await
             .context("Timed out writing the admin request")?
             .context("Failed to write the admin request")?;
+        // The body bytes follow the headers: the Content-Length the request
+        // names is a promise the server waits on.
+        let write = stream.write_all(payload);
+        tokio::time::timeout(REQUEST_TIMEOUT, write)
+            .await
+            .context("Timed out writing the admin request body")?
+            .context("Failed to write the admin request body")?;
 
         let mut buffer = Vec::new();
         loop {
@@ -174,13 +181,18 @@ impl AdminClient {
             }
             // The answer is complete once the body reaches its
             // Content-Length (the backends answer no chunked encoding).
+            // Several admin writes answer headers-only on the kept-alive
+            // connection: without a Content-Length the headers are the
+            // whole answer, so reading past them would hang until the
+            // timeout.
             if let Some(header_end) = find_header_end(&buffer) {
-                if let Some(length) = content_length(&buffer[..header_end]) {
-                    if buffer.len() >= header_end + length {
-                        break;
+                match content_length(&buffer[..header_end]) {
+                    Some(length) => {
+                        if buffer.len() >= header_end + length {
+                            break;
+                        }
                     }
-                } else if buffer.len() > header_end {
-                    break;
+                    None => break,
                 }
             }
         }
@@ -205,6 +217,11 @@ impl AdminClient {
             );
         }
 
+        // Several admin writes answer `200` with an empty body; a
+        // successful call with nothing to say comes back as JSON null.
+        if body.is_empty() {
+            return Ok(Value::Null);
+        }
         serde_json::from_slice(body).context("The admin answer is not valid JSON")
     }
 
@@ -217,6 +234,22 @@ impl AdminClient {
     pub async fn post_json(&self, path: &str, body: &Value) -> Result<Value> {
         self.request("POST", path, body.to_string().as_bytes())
             .await
+    }
+
+    /// PUT a JSON body to an admin path and parse the JSON answer.
+    pub async fn put_json(&self, path_and_query: &str, body: &Value) -> Result<Value> {
+        self.request("PUT", path_and_query, body.to_string().as_bytes())
+            .await
+    }
+
+    /// PUT to an admin path without a body and parse the JSON answer.
+    pub async fn put_empty(&self, path_and_query: &str) -> Result<Value> {
+        self.request("PUT", path_and_query, b"").await
+    }
+
+    /// DELETE an admin path and parse the JSON answer.
+    pub async fn delete_json(&self, path_and_query: &str) -> Result<Value> {
+        self.request("DELETE", path_and_query, b"").await
     }
 }
 

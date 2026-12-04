@@ -41,6 +41,12 @@ pub(super) fn is_read_only_tool(name: &str) -> bool {
         || name.starts_with("get_")
         || name.starts_with("head_")
         || name == "select_object_content"
+        // Every admin tool that does not add, delete, or set something is
+        // a read: the observability tools and the IAM listings.
+        || (name.starts_with("admin_")
+            && !name.starts_with("admin_add_")
+            && !name.starts_with("admin_delete_")
+            && !name.starts_with("admin_set_"))
 }
 
 /// Whether a tool talks to the admin API. These tools are hidden and
@@ -287,17 +293,9 @@ mod tests {
                 .unwrap_or(false);
             let name = tool.name.as_ref();
 
-            // The admin tools are a separate gate: with --enable-admin off
-            // they stay hidden whatever their read-only annotation says,
-            // and an admin gate test below covers the enabled case.
-            if is_admin_tool(name) {
-                assert!(
-                    !guard.is_tool_visible(&tool),
-                    "admin tool '{name}' must stay hidden while admin is disabled"
-                );
-                continue;
-            }
-
+            // The admin tools are a separate gate: a dedicated test below
+            // covers the disabled case, so this one runs with admin on and
+            // checks the tools against their own annotations.
             if is_annotated_read_only {
                 assert!(
                     guard.is_tool_visible(&tool),
