@@ -116,7 +116,7 @@ pub struct Config {
     #[arg(
         long = "enable-admin",
         env = "RUSTFS_MCP_ENABLE_ADMIN",
-        help = "Serve the admin API tools (admin_*: server info, cluster usage, bucket quota); they need admin-grade credentials and are hidden by default"
+        help = "Serve the admin API tools (admin_*: server info, cluster usage, IAM, bucket quota) over the endpoint --endpoint-url names, http:// or https://; they need admin-grade credentials and are hidden by default"
     )]
     pub enable_admin: bool,
 
@@ -229,6 +229,14 @@ impl Config {
         info!("  S3 Endpoint: {}", endpoint_display);
         info!("  Force Path Style: {}", self.force_path_style);
         info!("  Read-Only Mode: {}", self.read_only);
+        info!(
+            "  Admin API Tools: {}",
+            if self.enable_admin {
+                "enabled"
+            } else {
+                "hidden (start with --enable-admin to serve them)"
+            }
+        );
         info!("  Allowed Buckets: {}", allowed_buckets_display);
         info!("  Log Level: {}", self.log_level);
     }

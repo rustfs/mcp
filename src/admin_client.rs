@@ -20,9 +20,11 @@
 //! check, so the caller needs admin-grade credentials — which is why the
 //! admin tools behind this client are gated by `--enable-admin`.
 //!
-//! The transport is a minimal HTTP/1.1 writer over a plain TCP connection:
-//! the admin surface is a RustFS-only capability, and the tool set asks
-//! for a plain-HTTP endpoint explicitly.
+//! The transport is the AWS SDK's HTTP client, the one the S3 and STS
+//! clients of this crate use as well: it speaks plain HTTP and HTTPS (the
+//! system trust store, or the PEM bundle the `SSL_CERT_FILE` variable
+//! names), decodes chunked answers, and keeps connections alive between
+//! calls.
 
 use anyhow::{Context, Result};
 use aws_credential_types::Credentials;
@@ -30,24 +32,42 @@ use aws_sigv4::http_request::{
     SignableBody, SignableRequest, SignatureLocation, SigningSettings, sign,
 };
 use aws_sigv4::sign::v4;
+use aws_smithy_http_client::Connector;
+use aws_smithy_http_client::tls;
+use aws_smithy_runtime_api::client::http::{HttpConnector, HttpConnectorSettings};
+use aws_smithy_runtime_api::client::orchestrator::HttpRequest;
+use aws_smithy_types::body::SdkBody;
+use aws_smithy_types::byte_stream::ByteStream;
+use http::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue, LOCATION};
 use serde_json::Value;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tracing::{debug, info};
 
 use crate::config::Config;
 
-/// How long the admin calls wait for their answer.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long one admin call may take, connecting and reading included.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the transport waits for the TCP connection.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the transport waits for the next bytes of an answer.
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// The biggest admin answer this client reads.
 const MAX_BODY: usize = 8 * 1024 * 1024;
+/// How much of a failed answer's body the error quotes.
+const ERROR_EXCERPT_CHARS: usize = 400;
+
+const X_AMZ_CONTENT_SHA256: &str = "x-amz-content-sha256";
+const X_AMZ_SECURITY_TOKEN: &str = "x-amz-security-token";
 
 /// A SigV4-signed JSON client for the RustFS admin API.
 #[derive(Debug, Clone)]
 pub struct AdminClient {
-    host_header: String,
-    address: (String, u16),
+    /// Scheme, host, and port of the endpoint, without a trailing slash.
+    base_url: String,
+    /// The `host` every request is signed and sent with.
+    host: HeaderValue,
+    connector: Arc<Connector>,
     credentials: Credentials,
     region: String,
 }
@@ -57,31 +77,46 @@ impl AdminClient {
     pub fn new(config: &Config) -> Result<Self> {
         info!("Initializing the admin API client");
 
-        let base_url = config
+        let endpoint = config
             .endpoint_url
-            .clone()
-            .context("The admin API tools need --endpoint-url: they talk to the same listener that serves S3")?
-            .trim_end_matches('/')
-            .to_string();
-        if !base_url.starts_with("http://") {
+            .as_deref()
+            .context(
+                "The admin API tools need --endpoint-url: they talk to the same listener \
+                 that serves S3",
+            )?
+            .trim_end_matches('/');
+        let uri: http::Uri = format!("{endpoint}/")
+            .parse()
+            .with_context(|| format!("'{endpoint}' is not a valid endpoint URL"))?;
+        if !matches!(uri.scheme_str(), Some("http" | "https")) {
             anyhow::bail!(
-                "The admin API tools need a plain-HTTP endpoint (--endpoint-url http://...); \
-                 the transport does not speak TLS yet"
+                "The admin API tools need an http:// or https:// endpoint URL, got '{endpoint}'"
             );
         }
-        let authority = base_url.trim_start_matches("http://");
-        let (host, port) = match authority.rsplit_once(':') {
-            Some((host, port)) => (
-                host.to_string(),
-                port.parse::<u16>()
-                    .context("The endpoint URL has an invalid port")?,
-            ),
-            None => (authority.to_string(), 80),
-        };
+        let authority = uri
+            .authority()
+            .with_context(|| format!("'{endpoint}' names no host"))?
+            .as_str();
+
+        // The TLS-capable connector serves plain HTTP too: the scheme of
+        // each request decides whether TLS is used.
+        let connector = Connector::builder()
+            .connector_settings(
+                HttpConnectorSettings::builder()
+                    .connect_timeout(CONNECT_TIMEOUT)
+                    .read_timeout(READ_TIMEOUT)
+                    .build(),
+            )
+            .tls_provider(tls::Provider::Rustls(
+                tls::rustls_provider::CryptoMode::AwsLc,
+            ))
+            .build();
 
         Ok(Self {
-            host_header: authority.to_string(),
-            address: (host, port),
+            base_url: format!("{}://{authority}", uri.scheme_str().unwrap_or("http")),
+            host: HeaderValue::from_str(authority)
+                .context("The endpoint URL has characters a host header cannot carry")?,
+            connector: Arc::new(connector),
             credentials: Credentials::new(
                 config.access_key_id(),
                 config.secret_access_key(),
@@ -109,16 +144,22 @@ impl AdminClient {
                 .collect::<String>()
         };
 
-        // The signature covers the host, the payload digest, and whatever
-        // the signer adds (x-amz-date and the authorization itself).
-        let headers = [
-            ("host", self.host_header.as_str()),
-            ("x-amz-content-sha256", payload_sha256.as_str()),
+        // The signature covers the host, the payload digest, the session
+        // token when the credentials are temporary, and whatever the signer
+        // adds (x-amz-date and the authorization itself).
+        let mut signed_headers: Vec<(&'static str, String)> = vec![
+            ("host", self.host.to_str()?.to_string()),
+            (X_AMZ_CONTENT_SHA256, payload_sha256),
         ];
+        if let Some(token) = self.credentials.session_token() {
+            signed_headers.push((X_AMZ_SECURITY_TOKEN, token.to_string()));
+        }
         let signable = SignableRequest::new(
             method,
             path_and_query,
-            headers.into_iter(),
+            signed_headers
+                .iter()
+                .map(|(name, value)| (*name, value.as_str())),
             SignableBody::Bytes(payload),
         )
         .context("Failed to prepare the admin request for signing")?;
@@ -135,86 +176,86 @@ impl AdminClient {
             .build()
             .context("Failed to prepare the admin signing parameters")?;
         let signed = sign(signable, &params.into()).context("Failed to sign the admin request")?;
-
-        let mut request = format!(
-            "{method} {path_and_query} HTTP/1.1\r\nhost: {}\r\nx-amz-content-sha256: {payload_sha256}\r\n",
-            self.host_header
-        );
         let (instructions, _signature) = signed.into_parts();
-        for (name, value) in instructions.headers() {
-            request.push_str(&format!("{name}: {value}\r\n"));
-        }
-        request.push_str("accept: application/json\r\ncontent-type: application/json\r\n");
-        request.push_str(&format!("content-length: {}\r\n\r\n", payload.len()));
 
-        let connect = tokio::time::timeout(REQUEST_TIMEOUT, TcpStream::connect(&self.address));
-        let mut stream = connect
-            .await
-            .context("Timed out connecting to the admin endpoint")?
-            .context("Failed to connect to the admin endpoint")?;
-        let write = stream.write_all(request.as_bytes());
-        tokio::time::timeout(REQUEST_TIMEOUT, write)
-            .await
-            .context("Timed out writing the admin request")?
-            .context("Failed to write the admin request")?;
-        // The body bytes follow the headers: the Content-Length the request
-        // names is a promise the server waits on.
-        let write = stream.write_all(payload);
-        tokio::time::timeout(REQUEST_TIMEOUT, write)
-            .await
-            .context("Timed out writing the admin request body")?
-            .context("Failed to write the admin request body")?;
-
-        let mut buffer = Vec::new();
-        loop {
-            let mut chunk = [0u8; 8192];
-            let read = tokio::time::timeout(REQUEST_TIMEOUT, stream.read(&mut chunk))
-                .await
-                .context("Timed out reading the admin answer")?
-                .context("Failed to read the admin answer")?;
-            if read == 0 {
-                break;
+        let mut request = http::Request::builder()
+            .method(method)
+            .uri(format!("{}{path_and_query}", self.base_url))
+            .body(SdkBody::from(payload.to_vec()))
+            .context("Failed to build the admin request")?;
+        {
+            let headers = request.headers_mut();
+            for (name, value) in &signed_headers {
+                headers.insert(
+                    HeaderName::from_static(name),
+                    HeaderValue::from_str(value)
+                        .context("A header of the admin request carries invalid characters")?,
+                );
             }
-            buffer.extend_from_slice(&chunk[..read]);
-            if buffer.len() > MAX_BODY {
-                anyhow::bail!("The admin answer exceeds {} bytes", MAX_BODY);
-            }
-            // The answer is complete once the body reaches its
-            // Content-Length (the backends answer no chunked encoding).
-            // Several admin writes answer headers-only on the kept-alive
-            // connection: without a Content-Length the headers are the
-            // whole answer, so reading past them would hang until the
-            // timeout.
-            if let Some(header_end) = find_header_end(&buffer) {
-                match content_length(&buffer[..header_end]) {
-                    Some(length) => {
-                        if buffer.len() >= header_end + length {
-                            break;
-                        }
-                    }
-                    None => break,
-                }
+            headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            // Inserting replaces, so a header the signer repeats is sent once.
+            for (name, value) in instructions.headers() {
+                let name = HeaderName::from_bytes(name.as_bytes())
+                    .context("The signer named a header HTTP cannot carry")?;
+                let value = HeaderValue::from_str(value)
+                    .context("The signer produced a header value HTTP cannot carry")?;
+                headers.insert(name, value);
             }
         }
+        let request = HttpRequest::try_from(request)
+            .context("Failed to prepare the admin request for the transport")?;
 
-        let (status_line, body_offset) = split_answer(&buffer)?;
-        let body = &buffer[body_offset..];
-        let status = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|code| code.parse::<u16>().ok())
-            .unwrap_or(0);
-        if !(200..300).contains(&status) {
-            let excerpt: String = String::from_utf8_lossy(body).chars().take(400).collect();
-            anyhow::bail!(
-                "The admin API answered {}: {}",
-                status,
-                if excerpt.is_empty() {
-                    "(no body)".to_string()
-                } else {
-                    excerpt
-                }
-            );
+        // The certificate failure is the common HTTPS misconfiguration, so
+        // that case names the way out; the transport's own message follows.
+        let unreachable = if self.base_url.starts_with("https://") {
+            "The admin endpoint could not be reached (a server certificate from a private \
+             CA is trusted once SSL_CERT_FILE names the CA's PEM bundle)"
+        } else {
+            "The admin endpoint could not be reached"
+        };
+        let response = tokio::time::timeout(REQUEST_TIMEOUT, self.connector.call(request))
+            .await
+            .context("Timed out waiting for the admin endpoint")?
+            .map_err(anyhow::Error::new)
+            .context(unreachable)?;
+        let response = response
+            .try_into_http1x()
+            .context("The admin answer is not a valid HTTP response")?;
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("none")
+            .to_string();
+        let location = response
+            .headers()
+            .get(LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+
+        let body = read_capped(response.into_body(), MAX_BODY).await?;
+
+        if !status.is_success() {
+            let excerpt: String = String::from_utf8_lossy(&body)
+                .chars()
+                .take(ERROR_EXCERPT_CHARS)
+                .collect();
+            let mut message = format!("The admin API answered {status}");
+            // A proxy or an ingress in front of RustFS may answer a redirect.
+            if let Some(location) = location {
+                message.push_str(&format!(
+                    " and redirects to {location}: pass that endpoint in --endpoint-url"
+                ));
+            }
+            message.push_str(": ");
+            message.push_str(&if excerpt.is_empty() {
+                "(no body)".to_string()
+            } else {
+                excerpt
+            });
+            return Err(anyhow::Error::msg(message));
         }
 
         // Several admin writes answer `200` with an empty body; a
@@ -222,18 +263,16 @@ impl AdminClient {
         if body.is_empty() {
             return Ok(Value::Null);
         }
-        serde_json::from_slice(body).context("The admin answer is not valid JSON")
+        serde_json::from_slice(&body).with_context(|| {
+            format!(
+                "The admin answer is not valid JSON (status {status}, content type {content_type})"
+            )
+        })
     }
 
     /// GET an admin path and parse the JSON answer.
     pub async fn get_json(&self, path_and_query: &str) -> Result<Value> {
         self.request("GET", path_and_query, b"").await
-    }
-
-    /// POST a JSON body to an admin path and parse the JSON answer.
-    pub async fn post_json(&self, path: &str, body: &Value) -> Result<Value> {
-        self.request("POST", path, body.to_string().as_bytes())
-            .await
     }
 
     /// PUT a JSON body to an admin path and parse the JSON answer.
@@ -253,31 +292,386 @@ impl AdminClient {
     }
 }
 
-/// Find the `\r\n\r\n` boundary between the answer's headers and body.
-fn find_header_end(buffer: &[u8]) -> Option<usize> {
-    buffer.windows(4).position(|window| window == b"\r\n\r\n")
+/// Read an answer body up to `max` bytes, whatever framing the server used.
+async fn read_capped(body: SdkBody, max: usize) -> Result<Vec<u8>> {
+    let mut stream = ByteStream::new(body);
+    let mut buffer = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("Failed to read the admin answer")?;
+        if buffer.len() + chunk.len() > max {
+            anyhow::bail!("The admin answer exceeds {max} bytes");
+        }
+        buffer.extend_from_slice(&chunk);
+    }
+    Ok(buffer)
 }
 
-/// Read the `content-length` header out of the raw header block.
-fn content_length(headers: &[u8]) -> Option<usize> {
-    let text = String::from_utf8_lossy(headers);
-    for line in text.lines() {
-        if let Some((name, value)) = line.split_once(':')
-            && name.trim().eq_ignore_ascii_case("content-length")
-        {
-            return value.trim().parse().ok();
+/// Whether `bucket` is a name the storage accepts for a bucket, and so a
+/// name the admin routes can address: 3 to 63 lowercase letters, digits,
+/// hyphens, and dots, starting and ending with a letter or digit, with no
+/// two punctuation marks next to each other.
+pub fn is_valid_bucket_name(bucket: &str) -> bool {
+    let bytes = bucket.as_bytes();
+    if !(3..=63).contains(&bytes.len()) {
+        return false;
+    }
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit()
+        || !bytes[bytes.len() - 1].is_ascii_lowercase() && !bytes[bytes.len() - 1].is_ascii_digit()
+    {
+        return false;
+    }
+    bytes.iter().all(|byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-' || *byte == b'.'
+    }) && !bucket.contains("..")
+        && !bucket.contains(".-")
+        && !bucket.contains("-.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::s3_client::fake_s3::{Answer, FakeS3, OK};
+
+    fn client(endpoint: &str, session_token: Option<&str>) -> AdminClient {
+        let config = Config {
+            access_key_id: Some("AKIDEXAMPLE".to_string()),
+            secret_access_key: Some("wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".to_string()),
+            session_token: session_token.map(str::to_string),
+            endpoint_url: Some(endpoint.to_string()),
+            force_path_style: true,
+            ..Config::default()
+        };
+        AdminClient::new(&config).expect("the admin client builds")
+    }
+
+    /// The header names the `authorization` header says were signed.
+    fn signed_header_names(request: &crate::s3_client::fake_s3::RecordedRequest) -> Vec<String> {
+        let authorization = request
+            .header("authorization")
+            .expect("the request is signed");
+        let signed = authorization
+            .split(", ")
+            .find_map(|part| part.strip_prefix("SignedHeaders="))
+            .expect("the authorization names its signed headers");
+        signed.split(';').map(str::to_string).collect()
+    }
+
+    fn sha256_hex(payload: &[u8]) -> String {
+        use sha2::Digest;
+        sha2::Sha256::digest(payload)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_get_signs_the_request_and_sends_every_signed_header() {
+        let endpoint = FakeS3::start(|_| Answer::ok(r#"{"mode":"distributed"}"#));
+        let client = client(endpoint.endpoint(), None);
+
+        let value = client
+            .get_json("/rustfs/admin/v3/info")
+            .await
+            .expect("the admin answer parses");
+
+        assert_eq!(value["mode"], "distributed");
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert_eq!(request.method, "GET");
+        // The encoded path reaches the server untouched.
+        assert_eq!(request.target, "/rustfs/admin/v3/info");
+        assert_eq!(request.header("host"), Some(endpoint.address()));
+        assert!(request.body.is_empty());
+
+        // Every header the signature covers is on the wire, and no other
+        // x-amz header is: the server would refuse the signature otherwise.
+        let signed = signed_header_names(request);
+        for name in ["host", "x-amz-content-sha256", "x-amz-date"] {
+            assert!(signed.iter().any(|header| header == name), "{signed:?}");
+            assert!(request.header(name).is_some(), "{name}");
+        }
+        assert!(!signed.iter().any(|header| header == "x-amz-security-token"));
+        // The payload digest is the one of the empty body, sent exactly once.
+        assert_eq!(
+            request.header("x-amz-content-sha256"),
+            Some(sha256_hex(b"").as_str())
+        );
+        assert_eq!(
+            request
+                .headers
+                .iter()
+                .filter(|(name, _)| name == "x-amz-content-sha256")
+                .count(),
+            1
+        );
+        let authorization = request.header("authorization").expect("signed");
+        // The credential scope names the signing key, the region, and the S3 service.
+        assert!(
+            authorization.starts_with("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/"),
+            "{authorization}"
+        );
+        assert!(
+            authorization.contains("/us-east-1/s3/aws4_request, SignedHeaders="),
+            "{authorization}"
+        );
+
+        // A path that is already encoded reaches the server as it is: the
+        // transport does not encode again.
+        client
+            .get_json("/rustfs/admin/v3/quota/a%2Fb?prefix=a%20b")
+            .await
+            .expect("the admin answer parses");
+        assert_eq!(
+            endpoint.requests()[1].target,
+            "/rustfs/admin/v3/quota/a%2Fb?prefix=a%20b"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_put_signs_and_sends_the_json_body() {
+        let endpoint = FakeS3::start(|_| OK);
+        let client = client(endpoint.endpoint(), None);
+
+        let body = serde_json::json!({ "quota": 1024, "quotatype": "hard" });
+        let value = client
+            .put_json("/rustfs/admin/v3/quota/bucket-a", &body)
+            .await
+            .expect("the empty answer is null");
+
+        assert!(value.is_null());
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert_eq!(request.method, "PUT");
+        assert_eq!(request.target, "/rustfs/admin/v3/quota/bucket-a");
+        assert_eq!(request.body_text(), body.to_string());
+        // The signed digest is the digest of the body that was sent.
+        assert_eq!(
+            request.header("x-amz-content-sha256"),
+            Some(sha256_hex(body.to_string().as_bytes()).as_str())
+        );
+        assert_eq!(request.header("content-type"), Some("application/json"));
+        assert_eq!(request.header("accept"), Some("application/json"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_chunked_answer_is_decoded() {
+        // Several chunks, cut where a multibyte character is split too.
+        let endpoint = FakeS3::start(|_| {
+            Answer::chunked(200, r#"{"buckets": {"文": {"size": 12}}, "ok": true}"#)
+        });
+        let client = client(endpoint.endpoint(), None);
+
+        let value = client
+            .get_json("/rustfs/admin/v3/datausageinfo")
+            .await
+            .expect("the chunked answer parses");
+
+        assert_eq!(value["buckets"]["文"]["size"], 12);
+        assert_eq!(value["ok"], true);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_failed_answer_reports_status_and_bounded_excerpt() {
+        let long_message = "Access Denied. ".repeat(60);
+        let endpoint = FakeS3::start(move |_| {
+            Answer::with_headers(
+                403,
+                format!(r#"{{"code":403,"message":"{long_message}"}}"#),
+                [("Content-Type", "application/json")],
+            )
+        });
+        let client = client(endpoint.endpoint(), None);
+
+        let error = client
+            .get_json("/rustfs/admin/v3/info")
+            .await
+            .expect_err("a failed answer is an error")
+            .to_string();
+
+        assert!(
+            error.starts_with("The admin API answered 403 Forbidden: "),
+            "{error}"
+        );
+        assert!(error.contains("Access Denied."), "{error}");
+        assert!(error.contains(r#""code":403"#), "{error}");
+        assert!(error.chars().count() < ERROR_EXCERPT_CHARS + 64, "{error}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_redirect_names_where_the_endpoint_points() {
+        let endpoint = FakeS3::start(|_| {
+            Answer::with_headers(
+                307,
+                "",
+                [(
+                    "Location",
+                    "https://rustfs.internal:9000/rustfs/admin/v3/info",
+                )],
+            )
+        });
+        let client = client(endpoint.endpoint(), None);
+
+        let error = client
+            .get_json("/rustfs/admin/v3/info")
+            .await
+            .expect_err("a redirect is not an admin answer")
+            .to_string();
+
+        assert!(error.contains("307"), "{error}");
+        assert!(
+            error.contains("redirects to https://rustfs.internal:9000"),
+            "{error}"
+        );
+        assert!(error.contains("--endpoint-url"), "{error}");
+        assert!(error.ends_with(": (no body)"), "{error}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_non_json_answer_names_status_and_content_type() {
+        let endpoint = FakeS3::start(|_| {
+            Answer::with_headers(200, "<html>console</html>", [("Content-Type", "text/html")])
+        });
+        let client = client(endpoint.endpoint(), None);
+
+        let error = client
+            .get_json("/rustfs/admin/v3/info")
+            .await
+            .expect_err("HTML is not an admin answer")
+            .to_string();
+
+        assert!(
+            error.contains("not valid JSON (status 200 OK, content type text/html)"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_session_token_is_signed_and_sent() {
+        let endpoint = FakeS3::start(|_| Answer::ok("null"));
+        let client = client(endpoint.endpoint(), Some("the-session-token"));
+
+        client
+            .get_json("/rustfs/admin/v3/info")
+            .await
+            .expect("the admin answer parses");
+
+        let requests = endpoint.requests();
+        let request = &requests[0];
+        assert_eq!(
+            request.header("x-amz-security-token"),
+            Some("the-session-token")
+        );
+        assert!(
+            signed_header_names(request)
+                .iter()
+                .any(|header| header == "x-amz-security-token"),
+            "the token header takes part in the signature"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_unreachable_endpoint_is_named() {
+        // A port nothing listens on: the connect attempt is refused at once.
+        let client = client("http://127.0.0.1:9", None);
+
+        let error = client
+            .get_json("/rustfs/admin/v3/info")
+            .await
+            .expect_err("nothing answers on the discard port")
+            .to_string();
+
+        assert!(
+            error.contains("The admin endpoint could not be reached"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn test_new_needs_an_http_endpoint() {
+        let missing = Config {
+            access_key_id: Some("key".to_string()),
+            secret_access_key: Some("secret".to_string()),
+            ..Config::default()
+        };
+        let error = AdminClient::new(&missing)
+            .expect_err("the admin tools need the S3 listener")
+            .to_string();
+        assert!(error.contains("--endpoint-url"), "{error}");
+
+        let other_scheme = Config {
+            endpoint_url: Some("ftp://127.0.0.1:9000".to_string()),
+            ..missing.clone()
+        };
+        let error = AdminClient::new(&other_scheme)
+            .expect_err("only HTTP and HTTPS are spoken")
+            .to_string();
+        assert!(error.contains("http:// or https://"), "{error}");
+
+        // Both HTTP and HTTPS endpoints build a client, IPv6 literals too.
+        for endpoint in [
+            "http://127.0.0.1:9000",
+            "https://rustfs.example.com",
+            "http://[::1]:9000",
+            "https://[::1]:9000/",
+        ] {
+            let config = Config {
+                endpoint_url: Some(endpoint.to_string()),
+                ..missing.clone()
+            };
+            let client = AdminClient::new(&config)
+                .unwrap_or_else(|error| panic!("{endpoint} builds a client: {error:#}"));
+            assert_eq!(
+                client.host.to_str().unwrap(),
+                endpoint.trim_end_matches('/').rsplit("://").next().unwrap()
+            );
+            assert!(
+                client.base_url.starts_with(endpoint.trim_end_matches('/')),
+                "{}",
+                client.base_url
+            );
         }
     }
-    None
-}
 
-/// Split the raw answer into its status line and the body offset.
-fn split_answer(buffer: &[u8]) -> Result<(String, usize)> {
-    let header_end = find_header_end(buffer).context("The admin answer has no header boundary")?;
-    let status_line = String::from_utf8_lossy(&buffer[..header_end])
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .to_string();
-    Ok((status_line, header_end + 4))
+    #[test]
+    fn test_bucket_names_the_admin_routes_accept() {
+        // What the storage answers to CreateBucket, probed on RustFS.
+        for bucket in ["abc", "a.b", "my-bucket-1", "prod.data-2024"] {
+            assert!(is_valid_bucket_name(bucket), "{bucket}");
+        }
+        let too_long = "a".repeat(64);
+        for bucket in [
+            "",
+            "ab",
+            too_long.as_str(),
+            "A.b",
+            "a_b",
+            "-ab",
+            "ab-",
+            "a..b",
+            "a.-b",
+            "a-.b",
+            "a/b",
+            "a b",
+            "../info",
+            "a?b",
+        ] {
+            assert!(!is_valid_bucket_name(bucket), "{bucket}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_read_capped_refuses_an_oversized_body() {
+        let body = read_capped(SdkBody::from(vec![7; 64]), 64)
+            .await
+            .expect("a body at the cap is read");
+        assert_eq!(body.len(), 64);
+
+        let error = read_capped(SdkBody::from(vec![7; 65]), 64)
+            .await
+            .expect_err("a body over the cap is refused")
+            .to_string();
+        assert_eq!(error, "The admin answer exceeds 64 bytes");
+    }
 }
