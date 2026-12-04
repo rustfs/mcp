@@ -144,7 +144,7 @@ Upload a local file to S3 with automatic MIME type detection.
 - `bucket_name` (string): Target S3 bucket
 - `object_key` (string): S3 object key (destination path)
 - `content_type` (string, optional): Content type (auto-detected if not provided)
-- `storage_class` (string, optional): S3 storage class
+- `storage_class` (string, optional): S3 storage class (RustFS accepts `STANDARD` and `REDUCED_REDUNDANCY` on writes and answers `InvalidStorageClass` for anything else — archive classes belong to lifecycle transitions, which restore_object can retrieve from)
 - `cache_control` (string, optional): Cache control header
 - `metadata` (object, optional): User metadata key-value pairs (`x-amz-meta-*`)
 - `server_side_encryption` (string, optional): Server-side encryption (e.g. `AES256`, `aws:kms`, `aws:kms:dsse`)
@@ -174,7 +174,7 @@ Upload text content held in memory — notes, JSON, code — straight to S3 with
 - `bucket_name` (string): Target S3 bucket
 - `object_key` (string): S3 object key (destination path)
 - `content_type` (string, optional): Content type (detected from the object key extension, falling back to `text/plain`)
-- `storage_class` (string, optional): S3 storage class
+- `storage_class` (string, optional): S3 storage class (RustFS accepts `STANDARD` and `REDUCED_REDUNDANCY` on writes and answers `InvalidStorageClass` for anything else — archive classes belong to lifecycle transitions, which restore_object can retrieve from)
 - `cache_control` (string, optional): Cache control header
 - `metadata` (object, optional): User metadata key-value pairs (`x-amz-meta-*`)
 - `server_side_encryption` (string, optional): Server-side encryption (e.g. `AES256`, `aws:kms`, `aws:kms:dsse`)
@@ -207,7 +207,7 @@ Copy an object server-side within the same bucket or across buckets, without dow
 - `destination_bucket` (string): Name of the destination S3 bucket
 - `destination_key` (string): Destination S3 object key
 - `content_type` (string, optional): Content type override (source headers and user metadata are preserved unless overridden)
-- `storage_class` (string, optional): S3 storage class override (does not affect metadata)
+- `storage_class` (string, optional): S3 storage class override, which does not affect metadata (RustFS accepts `STANDARD` and `REDUCED_REDUNDANCY` on copies and answers `InvalidStorageClass` for anything else)
 - `cache_control` (string, optional): Cache control header override (source headers and user metadata are preserved unless overridden)
 - `source_version_id` (string, optional): Version ID of the source object; copies that specific version instead of the latest one (find version IDs with `list_object_versions`)
 - `metadata` (object, optional): User metadata key-value pairs to store on the copy instead of the source's metadata (applied with `REPLACE` metadata directive)
@@ -256,7 +256,7 @@ Reports the checksums the storage backend recorded for the object (uploads throu
 
 Request the restore of an archived object version: the storage backend retrieves the archived copy in the background and keeps it readable for the given number of days, after which only the archive remains. Requesting the restore again refreshes the expiry of an already-restored copy. An object that was never archived answers `InvalidObjectState`, and one already being restored answers `RestoreAlreadyInProgress`.
 
-`days` is validated locally first (at least 1; RustFS and AWS S3 reject non-positive values), and the retrieval tier is sent inside `GlacierJobParameters`. `head_object` reports the restore state of an archived version — whether the retrieve is still running and until when the retrieved copy stays available — read from the `x-amz-restore` header when the storage backend sends it.
+`days` is validated locally first (at least 1; RustFS and AWS S3 reject non-positive values), and the retrieval tier is sent inside `GlacierJobParameters` (AWS S3 enforces it; RustFS accepts the request without applying a tier). RustFS answers the restore with `200 OK` once it has queued the retrieval; AWS S3 answers `202 Accepted` and `200 OK` when the copy is already restored. `head_object` reports the restore state of an archived version — whether the retrieve is still running and until when the retrieved copy stays available — read from the `x-amz-restore` header when the storage backend sends it.
 
 **WARNING: The retrieval bills per retrieved GiB on AWS S3, and the tiers trade speed for cost — check the tier before restoring large archives!**
 
@@ -343,7 +343,7 @@ Start a multipart upload for a large file and get an upload ID for the subsequen
 - `bucket_name` (string): Target S3 bucket
 - `object_key` (string): S3 object key (destination path)
 - `content_type` (string, optional): Content type of the final object
-- `storage_class` (string, optional): S3 storage class
+- `storage_class` (string, optional): S3 storage class (RustFS accepts `STANDARD` and `REDUCED_REDUNDANCY` on writes and answers `InvalidStorageClass` for anything else — archive classes belong to lifecycle transitions, which restore_object can retrieve from)
 - `cache_control` (string, optional): Cache control header
 - `metadata` (object, optional): User metadata key-value pairs (x-amz-meta-*)
 - `server_side_encryption` (string, optional): Server-side encryption applied to every part and the final object (e.g. `AES256` or `aws:kms`)
@@ -440,7 +440,7 @@ Get the versioning configuration of a bucket: `Enabled`, `Suspended`, or never e
 
 ### `put_bucket_versioning`
 
-Enable or suspend versioning for a bucket. Suspending keeps the existing versions; it only stops new ones from being created.
+Enable or suspend versioning for a bucket. Suspending keeps the existing versions; it only stops new ones from being created. RustFS refuses to suspend a bucket with an Object Lock configuration (`InvalidBucketState`) and refuses suspension while a replication configuration exists.
 
 **Parameters:**
 
@@ -743,7 +743,7 @@ Apply a canned ACL to an object version, replacing its whole ACL, then read the 
 - `acl` (string): Canned ACL to apply — `"private"`, `"public-read"`, `"public-read-write"`, `"authenticated-read"`, `"bucket-owner-read"`, or `"bucket-owner-full-control"`
 - `version_id` (string, optional): Version ID to set the ACL of a specific version (default: the current version)
 
-Some S3-compatible servers accept ACL requests without applying them, and access that should have been revoked may linger. `put_bucket_acl` and `put_object_acl` therefore read the ACL back afterwards and report an unconfirmed result unless the policy matches the ACL's full expectation: the owner's FULL_CONTROL, exactly the ACL's group grants, and nothing extra. The two bucket-owner ACLs are additionally verified against the bucket owner's canonical ID (read from the bucket) and stay unconfirmed when the backend does not report it. RustFS 1.0.6 is such a server: it accepts every ACL request and reports ACLs without naming who receives their permissions. Manage public access there with a bucket policy (`put_bucket_policy`) instead.
+Some S3-compatible servers accept ACL requests without applying them, and access that should have been revoked may linger. `put_bucket_acl` and `put_object_acl` therefore read the ACL back afterwards and report an unconfirmed result unless the policy matches the ACL's full expectation: the owner's FULL_CONTROL, exactly the ACL's group grants, and nothing extra. The two bucket-owner ACLs are additionally verified against the bucket owner's canonical ID (read from the bucket) and stay unconfirmed when the backend does not report it. RustFS is such a server: it accepts every canned-ACL and grant-header request, but applies none of them — every ACL read answers with a single grant, the bucket owner's FULL_CONTROL, naming the owner; ACL XML bodies are refused with `NotImplemented`. Anonymous access there is decided exclusively by the bucket policy. Manage public access with a bucket policy (`put_bucket_policy`) instead.
 
 ---
 
@@ -769,6 +769,8 @@ Set the default server-side encryption of a bucket by replacing its configuratio
 - `sse_algorithm` (string): Server-side encryption algorithm - `"AES256"` (SSE-S3), `"aws:kms"` (SSE-KMS), or `"aws:kms:dsse"` (exact spelling, case-sensitive)
 - `kms_key_id` (string, optional): KMS key ID, ARN, or alias (only used with `aws:kms` and `aws:kms:dsse`)
 - `bucket_key_enabled` (boolean, optional): Bucket Key setting, which reduces KMS request costs (only supported with `aws:kms`; S3 does not apply Bucket Keys to `AES256` or `aws:kms:dsse`)
+
+Backend notes: RustFS refuses `aws:kms:dsse` (it accepts `AES256` and `aws:kms` only), and both of its accepted algorithms need the encryption service configured first — SSE-S3 answers `InvalidRequest` until `RUSTFS_SSE_S3_MASTER_KEY` is set, and SSE-KMS needs a configured and running KMS service.
 
 ### `delete_bucket_encryption`
 
@@ -906,7 +908,7 @@ Replace the notification configuration of a bucket with the given rules. The rul
   - `suffix` (string, optional): Only keys that end with this suffix trigger the rule. Given literally and encoded like the prefix
   - `id` (string, optional): Unique identifier of the rule (up to 255 characters)
 
-RustFS accepts notification rules only after at least one notification target is configured on the server, for example a webhook target defined through its environment.
+RustFS accepts notification rules only after at least one notification target is configured on the server, for example a webhook target defined through its environment; until then it answers every notification write with `InternalError` ("No notify targets configured"), naming the env vars to set.
 
 ### `delete_bucket_notification`
 
@@ -940,7 +942,7 @@ Enable server access logging for a bucket: its requests are then recorded as obj
 - `target_bucket` (string): Bucket the access logs are written to; it should exist and allow the logging service to write to it
 - `target_prefix` (string, optional): Prefix of the keys the logs are stored under, e.g. `logs/` (default: the root of the target bucket)
 
-On AWS, the target bucket needs a bucket policy that lets the S3 logging service write to it (`put_bucket_policy`). Storage backends differ in whether they deliver the logs: RustFS 1.0.6 stores the configuration but does not write log objects.
+On AWS, the target bucket needs a bucket policy that lets the S3 logging service write to it (`put_bucket_policy`). Storage backends differ in whether they deliver the logs: RustFS stores the configuration but does not write log objects.
 
 ### `delete_bucket_logging`
 
@@ -976,7 +978,7 @@ Set the website configuration of a bucket, replacing the current one. Visitors c
 - `redirect_all_requests_to` (object, optional): Host that every request is redirected to instead of serving documents, as `{"host_name": "www.example.com", "protocol": "HTTPS"}`; cannot be combined with the other settings
 - `routing_rules` (array, optional): Rules that redirect requests whose key starts with a given prefix, each as `{"key_prefix_equals": "docs/", "replace_key_prefix_with": "documents/"}`. `key_prefix_equals` may be empty to match every key (e.g. prepending `archive/` to all keys); only `replace_key_prefix_with` must be set
 
-The storage backend serves the website on its website endpoint. RustFS 1.0.6 stores the configuration but does not serve website documents on its S3 endpoint.
+The storage backend serves the website on its website endpoint. RustFS serves it anonymously on the hostnames configured through its `RUSTFS_WEBSITE_DOMAINS` environment variable — the index document for `/`, the error document for misses, and the routing rules — while its S3 endpoint keeps answering S3 requests; without website domains configured it stores the configuration without serving it.
 
 ### `delete_bucket_website`
 
@@ -1000,7 +1002,7 @@ Get who pays for the requests to a bucket: the bucket owner (the S3 default, rep
 
 ### `put_bucket_request_payment`
 
-Set who pays for the requests to a bucket. Only AWS S3 enforces the setting: with `Requester`, callers must authenticate and cover the request and data-transfer costs, and anonymous access to the bucket is disabled. RustFS (1.0.7) stores the setting without enforcing it — no request is charged to a caller and anonymous access stays as the bucket's policy and ACL allow, so it does not restrict access there (use `put_bucket_policy` or `put_bucket_acl`). MinIO does not implement the setting and answers `NotImplemented`.
+Set who pays for the requests to a bucket. Only AWS S3 enforces the setting: with `Requester`, callers must authenticate and cover the request and data-transfer costs, and anonymous access to the bucket is disabled. RustFS stores the setting without enforcing it — no request is charged to a caller and anonymous access stays as the bucket's policy and ACL allow, so it does not restrict access there (use `put_bucket_policy` or `put_bucket_acl`). MinIO does not implement the setting and answers `NotImplemented`.
 
 **Parameters:**
 
