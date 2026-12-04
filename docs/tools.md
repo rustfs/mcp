@@ -104,6 +104,8 @@ List objects in an S3 bucket with optional prefix filtering, directory-style bro
 - `max_keys` (number, optional): Maximum keys per page, 1-1000 (default: 1000)
 - `continuation_token` (string, optional): Token from a truncated response to fetch the next page
 - `start_after` (string, optional): Key to start listing after (ignored when a continuation token is provided)
+- `encoding_type` (string, optional): `url` keeps keys with spaces or non-ASCII characters readable — the keys arrive URL-encoded, like on AWS S3
+- `fetch_owner` (boolean, optional): Name each object's owner in the listing (default: false)
 
 ### `get_object`
 
@@ -122,6 +124,15 @@ Retrieve an object from S3 with two operation modes: read content directly or do
 - `mode` (string, optional): Operation mode - "read" (default) returns content directly, "download" saves to local file
 - `local_path` (string, optional): Local file path (required when mode is "download")
 - `max_content_size` (number, optional): Maximum content size in bytes for read mode (default: 1MB)
+- `response_content_type` (string, optional): Override the `Content-Type` this read answers with, without modifying the object (read mode)
+- `response_content_language` (string, optional): Override the `Content-Language` this read answers with (read mode)
+- `response_expires` (string, optional): Override the `Expires` header this read answers with (read mode)
+- `response_cache_control` (string, optional): Override the `Cache-Control` this read answers with (read mode)
+- `response_content_disposition` (string, optional): Override the `Content-Disposition` this read answers with, e.g. `attachment; filename=x` (read mode)
+- `response_content_encoding` (string, optional): Override the `Content-Encoding` this read answers with (read mode)
+- `checksum_mode` (boolean, optional): Ask the storage backend to report the checksum the object was stored with (default false)
+- `sse_customer_algorithm` (string, optional): `AES256` (exact spelling); `sse_customer_key` goes with it
+- `sse_customer_key` (string, optional): The base64-encoded 32-byte key an SSE-C-encrypted object was written with; the key's MD5 is computed locally and a bad key fails before the request
 
 ### `upload_file`
 
@@ -144,6 +155,14 @@ Upload a local file to S3 with automatic MIME type detection.
 - `content_language` (string, optional): Content language header (e.g. en-US)
 - `if_match` (string, optional): ETag; replaces the object only if its ETag matches (`412 PreconditionFailed` otherwise)
 - `if_none_match` (string, optional): `*` creates the object only if no object exists at that key (`412 PreconditionFailed` otherwise)
+- `checksum_algorithm` (string, optional): Checksum the object is stored with; the tool computes the value: `CRC32`, `CRC32C`, `SHA1`, `SHA256`, `CRC64NVME` (exact spelling, case-sensitive). `head_object` and `get_object` report it when asked (RustFS stores it when the value travels with the request)
+- `sse_customer_algorithm` (string, optional): `AES256` (exact spelling); `sse_customer_key` goes with it
+- `sse_customer_key` (string, optional): A base64-encoded 32-byte SSE-C key whose MD5 the tool computes locally; reads of the object need the same key (TLS is the S3 requirement; RustFS also answers SSE-C over plain HTTP and only warns)
+- `object_lock_mode` (string, optional): Retention stored with the version, `GOVERNANCE` or `COMPLIANCE`; pairs with `object_lock_retain_until_date` and needs a bucket with Object Lock enabled (`create_bucket` with `object_lock_enabled`)
+- `object_lock_retain_until_date` (string, optional): ISO 8601 moment until which the version stays retained (requires `object_lock_mode`)
+- `object_lock_legal_hold_status` (string, optional): Legal hold stored with the version, `ON` or `OFF`
+- `website_redirect_location` (string, optional): Serves a redirect from the object when it is requested through the bucket's website endpoint (e.g. `/another-key`)
+- `expires` (string, optional): `Expires` header served with the object, as an ISO 8601 timestamp or an HTTP date (e.g. `Sat, 01 Jan 2030 00:00:00 GMT`)
 
 ### `upload_content`
 
@@ -166,6 +185,14 @@ Upload text content held in memory — notes, JSON, code — straight to S3 with
 - `content_language` (string, optional): Content language header (e.g. en-US)
 - `if_match` (string, optional): ETag; replaces the object only if its ETag matches (`412 PreconditionFailed` otherwise)
 - `if_none_match` (string, optional): `*` creates the object only if no object exists at that key (`412 PreconditionFailed` otherwise)
+- `checksum_algorithm` (string, optional): Checksum the object is stored with; the tool computes the value: `CRC32`, `CRC32C`, `SHA1`, `SHA256`, `CRC64NVME` (exact spelling, case-sensitive). `head_object` and `get_object` report it when asked (RustFS stores it when the value travels with the request)
+- `sse_customer_algorithm` (string, optional): `AES256` (exact spelling); `sse_customer_key` goes with it
+- `sse_customer_key` (string, optional): A base64-encoded 32-byte SSE-C key whose MD5 the tool computes locally; reads of the object need the same key (TLS is the S3 requirement; RustFS also answers SSE-C over plain HTTP and only warns)
+- `object_lock_mode` (string, optional): Retention stored with the version, `GOVERNANCE` or `COMPLIANCE`; pairs with `object_lock_retain_until_date` and needs a bucket with Object Lock enabled (`create_bucket` with `object_lock_enabled`)
+- `object_lock_retain_until_date` (string, optional): ISO 8601 moment until which the version stays retained (requires `object_lock_mode`)
+- `object_lock_legal_hold_status` (string, optional): Legal hold stored with the version, `ON` or `OFF`
+- `website_redirect_location` (string, optional): Serves a redirect from the object when it is requested through the bucket's website endpoint (e.g. `/another-key`)
+- `expires` (string, optional): `Expires` header served with the object, as an ISO 8601 timestamp or an HTTP date (e.g. `Sat, 01 Jan 2030 00:00:00 GMT`)
 
 Use `upload_file` for content larger than 5 MB or for binary data.
 

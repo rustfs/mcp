@@ -12,17 +12,37 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use aws_sdk_s3::operation::put_object::builders::PutObjectFluentBuilder;
+use base64::Engine as _;
+use md5::Digest;
 
 use super::types::UploadFileOptions;
+
+/// Validate an SSE-C customer key and return its MD5, base64-encoded: the
+/// key has to decode to the 32 bytes AES-256 uses.
+pub(crate) fn compute_sse_customer_key_md5(key: &str) -> Result<String> {
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(key)
+        .context("sse_customer_key must be a base64-encoded 32-byte key")?;
+    if raw.len() != 32 {
+        anyhow::bail!(
+            "sse_customer_key must decode to 32 bytes; this one decodes to {}",
+            raw.len()
+        );
+    }
+    Ok(base64::engine::general_purpose::STANDARD.encode(md5::Md5::digest(raw)))
+}
+
+/// The checksum algorithms S3 accepts on a write.
+const CHECKSUM_ALGORITHMS: [&str; 5] = ["CRC32", "CRC32C", "SHA1", "SHA256", "CRC64NVME"];
 
 /// Validate upload options locally before sending a request to S3.
 ///
 /// A KMS key ID only applies when server-side encryption is `aws:kms` or
 /// `aws:kms:dsse`; passing one without KMS encryption fails with
 /// `InvalidArgument` on S3.
-pub(super) fn validate_upload_options(options: &UploadFileOptions) -> Result<()> {
+pub(super) fn validate_upload_options(options: &mut UploadFileOptions) -> Result<()> {
     if options.ssekms_key_id.is_some()
         && !matches!(
             options.server_side_encryption.as_deref(),
@@ -33,7 +53,91 @@ pub(super) fn validate_upload_options(options: &UploadFileOptions) -> Result<()>
             "kms_key_id requires server_side_encryption to be \"aws:kms\" or \"aws:kms:dsse\""
         );
     }
+
+    if let Some(algorithm) = &options.checksum_algorithm
+        && !CHECKSUM_ALGORITHMS.contains(&algorithm.as_str())
+    {
+        anyhow::bail!(
+            "Invalid checksum_algorithm '{algorithm}': the checksum is one of \
+             CRC32, CRC32C, SHA1, SHA256, CRC64NVME (exact spelling, case-sensitive)"
+        );
+    }
+
+    // SSE-C: all-or-nothing, `AES256` only, and the key has to be a
+    // base64-encoded 32-byte key. The key's MD5 is computed here, so the
+    // caller does not have to.
+    match (
+        options.sse_customer_algorithm.as_deref(),
+        options.sse_customer_key.as_deref(),
+    ) {
+        (None, None) => {}
+        (Some(algorithm), Some(key)) => {
+            if algorithm != "AES256" {
+                anyhow::bail!("sse_customer_algorithm must be \"AES256\"");
+            }
+            options.sse_customer_key_md5 = Some(compute_sse_customer_key_md5(key)?);
+        }
+        (algorithm, key) => {
+            anyhow::bail!(
+                "sse_customer_algorithm and sse_customer_key go together: got \
+                 algorithm={algorithm:?}, key={}",
+                key.is_some()
+            )
+        }
+    }
+
+    // Object Lock headers: the mode and the retain-until date only work as
+    // a pair, and only on a lock-enabled bucket.
+    match (
+        options.object_lock_mode.as_deref(),
+        options.object_lock_retain_until_date.as_deref(),
+    ) {
+        (None, None) => {}
+        (Some(mode), Some(date)) => {
+            if mode != "GOVERNANCE" && mode != "COMPLIANCE" {
+                anyhow::bail!(
+                    "Invalid object_lock_mode '{mode}': the retention is \"GOVERNANCE\" \
+                     or \"COMPLIANCE\""
+                );
+            }
+            parse_amz_date(date).context("Invalid object_lock_retain_until_date")?;
+        }
+        (mode, date) => {
+            anyhow::bail!(
+                "object_lock_mode and object_lock_retain_until_date go together: got \
+                 mode={mode:?}, date={date:?}"
+            )
+        }
+    }
+
+    if let Some(status) = &options.object_lock_legal_hold_status
+        && status != "ON"
+        && status != "OFF"
+    {
+        anyhow::bail!(
+            "Invalid object_lock_legal_hold_status '{status}': the hold is \"ON\" or \"OFF\""
+        );
+    }
+
     Ok(())
+}
+
+/// Parse a timestamp the way S3's date headers spell them: ISO 8601 first,
+/// then the RFC 7231 HTTP-date format.
+pub(super) fn parse_amz_date(value: &str) -> Result<aws_sdk_s3::primitives::DateTime> {
+    let formats = [
+        aws_sdk_s3::primitives::DateTimeFormat::DateTime,
+        aws_sdk_s3::primitives::DateTimeFormat::HttpDate,
+    ];
+    formats
+        .iter()
+        .find_map(|format| aws_sdk_s3::primitives::DateTime::from_str(value, *format).ok())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "invalid date '{value}': expected an ISO 8601 timestamp (e.g. \
+                 2030-01-01T00:00:00Z) or an HTTP date (e.g. Sat, 01 Jan 2030 00:00:00 GMT)"
+            )
+        })
 }
 
 /// Apply the object-level upload options — storage class, standard content
@@ -89,6 +193,48 @@ pub(super) fn apply_put_object_options(
         }
     }
 
+    if let Some(algorithm) = &options.checksum_algorithm {
+        request = request.checksum_algorithm(algorithm.as_str().into());
+    }
+
+    if let (Some(algorithm), Some(key)) =
+        (&options.sse_customer_algorithm, &options.sse_customer_key)
+    {
+        request = request
+            .sse_customer_algorithm(algorithm.as_str())
+            .sse_customer_key(key);
+        if let Some(key_md5) = &options.sse_customer_key_md5 {
+            request = request.sse_customer_key_md5(key_md5);
+        }
+    }
+
+    if let Some(mode) = &options.object_lock_mode {
+        request = request.object_lock_mode(mode.as_str().into());
+    }
+    // The dates are already validated (validate_upload_options ran first),
+    // so an unparseable value here would have failed before the request.
+    if let Some(parsed) = options
+        .object_lock_retain_until_date
+        .as_deref()
+        .and_then(|date| parse_amz_date(date).ok())
+    {
+        request = request.object_lock_retain_until_date(parsed);
+    }
+    if let Some(status) = &options.object_lock_legal_hold_status {
+        request = request.object_lock_legal_hold_status(status.as_str().into());
+    }
+
+    if let Some(redirect) = &options.website_redirect_location {
+        request = request.website_redirect_location(redirect);
+    }
+    if let Some(parsed) = options
+        .expires
+        .as_deref()
+        .and_then(|expires| parse_amz_date(expires).ok())
+    {
+        request = request.expires(parsed);
+    }
+
     request
 }
 
@@ -100,26 +246,26 @@ mod backend_tests {
 
     #[test]
     fn test_validate_upload_options_rejects_kms_key_without_kms_sse() {
-        let missing_sse = UploadFileOptions {
+        let mut missing_sse = UploadFileOptions {
             ssekms_key_id: Some("key-123".to_string()),
             ..UploadFileOptions::default()
         };
-        assert!(validate_upload_options(&missing_sse).is_err());
+        assert!(validate_upload_options(&mut missing_sse).is_err());
 
-        let aes_with_kms_key = UploadFileOptions {
+        let mut aes_with_kms_key = UploadFileOptions {
             server_side_encryption: Some("AES256".to_string()),
             ssekms_key_id: Some("key-123".to_string()),
             ..UploadFileOptions::default()
         };
-        assert!(validate_upload_options(&aes_with_kms_key).is_err());
+        assert!(validate_upload_options(&mut aes_with_kms_key).is_err());
 
         for sse in ["aws:kms", "aws:kms:dsse"] {
-            let valid = UploadFileOptions {
+            let mut valid = UploadFileOptions {
                 server_side_encryption: Some(sse.to_string()),
                 ssekms_key_id: Some("key-123".to_string()),
                 ..UploadFileOptions::default()
             };
-            assert!(validate_upload_options(&valid).is_ok(), "{sse}");
+            assert!(validate_upload_options(&mut valid).is_ok(), "{sse}");
         }
     }
 
@@ -162,5 +308,133 @@ mod backend_tests {
         request.send().await.unwrap();
         let requests = endpoint.requests();
         assert_eq!(requests[1].header("if-match"), Some("\"etag-1\""));
+    }
+}
+
+#[cfg(test)]
+mod data_path_tests {
+    use super::*;
+    use crate::s3_client::S3Client;
+    use crate::s3_client::fake_s3::{Answer, FakeS3, OK};
+
+    /// The base64-encoded 32-byte key `01234567890123456789012345678901`.
+    const SSE_KEY: &str = "MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MEA=";
+    /// Its MD5, base64-encoded.
+    const SSE_KEY_MD5: &str = "V3TvT/tj7W6+pjtmO2Hfkw==";
+
+    #[test]
+    fn test_sse_c_key_md5_is_computed_and_combinations_are_refused() {
+        let mut options = UploadFileOptions {
+            sse_customer_algorithm: Some("AES256".to_string()),
+            sse_customer_key: Some(SSE_KEY.to_string()),
+            ..UploadFileOptions::default()
+        };
+        validate_upload_options(&mut options).unwrap();
+        assert_eq!(options.sse_customer_key_md5.as_deref(), Some(SSE_KEY_MD5));
+
+        let mut key_only = UploadFileOptions {
+            sse_customer_key: Some(SSE_KEY.to_string()),
+            ..UploadFileOptions::default()
+        };
+        assert!(validate_upload_options(&mut key_only).is_err());
+
+        let mut algorithm_only = UploadFileOptions {
+            sse_customer_algorithm: Some("AES256".to_string()),
+            ..UploadFileOptions::default()
+        };
+        assert!(validate_upload_options(&mut algorithm_only).is_err());
+
+        let mut wrong_algorithm = UploadFileOptions {
+            sse_customer_algorithm: Some("aws:kms".to_string()),
+            sse_customer_key: Some(SSE_KEY.to_string()),
+            ..UploadFileOptions::default()
+        };
+        assert!(validate_upload_options(&mut wrong_algorithm).is_err());
+
+        let mut short_key = UploadFileOptions {
+            sse_customer_algorithm: Some("AES256".to_string()),
+            sse_customer_key: Some("c2hvcnQ=".to_string()),
+            ..UploadFileOptions::default()
+        };
+        let error = validate_upload_options(&mut short_key)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("32 bytes"), "{error}");
+
+        let mut bad_checksum = UploadFileOptions {
+            checksum_algorithm: Some("SHA512".to_string()),
+            ..UploadFileOptions::default()
+        };
+        assert!(validate_upload_options(&mut bad_checksum).is_err());
+
+        let mut mode_without_date = UploadFileOptions {
+            object_lock_mode: Some("COMPLIANCE".to_string()),
+            ..UploadFileOptions::default()
+        };
+        assert!(validate_upload_options(&mut mode_without_date).is_err());
+
+        let mut bad_hold = UploadFileOptions {
+            object_lock_legal_hold_status: Some("on".to_string()),
+            ..UploadFileOptions::default()
+        };
+        assert!(validate_upload_options(&mut bad_hold).is_err());
+
+        let mut valid_lock = UploadFileOptions {
+            object_lock_mode: Some("GOVERNANCE".to_string()),
+            object_lock_retain_until_date: Some("2030-01-01T00:00:00Z".to_string()),
+            ..UploadFileOptions::default()
+        };
+        assert!(validate_upload_options(&mut valid_lock).is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_data_path_options_travel_as_headers() {
+        let endpoint = FakeS3::start(|_| OK);
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        let mut options = UploadFileOptions {
+            checksum_algorithm: Some("SHA256".to_string()),
+            sse_customer_algorithm: Some("AES256".to_string()),
+            sse_customer_key: Some(SSE_KEY.to_string()),
+            object_lock_mode: Some("GOVERNANCE".to_string()),
+            object_lock_retain_until_date: Some("2030-01-01T00:00:00Z".to_string()),
+            object_lock_legal_hold_status: Some("ON".to_string()),
+            website_redirect_location: Some("/another-key".to_string()),
+            expires: Some("Sat, 01 Jan 2030 00:00:00 GMT".to_string()),
+            ..UploadFileOptions::default()
+        };
+        validate_upload_options(&mut options).unwrap();
+
+        let request = client.client.put_object().bucket("bucket").key("doc.txt");
+        let request = apply_put_object_options(request, &options);
+        request.send().await.unwrap();
+
+        let headers = &endpoint.requests()[0];
+        assert!(headers.header("x-amz-checksum-sha256").is_some());
+        assert_eq!(
+            headers.header("x-amz-server-side-encryption-customer-algorithm"),
+            Some("AES256")
+        );
+        assert_eq!(
+            headers.header("x-amz-server-side-encryption-customer-key"),
+            Some(SSE_KEY)
+        );
+        assert_eq!(
+            headers.header("x-amz-server-side-encryption-customer-key-md5"),
+            Some(SSE_KEY_MD5)
+        );
+        assert_eq!(headers.header("x-amz-object-lock-mode"), Some("GOVERNANCE"));
+        assert!(
+            headers
+                .header("x-amz-object-lock-retain-until-date")
+                .is_some()
+        );
+        assert_eq!(headers.header("x-amz-object-lock-legal-hold"), Some("ON"));
+        assert_eq!(
+            headers.header("x-amz-website-redirect-location"),
+            Some("/another-key")
+        );
+        assert!(headers.header("expires").is_some());
+        let _ = Answer::ok("");
     }
 }

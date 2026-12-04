@@ -41,7 +41,10 @@ impl S3Client {
             bucket_name, object_key
         );
 
-        validate_upload_options(&options)?;
+        // The multipart create only carries the options both request shapes
+        // share; the SSE-C / Object Lock / checksum write options below are
+        // PutObject-only for now, so the validation runs on a copy.
+        validate_upload_options(&mut options.clone())?;
 
         let mut request = self
             .client

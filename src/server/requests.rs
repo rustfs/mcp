@@ -43,6 +43,14 @@ pub struct ListObjectsRequest {
         description = "Optional key to start listing after (ignored when a continuation token is provided)"
     )]
     pub start_after: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Request URL-encoded keys, so keys with spaces or non-ASCII characters come back as plain ASCII (the only supported value is url)"
+    )]
+    pub encoding_type: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Ask the listing to name each object's owner (default: false)")]
+    pub fetch_owner: bool,
 }
 
 /// Request payload for listing the accessible buckets.
@@ -119,6 +127,44 @@ pub struct UploadFileRequest {
         description = "Optional ETag or wildcard; `*` only creates the object if none exists yet, which keeps a write from overwriting one"
     )]
     pub if_none_match: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Checksum the object is stored with; the tool computes the value: CRC32, CRC32C, SHA1, SHA256, or CRC64NVME (exact spelling, case-sensitive)"
+    )]
+    pub checksum_algorithm: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Serve the object with SSE-C: the algorithm is AES256 (exact spelling); sse_customer_key goes with it (TLS recommended; RustFS answers requests over plain HTTP)"
+    )]
+    pub sse_customer_algorithm: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "SSE-C customer key: a base64-encoded 32-byte key; the key's MD5 is computed locally"
+    )]
+    pub sse_customer_key: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Retention mode stored with the version: GOVERNANCE or COMPLIANCE (requires object_lock_retain_until_date and a bucket with Object Lock enabled)"
+    )]
+    pub object_lock_mode: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "ISO 8601 moment until which the version stays retained (requires object_lock_mode)"
+    )]
+    pub object_lock_retain_until_date: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Legal hold stored with the version: ON or OFF")]
+    pub object_lock_legal_hold_status: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Serves a redirect from the object when it is requested through the bucket's website endpoint (e.g. /another-key)"
+    )]
+    pub website_redirect_location: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Expires header served with the object: an ISO 8601 timestamp or an HTTP date (e.g. Sat, 01 Jan 2030 00:00:00 GMT)"
+    )]
+    pub expires: Option<String>,
 }
 
 /// Request payload for uploading inline content to S3.
@@ -180,6 +226,44 @@ pub struct UploadContentRequest {
         description = "Optional ETag or wildcard; `*` only creates the object if none exists yet, which keeps a write from overwriting one"
     )]
     pub if_none_match: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Checksum the object is stored with; the tool computes the value: CRC32, CRC32C, SHA1, SHA256, or CRC64NVME (exact spelling, case-sensitive)"
+    )]
+    pub checksum_algorithm: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Serve the object with SSE-C: the algorithm is AES256 (exact spelling); sse_customer_key goes with it (TLS recommended; RustFS answers requests over plain HTTP)"
+    )]
+    pub sse_customer_algorithm: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "SSE-C customer key: a base64-encoded 32-byte key; the key's MD5 is computed locally"
+    )]
+    pub sse_customer_key: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Retention mode stored with the version: GOVERNANCE or COMPLIANCE (requires object_lock_retain_until_date and a bucket with Object Lock enabled)"
+    )]
+    pub object_lock_mode: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "ISO 8601 moment until which the version stays retained (requires object_lock_mode)"
+    )]
+    pub object_lock_retain_until_date: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Legal hold stored with the version: ON or OFF")]
+    pub object_lock_legal_hold_status: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Serves a redirect from the object when it is requested through the bucket's website endpoint (e.g. /another-key)"
+    )]
+    pub website_redirect_location: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Expires header served with the object: an ISO 8601 timestamp or an HTTP date (e.g. Sat, 01 Jan 2030 00:00:00 GMT)"
+    )]
+    pub expires: Option<String>,
 }
 
 /// Request payload for creating a bucket.
@@ -559,6 +643,43 @@ pub struct GetObjectRequest {
     #[serde(default = "default_max_content_size")]
     #[schemars(description = "Maximum content size to read in bytes for read mode (default: 1MB)")]
     pub max_content_size: usize,
+    #[serde(default)]
+    #[schemars(
+        description = "Override the Content-Type the read answers with, without modifying the object (read mode)"
+    )]
+    pub response_content_type: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Override the Content-Language the read answers with (read mode)")]
+    pub response_content_language: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Override the Expires header the read answers with (read mode)")]
+    pub response_expires: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Override the Cache-Control the read answers with (read mode)")]
+    pub response_cache_control: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Override the Content-Disposition the read answers with, e.g. attachment; filename=x (read mode)"
+    )]
+    pub response_content_disposition: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Override the Content-Encoding the read answers with (read mode)")]
+    pub response_content_encoding: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Ask the storage backend to report the checksum the object was stored with"
+    )]
+    pub checksum_mode: bool,
+    #[serde(default)]
+    #[schemars(
+        description = "Read an SSE-C-encrypted object: the algorithm is AES256 (exact spelling)"
+    )]
+    pub sse_customer_algorithm: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "SSE-C customer key: the base64-encoded 32-byte key the object was written with; the key's MD5 is computed locally"
+    )]
+    pub sse_customer_key: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq)]
@@ -1328,6 +1449,15 @@ mod tests {
             mode: default_operation_mode(),
             local_path: None,
             max_content_size: default_max_content_size(),
+            response_content_type: None,
+            response_content_language: None,
+            response_expires: None,
+            response_cache_control: None,
+            response_content_disposition: None,
+            response_content_encoding: None,
+            checksum_mode: false,
+            sse_customer_algorithm: None,
+            sse_customer_key: None,
         };
 
         assert_eq!(request.bucket_name, "test-bucket");
@@ -1355,6 +1485,15 @@ mod tests {
             mode: GetObjectMode::Download,
             local_path: Some("/path/to/file".to_string()),
             max_content_size: 2048,
+            response_content_type: None,
+            response_content_language: None,
+            response_expires: None,
+            response_cache_control: None,
+            response_content_disposition: None,
+            response_content_encoding: None,
+            checksum_mode: false,
+            sse_customer_algorithm: None,
+            sse_customer_key: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();

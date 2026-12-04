@@ -1943,6 +1943,8 @@ impl RustfsMcpServer {
             max_keys,
             continuation_token: req.continuation_token.clone(),
             start_after: req.start_after.clone(),
+            encoding_type: req.encoding_type.clone(),
+            fetch_owner: req.fetch_owner,
         };
 
         match self
@@ -2007,6 +2009,10 @@ impl RustfsMcpServer {
 
                         if let Some(ref storage_class) = obj.storage_class {
                             result_text.push_str(&format!("   - Storage Class: {storage_class}\n"));
+                        }
+
+                        if let Some(ref owner) = obj.owner {
+                            result_text.push_str(&format!("   - Owner: {owner}\n"));
                         }
 
                         result_text.push('\n');
@@ -2984,6 +2990,15 @@ impl RustfsMcpServer {
             content_language: req.content_language.clone(),
             if_match: req.if_match.clone(),
             if_none_match: req.if_none_match.clone(),
+            checksum_algorithm: req.checksum_algorithm.clone(),
+            sse_customer_algorithm: req.sse_customer_algorithm.clone(),
+            sse_customer_key: req.sse_customer_key.clone(),
+            sse_customer_key_md5: None,
+            object_lock_mode: req.object_lock_mode.clone(),
+            object_lock_retain_until_date: req.object_lock_retain_until_date.clone(),
+            object_lock_legal_hold_status: req.object_lock_legal_hold_status.clone(),
+            website_redirect_location: req.website_redirect_location.clone(),
+            expires: req.expires.clone(),
         };
 
         match self
@@ -3105,6 +3120,15 @@ impl RustfsMcpServer {
             content_language: req.content_language.clone(),
             if_match: req.if_match.clone(),
             if_none_match: req.if_none_match.clone(),
+            checksum_algorithm: req.checksum_algorithm.clone(),
+            sse_customer_algorithm: req.sse_customer_algorithm.clone(),
+            sse_customer_key: req.sse_customer_key.clone(),
+            sse_customer_key_md5: None,
+            object_lock_mode: req.object_lock_mode.clone(),
+            object_lock_retain_until_date: req.object_lock_retain_until_date.clone(),
+            object_lock_legal_hold_status: req.object_lock_legal_hold_status.clone(),
+            website_redirect_location: req.website_redirect_location.clone(),
+            expires: req.expires.clone(),
         };
 
         match self

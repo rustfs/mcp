@@ -35,7 +35,8 @@ impl S3Client {
             local_path, bucket_name, object_key
         );
 
-        validate_upload_options(&options)?;
+        let mut options = options;
+        validate_upload_options(&mut options)?;
 
         let path = Path::new(local_path);
         let canonical_path = path

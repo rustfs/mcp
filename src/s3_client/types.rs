@@ -29,6 +29,10 @@ pub struct ObjectInfo {
     pub last_modified: Option<String>,
     pub etag: Option<String>,
     pub storage_class: Option<String>,
+    /// The object's owner, named when the listing was asked to fetch
+    /// owners (`fetch_owner`); `DisplayName (ID)` or the bare ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 /// Options for `list_objects_v2`.
@@ -39,6 +43,11 @@ pub struct ListObjectsOptions {
     pub max_keys: Option<i32>,
     pub continuation_token: Option<String>,
     pub start_after: Option<String>,
+    /// Request URL-encoded keys, so keys with spaces or non-ASCII
+    /// characters travel as plain ASCII (`encoding-type=url`).
+    pub encoding_type: Option<String>,
+    /// Ask the listing to name each object's owner.
+    pub fetch_owner: bool,
 }
 
 /// Result payload for `list_objects_v2`.
@@ -75,6 +84,29 @@ pub struct UploadFileOptions {
     /// ETag differs from this one; the write answers PreconditionFailed
     /// otherwise.
     pub if_none_match: Option<String>,
+    /// Checksum the object is stored with; the SDK computes the value
+    /// (CRC32, CRC32C, SHA1, SHA256, CRC64NVME).
+    pub checksum_algorithm: Option<String>,
+    /// Serve the object with SSE-C (customer-provided keys): the algorithm
+    /// is always `AES256`, and the key is a base64-encoded 32-byte key
+    /// whose MD5 is computed locally. All-or-nothing with `sse_customer_key`.
+    pub sse_customer_algorithm: Option<String>,
+    pub sse_customer_key: Option<String>,
+    /// The MD5 of the SSE-C key, computed by the validation step.
+    pub sse_customer_key_md5: Option<String>,
+    /// Retention mode the version is stored under (`GOVERNANCE` or
+    /// `COMPLIANCE`); requires the bucket to have Object Lock enabled, and
+    /// pairs with `object_lock_retain_until_date`.
+    pub object_lock_mode: Option<String>,
+    /// ISO 8601 moment until which the version stays retained.
+    pub object_lock_retain_until_date: Option<String>,
+    /// Legal hold stored with the version (`ON` or `OFF`).
+    pub object_lock_legal_hold_status: Option<String>,
+    /// Serves a redirect from the object when it is requested through the
+    /// bucket's website endpoint.
+    pub website_redirect_location: Option<String>,
+    /// `Expires` header served with the object (ISO 8601 or HTTP date).
+    pub expires: Option<String>,
 }
 
 /// Options for reading/downloading an object from S3.
@@ -91,6 +123,24 @@ pub struct GetObjectOptions {
     /// answers NotModified otherwise.
     pub if_none_match: Option<String>,
     pub max_content_size: Option<usize>,
+    /// Override the `Content-Type` the read answers with, without
+    /// modifying the object.
+    pub response_content_type: Option<String>,
+    pub response_content_language: Option<String>,
+    pub response_expires: Option<String>,
+    pub response_cache_control: Option<String>,
+    pub response_content_disposition: Option<String>,
+    pub response_content_encoding: Option<String>,
+    /// Ask the storage backend to report the checksum the object was
+    /// stored with (`x-amz-checksum-mode: ENABLED`).
+    pub checksum_mode: bool,
+    /// Read an SSE-C-encrypted object: the algorithm is `AES256` and the
+    /// key is the base64-encoded 32-byte key it was written with (the
+    /// key's MD5 is computed locally). All-or-nothing with the key.
+    pub sse_customer_algorithm: Option<String>,
+    pub sse_customer_key: Option<String>,
+    /// The MD5 of the SSE-C key, computed before the request.
+    pub sse_customer_key_md5: Option<String>,
 }
 
 /// File type classification used by get-object operations.

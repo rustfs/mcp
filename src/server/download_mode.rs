@@ -29,15 +29,25 @@ impl RustfsMcpServer {
             }
         };
 
-        let options = GetObjectOptions {
+        let mut options = GetObjectOptions {
             version_id: req.version_id.clone(),
             range: req.range.clone(),
             if_modified_since: req.if_modified_since.clone(),
             if_unmodified_since: req.if_unmodified_since.clone(),
             if_match: req.if_match.clone(),
             if_none_match: req.if_none_match.clone(),
+            sse_customer_algorithm: req.sse_customer_algorithm.clone(),
+            sse_customer_key: req.sse_customer_key.clone(),
             ..GetObjectOptions::default()
         };
+
+        // An SSE-C download needs the key's MD5; a bad key fails before
+        // anything is sent.
+        if let Some(key) = options.sse_customer_key.as_deref()
+            && let Ok(key_md5) = crate::s3_client::compute_sse_customer_key_md5(key)
+        {
+            options.sse_customer_key_md5 = Some(key_md5);
+        }
 
         match self
             .s3_client
