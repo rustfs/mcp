@@ -266,6 +266,12 @@ fn input_serialization(
                         ));
                     }
                 });
+            } else {
+                // The documented default: the first row names the columns, so
+                // queries can use them without passing the option. The
+                // backends' own default is "none", so the setting is always
+                // sent for CSV.
+                csv = csv.file_header_info(FileHeaderInfo::Use);
             }
             Ok(InputSerialization::builder()
                 .csv(csv.build())
@@ -800,5 +806,41 @@ mod tests {
             "{body}"
         );
         assert!(body.contains("<JSON>"), "{body}");
+    }
+
+    /// Without the option the first row names the columns: the documented
+    /// default is sent explicitly, because the backends' own default is
+    /// "none" and queries by column name would fail on them (RustFS answers
+    /// a named column with `EvaluatorBindingDoesNotExist`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_csv_defaults_to_a_named_first_row() {
+        let endpoint = crate::s3_client::fake_s3::FakeS3::start(|_| crate::s3_client::fake_s3::OK);
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        let csv_options = Some(SelectCsvOptions {
+            field_delimiter: None,
+            file_header_info: None,
+        });
+        client
+            .select_object_content(
+                "data",
+                "log.csv",
+                "SELECT * FROM S3Object",
+                SelectInputFormat::Csv,
+                SelectCompression::None,
+                &csv_options,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let body = endpoint.requests()[0].body_text();
+        assert!(
+            body.contains("<FileHeaderInfo>USE</FileHeaderInfo>"),
+            "{body}"
+        );
     }
 }

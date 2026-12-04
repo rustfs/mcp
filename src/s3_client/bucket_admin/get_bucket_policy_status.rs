@@ -90,10 +90,24 @@ impl S3Client {
             .policy_status()
             .context("The storage backend answered without a policy status")?;
 
+        // RustFS and MinIO answer the status read with `200` even for a
+        // bucket that has no policy at all, so the `200` alone says nothing
+        // about whether one is set. The policy read decides it: AWS S3,
+        // MinIO, and RustFS all answer `NoSuchBucketPolicy` for a bucket
+        // without one, which `get_bucket_policy` reports as no policy.
+        let policy_set = self
+            .get_bucket_policy(bucket_name)
+            .await
+            .context(format!(
+                "Failed to confirm whether bucket '{bucket_name}' has a policy"
+            ))?
+            .policy
+            .is_some();
+
         let status = BucketPolicyStatus {
             bucket: bucket_name.to_string(),
             is_public: policy_status.is_public().unwrap_or(false),
-            policy_set: true,
+            policy_set,
         };
         debug!("Bucket '{}' policy status: {:?}", bucket_name, status);
 
@@ -136,10 +150,24 @@ mod backend_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_read_reports_the_status() {
-        let endpoint = FakeS3::start(|request| match request.bucket.as_str() {
-            "open" => Answer::ok("<PolicyStatus><IsPublic>true</IsPublic></PolicyStatus>"),
-            "private" => Answer::ok("<PolicyStatus><IsPublic>false</IsPublic></PolicyStatus>"),
-            _ => OK,
+        let endpoint = FakeS3::start(|request| {
+            match (
+                request.method.as_str(),
+                request.bucket.as_str(),
+                request.has("policy"),
+            ) {
+                // A set policy travels with the status read.
+                ("GET", "open", true) | ("GET", "private", true) => Answer::ok(
+                    r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/*"}]}"#,
+                ),
+                ("GET", "open", false) => {
+                    Answer::ok("<PolicyStatus><IsPublic>true</IsPublic></PolicyStatus>")
+                }
+                ("GET", "private", false) => {
+                    Answer::ok("<PolicyStatus><IsPublic>false</IsPublic></PolicyStatus>")
+                }
+                _ => OK,
+            }
         });
         let client = S3Client::for_endpoint(endpoint.endpoint());
 
@@ -154,41 +182,53 @@ mod backend_tests {
         );
         let read = client.get_bucket_policy_status("private").await.unwrap();
         assert!(!read.is_public);
+        assert!(read.policy_set);
 
-        // The request addresses the policyStatus subresource.
+        // Both reads went out: the status, and the policy that decides
+        // whether one is set at all.
         let requests = endpoint.requests();
-        assert_eq!(requests.len(), 2);
+        assert_eq!(requests.len(), 4);
         assert!(requests.iter().all(|request| request.method == "GET"
-            && request.has("policyStatus")
+            && (request.has("policyStatus") || request.has("policy"))
             && request.key.is_empty()));
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_read_reports_a_bucket_without_policy() {
-        let endpoint =
-            FakeS3::start(
-                |request| match (request.method.as_str(), request.bucket.as_str()) {
-                    // A bucket HEAD proves the bucket is there, whatever the read answers.
-                    ("HEAD", "aws") => OK,
-                    // AWS S3 answers NoSuchBucketPolicy for a bucket without a policy.
-                    ("GET", "aws") => Answer::error(
-                        404,
-                        "NoSuchBucketPolicy",
-                        "The bucket policy does not exist",
-                    ),
-                    // RustFS evaluates the bucket's access instead.
-                    ("GET", "rustfs") => {
-                        Answer::ok("<PolicyStatus><IsPublic>false</IsPublic></PolicyStatus>")
-                    }
-                    // A missing bucket answers with the same code on RustFS.
-                    (_, "absent") => Answer::error(
-                        404,
-                        "NoSuchBucketPolicy",
-                        "The bucket policy does not exist",
-                    ),
-                    _ => OK,
-                },
-            );
+        let endpoint = FakeS3::start(|request| {
+            match (
+                request.method.as_str(),
+                request.bucket.as_str(),
+                request.has("policy"),
+            ) {
+                // A bucket HEAD proves the bucket is there, whatever the read answers.
+                ("HEAD", "aws", _) => OK,
+                // AWS S3 answers NoSuchBucketPolicy for a bucket without a policy.
+                ("GET", "aws", false) => Answer::error(
+                    404,
+                    "NoSuchBucketPolicy",
+                    "The bucket policy does not exist",
+                ),
+                // RustFS evaluates the bucket's access instead: `200` for the
+                // status even with no policy, and `NoSuchBucketPolicy` for the
+                // policy itself.
+                ("GET", "rustfs", false) => {
+                    Answer::ok("<PolicyStatus><IsPublic>false</IsPublic></PolicyStatus>")
+                }
+                ("GET", "rustfs", true) => Answer::error(
+                    404,
+                    "NoSuchBucketPolicy",
+                    "The bucket policy does not exist",
+                ),
+                // A missing bucket answers with the same code on RustFS.
+                (_, "absent", _) => Answer::error(
+                    404,
+                    "NoSuchBucketPolicy",
+                    "The bucket policy does not exist",
+                ),
+                _ => OK,
+            }
+        });
         let client = S3Client::for_endpoint(endpoint.endpoint());
 
         let read = client.get_bucket_policy_status("aws").await.unwrap();
@@ -200,9 +240,11 @@ mod backend_tests {
                 policy_set: false,
             }
         );
+        // The RustFS shape used to be reported as "a policy is set" because
+        // the status read alone cannot tell; the policy read decides it.
         let read = client.get_bucket_policy_status("rustfs").await.unwrap();
         assert!(!read.is_public);
-        assert!(read.policy_set);
+        assert!(!read.policy_set);
 
         let error = client
             .get_bucket_policy_status("absent")
@@ -214,6 +256,31 @@ mod backend_tests {
             "Failed to get the policy status of bucket 'absent': \
              the bucket does not exist or is not accessible"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_read_surfaces_a_failed_policy_confirmation() {
+        let endpoint = FakeS3::start(|request| {
+            match (request.method.as_str(), request.has("policy")) {
+                ("GET", false) => {
+                    Answer::ok("<PolicyStatus><IsPublic>false</IsPublic></PolicyStatus>")
+                }
+                // The policy read is denied, so whether a policy is set
+                // cannot be confirmed and the whole read fails.
+                _ => Answer::error(403, "AccessDenied", "Access Denied"),
+            }
+        });
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        let error = shown(client.get_bucket_policy_status("denied").await.unwrap_err());
+        assert!(
+            error.starts_with(
+                "Failed to confirm whether bucket 'denied' has a policy: \
+                 Failed to get the policy of bucket 'denied'"
+            ),
+            "{error}"
+        );
+        assert!(error.contains("AccessDenied"), "{error}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

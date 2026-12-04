@@ -1890,17 +1890,26 @@ impl RustfsMcpServer {
         );
 
         match self.s3_client.delete_bucket_logging(&req.bucket_name).await {
-            Ok(()) => {
+            Ok(removed) => {
                 info!(
-                    "delete_bucket_logging tool executed successfully for bucket '{}'",
+                    "delete_bucket_logging tool executed successfully for bucket '{}' (removed: {removed})",
                     req.bucket_name
                 );
-                format!(
-                    "✅ **Bucket logging configuration removed!**\n\n\
-                     **Bucket:** {}\n\n\
-                     ℹ️ **Note:** Requests to this bucket are no longer recorded. Logs that were already written stay in the log target bucket.",
-                    req.bucket_name
-                )
+                if removed {
+                    format!(
+                        "✅ **Bucket logging configuration removed!**\n\n\
+                         **Bucket:** {}\n\n\
+                         ℹ️ **Note:** Requests to this bucket are no longer recorded. Logs that were already written stay in the log target bucket.",
+                        req.bucket_name
+                    )
+                } else {
+                    format!(
+                        "✅ **Bucket logging is not configured!**\n\n\
+                         **Bucket:** {}\n\n\
+                         ℹ️ **Note:** No logging configuration was set on this bucket, so there was nothing to remove.",
+                        req.bucket_name
+                    )
+                }
             }
             Err(e) => {
                 error!(
@@ -4943,17 +4952,26 @@ impl RustfsMcpServer {
             .delete_bucket_notification(&req.bucket_name)
             .await
         {
-            Ok(()) => {
+            Ok(removed) => {
                 info!(
-                    "delete_bucket_notification tool executed successfully for bucket '{}'",
+                    "delete_bucket_notification tool executed successfully for bucket '{}' (removed: {removed})",
                     req.bucket_name
                 );
-                format!(
-                    "✅ **Bucket notification configuration removed!**\n\n\
-                     **Bucket:** {}\n\n\
-                     ℹ️ **Note:** Object events of this bucket are no longer delivered anywhere. Notifications can be set again with put_bucket_notification.",
-                    req.bucket_name
-                )
+                if removed {
+                    format!(
+                        "✅ **Bucket notification configuration removed!**\n\n\
+                         **Bucket:** {}\n\n\
+                         ℹ️ **Note:** Object events of this bucket are no longer delivered anywhere. Notifications can be set again with put_bucket_notification.",
+                        req.bucket_name
+                    )
+                } else {
+                    format!(
+                        "✅ **Bucket notification configuration is not set!**\n\n\
+                         **Bucket:** {}\n\n\
+                         ℹ️ **Note:** No notification rules are configured on this bucket, so there was nothing to remove.",
+                        req.bucket_name
+                    )
+                }
             }
             Err(e) => {
                 error!(
