@@ -29,6 +29,8 @@ compile_error!(
     "feature `io-uring` requires cfg `tokio_unstable` (set RUSTFLAGS/RUSTDOCFLAGS to \"--cfg tokio_unstable\")"
 );
 
+pub mod admin_client;
+
 /// Command-line and environment configuration parsing/validation.
 pub mod config;
 /// S3 client wrapper and operation/result data types.

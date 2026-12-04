@@ -43,16 +43,24 @@ pub(super) fn is_read_only_tool(name: &str) -> bool {
         || name == "select_object_content"
 }
 
+/// Whether a tool talks to the admin API. These tools are hidden and
+/// refused until `--enable-admin` is set: they need admin-grade
+/// credentials and are not S3 API calls.
+pub(super) fn is_admin_tool(name: &str) -> bool {
+    name.starts_with("admin_")
+}
+
 /// What the server may do, from the `--read-only` and
 /// `--allowed-buckets` options.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ToolGuard {
     read_only: bool,
+    admin_enabled: bool,
     allowed_buckets: Option<Vec<String>>,
 }
 
 impl ToolGuard {
-    pub(crate) fn new(read_only: bool, allowed_buckets: Vec<String>) -> Self {
+    pub(crate) fn new(read_only: bool, admin_enabled: bool, allowed_buckets: Vec<String>) -> Self {
         let mut normalized = Vec::new();
         for entry in allowed_buckets {
             let trimmed = entry.trim();
@@ -67,12 +75,16 @@ impl ToolGuard {
         };
         Self {
             read_only,
+            admin_enabled,
             allowed_buckets,
         }
     }
 
     /// Whether a registered tool should be advertised to MCP clients.
     pub(crate) fn is_tool_visible(&self, tool: &Tool) -> bool {
+        if is_admin_tool(tool.name.as_ref()) && !self.admin_enabled {
+            return false;
+        }
         !self.read_only || is_read_only_tool(tool.name.as_ref())
     }
 
@@ -93,6 +105,14 @@ impl ToolGuard {
     /// bucket outside the allowlist. The error reaches the MCP client as
     /// the tool call's failure, so the model can adjust its next call.
     pub(crate) fn check_request(&self, request: &CallToolRequestParams) -> Result<(), ErrorData> {
+        if is_admin_tool(&request.name) && !self.admin_enabled {
+            return Err(ErrorData::invalid_params(
+                "The admin API tools are disabled on this server: start it with \
+                 --enable-admin (they need admin-grade credentials) to serve them.",
+                None,
+            ));
+        }
+
         if self.read_only {
             if !is_read_only_tool(&request.name) {
                 return Err(ErrorData::invalid_params(
@@ -208,7 +228,7 @@ mod tests {
 
     #[test]
     fn test_read_only_guard_keeps_the_listing_and_reading_tools() {
-        let guard = ToolGuard::new(true, Vec::new());
+        let guard = ToolGuard::new(true, false, Vec::new());
 
         for tool in [
             "list_buckets",
@@ -256,7 +276,7 @@ mod tests {
 
     #[test]
     fn test_read_only_guard_matches_registered_tool_annotations() {
-        let guard = ToolGuard::new(true, Vec::new());
+        let guard = ToolGuard::new(true, true, Vec::new());
         let router = RustfsMcpServer::tool_router();
 
         for tool in router.list_all() {
@@ -266,6 +286,17 @@ mod tests {
                 .and_then(|a| a.read_only_hint)
                 .unwrap_or(false);
             let name = tool.name.as_ref();
+
+            // The admin tools are a separate gate: with --enable-admin off
+            // they stay hidden whatever their read-only annotation says,
+            // and an admin gate test below covers the enabled case.
+            if is_admin_tool(name) {
+                assert!(
+                    !guard.is_tool_visible(&tool),
+                    "admin tool '{name}' must stay hidden while admin is disabled"
+                );
+                continue;
+            }
 
             if is_annotated_read_only {
                 assert!(
@@ -293,8 +324,64 @@ mod tests {
     }
 
     #[test]
+    fn test_admin_tools_are_gated_by_enable_admin() {
+        let router = RustfsMcpServer::tool_router();
+        let admin_names: Vec<String> = router
+            .list_all()
+            .iter()
+            .map(|tool| tool.name.to_string())
+            .filter(|name| is_admin_tool(name))
+            .collect();
+        assert!(
+            admin_names.len() >= 6,
+            "the admin tools are registered: {admin_names:?}"
+        );
+
+        // Disabled (the default): not advertised, refused on call.
+        let disabled = ToolGuard::new(false, false, Vec::new());
+        for name in &admin_names {
+            let tool = router.get(name).unwrap();
+            assert!(
+                !disabled.is_tool_visible(tool),
+                "admin tool '{name}' must be hidden while --enable-admin is off"
+            );
+            let error = disabled
+                .check_request(&request(name, None))
+                .unwrap_err()
+                .message;
+            assert!(error.contains("--enable-admin"), "{name}: {error}");
+        }
+
+        // Enabled: the read-only admin tools are served, and the bucket
+        // allowlist still applies to the ones naming a bucket.
+        let enabled = ToolGuard::new(false, true, Vec::new());
+        for name in &admin_names {
+            let tool = router.get(name).unwrap();
+            assert!(enabled.is_tool_visible(tool), "{name}");
+            assert!(
+                enabled.check_request(&request(name, None)).is_ok(),
+                "{name}"
+            );
+        }
+
+        let restricted = ToolGuard::new(false, true, vec!["prod-data".to_string()]);
+        let error = restricted
+            .check_request(&request(
+                "admin_bucket_usage",
+                Some(arguments(&[("bucket_name", "other")])),
+            ))
+            .unwrap_err()
+            .message;
+        assert!(
+            error.contains("The bucket 'other' is not allowed"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn test_bucket_allowlist_checks_every_bucket_argument() {
         let guard = ToolGuard::new(
+            false,
             false,
             vec![
                 " prod-data ".to_string(),
@@ -388,7 +475,7 @@ mod tests {
         assert!(guard.check_request(&request("list_buckets", None)).is_ok());
 
         // An empty or whitespace-only allowlist allows everything.
-        let guard = ToolGuard::new(false, vec!["  ".to_string()]);
+        let guard = ToolGuard::new(false, false, vec!["  ".to_string()]);
         assert!(guard.allowed_buckets().is_none());
         assert!(
             guard

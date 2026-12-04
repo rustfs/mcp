@@ -2540,3 +2540,18 @@ pub struct AssumeRoleRequest {
 fn default_sts_duration() -> i32 {
     3600
 }
+
+/// Request payload for the admin per-prefix usage read.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminBucketUsageRequest {
+    #[schemars(description = "Name of the S3 bucket to inspect")]
+    pub bucket_name: String,
+    #[serde(default)]
+    #[schemars(description = "Optional prefix to scope the usage to, e.g. reports/2026/")]
+    pub prefix: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional cap on the per-prefix entries returned (default 1000, max 10000)"
+    )]
+    pub max_entries: Option<u32>,
+}
