@@ -189,16 +189,29 @@ Copy an object server-side within the same bucket or across buckets, without dow
 - `content_language` (string, optional): Content language header override (e.g. `en-US`)
 - `copy_source_if_match` (string, optional): Copy only if the source object's ETag matches (`412 PreconditionFailed` otherwise)
 - `copy_source_if_none_match` (string, optional): Copy only if the source object's ETag differs (`412 PreconditionFailed` otherwise)
+- `copy_source_if_modified_since` (string, optional): Copy only if the source object was modified after this moment — an ISO 8601 timestamp or an HTTP date (`412 PreconditionFailed` otherwise)
+- `copy_source_if_unmodified_since` (string, optional): Copy only if the source object was not modified after this moment — an ISO 8601 timestamp or an HTTP date (`412 PreconditionFailed` otherwise)
+- `server_side_encryption` (string, optional): Server-side encryption of the copy (`AES256`, `aws:kms`, `aws:kms:dsse` — exact spelling, case-sensitive)
+- `kms_key_id` (string, optional): KMS key ID to encrypt the copy with (requires `server_side_encryption` of `aws:kms` or `aws:kms:dsse`; RustFS additionally needs a configured and running KMS service)
+- `tagging` (string, optional): URL-encoded tag set to store on the copy (e.g. `tier=critical&env=prod`); requires `tagging_directive` of `REPLACE`
+- `tagging_directive` (string, optional): Whether the copy keeps the source tags (`COPY`, the S3 default) or replaces them (`REPLACE`); a tag set can only be stored with `REPLACE`
+
+The options are validated locally before anything is sent: a `kms_key_id` without a KMS encryption, an unknown `tagging_directive`, or a `tagging` set without `REPLACE` are refused with a clear message.
 
 ### `head_object`
 
-Retrieve metadata (size, ETag, content type, storage class, server-side encryption, version, user metadata, Object Lock retention and legal hold, restore state) for an S3 object without downloading its content.
+Retrieve metadata (size, ETag, content type, storage class, server-side encryption, version, user metadata, Object Lock retention and legal hold, restore state) for an S3 object without downloading its content. The read can name a part of a multipart object and can carry RFC 7232 conditional reads: a failed condition comes back as `304 Not Modified` or `412 PreconditionFailed`.
 
 **Parameters:**
 
 - `bucket_name` (string): Name of the S3 bucket
 - `object_key` (string): S3 object key
 - `version_id` (string, optional): Version ID for versioned objects
+- `part_number` (number, optional): Part number (1-10000) to read the metadata of one part of a multipart object; the answer reports the part and `parts_count` when the storage backend provides them (AWS S3 does, RustFS does not)
+- `if_match` (string, optional): ETag; succeeds only if the object's ETag matches (`412 PreconditionFailed` otherwise)
+- `if_none_match` (string, optional): ETag or wildcard; succeeds only if the object's ETag differs (`304 Not Modified` on a match)
+- `if_modified_since` (string, optional): ISO 8601 timestamp; succeeds only if the object was modified after this time (`304` otherwise)
+- `if_unmodified_since` (string, optional): ISO 8601 timestamp; succeeds only if the object was not modified after this time (`412` otherwise)
 
 ### `get_object_attributes`
 

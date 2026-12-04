@@ -45,8 +45,8 @@ use tracing::{debug, error, info};
 
 use crate::config::Config;
 use crate::s3_client::{
-    CopyObjectOptions, ListBucketsOptions, ListObjectsOptions, PresignMethod, S3Client,
-    UploadFileOptions,
+    CopyObjectOptions, HeadObjectOptions, ListBucketsOptions, ListObjectsOptions, PresignMethod,
+    S3Client, UploadFileOptions,
 };
 use shell_quote::shell_single_quote;
 
@@ -3589,6 +3589,12 @@ impl RustfsMcpServer {
             content_language: req.content_language.clone(),
             copy_source_if_match: req.copy_source_if_match.clone(),
             copy_source_if_none_match: req.copy_source_if_none_match.clone(),
+            copy_source_if_modified_since: req.copy_source_if_modified_since.clone(),
+            copy_source_if_unmodified_since: req.copy_source_if_unmodified_since.clone(),
+            server_side_encryption: req.server_side_encryption.clone(),
+            kms_key_id: req.kms_key_id.clone(),
+            tagging: req.tagging.clone(),
+            tagging_directive: req.tagging_directive.clone(),
         };
 
         match self
@@ -3627,6 +3633,14 @@ impl RustfsMcpServer {
                 }
                 if let Some(ref storage_class) = result.storage_class {
                     result_text.push_str(&format!("**Storage Class:** {storage_class}\n"));
+                }
+                if let Some(ref sse) = result.server_side_encryption {
+                    result_text.push_str(&format!("**Server-Side Encryption:** {sse}\n"));
+                }
+                if let Some(ref tagging) = req.tagging {
+                    result_text.push_str(&format!(
+                        "**Tags:** {tagging} (applied with the REPLACE directive)\n"
+                    ));
                 }
 
                 info!("copy_object tool executed successfully");
@@ -3680,7 +3694,18 @@ impl RustfsMcpServer {
 
         match self
             .s3_client
-            .head_object(&req.bucket_name, &req.object_key, req.version_id.as_deref())
+            .head_object_detailed(
+                &req.bucket_name,
+                &req.object_key,
+                HeadObjectOptions {
+                    version_id: req.version_id.clone(),
+                    part_number: req.part_number,
+                    if_match: req.if_match.clone(),
+                    if_none_match: req.if_none_match.clone(),
+                    if_modified_since: req.if_modified_since.clone(),
+                    if_unmodified_since: req.if_unmodified_since.clone(),
+                },
+            )
             .await
         {
             Ok(result) => {
@@ -3723,6 +3748,9 @@ impl RustfsMcpServer {
                 }
                 if let Some(ref sse) = result.server_side_encryption {
                     result_text.push_str(&format!("**Server-Side Encryption:** {sse}\n"));
+                }
+                if let Some(parts_count) = result.parts_count {
+                    result_text.push_str(&format!("**Parts Count:** {parts_count}\n"));
                 }
                 if let Some(ref version_id) = result.version_id {
                     result_text.push_str(&format!("**Version ID:** {version_id}\n"));

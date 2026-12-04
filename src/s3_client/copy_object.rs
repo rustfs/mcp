@@ -38,6 +38,58 @@ pub struct CopyObjectOptions {
     pub copy_source_if_match: Option<String>,
     /// Copy only when the source object's ETag differs.
     pub copy_source_if_none_match: Option<String>,
+    /// Copy only when the source object was modified after this moment
+    /// (ISO 8601); the copy answers PreconditionFailed otherwise.
+    pub copy_source_if_modified_since: Option<String>,
+    /// Copy only when the source object was not modified after this moment.
+    pub copy_source_if_unmodified_since: Option<String>,
+    /// Server-side encryption of the copy (`AES256`, `aws:kms`,
+    /// `aws:kms:dsse`).
+    pub server_side_encryption: Option<String>,
+    /// KMS key to encrypt the copy with; needs `server_side_encryption` of
+    /// `aws:kms` or `aws:kms:dsse`.
+    pub kms_key_id: Option<String>,
+    /// URL-encoded tag set to store on the copy, e.g. `tier=critical`.
+    pub tagging: Option<String>,
+    /// Whether the copy keeps (`COPY`, the S3 default) or replaces
+    /// (`REPLACE`) the source tags; `tagging` needs `REPLACE`.
+    pub tagging_directive: Option<String>,
+}
+
+/// Validate the copy options that S3 would otherwise refuse on the wire,
+/// before anything is sent.
+pub(super) fn validate_copy_options(options: &CopyObjectOptions) -> Result<()> {
+    if options.kms_key_id.is_some()
+        && !matches!(
+            options.server_side_encryption.as_deref(),
+            Some("aws:kms" | "aws:kms:dsse")
+        )
+    {
+        anyhow::bail!(
+            "kms_key_id requires server_side_encryption to be \"aws:kms\" or \"aws:kms:dsse\""
+        );
+    }
+
+    if let Some(directive) = &options.tagging_directive
+        && !matches!(directive.as_str(), "COPY" | "REPLACE")
+    {
+        anyhow::bail!(
+            "Invalid tagging_directive '{directive}': the source tags are kept with \
+             \"COPY\" or replaced with \"REPLACE\""
+        );
+    }
+
+    // A tag set only reaches the copy with the REPLACE directive: with COPY
+    // S3 stores no tags at all, and backends that enforce the pair answer
+    // InvalidRequest.
+    if options.tagging.is_some() && options.tagging_directive.as_deref() != Some("REPLACE") {
+        anyhow::bail!(
+            "tagging requires tagging_directive to be \"REPLACE\": with \"COPY\" the copy \
+             carries no tags"
+        );
+    }
+
+    Ok(())
 }
 
 /// Result payload for server-side object copy.
@@ -52,6 +104,10 @@ pub struct CopyObjectResultData {
     pub version_id: Option<String>,
     pub content_type: Option<String>,
     pub storage_class: Option<String>,
+    /// How the copy is encrypted at rest, when the storage backend reports
+    /// it (AES256, aws:kms, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_side_encryption: Option<String>,
 }
 
 /// Metadata values to apply on a REPLACE copy: overrides win, everything
@@ -147,6 +203,25 @@ fn percent_encode(value: &str, keep_slash: bool) -> String {
     encoded
 }
 
+/// Parse a source-conditional date: ISO 8601 as documented, with the RFC
+/// 7231 HTTP-date format (e.g. `Mon, 01 Jan 2001 00:00:00 GMT`) accepted
+/// as well, since that is how S3 itself spells these headers.
+fn parse_condition_date(value: &str) -> anyhow::Result<aws_sdk_s3::primitives::DateTime> {
+    let formats = [
+        aws_sdk_s3::primitives::DateTimeFormat::DateTime,
+        aws_sdk_s3::primitives::DateTimeFormat::HttpDate,
+    ];
+    formats
+        .iter()
+        .find_map(|format| aws_sdk_s3::primitives::DateTime::from_str(value, *format).ok())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "invalid date '{value}': expected an ISO 8601 timestamp (e.g. \
+                 2030-01-01T00:00:00Z) or an HTTP date (e.g. Mon, 01 Jan 2001 00:00:00 GMT)"
+            )
+        })
+}
+
 impl S3Client {
     /// Copy an object server-side within or across buckets.
     pub async fn copy_object(
@@ -168,6 +243,8 @@ impl S3Client {
             options.source_version_id.as_deref(),
         );
 
+        validate_copy_options(&options)?;
+
         let mut request = self
             .client
             .copy_object()
@@ -181,6 +258,32 @@ impl S3Client {
         }
         if let Some(if_none_match) = &options.copy_source_if_none_match {
             request = request.copy_source_if_none_match(if_none_match);
+        }
+        if let Some(if_modified_since) = &options.copy_source_if_modified_since {
+            request = request.copy_source_if_modified_since(
+                parse_condition_date(if_modified_since)
+                    .context("Failed to parse copy_source_if_modified_since date")?,
+            );
+        }
+        if let Some(if_unmodified_since) = &options.copy_source_if_unmodified_since {
+            request = request.copy_source_if_unmodified_since(
+                parse_condition_date(if_unmodified_since)
+                    .context("Failed to parse copy_source_if_unmodified_since date")?,
+            );
+        }
+
+        // The copy's own encryption and tags, applied on the destination.
+        if let Some(sse) = &options.server_side_encryption {
+            request = request.server_side_encryption(sse.as_str().into());
+        }
+        if let Some(kms_key_id) = &options.kms_key_id {
+            request = request.ssekms_key_id(kms_key_id);
+        }
+        if let Some(directive) = &options.tagging_directive {
+            request = request.tagging_directive(directive.as_str().into());
+        }
+        if let Some(tagging) = &options.tagging {
+            request = request.tagging(tagging);
         }
 
         // Metadata overrides require the REPLACE directive, which resets all
@@ -257,6 +360,9 @@ impl S3Client {
             // CopyObjectOutput does not echo these back; report what was applied.
             content_type: effective.as_ref().and_then(|m| m.content_type.clone()),
             storage_class: options.storage_class,
+            server_side_encryption: response
+                .server_side_encryption()
+                .map(|sse| sse.as_str().to_string()),
         };
 
         info!(
@@ -346,6 +452,7 @@ mod tests {
             object_lock_legal_hold: None,
             restore_in_progress: None,
             restore_expiry: None,
+            parts_count: None,
         };
 
         // Overrides take precedence; unspecified fields fall back to the source.
@@ -360,6 +467,7 @@ mod tests {
             content_language: None,
             copy_source_if_match: None,
             copy_source_if_none_match: None,
+            ..CopyObjectOptions::default()
         };
         let effective = effective_copy_metadata(&options, &source);
 
@@ -380,5 +488,97 @@ mod tests {
             Some("application/octet-stream".to_string())
         );
         assert_eq!(effective.cache_control, Some("max-age=60".to_string()));
+    }
+
+    #[test]
+    fn test_validate_copy_options_refuses_unusable_combinations() {
+        let kms_without_sse = CopyObjectOptions {
+            kms_key_id: Some("key-123".to_string()),
+            ..CopyObjectOptions::default()
+        };
+        assert!(validate_copy_options(&kms_without_sse).is_err());
+
+        let aes_with_kms_key = CopyObjectOptions {
+            server_side_encryption: Some("AES256".to_string()),
+            kms_key_id: Some("key-123".to_string()),
+            ..CopyObjectOptions::default()
+        };
+        assert!(validate_copy_options(&aes_with_kms_key).is_err());
+
+        let tagging_without_replace = CopyObjectOptions {
+            tagging: Some("tier=critical".to_string()),
+            tagging_directive: Some("COPY".to_string()),
+            ..CopyObjectOptions::default()
+        };
+        assert!(validate_copy_options(&tagging_without_replace).is_err());
+
+        let unknown_directive = CopyObjectOptions {
+            tagging_directive: Some("replace".to_string()),
+            ..CopyObjectOptions::default()
+        };
+        assert!(validate_copy_options(&unknown_directive).is_err());
+
+        let valid = CopyObjectOptions {
+            server_side_encryption: Some("aws:kms".to_string()),
+            kms_key_id: Some("key-123".to_string()),
+            tagging: Some("tier=critical".to_string()),
+            tagging_directive: Some("REPLACE".to_string()),
+            ..CopyObjectOptions::default()
+        };
+        assert!(validate_copy_options(&valid).is_ok());
+    }
+
+    /// The copy's encryption, tags, and source date conditionals travel as
+    /// request headers, the way the wire expects them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_encrypted_tagged_conditional_copy_travels_as_headers() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|_| {
+            Answer::ok("<CopyObjectResult><ETag>\"e\"</ETag></CopyObjectResult>")
+        });
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        client
+            .copy_object(
+                "src",
+                "doc.txt",
+                "dst",
+                "copy.txt",
+                CopyObjectOptions {
+                    server_side_encryption: Some("aws:kms".to_string()),
+                    kms_key_id: Some("key-123".to_string()),
+                    tagging: Some("tier=critical".to_string()),
+                    tagging_directive: Some("REPLACE".to_string()),
+                    copy_source_if_modified_since: Some("2026-01-01T00:00:00Z".to_string()),
+                    copy_source_if_unmodified_since: Some("2030-01-01T00:00:00Z".to_string()),
+                    ..CopyObjectOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let request = &endpoint.requests()[0];
+        assert_eq!(
+            request.header("x-amz-server-side-encryption"),
+            Some("aws:kms")
+        );
+        assert_eq!(
+            request.header("x-amz-server-side-encryption-aws-kms-key-id"),
+            Some("key-123")
+        );
+        assert_eq!(request.header("x-amz-tagging"), Some("tier=critical"));
+        assert_eq!(request.header("x-amz-tagging-directive"), Some("REPLACE"));
+        assert!(
+            request
+                .header("x-amz-copy-source-if-modified-since")
+                .is_some(),
+            "the source date conditional travels as a header"
+        );
+        assert!(
+            request
+                .header("x-amz-copy-source-if-unmodified-since")
+                .is_some()
+        );
     }
 }
