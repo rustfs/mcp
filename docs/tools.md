@@ -1,4 +1,4 @@
-# RustFS MCP Server — Complete Tools Reference (100 Tools)
+# RustFS MCP Server — Complete Tools Reference (108 Tools)
 
 <p>
   <a href="../README.md">← Back to README (English)</a> ·
@@ -12,7 +12,7 @@
   <a href="./i18n/README.ar.md">العربية</a>
 </p>
 
-This reference documents all **100 tools** (80 S3-compatible, 20 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
+This reference documents all **108 tools** (80 S3-compatible, 28 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
 
 ## MCP Tool Safety Annotations
 
@@ -40,6 +40,7 @@ Every tool carries MCP tool annotations that clients can use to decide which cal
 - **[Temporary Credentials (STS)](#temporary-credentials-sts)** (1): [`assume_role`](#assume_role)
 - **[Admin (RustFS, behind --enable-admin)](#admin-rustfs-behind---enable-admin)** (6): [`admin_server_info`](#admin_server_info), [`admin_storage_info`](#admin_storage_info), [`admin_cluster_usage`](#admin_cluster_usage), [`admin_runtime_capabilities`](#admin_runtime_capabilities), [`admin_bucket_usage`](#admin_bucket_usage), [`admin_account_info`](#admin_account_info)
 - **[Admin IAM (RustFS, behind --enable-admin)](#admin-iam-rustfs-behind---enable-admin)** (14): [`admin_list_users`](#admin_list_users), [`admin_get_user`](#admin_get_user), [`admin_add_user`](#admin_add_user), [`admin_delete_user`](#admin_delete_user), [`admin_set_user_policy`](#admin_set_user_policy), [`admin_list_groups`](#admin_list_groups), [`admin_get_group`](#admin_get_group), [`admin_list_policies`](#admin_list_policies), [`admin_get_policy`](#admin_get_policy), [`admin_add_policy`](#admin_add_policy), [`admin_delete_policy`](#admin_delete_policy), [`admin_add_service_account`](#admin_add_service_account), [`admin_list_service_accounts`](#admin_list_service_accounts), [`admin_delete_service_account`](#admin_delete_service_account)
+- **[Admin Bucket Management (RustFS, behind --enable-admin)](#admin-bucket-management-rustfs-behind---enable-admin)** (8): [`admin_get_bucket_quota`](#admin_get_bucket_quota), [`admin_set_bucket_quota`](#admin_set_bucket_quota), [`admin_delete_bucket_quota`](#admin_delete_bucket_quota), [`admin_bucket_quota_stats`](#admin_bucket_quota_stats), [`admin_list_remote_targets`](#admin_list_remote_targets), [`admin_list_notification_targets`](#admin_list_notification_targets), [`admin_list_notification_arns`](#admin_list_notification_arns), [`admin_list_tiers`](#admin_list_tiers)
 
 ---
 
@@ -1245,3 +1246,65 @@ Delete a service account: the key stops working; what it could reach stays untou
 **Parameters:**
 
 - `access_key` (string): Access key of the service account
+---
+
+## Admin Bucket Management (RustFS, behind --enable-admin)
+
+Eight tools manage the bucket-level server settings through the RustFS admin API: hard quotas with their statistics, and the lists the replication, notification, and lifecycle tools point into. Like the other admin tools they are hidden and refused without `--enable-admin`, need admin-grade credentials and a plain-HTTP `--endpoint-url`, and render the raw JSON alongside the curated fields.
+
+### `admin_get_bucket_quota`
+
+Show the hard quota of one bucket as configured on the server, with the current usage.
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the S3 bucket
+
+### `admin_set_bucket_quota`
+
+Set the hard quota of one bucket in bytes. Writes past it answer a quota-exceeded error; RustFS supports hard quotas only. The very first write after the quota changes can answer one `SlowDown` while the server reloads the metadata (SDK clients retry it).
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the S3 bucket
+- `quota` (number): Hard quota in bytes, e.g. `1073741824` for 1 GiB
+
+### `admin_delete_bucket_quota`
+
+Remove the hard quota of one bucket: its storage is then limited only by the cluster. Existing objects stay in place.
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the S3 bucket
+
+### `admin_bucket_quota_stats`
+
+Show the quota statistics of one bucket: limit vs current usage and the percentage used.
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the S3 bucket
+
+### `admin_list_remote_targets`
+
+List the remote replication targets configured on the server — the ARNs `put_bucket_replication` rules point at.
+
+**Parameters:** none
+
+### `admin_list_notification_targets`
+
+List the notification targets configured on the server (webhook, Kafka, AMQP, ...) that `put_bucket_notification` rules deliver into.
+
+**Parameters:** none
+
+### `admin_list_notification_arns`
+
+List the ARNs of the notification targets, for use in `put_bucket_notification` rules. The notify module must be enabled on the server (`RUSTFS_NOTIFY_ENABLE=true`) — without it the backend answers with the env vars to set.
+
+**Parameters:** none
+
+### `admin_list_tiers`
+
+List the remote storage tiers configured on the server that lifecycle `Transition` rules move cold objects to (S3, MinIO, GCS, Azure, ...).
+
+**Parameters:** none
