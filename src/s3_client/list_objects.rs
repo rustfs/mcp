@@ -52,6 +52,16 @@ impl S3Client {
             request = request.start_after(start_after);
         }
 
+        // `encoding-type=url` keeps keys with spaces or non-ASCII characters
+        // readable in XML answers; the keys arrive still encoded, like on
+        // AWS S3.
+        if let Some(encoding_type) = &options.encoding_type {
+            request = request.encoding_type(encoding_type.as_str().into());
+        }
+
+        // Unlike AWS S3's default, naming the owner costs an extra query.
+        request = request.fetch_owner(options.fetch_owner);
+
         let response = request
             .send()
             .await
@@ -69,6 +79,10 @@ impl S3Client {
                 });
                 let etag = obj.e_tag().map(|e| e.to_string());
                 let storage_class = obj.storage_class().map(|sc| sc.as_str().to_string());
+                let owner = obj.owner().map(|owner| match owner.display_name() {
+                    Some(name) => format!("{name} ({})", owner.id().unwrap_or_default()),
+                    None => owner.id().unwrap_or_default().to_string(),
+                });
 
                 ObjectInfo {
                     key,
@@ -76,6 +90,7 @@ impl S3Client {
                     last_modified,
                     etag,
                     storage_class,
+                    owner,
                 }
             })
             .collect();
@@ -104,5 +119,43 @@ impl S3Client {
         );
 
         Ok(result)
+    }
+}
+
+/// The listing options of the data-path parity work travel on the wire,
+/// and a fetched owner is named in the answer.
+#[cfg(test)]
+mod listing_option_tests {
+    use super::*;
+    use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_encoding_type_and_fetch_owner_reach_the_query() {
+        let endpoint = FakeS3::start(|_| {
+            Answer::ok(
+                "<ListBucketResult><IsTruncated>false</IsTruncated>\
+                 <Contents><Key>doc.txt</Key><Owner><ID>owner-1</ID>\
+                 <DisplayName>rustfs</DisplayName></Owner></Contents>\
+                 </ListBucketResult>",
+            )
+        });
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        let page = client
+            .list_objects_v2(
+                "bucket",
+                ListObjectsOptions {
+                    encoding_type: Some("url".to_string()),
+                    fetch_owner: true,
+                    ..ListObjectsOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let request = &endpoint.requests()[0];
+        assert_eq!(request.query("encoding-type"), Some("url"));
+        assert_eq!(request.query("fetch-owner"), Some("true"));
+        assert_eq!(page.objects[0].owner.as_deref(), Some("rustfs (owner-1)"));
     }
 }

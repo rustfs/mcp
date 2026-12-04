@@ -66,6 +66,48 @@ impl S3Client {
             );
         }
 
+        // The response-header overrides change what this read answers with,
+        // without touching the object itself.
+        if let Some(value) = &options.response_content_type {
+            request = request.response_content_type(value);
+        }
+        if let Some(value) = &options.response_content_language {
+            request = request.response_content_language(value);
+        }
+        if let Some(value) = &options.response_expires {
+            // The SDK types this override as a timestamp; both documented
+            // spellings parse (ISO 8601 or an HTTP date).
+            request = request.response_expires(
+                super::upload_options::parse_amz_date(value)
+                    .context("Failed to parse response_expires date")?,
+            );
+        }
+        if let Some(value) = &options.response_cache_control {
+            request = request.response_cache_control(value);
+        }
+        if let Some(value) = &options.response_content_disposition {
+            request = request.response_content_disposition(value);
+        }
+        if let Some(value) = &options.response_content_encoding {
+            request = request.response_content_encoding(value);
+        }
+        if options.checksum_mode {
+            request = request.checksum_mode(aws_sdk_s3::types::ChecksumMode::Enabled);
+        }
+
+        // An SSE-C-encrypted object only answers reads that carry the key
+        // it was written with.
+        if let (Some(algorithm), Some(key)) =
+            (&options.sse_customer_algorithm, &options.sse_customer_key)
+        {
+            request = request
+                .sse_customer_algorithm(algorithm.as_str())
+                .sse_customer_key(key);
+            if let Some(key_md5) = &options.sse_customer_key_md5 {
+                request = request.sse_customer_key_md5(key_md5);
+            }
+        }
+
         debug!("Executing S3 get_object request");
         let response = request.send().await.context(format!(
             "Failed to get object from s3://{bucket_name}/{object_key}"
@@ -135,5 +177,49 @@ impl S3Client {
         );
 
         Ok(result)
+    }
+}
+
+/// The response-header overrides and the checksum mode travel on the wire
+/// the way S3 spells them.
+#[cfg(test)]
+mod override_tests {
+    use super::*;
+    use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_response_overrides_and_checksum_mode_travel_as_query_and_header() {
+        let endpoint = FakeS3::start(|_| Answer::ok("hello"));
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        client
+            .get_object(
+                "bucket",
+                "doc.txt",
+                GetObjectOptions {
+                    response_content_type: Some("application/x-probe".to_string()),
+                    response_content_disposition: Some("attachment; filename=x".to_string()),
+                    response_expires: Some("Sat, 01 Jan 2030 00:00:00 GMT".to_string()),
+                    checksum_mode: true,
+                    ..GetObjectOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let request = &endpoint.requests()[0];
+        assert_eq!(
+            request.query("response-content-type"),
+            Some("application/x-probe")
+        );
+        assert_eq!(
+            request.query("response-content-disposition"),
+            Some("attachment; filename=x")
+        );
+        assert!(
+            request.query("response-expires").is_some(),
+            "the expires override reaches the query string"
+        );
+        assert_eq!(request.header("x-amz-checksum-mode"), Some("ENABLED"));
     }
 }

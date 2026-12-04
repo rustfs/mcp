@@ -53,6 +53,7 @@ mod types;
 mod upload_content;
 mod upload_file;
 mod upload_options;
+pub(crate) use upload_options::compute_sse_customer_key_md5;
 mod upload_part;
 mod versioning;
 mod website;

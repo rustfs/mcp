@@ -45,7 +45,8 @@ impl S3Client {
             object_key
         );
 
-        validate_upload_options(&options)?;
+        let mut options = options;
+        validate_upload_options(&mut options)?;
         ensure_inline_size(content.len())?;
 
         let content_type = resolve_content_type(options.content_type.as_deref(), object_key);
