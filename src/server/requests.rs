@@ -804,6 +804,36 @@ pub struct CopyObjectRequest {
         description = "Copy only if the source object's ETag differs; the copy fails with a precondition error otherwise"
     )]
     pub copy_source_if_none_match: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Copy only if the source object was modified after this ISO 8601 timestamp; the copy fails with a precondition error otherwise"
+    )]
+    pub copy_source_if_modified_since: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Copy only if the source object was not modified after this ISO 8601 timestamp; the copy fails with a precondition error otherwise"
+    )]
+    pub copy_source_if_unmodified_since: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Server-side encryption of the copy: AES256, aws:kms, or aws:kms:dsse (exact spelling, case-sensitive)"
+    )]
+    pub server_side_encryption: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "KMS key ID to encrypt the copy with (requires server_side_encryption of aws:kms or aws:kms:dsse)"
+    )]
+    pub kms_key_id: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "URL-encoded tag set to store on the copy (e.g. tier=critical&env=prod); requires tagging_directive of REPLACE"
+    )]
+    pub tagging: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Whether the copy keeps the source tags (COPY) or replaces them (REPLACE); tagging requires REPLACE"
+    )]
+    pub tagging_directive: Option<String>,
 }
 
 /// Request payload for reading a bucket's website configuration.
@@ -925,6 +955,31 @@ pub struct HeadObjectRequest {
     #[serde(default)]
     #[schemars(description = "Optional version ID for versioned objects")]
     pub version_id: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional part number (1-10000) to read the metadata of one part of a multipart object; the answer reports the part and the total parts count when the storage backend provides them"
+    )]
+    pub part_number: Option<i32>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional ETag; the read succeeds only if the object's ETag matches (412 PreconditionFailed otherwise)"
+    )]
+    pub if_match: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional ETag or *; the read succeeds only if the object's ETag differs (304 Not Modified on a match)"
+    )]
+    pub if_none_match: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional ISO 8601 timestamp; the read succeeds only if the object was modified after this time (304 otherwise)"
+    )]
+    pub if_modified_since: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional ISO 8601 timestamp; the read succeeds only if the object was not modified after this time (412 otherwise)"
+    )]
+    pub if_unmodified_since: Option<String>,
 }
 
 /// Request payload for restoring an archived object version.

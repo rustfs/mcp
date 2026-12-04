@@ -49,6 +49,26 @@ pub struct HeadObjectResult {
     /// ISO 8601 timestamp until which the retrieved copy of an archived
     /// version stays available, when the storage backend reports one.
     pub restore_expiry: Option<String>,
+    /// Number of parts a multipart object was assembled from, when the
+    /// storage backend reports it (`x-amz-mp-parts-count`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parts_count: Option<i32>,
+}
+
+/// The options of a metadata read: which version, which part of a
+/// multipart object, and the RFC 7232 conditional reads that turn the
+/// answer into `304 Not Modified` or `412 PreconditionFailed`.
+#[derive(Debug, Clone, Default)]
+pub struct HeadObjectOptions {
+    pub version_id: Option<String>,
+    /// Read the metadata of one part of a multipart object (1-10000); the
+    /// answer carries the part's size and the total parts count.
+    pub part_number: Option<i32>,
+    pub if_match: Option<String>,
+    pub if_none_match: Option<String>,
+    /// ISO 8601 timestamps for the date conditionals.
+    pub if_modified_since: Option<String>,
+    pub if_unmodified_since: Option<String>,
 }
 
 /// Parse the `x-amz-restore` header, e.g.
@@ -101,6 +121,25 @@ impl S3Client {
         object_key: &str,
         version_id: Option<&str>,
     ) -> Result<HeadObjectResult> {
+        self.head_object_detailed(
+            bucket_name,
+            object_key,
+            HeadObjectOptions {
+                version_id: version_id.map(|version| version.to_string()),
+                ..HeadObjectOptions::default()
+            },
+        )
+        .await
+    }
+
+    /// Retrieve object metadata without downloading its content, naming a
+    /// part of a multipart object or carrying RFC 7232 conditional reads.
+    pub async fn head_object_detailed(
+        &self,
+        bucket_name: &str,
+        object_key: &str,
+        options: HeadObjectOptions,
+    ) -> Result<HeadObjectResult> {
         debug!(
             "Fetching metadata for object: s3://{}/{}",
             bucket_name, object_key
@@ -112,13 +151,72 @@ impl S3Client {
             .bucket(bucket_name)
             .key(object_key);
 
-        if let Some(version_id) = version_id {
+        if let Some(version_id) = &options.version_id {
             request = request.version_id(version_id);
         }
+        if let Some(part_number) = options.part_number {
+            request = request.part_number(part_number);
+        }
+        if let Some(if_match) = &options.if_match {
+            request = request.if_match(if_match);
+        }
+        if let Some(if_none_match) = &options.if_none_match {
+            request = request.if_none_match(if_none_match);
+        }
+        if let Some(if_modified_since) = &options.if_modified_since {
+            request = request.if_modified_since(
+                aws_sdk_s3::primitives::DateTime::from_str(
+                    if_modified_since,
+                    aws_sdk_s3::primitives::DateTimeFormat::DateTime,
+                )
+                .context("Failed to parse if_modified_since date")?,
+            );
+        }
+        if let Some(if_unmodified_since) = &options.if_unmodified_since {
+            request = request.if_unmodified_since(
+                aws_sdk_s3::primitives::DateTime::from_str(
+                    if_unmodified_since,
+                    aws_sdk_s3::primitives::DateTimeFormat::DateTime,
+                )
+                .context("Failed to parse if_unmodified_since date")?,
+            );
+        }
 
-        let response = request.send().await.context(format!(
-            "Failed to fetch metadata for s3://{bucket_name}/{object_key}"
-        ))?;
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(err) => {
+                // A failed conditional read arrives as an unhandled answer
+                // without an S3 error code: `304` carries no body at all,
+                // and `412` on a HEAD does not either. Name the outcome
+                // instead of passing the bare status through.
+                let status = match &err {
+                    aws_sdk_s3::error::SdkError::ServiceError(context) => {
+                        Some(context.raw().status().as_u16())
+                    }
+                    aws_sdk_s3::error::SdkError::ResponseError(context) => {
+                        Some(context.raw().status().as_u16())
+                    }
+                    _ => None,
+                };
+                if status == Some(304) {
+                    anyhow::bail!(
+                        "The object is not modified: the conditional read matched \
+                         (if_none_match or if_modified_since), so there is nothing new \
+                         to report"
+                    );
+                }
+                if status == Some(412) {
+                    anyhow::bail!(
+                        "Precondition failed: a conditional read did not hold \
+                         (if_match or if_unmodified_since) for \
+                         s3://{bucket_name}/{object_key}"
+                    );
+                }
+                return Err(err).context(format!(
+                    "Failed to fetch metadata for s3://{bucket_name}/{object_key}"
+                ));
+            }
+        };
 
         let last_modified = response.last_modified().map(|dt| {
             dt.fmt(aws_sdk_s3::primitives::DateTimeFormat::DateTime)
@@ -163,6 +261,10 @@ impl S3Client {
                 .and_then(super::ObjectLockLegalHoldStatus::from_sdk),
             restore_in_progress,
             restore_expiry,
+            // The parts count travels with a partNumber read of a multipart
+            // object; backends that do not report it leave it out (RustFS
+            // does), so it stays optional.
+            parts_count: response.parts_count(),
         };
 
         debug!(
@@ -203,6 +305,7 @@ mod tests {
             object_lock_legal_hold: Some(crate::s3_client::ObjectLockLegalHoldStatus::On),
             restore_in_progress: Some(false),
             restore_expiry: Some("Fri, 23 Dec 2026 00:00:00 GMT".to_string()),
+            parts_count: Some(4),
         };
 
         let json = serde_json::to_string(&result).unwrap();
@@ -312,5 +415,97 @@ mod tests {
             .unwrap();
         assert_eq!(head.restore_in_progress, None);
         assert_eq!(head.restore_expiry, None);
+    }
+
+    /// A partNumber read of a multipart object names the part on the wire
+    /// and reports the total parts count the backend sends along; the
+    /// conditional-read headers travel with the request.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_head_names_the_part_and_carries_the_conditionals() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|_| {
+            Answer::with_headers(
+                200,
+                "",
+                vec![("etag", "\"multipart\""), ("x-amz-mp-parts-count", "3")],
+            )
+        });
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        let head = client
+            .head_object_detailed(
+                "bucket",
+                "big.bin",
+                HeadObjectOptions {
+                    part_number: Some(2),
+                    if_match: Some("\"etag-1\"".to_string()),
+                    if_none_match: Some("\"etag-2\"".to_string()),
+                    if_modified_since: Some("2026-01-01T00:00:00Z".to_string()),
+                    if_unmodified_since: Some("2030-01-01T00:00:00Z".to_string()),
+                    ..HeadObjectOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(head.parts_count, Some(3));
+
+        let request = &endpoint.requests()[0];
+        assert_eq!(request.query("partNumber"), Some("2"));
+        assert_eq!(request.header("if-match"), Some("\"etag-1\""));
+        assert_eq!(request.header("if-none-match"), Some("\"etag-2\""));
+        assert!(
+            request.header("if-modified-since").is_some(),
+            "the date conditional travels as a header"
+        );
+        assert!(request.header("if-unmodified-since").is_some());
+    }
+
+    /// A failed conditional read arrives as a bare `304` or `412` without
+    /// an S3 error code; the read names the outcome instead.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_failed_conditionals_are_named() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| match request.header("if-none-match") {
+            Some("\"matching\"") => Answer::with_headers(304, "", Vec::new()),
+            _ => Answer::with_headers(412, "", Vec::new()),
+        });
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        let error = client
+            .head_object_detailed(
+                "bucket",
+                "doc.txt",
+                HeadObjectOptions {
+                    if_none_match: Some("\"matching\"".to_string()),
+                    ..HeadObjectOptions::default()
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("The object is not modified: the conditional read matched"),
+            "{error}"
+        );
+
+        let error = client
+            .head_object_detailed(
+                "bucket",
+                "doc.txt",
+                HeadObjectOptions {
+                    if_none_match: Some("\"other\"".to_string()),
+                    if_match: Some("\"x\"".to_string()),
+                    ..HeadObjectOptions::default()
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("Precondition failed: a conditional read did not hold"),
+            "{error}"
+        );
     }
 }
