@@ -1084,7 +1084,7 @@ Mint temporary STS credentials with `AssumeRole`: the credentials carry the call
 
 ## Admin (RustFS, behind --enable-admin)
 
-Six read-only tools talk to the RustFS admin API — a RustFS-only JSON surface served on the same listener as S3 under `/rustfs/admin/...`, SigV4-signed with the same credentials and additionally authorized with admin IAM actions. They are hidden and refused unless the server was started with `--enable-admin`, and they need admin-grade credentials. The transport requires a plain-HTTP `--endpoint-url` (RustFS admin on a trusted network; the S3 tools keep working with TLS endpoints). Every answer renders the curated fields plus the raw JSON, so nothing the backend reports is hidden.
+Six read-only tools talk to the RustFS admin API — a RustFS-only JSON surface served on the same listener as S3 under `/rustfs/admin/...`, SigV4-signed with the same credentials and additionally authorized with admin IAM actions. They are hidden and refused unless the server was started with `--enable-admin`, they need admin-grade credentials, and `--endpoint-url` has to name that listener, `http://` or `https://`: the admin calls ride on the same HTTP client as the S3 and STS calls, so TLS endpoints work with the certificates the system trusts (a private CA is trusted once `SSL_CERT_FILE` names its PEM bundle) and temporary credentials sign their session token the way the S3 tools do. Every answer renders the curated fields plus the raw JSON, cut at 64 KiB for the answers a large deployment gives, so nothing the backend reports is hidden.
 
 ### `admin_server_info`
 
@@ -1129,7 +1129,7 @@ Who the configured credentials belong to: access key, identity type, admin statu
 
 ## Admin IAM (RustFS, behind --enable-admin)
 
-Fourteen tools manage the IAM surface through the RustFS admin API (users, groups, canned policies, service accounts). Like the observability tools they are hidden and refused without `--enable-admin`, need admin-grade credentials and a plain-HTTP `--endpoint-url`, and render the raw JSON alongside the curated fields. A user without an attached policy can do nothing: create with `admin_add_user`, then attach with `admin_set_user_policy`.
+Fourteen tools manage the IAM surface through the RustFS admin API (users, groups, canned policies, service accounts). Like the observability tools they are hidden and refused without `--enable-admin`, need admin-grade credentials and the `--endpoint-url` of the RustFS listener, and render the raw JSON alongside the curated fields. A user without an attached policy can do nothing: create with `admin_add_user`, then attach with `admin_set_user_policy`.
 
 ### `admin_list_users`
 
@@ -1250,11 +1250,11 @@ Delete a service account: the key stops working; what it could reach stays untou
 
 ## Admin Bucket Management (RustFS, behind --enable-admin)
 
-Eight tools manage the bucket-level server settings through the RustFS admin API: hard quotas with their statistics, and the lists the replication, notification, and lifecycle tools point into. Like the other admin tools they are hidden and refused without `--enable-admin`, need admin-grade credentials and a plain-HTTP `--endpoint-url`, and render the raw JSON alongside the curated fields.
+Eight tools manage the bucket-level server settings through the RustFS admin API: hard quotas with their statistics, and the lists the replication, notification, and lifecycle tools point into. Like the other admin tools they are hidden and refused without `--enable-admin`, need admin-grade credentials and the `--endpoint-url` of the RustFS listener, and render the raw JSON alongside the curated fields. The tools naming a bucket accept only names the storage accepts as bucket names (3-63 lowercase letters, digits, hyphens, or dots, starting and ending with a letter or digit) and refuse anything else before a request is signed.
 
 ### `admin_get_bucket_quota`
 
-Show the hard quota of one bucket as configured on the server, with the current usage.
+Show the hard quota of one bucket as configured on the server, with the current usage. Without a quota the limit reads "none (no quota set)".
 
 **Parameters:**
 
@@ -1279,7 +1279,7 @@ Remove the hard quota of one bucket: its storage is then limited only by the clu
 
 ### `admin_bucket_quota_stats`
 
-Show the quota statistics of one bucket: limit vs current usage and the percentage used.
+Show the quota statistics of one bucket: limit vs current usage and the percentage used. The server measures bucket usage in the background: until its scan has seen the bucket, the usage figures read "not measured yet" — ask again a minute after the first writes.
 
 **Parameters:**
 

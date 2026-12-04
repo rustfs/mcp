@@ -34,13 +34,16 @@ const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) struct RecordedRequest {
     /// `GET`, `HEAD`, `PUT`, or `DELETE`.
     pub method: String,
+    /// The request target exactly as it was sent, encoded, e.g.
+    /// `/locked/doc%20a?versionId=1`.
+    pub target: String,
     /// Bucket of the path-style request, e.g. `locked` for `/locked/doc`.
     pub bucket: String,
     /// Key of the request; empty when it addresses the bucket itself.
     pub key: String,
     query: Vec<(String, String)>,
     /// Headers by lower-case name.
-    headers: Vec<(String, String)>,
+    pub(crate) headers: Vec<(String, String)>,
     /// Request body.
     pub body: Vec<u8>,
 }
@@ -80,6 +83,9 @@ pub(crate) struct Answer {
     body: String,
     /// Extra headers of the answer, by name as the backends spell them.
     headers: Vec<(String, String)>,
+    /// Whether to frame the body with `Transfer-Encoding: chunked` instead
+    /// of a `Content-Length`, for the answers a backend streams.
+    chunked: bool,
 }
 
 impl Answer {
@@ -89,6 +95,18 @@ impl Answer {
             status: 200,
             body: body.into(),
             headers: Vec::new(),
+            chunked: false,
+        }
+    }
+
+    /// A chunked answer, sent in several chunks so a client has to
+    /// reassemble it the way a streaming backend makes it do.
+    pub(crate) fn chunked(status: u16, body: impl Into<String>) -> Self {
+        Self {
+            status,
+            body: body.into(),
+            headers: Vec::new(),
+            chunked: true,
         }
     }
 
@@ -102,6 +120,7 @@ impl Answer {
                  <RequestId>request-id</RequestId><HostId>host-id</HostId></Error>"
             ),
             headers: Vec::new(),
+            chunked: false,
         }
     }
 
@@ -118,6 +137,7 @@ impl Answer {
                 .into_iter()
                 .map(|(name, value)| (name.to_string(), value.to_string()))
                 .collect(),
+            chunked: false,
         }
     }
 }
@@ -127,6 +147,7 @@ pub(crate) const OK: Answer = Answer {
     status: 200,
     body: String::new(),
     headers: Vec::new(),
+    chunked: false,
 };
 
 /// The fake endpoint: live from `start` until dropped.
@@ -184,6 +205,12 @@ impl FakeS3 {
         &self.endpoint
     }
 
+    /// The host and port behind the endpoint, e.g. `127.0.0.1:40000`: the
+    /// `host` a client addressing the endpoint sends.
+    pub(crate) fn address(&self) -> &str {
+        &self.address
+    }
+
     /// Everything received so far, in order.
     pub(crate) fn requests(&self) -> Vec<RecordedRequest> {
         self.requests.lock().expect("poisoned").clone()
@@ -234,6 +261,7 @@ fn serve(
     let (bucket, key, query) = parse_target(&target);
     let request = RecordedRequest {
         method,
+        target,
         bucket,
         key,
         query,
@@ -251,21 +279,43 @@ fn serve(
     };
     write!(
         stream,
-        "HTTP/1.1 {} {}\r\n\
-         Content-Type: application/xml\r\n",
+        "HTTP/1.1 {} {}\r\n",
         response.status,
         reason(response.status)
     )?;
+    // The answer's own content type wins over the S3 default.
+    if !response
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+    {
+        write!(stream, "Content-Type: application/xml\r\n")?;
+    }
     for (name, value) in &response.headers {
         write!(stream, "{name}: {value}\r\n")?;
     }
-    write!(
-        stream,
-        "Content-Length: {}\r\n\
-         Connection: close\r\n\r\n{}",
-        body.len(),
-        body
-    )?;
+    if response.chunked {
+        // Short chunks, so the reassembly is what is tested and not the
+        // luck of one read returning the whole body.
+        write!(
+            stream,
+            "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        )?;
+        for piece in body.as_bytes().chunks(7) {
+            write!(stream, "{:x}\r\n", piece.len())?;
+            stream.write_all(piece)?;
+            stream.write_all(b"\r\n")?;
+        }
+        stream.write_all(b"0\r\n\r\n")?;
+    } else {
+        write!(
+            stream,
+            "Content-Length: {}\r\n\
+             Connection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )?;
+    }
     stream.flush()?;
 
     Ok(())
@@ -276,6 +326,9 @@ fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         204 => "No Content",
+        301 => "Moved Permanently",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",

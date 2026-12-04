@@ -59,6 +59,9 @@ pub struct RustfsMcpServer {
     guard: guard::ToolGuard,
 }
 
+/// How much of the backend's raw JSON one admin answer appends.
+const MAX_ADMIN_RAW_JSON_CHARS: usize = 64 * 1024;
+
 impl RustfsMcpServer {
     /// The configuration the server was built with, for the tools that
     /// mint credentials with the caller's own identity.
@@ -6026,7 +6029,9 @@ impl RustfsMcpServer {
 
     /// Render one admin read: the curated fields, then the raw JSON the
     /// backend answered with, so the caller can read anything the summary
-    /// leaves out.
+    /// leaves out. A larger answer is cut at [`MAX_ADMIN_RAW_JSON_CHARS`]
+    /// and says so: a big deployment answers a cluster usage or a user
+    /// listing with megabytes of JSON, which would flood the caller.
     fn admin_json_answer(
         label: &str,
         fields: Vec<(&'static str, String)>,
@@ -6036,15 +6041,53 @@ impl RustfsMcpServer {
         for (name, rendered) in fields {
             result_text.push_str(&format!("**{name}:** {rendered}\n"));
         }
-        result_text.push_str(&format!(
-            "\n**Raw JSON:**\n```json\n{}\n```",
-            serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
-        ));
+        let raw = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
+        result_text.push_str("\n**Raw JSON:**\n");
+        // `char_indices` counts characters, so the cut never splits one.
+        match raw.char_indices().nth(MAX_ADMIN_RAW_JSON_CHARS) {
+            None => result_text.push_str(&format!("```json\n{raw}\n```")),
+            Some((cut, _)) => {
+                let total = raw.chars().count();
+                result_text.push_str(&format!(
+                    "```json\n{}\n```\n\nℹ️ The JSON is truncated: it shows the first \
+                     {MAX_ADMIN_RAW_JSON_CHARS} of {total} characters. The fields listed above \
+                     are complete.",
+                    &raw[..cut]
+                ));
+            }
+        }
         result_text
     }
 
     fn admin_error(label: &str, e: anyhow::Error) -> String {
         format!("❌ **{label}**\n\n**Error:** {:#}\n", e)
+    }
+
+    /// A number the backend reports, or what to say when it does not: the
+    /// admin API answers `null` while a value is not set or, for usage
+    /// figures, not measured yet.
+    fn admin_number(value: &serde_json::Value, name: &str, unset: &str) -> String {
+        match value.get(name) {
+            Some(number) if !number.is_null() => number.to_string(),
+            _ => unset.to_string(),
+        }
+    }
+
+    /// The bucket as the one path segment an admin route names it by, or
+    /// the refusal to render when the name is not one the storage accepts:
+    /// such a name cannot address a bucket, and the signature check refuses
+    /// the odd path it would make with a misleading error.
+    fn admin_bucket_segment(bucket: &str) -> Result<String, String> {
+        if !crate::admin_client::is_valid_bucket_name(bucket) {
+            return Err(format!(
+                "❌ **Invalid bucket name '{bucket}'**\n\n\
+                 Bucket names are 3-63 lowercase letters, digits, hyphens, or dots, starting and \
+                 ending with a letter or digit."
+            ));
+        }
+        // A valid name needs no encoding; encoding it anyway keeps it one
+        // segment whatever the rules allow one day.
+        Ok(urlencoding::encode(bucket).into_owned())
     }
 
     #[tool(
@@ -6228,7 +6271,11 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminBucketUsageRequest>,
     ) -> String {
-        let mut path = format!("/rustfs/admin/v3/usage/{}", req.bucket_name);
+        let bucket = match Self::admin_bucket_segment(&req.bucket_name) {
+            Ok(bucket) => bucket,
+            Err(refusal) => return refusal,
+        };
+        let mut path = format!("/rustfs/admin/v3/usage/{bucket}");
         let mut query = Vec::new();
         if let Some(prefix) = &req.prefix {
             query.push(format!("prefix={}", urlencoding::encode(prefix)));
@@ -6905,7 +6952,11 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminBucketRequest>,
     ) -> String {
-        let path = format!("/rustfs/admin/v3/quota/{}", req.bucket_name);
+        let bucket = match Self::admin_bucket_segment(&req.bucket_name) {
+            Ok(bucket) => bucket,
+            Err(refusal) => return refusal,
+        };
+        let path = format!("/rustfs/admin/v3/quota/{bucket}");
         let value = match self.admin_get(&path).await {
             Ok(v) => v,
             Err(e) => {
@@ -6919,17 +6970,11 @@ impl RustfsMcpServer {
             ("Bucket", req.bucket_name.clone()),
             (
                 "Quota (bytes)",
-                value
-                    .get("quota")
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "none (unlimited)".into()),
+                Self::admin_number(&value, "quota", "none (no quota set)"),
             ),
             (
                 "Current Usage (bytes)",
-                value
-                    .get("size")
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "?".into()),
+                Self::admin_number(&value, "size", "not measured yet"),
             ),
             (
                 "Quota Type",
@@ -6952,12 +6997,18 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminSetBucketQuotaRequest>,
     ) -> String {
         if req.quota <= 0 {
-            return "❌ **Invalid quota {}**\n\n\
+            return format!(
+                "❌ **Invalid quota {}**\n\n\
                  The hard quota is a positive number of bytes - remove the quota with \
-                 admin_delete_bucket_quota instead of setting zero."
-                .replace("{}", &req.quota.to_string());
+                 admin_delete_bucket_quota instead of setting zero.",
+                req.quota
+            );
         }
-        let path = format!("/rustfs/admin/v3/quota/{}", req.bucket_name);
+        let bucket = match Self::admin_bucket_segment(&req.bucket_name) {
+            Ok(bucket) => bucket,
+            Err(refusal) => return refusal,
+        };
+        let path = format!("/rustfs/admin/v3/quota/{bucket}");
         let body = serde_json::json!({ "quota": req.quota, "quotatype": "hard" });
         let value = match self.admin_put(&path, &body).await {
             Ok(v) => v,
@@ -6998,7 +7049,11 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminBucketRequest>,
     ) -> String {
-        let path = format!("/rustfs/admin/v3/quota/{}", req.bucket_name);
+        let bucket = match Self::admin_bucket_segment(&req.bucket_name) {
+            Ok(bucket) => bucket,
+            Err(refusal) => return refusal,
+        };
+        let path = format!("/rustfs/admin/v3/quota/{bucket}");
         let admin = match self.admin() {
             Ok(admin) => admin,
             Err(e) => return Self::admin_error("The admin API is not available", e),
@@ -7027,7 +7082,11 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminBucketRequest>,
     ) -> String {
-        let path = format!("/rustfs/admin/v3/quota-stats/{}", req.bucket_name);
+        let bucket = match Self::admin_bucket_segment(&req.bucket_name) {
+            Ok(bucket) => bucket,
+            Err(refusal) => return refusal,
+        };
+        let path = format!("/rustfs/admin/v3/quota-stats/{bucket}");
         let value = match self.admin_get(&path).await {
             Ok(v) => v,
             Err(e) => {
@@ -7040,38 +7099,42 @@ impl RustfsMcpServer {
                 );
             }
         };
+        let quota_set = matches!(value.get("quota_limit"), Some(limit) if !limit.is_null());
+        let measured = matches!(value.get("current_usage"), Some(usage) if !usage.is_null());
         let fields = vec![
             ("Bucket", req.bucket_name.clone()),
             (
                 "Quota (bytes)",
-                value
-                    .get("quota_limit")
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "none (unlimited)".into()),
+                Self::admin_number(&value, "quota_limit", "none (no quota set)"),
             ),
             (
                 "Current Usage (bytes)",
-                value
-                    .get("current_usage")
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "?".into()),
+                Self::admin_number(&value, "current_usage", "not measured yet"),
             ),
             (
                 "Remaining (bytes)",
-                value
-                    .get("remaining_quota")
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "unlimited".into()),
+                if !quota_set {
+                    "unlimited".to_string()
+                } else {
+                    Self::admin_number(&value, "remaining_quota", "not measured yet")
+                },
             ),
             (
                 "Used (%)",
-                value
-                    .get("usage_percentage")
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "?".into()),
+                Self::admin_number(&value, "usage_percentage", "not measured yet"),
             ),
         ];
-        Self::admin_json_answer("Bucket quota statistics retrieved!", fields, &value)
+        let mut text =
+            Self::admin_json_answer("Bucket quota statistics retrieved!", fields, &value);
+        if !measured {
+            // The usage scanner of the server measures buckets in the
+            // background; until it has, the API answers null.
+            text.push_str(
+                "\nℹ️ **Note:** The server measures bucket usage in the background. The usage \
+                 figures fill in shortly after the first writes - ask again in a minute.",
+            );
+        }
+        text
     }
 
     #[tool(
@@ -7940,6 +8003,79 @@ mod tests {
         assert!(
             output.contains("Filtered by --allowed-buckets (prod-data, dr-assets)"),
             "{output}"
+        );
+    }
+
+    #[test]
+    fn test_admin_json_answer_cuts_huge_payloads() {
+        let small = serde_json::json!({ "mode": "distributed" });
+        let text = RustfsMcpServer::admin_json_answer("Server info!", Vec::new(), &small);
+        assert!(text.ends_with("```"), "{text}");
+        assert!(text.contains("\"mode\": \"distributed\""), "{text}");
+
+        // An answer over the cap is cut on a character boundary — the
+        // padding is multibyte — and the cut is announced.
+        let padding = "文".repeat(MAX_ADMIN_RAW_JSON_CHARS + 10);
+        let huge = serde_json::json!({ "padding": padding });
+        let text = RustfsMcpServer::admin_json_answer("Server info!", Vec::new(), &huge);
+        assert!(
+            text.contains(&format!(
+                "The JSON is truncated: it shows the first {MAX_ADMIN_RAW_JSON_CHARS} of"
+            )),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("The fields listed above are complete."),
+            "{text}"
+        );
+        // The JSON block stops at the cap; only the heading and the note follow.
+        assert!(
+            text.chars().count() < MAX_ADMIN_RAW_JSON_CHARS + 300,
+            "{} characters",
+            text.chars().count()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_bucket_tools_refuse_names_that_are_no_buckets() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|_| Answer::ok(r#"{"quota":1024}"#));
+        let config = Config {
+            access_key_id: Some("key".to_string()),
+            secret_access_key: Some("secret".to_string()),
+            endpoint_url: Some(endpoint.endpoint().to_string()),
+            force_path_style: true,
+            enable_admin: true,
+            ..Config::default()
+        };
+        let server = RustfsMcpServer::new(config).await.unwrap();
+
+        // Route and query syntax, and names the storage refuses too, are
+        // turned away before anything is signed or sent.
+        for bucket in ["../info", "a/b?c#d e", "ab", "A.b"] {
+            let output = server
+                .admin_get_bucket_quota(Parameters(AdminBucketRequest {
+                    bucket_name: bucket.to_string(),
+                }))
+                .await;
+            assert!(
+                output.starts_with(&format!("❌ **Invalid bucket name '{bucket}'**")),
+                "{output}"
+            );
+        }
+        assert!(endpoint.requests().is_empty(), "nothing was sent");
+
+        // A valid name reaches the server as itself.
+        let output = server
+            .admin_get_bucket_quota(Parameters(AdminBucketRequest {
+                bucket_name: "probe.bucket-1".to_string(),
+            }))
+            .await;
+        assert!(output.contains("Bucket quota retrieved!"), "{output}");
+        assert_eq!(
+            endpoint.requests()[0].target,
+            "/rustfs/admin/v3/quota/probe.bucket-1"
         );
     }
 }
