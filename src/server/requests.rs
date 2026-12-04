@@ -2513,3 +2513,30 @@ mod tests {
         assert!(minimal.metadata.is_none());
     }
 }
+
+/// Request payload for minting temporary STS credentials.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AssumeRoleRequest {
+    #[serde(default = "default_sts_duration")]
+    #[schemars(
+        description = "Validity of the credentials in seconds, 900-43200 (default: 3600); RustFS clamps into this window"
+    )]
+    pub duration_seconds: i32,
+    #[serde(default)]
+    #[schemars(
+        description = "Role ARN to assume, e.g. arn:aws:iam::123456789012:role/probe (required by the AWS STS shape; RustFS derives the role from the calling user and ignores it)"
+    )]
+    pub role_arn: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Session name to attach to the credentials (default: rustfs-mcp)")]
+    pub role_session_name: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Inline session policy as a JSON object (Version + Statement) that narrows the credentials below the caller's own permissions"
+    )]
+    pub policy: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+}
+
+fn default_sts_duration() -> i32 {
+    3600
+}

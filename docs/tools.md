@@ -1,4 +1,4 @@
-# RustFS MCP Server — Complete Tools Reference (79 Tools)
+# RustFS MCP Server — Complete Tools Reference (80 Tools)
 
 <p>
   <a href="../README.md">← Back to README (English)</a> ·
@@ -12,7 +12,7 @@
   <a href="./i18n/README.ar.md">العربية</a>
 </p>
 
-This reference documents all **79 S3-compatible MCP tools** exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
+This reference documents all **80 S3-compatible MCP tools** exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
 
 ## MCP Tool Safety Annotations
 
@@ -37,6 +37,7 @@ Every tool carries MCP tool annotations that clients can use to decide which cal
 - **[Request Payment](#request-payment)** (2): [`get_bucket_request_payment`](#get_bucket_request_payment), [`put_bucket_request_payment`](#put_bucket_request_payment)
 - **[Transfer Acceleration](#transfer-acceleration)** (2): [`get_bucket_accelerate_configuration`](#get_bucket_accelerate_configuration), [`put_bucket_accelerate_configuration`](#put_bucket_accelerate_configuration)
 - **[Bucket Ownership Controls](#bucket-ownership-controls)** (3): [`get_bucket_ownership_controls`](#get_bucket_ownership_controls), [`put_bucket_ownership_controls`](#put_bucket_ownership_controls), [`delete_bucket_ownership_controls`](#delete_bucket_ownership_controls)
+- **[Temporary Credentials (STS)](#temporary-credentials-sts)** (1): [`assume_role`](#assume_role)
 
 ---
 
@@ -1058,3 +1059,19 @@ Remove the ownership controls from a bucket, so it falls back to the ownership b
 **Parameters:**
 
 - `bucket_name` (string): Name of the S3 bucket
+---
+
+## Temporary Credentials (STS)
+
+### `assume_role`
+
+Mint temporary STS credentials with `AssumeRole`: the credentials carry the calling user's permissions — optionally narrowed by an inline session policy — until they expire. Pass them to another `rustfs-mcp` instance with `--session-token`, or to any S3 client, without embedding the long-lived credentials. RustFS serves the STS query API on its S3 endpoint and derives the role from the calling user, so the role ARN is only required by the AWS STS shape and ignored there; MinIO and AWS S3 need a policy allowing `sts:AssumeRole` and, on AWS, a real role ARN.
+
+**Parameters:**
+
+- `duration_seconds` (number, optional): Validity of the credentials in seconds, 900-43200 (default: 3600); RustFS clamps into this window
+- `role_arn` (string, optional): Role ARN to assume, e.g. `arn:aws:iam::123456789012:role/probe` (ignored by RustFS; required to be real on AWS S3)
+- `role_session_name` (string, optional): Session name attached to the credentials (default: `rustfs-mcp`)
+- `policy` (object, optional): Inline session policy as a JSON policy document (`Version` + `Statement`) that narrows the credentials below the caller's own permissions
+
+**WARNING: Anyone holding the credentials can use the bucket as this caller until they expire — share them carefully!**
