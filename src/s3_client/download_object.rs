@@ -34,6 +34,16 @@ impl S3Client {
             bucket_name, object_key, local_path
         );
 
+        // An SSE-C download only travels as the pair — `AES256` with the key
+        // it was written under — and the pair is validated before anything is
+        // sent, so a half-specified pair or a misspelled algorithm fails
+        // locally instead of leaving as an unencrypted GET.
+        let sse_key_md5 = super::validate_sse_customer_pair(
+            options.sse_customer_algorithm.as_deref(),
+            options.sse_customer_key.as_deref(),
+        )?
+        .or(options.sse_customer_key_md5);
+
         let mut request = self.client.get_object().bucket(bucket_name).key(object_key);
 
         if let Some(version_id) = &options.version_id {
@@ -70,6 +80,22 @@ impl S3Client {
                 )
                 .context("Failed to parse if_unmodified_since date")?,
             );
+        }
+
+        // An SSE-C-encrypted object only answers reads that carry the key
+        // it was written with.
+        if let Some(key) = &options.sse_customer_key {
+            request = request
+                .sse_customer_algorithm(
+                    options
+                        .sse_customer_algorithm
+                        .as_deref()
+                        .unwrap_or("AES256"),
+                )
+                .sse_customer_key(key);
+            if let Some(key_md5) = &sse_key_md5 {
+                request = request.sse_customer_key_md5(key_md5);
+            }
         }
 
         debug!("Executing S3 get_object request for download");
@@ -152,5 +178,66 @@ mod backend_tests {
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].header("if-match"), Some("\"etag-1\""));
         assert_eq!(requests[0].header("if-none-match"), Some("\"etag-2\""));
+    }
+
+    /// The base64-encoded 32-byte key `01234567890123456789012345678901`.
+    const SSE_KEY: &str = "MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MEA=";
+    /// Its MD5, base64-encoded.
+    const SSE_KEY_MD5: &str = "V3TvT/tj7W6+pjtmO2Hfkw==";
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_download_carries_sse_c_headers_and_refuses_bad_pairs() {
+        let endpoint = FakeS3::start(|_| Answer::ok("hello"));
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "rustfs-mcp-download-sse-{}.txt",
+            std::process::id()
+        ));
+        let path = tmp.to_string_lossy().to_string();
+
+        // A valid pair travels as the three SSE-C headers.
+        let options = GetObjectOptions {
+            sse_customer_algorithm: Some("AES256".to_string()),
+            sse_customer_key: Some(SSE_KEY.to_string()),
+            ..GetObjectOptions::default()
+        };
+        let (bytes, _) = client
+            .download_object_to_file("bucket", "doc.txt", &path, options)
+            .await
+            .unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(bytes, 5);
+
+        let request = &endpoint.requests()[0];
+        assert_eq!(
+            request.header("x-amz-server-side-encryption-customer-algorithm"),
+            Some("AES256")
+        );
+        assert_eq!(
+            request.header("x-amz-server-side-encryption-customer-key"),
+            Some(SSE_KEY)
+        );
+        assert_eq!(
+            request.header("x-amz-server-side-encryption-customer-key-md5"),
+            Some(SSE_KEY_MD5)
+        );
+
+        // A key-only download is refused before anything is sent.
+        let options = GetObjectOptions {
+            sse_customer_key: Some(SSE_KEY.to_string()),
+            ..GetObjectOptions::default()
+        };
+        let error = client
+            .download_object_to_file("bucket", "doc.txt", &path, options)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("go together"), "{error}");
+        assert_eq!(
+            endpoint.requests().len(),
+            1,
+            "the refused download must not reach the endpoint"
+        );
     }
 }

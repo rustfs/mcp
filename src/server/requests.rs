@@ -667,17 +667,17 @@ pub struct GetObjectRequest {
     pub response_content_encoding: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Ask the storage backend to report the checksum the object was stored with"
+        description = "Ask the storage backend to report the checksum the object was stored with (read mode)"
     )]
     pub checksum_mode: bool,
     #[serde(default)]
     #[schemars(
-        description = "Read an SSE-C-encrypted object: the algorithm is AES256 (exact spelling)"
+        description = "Read an SSE-C-encrypted object: the algorithm is AES256 (exact spelling) and goes together with sse_customer_key (both modes)"
     )]
     pub sse_customer_algorithm: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "SSE-C customer key: the base64-encoded 32-byte key the object was written with; the key's MD5 is computed locally"
+        description = "SSE-C customer key: the base64-encoded 32-byte key the object was written with; the key's MD5 is computed locally and a bad key fails before the request (both modes)"
     )]
     pub sse_customer_key: Option<String>,
 }

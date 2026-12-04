@@ -34,6 +34,32 @@ pub(crate) fn compute_sse_customer_key_md5(key: &str) -> Result<String> {
     Ok(base64::engine::general_purpose::STANDARD.encode(md5::Md5::digest(raw)))
 }
 
+/// The reads spell SSE-C like the writes do: algorithm and key go together,
+/// the algorithm is `AES256`, and the key has to decode to the 32 bytes
+/// AES-256 uses. Returns the key's base64-encoded MD5 so the request carries
+/// it, or `None` when no SSE-C pair was given.
+pub(crate) fn validate_sse_customer_pair(
+    algorithm: Option<&str>,
+    key: Option<&str>,
+) -> Result<Option<String>> {
+    match (algorithm, key) {
+        (None, None) => Ok(None),
+        (Some(algorithm), Some(key)) => {
+            if algorithm != "AES256" {
+                anyhow::bail!("sse_customer_algorithm must be \"AES256\"");
+            }
+            Ok(Some(compute_sse_customer_key_md5(key)?))
+        }
+        (algorithm, key) => {
+            anyhow::bail!(
+                "sse_customer_algorithm and sse_customer_key go together: got \
+                 algorithm={algorithm:?}, key={}",
+                key.is_some()
+            )
+        }
+    }
+}
+
 /// The checksum algorithms S3 accepts on a write.
 const CHECKSUM_ALGORITHMS: [&str; 5] = ["CRC32", "CRC32C", "SHA1", "SHA256", "CRC64NVME"];
 
@@ -63,27 +89,14 @@ pub(super) fn validate_upload_options(options: &mut UploadFileOptions) -> Result
         );
     }
 
-    // SSE-C: all-or-nothing, `AES256` only, and the key has to be a
-    // base64-encoded 32-byte key. The key's MD5 is computed here, so the
-    // caller does not have to.
-    match (
+    // SSE-C: the pair and `AES256` spelling are enforced by the shared
+    // helper, and the key's MD5 is computed here, so the caller does not
+    // have to.
+    if let Some(key_md5) = validate_sse_customer_pair(
         options.sse_customer_algorithm.as_deref(),
         options.sse_customer_key.as_deref(),
-    ) {
-        (None, None) => {}
-        (Some(algorithm), Some(key)) => {
-            if algorithm != "AES256" {
-                anyhow::bail!("sse_customer_algorithm must be \"AES256\"");
-            }
-            options.sse_customer_key_md5 = Some(compute_sse_customer_key_md5(key)?);
-        }
-        (algorithm, key) => {
-            anyhow::bail!(
-                "sse_customer_algorithm and sse_customer_key go together: got \
-                 algorithm={algorithm:?}, key={}",
-                key.is_some()
-            )
-        }
+    )? {
+        options.sse_customer_key_md5 = Some(key_md5);
     }
 
     // Object Lock headers: the mode and the retain-until date only work as
