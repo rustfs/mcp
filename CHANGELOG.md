@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+### Dependencies
+
+- Refresh transitive dependencies: `cc` to `1.13.0`, `find-msvc-tools` to `0.1.17`, and `rustls` to `0.23.48`; every direct dependency is already on its latest version, so `Cargo.toml` is unchanged
+
 ## 0.9.2 - 2026-12-03
 
 Eleven new S3 tools expand the surface to 79 tools across 17 domains (Public Access Block, bucket policy status, Transfer Acceleration, Glacier/archive restore, S3 Select, and Bucket Ownership Controls), existing object and presigned URL tools gain conditional-write/KMS/tag/governance-bypass/versioning parity, runtime safety guardrails (`--read-only`, `--allowed-buckets`, and STS `--session-token`) arrive for production deployments, and Linux `io-uring` is now opt-in so `cargo install rustfs-mcp` works out of the box on every platform.
