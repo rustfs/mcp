@@ -54,6 +54,7 @@ use shell_quote::shell_single_quote;
 pub struct RustfsMcpServer {
     s3_client: S3Client,
     _config: Config,
+    admin_client: Option<crate::admin_client::AdminClient>,
     tool_router: ToolRouter<Self>,
     guard: guard::ToolGuard,
 }
@@ -85,11 +86,18 @@ impl RustfsMcpServer {
 
         let s3_client = S3Client::new(&config).await?;
 
-        let guard = guard::ToolGuard::new(config.read_only, allowed_buckets);
+        let admin_client = if config.enable_admin {
+            Some(crate::admin_client::AdminClient::new(&config)?)
+        } else {
+            None
+        };
+
+        let guard = guard::ToolGuard::new(config.read_only, config.enable_admin, allowed_buckets);
 
         Ok(Self {
             s3_client,
             _config: config,
+            admin_client,
             tool_router: Self::tool_router(),
             guard,
         })
@@ -5990,6 +5998,341 @@ impl RustfsMcpServer {
         }
         text
     }
+
+    /// The admin client, when --enable-admin is set. Every admin tool
+    /// fails with a clear error when it was not configured.
+    fn admin(&self) -> anyhow::Result<&crate::admin_client::AdminClient> {
+        self.admin_client.as_ref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "The admin API tools are disabled on this server: start it with \
+                 --enable-admin (they need admin-grade credentials) to serve them."
+            )
+        })
+    }
+
+    async fn admin_get(&self, path: &str) -> anyhow::Result<serde_json::Value> {
+        let admin = self.admin()?;
+        admin.get_json(path).await
+    }
+
+    /// Render one admin read: the curated fields, then the raw JSON the
+    /// backend answered with, so the caller can read anything the summary
+    /// leaves out.
+    fn admin_json_answer(
+        label: &str,
+        fields: Vec<(&'static str, String)>,
+        value: &serde_json::Value,
+    ) -> String {
+        let mut result_text = format!("✅ **{label}**\n\n");
+        for (name, rendered) in fields {
+            result_text.push_str(&format!("**{name}:** {rendered}\n"));
+        }
+        result_text.push_str(&format!(
+            "\n**Raw JSON:**\n```json\n{}\n```",
+            serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
+        ));
+        result_text
+    }
+
+    fn admin_error(label: &str, e: anyhow::Error) -> String {
+        format!("❌ **{label}**\n\n**Error:** {:#}\n", e)
+    }
+
+    #[tool(
+        description = "Admin: show the server identity and counters (mode, deployment ID, bucket/object counts, usage). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_server_info(&self) -> String {
+        let value = match self.admin_get("/rustfs/admin/v3/info").await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to read the server info", e),
+        };
+        let fields = vec![
+            (
+                "Mode",
+                value
+                    .pointer("/info/mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Deployment ID",
+                value
+                    .pointer("/info/deploymentID")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Buckets",
+                value
+                    .pointer("/info/buckets/count")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Objects",
+                value
+                    .pointer("/info/objects/count")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Versions",
+                value
+                    .pointer("/info/versions/count")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Delete markers",
+                value
+                    .pointer("/info/deletemarkers/count")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Usage (bytes)",
+                value
+                    .pointer("/info/usage/size")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+        ];
+        Self::admin_json_answer("Server info retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: show the storage pools and drives (capacity, online/offline). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_storage_info(&self) -> String {
+        let value = match self.admin_get("/rustfs/admin/v3/storageinfo").await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to read the storage info", e),
+        };
+        let mut drives = 0usize;
+        let mut online = 0usize;
+        if let Some(list) = value.pointer("/info/disks").and_then(|v| v.as_array()) {
+            for disk in list {
+                drives += 1;
+                if disk.get("state").and_then(|v| v.as_str()) == Some("ok") {
+                    online += 1;
+                }
+            }
+        }
+        let fields = vec![("Drives", format!("{online} of {drives} online"))];
+        Self::admin_json_answer("Storage info retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: show cluster-wide usage (capacity, objects, per-bucket snapshot). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_cluster_usage(&self) -> String {
+        let value = match self
+            .admin_get("/rustfs/admin/v3/datausageinfo?view=snapshot")
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to read the cluster usage", e),
+        };
+        let mut bucket_lines = String::new();
+        if let Some(buckets) = value.get("buckets").and_then(|v| v.as_array()) {
+            for bucket in buckets {
+                let name = bucket.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+                let size = bucket
+                    .pointer("/usage/size")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let objects = bucket
+                    .pointer("/usage/objects")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                bucket_lines.push_str(&format!("• {name}: {objects} object(s), {size} bytes\n"));
+            }
+        }
+        let fields = vec![
+            (
+                "Capacity (bytes)",
+                value
+                    .get("total_capacity")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Used (bytes)",
+                value
+                    .get("total_used_capacity")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Objects total",
+                value
+                    .get("objects_total_count")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+        ];
+        let mut text = Self::admin_json_answer("Cluster usage retrieved!", fields, &value);
+        if !bucket_lines.is_empty() {
+            text.push_str(&format!("\n**Per-bucket usage:**\n{bucket_lines}"));
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: show the runtime capabilities the server advertises (observability, profiling, replication, diagnostics). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_runtime_capabilities(&self) -> String {
+        let value = match self
+            .admin_get("/rustfs/admin/v4/runtime/capabilities")
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to read the runtime capabilities", e),
+        };
+        let mut advertised = String::new();
+        if let Some(list) = value.get("advertised").and_then(|v| v.as_array()) {
+            for cap in list {
+                let name = cap.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+                let status = cap.get("status").and_then(|v| v.as_str()).unwrap_or("?");
+                advertised.push_str(&format!("• {name}: {status}\n"));
+            }
+        }
+        let fields = vec![];
+        let mut text = Self::admin_json_answer("Runtime capabilities retrieved!", fields, &value);
+        if !advertised.is_empty() {
+            text.push_str(&format!("\n**Advertised capabilities:**\n{advertised}"));
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: show per-prefix usage of one bucket (object counts and sizes under a prefix). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_bucket_usage(
+        &self,
+        Parameters(req): Parameters<AdminBucketUsageRequest>,
+    ) -> String {
+        let mut path = format!("/rustfs/admin/v3/usage/{}", req.bucket_name);
+        let mut query = Vec::new();
+        if let Some(prefix) = &req.prefix {
+            query.push(format!("prefix={}", urlencoding::encode(prefix)));
+        }
+        if let Some(max_entries) = req.max_entries {
+            query.push(format!("max-entries={max_entries}"));
+        }
+        if !query.is_empty() {
+            path.push('?');
+            path.push_str(&query.join("&"));
+        }
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to read the usage of bucket '{}'", req.bucket_name),
+                    e,
+                );
+            }
+        };
+        let size = value
+            .pointer("/usage/size")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let objects = value
+            .pointer("/usage/objects")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let mut prefixes = String::new();
+        if let Some(list) = value.get("subPrefixes").and_then(|v| v.as_array()) {
+            for entry in list {
+                let name = entry.get("prefix").and_then(|v| v.as_str()).unwrap_or("?");
+                let psize = entry
+                    .pointer("/usage/size")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let pobjects = entry
+                    .pointer("/usage/objects")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                prefixes.push_str(&format!("• {name}: {pobjects} object(s), {psize} bytes\n"));
+            }
+        }
+        let fields = vec![
+            ("Bucket", req.bucket_name.clone()),
+            ("Objects", objects.to_string()),
+            ("Size (bytes)", size.to_string()),
+        ];
+        let mut text = Self::admin_json_answer("Bucket usage retrieved!", fields, &value);
+        if !prefixes.is_empty() {
+            text.push_str(&format!("\n**Per-prefix usage:**\n{prefixes}"));
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: show who the configured credentials belong to (identity, admin status, attached policies, groups). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_account_info(&self) -> String {
+        let value = match self.admin_get("/rustfs/admin/v3/account/info").await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to read the account info", e),
+        };
+        let fields = vec![
+            (
+                "Access Key",
+                value
+                    .get("access_key")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Identity Type",
+                value
+                    .get("identity_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Is Admin",
+                value
+                    .get("is_admin")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Status",
+                value
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Policies",
+                value
+                    .get("policies")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Groups",
+                value
+                    .get("member_of")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+        ];
+        Self::admin_json_answer("Account info retrieved!", fields, &value)
+    }
 }
 
 /// Tags sorted by key, so tool output does not depend on hash order.
@@ -6393,11 +6736,24 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 80);
+        assert_eq!(router.list_all().len(), 86);
 
         // The credential-minting tool is not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
         assert_eq!(hints("assume_role"), (None, Some(false), None));
+
+        // The admin reads are annotated read-only; they are additionally
+        // gated by --enable-admin (see the guard tests).
+        for name in [
+            "admin_server_info",
+            "admin_storage_info",
+            "admin_cluster_usage",
+            "admin_runtime_capabilities",
+            "admin_bucket_usage",
+            "admin_account_info",
+        ] {
+            assert_eq!(hints(name), (Some(true), None, None), "{name}");
+        }
 
         for name in [
             "get_public_access_block",

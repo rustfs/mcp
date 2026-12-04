@@ -112,6 +112,14 @@ pub struct Config {
     )]
     pub read_only: bool,
 
+    /// Serve the admin API tools (server, cluster, IAM)
+    #[arg(
+        long = "enable-admin",
+        env = "RUSTFS_MCP_ENABLE_ADMIN",
+        help = "Serve the admin API tools (admin_*: server info, cluster usage, bucket quota); they need admin-grade credentials and are hidden by default"
+    )]
+    pub enable_admin: bool,
+
     /// Restrict the tools to these buckets
     #[arg(
         long = "allowed-buckets",
@@ -237,6 +245,7 @@ impl Default for Config {
             force_path_style: false,
             session_token: None,
             read_only: false,
+            enable_admin: false,
             allowed_buckets: Vec::new(),
         }
     }

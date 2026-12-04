@@ -1,4 +1,4 @@
-# RustFS MCP Server — Complete Tools Reference (80 Tools)
+# RustFS MCP Server — Complete Tools Reference (86 Tools)
 
 <p>
   <a href="../README.md">← Back to README (English)</a> ·
@@ -12,7 +12,7 @@
   <a href="./i18n/README.ar.md">العربية</a>
 </p>
 
-This reference documents all **80 S3-compatible MCP tools** exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
+This reference documents all **86 tools** (80 S3-compatible, 6 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
 
 ## MCP Tool Safety Annotations
 
@@ -38,6 +38,7 @@ Every tool carries MCP tool annotations that clients can use to decide which cal
 - **[Transfer Acceleration](#transfer-acceleration)** (2): [`get_bucket_accelerate_configuration`](#get_bucket_accelerate_configuration), [`put_bucket_accelerate_configuration`](#put_bucket_accelerate_configuration)
 - **[Bucket Ownership Controls](#bucket-ownership-controls)** (3): [`get_bucket_ownership_controls`](#get_bucket_ownership_controls), [`put_bucket_ownership_controls`](#put_bucket_ownership_controls), [`delete_bucket_ownership_controls`](#delete_bucket_ownership_controls)
 - **[Temporary Credentials (STS)](#temporary-credentials-sts)** (1): [`assume_role`](#assume_role)
+- **[Admin (RustFS, behind --enable-admin)](#admin-rustfs-behind---enable-admin)** (6): [`admin_server_info`](#admin_server_info), [`admin_storage_info`](#admin_storage_info), [`admin_cluster_usage`](#admin_cluster_usage), [`admin_runtime_capabilities`](#admin_runtime_capabilities), [`admin_bucket_usage`](#admin_bucket_usage), [`admin_account_info`](#admin_account_info)
 
 ---
 
@@ -1077,3 +1078,48 @@ Mint temporary STS credentials with `AssumeRole`: the credentials carry the call
 - `policy` (object, optional): Inline session policy as a JSON policy document (`Version` + `Statement`) that narrows the credentials below the caller's own permissions
 
 **WARNING: Anyone holding the credentials can use the bucket as this caller until they expire — share them carefully!**
+---
+
+## Admin (RustFS, behind --enable-admin)
+
+Six read-only tools talk to the RustFS admin API — a RustFS-only JSON surface served on the same listener as S3 under `/rustfs/admin/...`, SigV4-signed with the same credentials and additionally authorized with admin IAM actions. They are hidden and refused unless the server was started with `--enable-admin`, and they need admin-grade credentials. The transport requires a plain-HTTP `--endpoint-url` (RustFS admin on a trusted network; the S3 tools keep working with TLS endpoints). Every answer renders the curated fields plus the raw JSON, so nothing the backend reports is hidden.
+
+### `admin_server_info`
+
+Server identity and counters: mode, deployment ID, bucket/object/version/delete-marker counts, and usage.
+
+**Parameters:** none
+
+### `admin_storage_info`
+
+Storage pools and drives: total, online, and offline drives with capacity.
+
+**Parameters:** none
+
+### `admin_cluster_usage`
+
+Cluster-wide usage from the usage snapshot: total capacity, used bytes, object totals, and the per-bucket breakdown.
+
+**Parameters:** none
+
+### `admin_runtime_capabilities`
+
+The capabilities the server advertises (observability, profiling, replication, diagnostics, storage classes), by name and status.
+
+**Parameters:** none
+
+### `admin_bucket_usage`
+
+Per-prefix usage of one bucket: object counts and sizes under a prefix, with the per-prefix breakdown.
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the S3 bucket to inspect (subject to `--allowed-buckets`)
+- `prefix` (string, optional): Scope the usage to a prefix, e.g. `reports/2026/`
+- `max_entries` (number, optional): Cap on the per-prefix entries returned (default 1000, max 10000)
+
+### `admin_account_info`
+
+Who the configured credentials belong to: access key, identity type, admin status, attached policies, and groups.
+
+**Parameters:** none
