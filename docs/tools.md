@@ -1,4 +1,4 @@
-# RustFS MCP Server — Complete Tools Reference (108 Tools)
+# RustFS MCP Server — Complete Tools Reference (122 Tools)
 
 <p>
   <a href="../README.md">← Back to README (English)</a> ·
@@ -12,7 +12,7 @@
   <a href="./i18n/README.ar.md">العربية</a>
 </p>
 
-This reference documents all **108 tools** (80 S3-compatible, 28 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
+This reference documents all **122 tools** (80 S3-compatible, 42 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
 
 ## MCP Tool Safety Annotations
 
@@ -41,6 +41,7 @@ Every tool carries MCP tool annotations that clients can use to decide which cal
 - **[Admin (RustFS, behind --enable-admin)](#admin-rustfs-behind---enable-admin)** (6): [`admin_server_info`](#admin_server_info), [`admin_storage_info`](#admin_storage_info), [`admin_cluster_usage`](#admin_cluster_usage), [`admin_runtime_capabilities`](#admin_runtime_capabilities), [`admin_bucket_usage`](#admin_bucket_usage), [`admin_account_info`](#admin_account_info)
 - **[Admin IAM (RustFS, behind --enable-admin)](#admin-iam-rustfs-behind---enable-admin)** (14): [`admin_list_users`](#admin_list_users), [`admin_get_user`](#admin_get_user), [`admin_add_user`](#admin_add_user), [`admin_delete_user`](#admin_delete_user), [`admin_set_user_policy`](#admin_set_user_policy), [`admin_list_groups`](#admin_list_groups), [`admin_get_group`](#admin_get_group), [`admin_list_policies`](#admin_list_policies), [`admin_get_policy`](#admin_get_policy), [`admin_add_policy`](#admin_add_policy), [`admin_delete_policy`](#admin_delete_policy), [`admin_add_service_account`](#admin_add_service_account), [`admin_list_service_accounts`](#admin_list_service_accounts), [`admin_delete_service_account`](#admin_delete_service_account)
 - **[Admin Bucket Management (RustFS, behind --enable-admin)](#admin-bucket-management-rustfs-behind---enable-admin)** (8): [`admin_get_bucket_quota`](#admin_get_bucket_quota), [`admin_set_bucket_quota`](#admin_set_bucket_quota), [`admin_delete_bucket_quota`](#admin_delete_bucket_quota), [`admin_bucket_quota_stats`](#admin_bucket_quota_stats), [`admin_list_remote_targets`](#admin_list_remote_targets), [`admin_list_notification_targets`](#admin_list_notification_targets), [`admin_list_notification_arns`](#admin_list_notification_arns), [`admin_list_tiers`](#admin_list_tiers)
+- **[Admin Remote Tiers & Targets (RustFS, behind --enable-admin)](#admin-remote-tiers--targets-rustfs-behind---enable-admin)** (14): [`admin_add_tier`](#admin_add_tier), [`admin_remove_tier`](#admin_remove_tier), [`admin_tier_stats`](#admin_tier_stats), [`admin_set_remote_target`](#admin_set_remote_target), [`admin_remove_remote_target`](#admin_remove_remote_target), [`admin_replication_metrics`](#admin_replication_metrics), [`admin_replication_diff`](#admin_replication_diff), [`admin_replication_mrf`](#admin_replication_mrf), [`admin_set_notification_target`](#admin_set_notification_target), [`admin_remove_notification_target`](#admin_remove_notification_target), [`admin_reset_notification_target`](#admin_reset_notification_target), [`admin_list_audit_targets`](#admin_list_audit_targets), [`admin_set_audit_target`](#admin_set_audit_target), [`admin_remove_audit_target`](#admin_remove_audit_target)
 
 ---
 
@@ -1351,3 +1352,155 @@ List the ARNs of the notification targets, for use in `put_bucket_notification` 
 List the remote storage tiers configured on the server that lifecycle `Transition` rules move cold objects to (S3, MinIO, GCS, Azure, ...).
 
 **Parameters:** none
+
+---
+
+## Admin Remote Tiers & Targets (RustFS, behind --enable-admin)
+
+Fourteen tools manage where objects and logs leave the cluster through the RustFS admin API: the remote storage tiers lifecycle rules transition cold objects to, the remote replication targets bucket replication rules point at with their metrics and backlogs, and the notification and audit target instances. Like the other admin tools they are hidden and refused without `--enable-admin`, need admin-grade credentials and the `--endpoint-url` of the RustFS listener, and render the raw JSON alongside the curated fields. Every tool that takes credentials or target settings sends them to the server once and never echoes them back. The tools naming a local bucket validate the name before a request is signed; the replication diff and MRF tools read the server's aggregate JSON envelope so the answer stays one document.
+
+### `admin_add_tier`
+
+Add a remote storage tier that lifecycle `Transition` rules move cold objects to. The server verifies the remote backend and refuses a tier whose remote backend is not empty unless `force` is set, requires an UPPERCASE tier name, and refuses a name a lifecycle rule still references on removal.
+
+**Parameters:**
+
+- `tier_type` (string): Remote tier type: `minio`, `s3`, `r2`, `wasabi`, `rustfs`, `aliyun`, `tencent`, `huaweicloud`, `azure`, or `gcs`
+- `name` (string): Tier name (UPPERCASE, e.g. `WARM-MINIO`)
+- `endpoint` (string): Endpoint of the remote storage service
+- `tier_bucket` (string): Bucket on the remote service that receives the transitioned objects (it lives outside the cluster, so `--allowed-buckets` does not govern it)
+- `access_key` (string, optional): Access key of the remote credentials; required for every type except `gcs`
+- `secret_key` (string, optional): Secret key of the remote credentials; required for every type except `gcs`, never echoed back
+- `prefix` (string, optional): Prefix under which the transitioned objects are stored on the remote service
+- `region` (string, optional): Region of the remote service
+- `storage_class` (string, optional): Storage class on the remote service (`s3`, `rustfs`, `azure`, and `gcs` tiers only)
+- `gcs_creds` (string, optional): `gcs` tiers only: the service-account credentials JSON instead of a key pair
+- `azure_tenant_id` / `azure_client_id` / `azure_client_secret` (string, optional): `azure` tiers only: service principal credentials
+- `force` (boolean, optional): Skip the server-side reference checks (default: false)
+
+### `admin_remove_tier`
+
+Remove a remote storage tier. Objects already transitioned to it stay on the remote service. The server refuses to remove a tier still named by a lifecycle rule unless `force` is set.
+
+**Parameters:**
+
+- `tier_name` (string): Name of the tier to remove
+- `force` (boolean, optional): Skip the server-side reference checks (default: false)
+
+### `admin_tier_stats`
+
+Show the remote tier statistics: the cluster-wide stored inventory per tier, the transitions of the rolling 24 hours, and how much of the cluster the two figures cover (scanner snapshot status, reporting nodes). The figures read "not accounted yet" before the usage scanner has measured.
+
+**Parameters:**
+
+- `tier` (string, optional): Tier name to scope the answer to
+
+### `admin_set_remote_target`
+
+Configure the remote target a bucket replicates into (or transitions to with `ilm`): endpoint, remote bucket, and credentials. The server answers with the target's ARN, which `put_bucket_replication` rules reference. Creating a target needs `access_key` and `secret_key`; `update: true` overlays only the requested field groups onto the stored target named by `arn` and may leave the credentials out.
+
+**Parameters:**
+
+- `bucket_name` (string): Local source bucket that replicates into the target
+- `endpoint` (string): Endpoint of the remote deployment
+- `target_bucket` (string): Bucket on the remote deployment that receives the replicated objects
+- `target_type` (string, optional): `replication` (default) or `ilm`
+- `access_key` / `secret_key` / `session_token` (string, optional): Remote credentials; required when creating
+- `arn` (string, optional): ARN of the target to update; required when `update` is true
+- `update` (boolean, optional): Update the existing target instead of creating one (default: false)
+- `secure` (boolean, optional): Connect over HTTPS (default: false)
+- `path` (string, optional): Proxy path style: `auto`, `on`, or `off`
+- `region` (string, optional): Region of the remote deployment
+- `bandwidth_limit` (number, optional): Replication bandwidth limit in bytes per second
+- `replication_sync` (boolean, optional): Answer writes only after the remote copy exists (default: false)
+- `storage_class` (string, optional): Storage class for the remote writes
+- `skip_tls_verify` (boolean, optional): Skip the remote certificate verification (HTTPS only)
+- `ca_cert_pem` (string, optional): PEM bundle of a private CA to trust (HTTPS only)
+- `disable_proxy` (boolean, optional): Do not proxy reads for missing objects from this target (default: false)
+
+### `admin_remove_remote_target`
+
+Remove one of a bucket's remote targets by ARN. The server refuses while replication rules still reference the ARN — remove those rules first.
+
+**Parameters:**
+
+- `bucket_name` (string): Local source bucket the target belongs to
+- `arn` (string): ARN of the target to remove
+
+### `admin_replication_metrics`
+
+Show the replication metrics of one bucket: replicated and replica counts with sizes, failed and queued totals, and per-target counters, plus how much of the cluster the aggregation covers.
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the replicated bucket
+
+### `admin_replication_diff`
+
+List the object versions of one bucket whose replication is still `PENDING` or `FAILED`. The backend scans versions on demand (capped at 10000 per call) and answers whether the scan completed; a truncated scan says so, and a narrower `prefix` finishes the job. Read-only despite being a `POST` on the wire.
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the replicated bucket
+- `prefix` (string, optional): Prefix to narrow the scan to
+
+### `admin_replication_mrf`
+
+Show the failed-replication backlog (MRF) of one bucket: per-target failed and durable recovery totals, the queue figures, and the health of the sources behind them (runtime stats, durable ledger, cluster coverage).
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the replicated bucket
+
+### `admin_set_notification_target`
+
+Configure a notification target instance that `put_bucket_notification` rules deliver into: `notify_webhook`, `notify_amqp`, `notify_kafka`, `notify_mqtt`, `notify_mysql`, `notify_nats`, `notify_postgres`, `notify_redis`, or `notify_pulsar`. The server validates the keys against the target type and enables the instance. A target managed by environment variables cannot be changed here. The notify module must be enabled on the server (`RUSTFS_NOTIFY_ENABLE=true`).
+
+**Parameters:**
+
+- `target_type` (string): One of the `notify_*` types above
+- `target_name` (string): Name of the target instance to create or replace
+- `key_values` (object): Configuration as key/value pairs, e.g. `{"endpoint": "http://127.0.0.1:3000/hook", "auth_token": "..."}`; values are sent once and never echoed back
+
+### `admin_remove_notification_target`
+
+Remove a notification target instance. Rules still delivering into it stop working. The notify module must be enabled on the server.
+
+**Parameters:**
+
+- `target_type` (string): One of the `notify_*` types
+- `target_name` (string): Name of the target instance
+
+### `admin_reset_notification_target`
+
+Reset a notification target instance. The server implements the reset route as a removal of the instance — the same operation as `admin_remove_notification_target`, kept for consoles that call the reset suffix. The notify module must be enabled on the server.
+
+**Parameters:**
+
+- `target_type` (string): One of the `notify_*` types
+- `target_name` (string): Name of the target instance
+
+### `admin_list_audit_targets`
+
+List the audit targets configured on the server (webhook, Kafka, AMQP, MQTT, NATS, Pulsar) with their health and where their configuration comes from (config, env, or both).
+
+**Parameters:** none
+
+### `admin_set_audit_target`
+
+Configure an audit target instance the server ships audit logs to (`audit_webhook`, `audit_kafka`, `audit_mqtt`, `audit_amqp`, `audit_nats`, or `audit_pulsar`). The server validates the keys against the target type and enables the instance; verify with `admin_list_audit_targets`. The audit module must be enabled on the server (`RUSTFS_AUDIT_ENABLE=true`).
+
+**Parameters:**
+
+- `target_type` (string): One of the `audit_*` types above
+- `target_name` (string): Name of the target instance to create or replace
+- `key_values` (object): Configuration as key/value pairs; values are sent once and never echoed back
+
+### `admin_remove_audit_target`
+
+Remove an audit target instance, so the server stops shipping audit logs to it. The server's removal route carries the reset suffix. The audit module must be enabled on the server.
+
+**Parameters:**
+
+- `target_type` (string): One of the `audit_*` types
+- `target_name` (string): Name of the target instance

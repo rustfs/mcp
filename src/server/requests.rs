@@ -2819,3 +2819,210 @@ pub struct AdminSetBucketQuotaRequest {
     )]
     pub quota: i64,
 }
+
+/// Request payload for adding a remote storage tier (an ILM transition destination).
+#[derive(Serialize, Deserialize, JsonSchema, Clone)]
+pub struct AdminAddTierRequest {
+    #[schemars(
+        description = "Remote tier type: minio, s3, r2, wasabi, rustfs, aliyun, tencent, huaweicloud, azure, or gcs"
+    )]
+    pub tier_type: String,
+    #[schemars(description = "Tier name; the server requires an UPPERCASE name, e.g. WARM-MINIO")]
+    pub name: String,
+    #[schemars(
+        description = "Endpoint of the remote storage service, e.g. https://s3.amazonaws.com"
+    )]
+    pub endpoint: String,
+    #[schemars(
+        description = "Bucket on the remote storage service that receives the transitioned objects"
+    )]
+    pub tier_bucket: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Access key of the remote storage credentials; required for every type except gcs"
+    )]
+    pub access_key: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Secret key of the remote storage credentials; required for every type except gcs and never echoed back"
+    )]
+    pub secret_key: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional prefix under which the transitioned objects are stored on the remote service"
+    )]
+    pub prefix: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional region of the remote storage service")]
+    pub region: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional storage class on the remote service (s3, rustfs, azure, and gcs tiers)"
+    )]
+    pub storage_class: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "gcs tiers only: the service-account credentials JSON, used instead of the access/secret key pair; never echoed back"
+    )]
+    pub gcs_creds: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "azure tiers only: service principal tenant ID")]
+    pub azure_tenant_id: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "azure tiers only: service principal client ID")]
+    pub azure_client_id: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "azure tiers only: service principal client secret; never echoed back"
+    )]
+    pub azure_client_secret: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Skip the server-side reference checks, e.g. add a tier whose remote backend is not empty (default false)"
+    )]
+    pub force: Option<bool>,
+}
+
+/// Request payload for removing a remote storage tier.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminRemoveTierRequest {
+    #[schemars(description = "Name of the tier to remove, e.g. WARM-MINIO")]
+    pub tier_name: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Skip the server-side reference checks, e.g. remove a tier still named by a lifecycle rule (default false)"
+    )]
+    pub force: Option<bool>,
+}
+
+/// Request payload for reading the tier statistics.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminTierStatsRequest {
+    #[serde(default)]
+    #[schemars(description = "Optional tier name to scope the answer to, e.g. WARM-MINIO")]
+    pub tier: Option<String>,
+}
+
+/// Request payload for pointing a bucket's replication at a remote target.
+#[derive(Serialize, Deserialize, JsonSchema, Clone)]
+pub struct AdminSetRemoteTargetRequest {
+    #[schemars(description = "Name of the local source bucket that replicates into the target")]
+    pub bucket_name: String,
+    #[schemars(
+        description = "Endpoint of the remote deployment, e.g. https://peer.example.com:9000"
+    )]
+    pub endpoint: String,
+    #[schemars(
+        description = "Bucket on the remote deployment that receives the replicated objects"
+    )]
+    pub target_bucket: String,
+    #[schemars(
+        description = "What the target serves: replication (bucket replication destination, default) or ilm (lifecycle transition destination)"
+    )]
+    pub target_type: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Access key of the remote credentials; required when creating a target"
+    )]
+    pub access_key: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Secret key of the remote credentials; required when creating a target; never echoed back"
+    )]
+    pub secret_key: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional session token of the remote credentials")]
+    pub session_token: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "ARN of the target to update; required when update is true")]
+    pub arn: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Update the existing target named by arn instead of creating one: only the requested field groups are overlaid (default false)"
+    )]
+    pub update: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Connect to the remote endpoint over HTTPS (default false)")]
+    pub secure: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Optional proxy path style of the remote endpoint: auto, on, or off")]
+    pub path: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional region of the remote deployment")]
+    pub region: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional replication bandwidth limit in bytes per second")]
+    pub bandwidth_limit: Option<i64>,
+    #[serde(default)]
+    #[schemars(
+        description = "Synchronous replication: answer the write only after the remote copy exists (default false)"
+    )]
+    pub replication_sync: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Optional storage class used for the remote writes")]
+    pub storage_class: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Skip the remote TLS certificate verification (HTTPS targets only, default false)"
+    )]
+    pub skip_tls_verify: Option<bool>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional PEM bundle of a private CA to trust for the remote TLS connection (HTTPS targets only)"
+    )]
+    pub ca_cert_pem: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Do not proxy GET/HEAD reads for missing objects from this target (default false)"
+    )]
+    pub disable_proxy: Option<bool>,
+}
+
+/// Request payload for removing a bucket's remote replication target.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminRemoveRemoteTargetRequest {
+    #[schemars(description = "Name of the local source bucket the target belongs to")]
+    pub bucket_name: String,
+    #[schemars(
+        description = "ARN of the remote target to remove, as admin_set_remote_target or admin_list_remote_targets reported it"
+    )]
+    pub arn: String,
+}
+
+/// Request payload for a replication diff.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminReplicationDiffRequest {
+    #[schemars(description = "Name of the replicated bucket")]
+    pub bucket_name: String,
+    #[serde(default)]
+    #[schemars(description = "Optional prefix to narrow the scan to, e.g. reports/2026/")]
+    pub prefix: Option<String>,
+}
+
+/// Request payload naming a notification or audit target instance.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminTargetNameRequest {
+    #[schemars(
+        description = "Target type: notify_webhook, notify_amqp, notify_kafka, notify_mqtt, notify_mysql, notify_nats, notify_postgres, notify_redis, or notify_pulsar (audit targets use the audit_ prefix: audit_webhook, audit_kafka, audit_mqtt, audit_amqp, audit_nats, audit_pulsar)"
+    )]
+    pub target_type: String,
+    #[schemars(description = "Name of the target instance, e.g. primary-hook")]
+    pub target_name: String,
+}
+
+/// Request payload for configuring a notification or audit target instance.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminSetTargetRequest {
+    #[schemars(
+        description = "Target type: notify_webhook, notify_amqp, notify_kafka, notify_mqtt, notify_mysql, notify_nats, notify_postgres, notify_redis, or notify_pulsar (audit targets use the audit_ prefix: audit_webhook, audit_kafka, audit_mqtt, audit_amqp, audit_nats, audit_pulsar)"
+    )]
+    pub target_type: String,
+    #[schemars(
+        description = "Name of the target instance to create or replace, e.g. primary-hook"
+    )]
+    pub target_name: String,
+    #[schemars(
+        description = "Configuration of the target as key/value pairs, e.g. {\"endpoint\": \"http://127.0.0.1:3000/hook\", \"auth_token\": \"...\"}; the server enables the target and validates the keys. Values are sent to the server once and are not echoed back"
+    )]
+    pub key_values: std::collections::BTreeMap<String, String>,
+}

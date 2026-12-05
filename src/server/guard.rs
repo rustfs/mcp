@@ -30,8 +30,10 @@ pub(super) const BUCKET_ARGUMENT_FIELDS: [&str; 4] = [
 ];
 
 /// Admin tools that only read but whose names carry no read verb prefix:
-/// the observability tools and the quota stats.
-const NAMED_ADMIN_READ_TOOLS: [&str; 7] = [
+/// the observability tools, the quota stats, and the replication and tier
+/// statistics (the diff and the backlog are reads too, even though the
+/// backend routes them as POST).
+const NAMED_ADMIN_READ_TOOLS: [&str; 11] = [
     "admin_server_info",
     "admin_storage_info",
     "admin_cluster_usage",
@@ -39,6 +41,10 @@ const NAMED_ADMIN_READ_TOOLS: [&str; 7] = [
     "admin_bucket_usage",
     "admin_bucket_quota_stats",
     "admin_account_info",
+    "admin_tier_stats",
+    "admin_replication_metrics",
+    "admin_replication_diff",
+    "admin_replication_mrf",
 ];
 
 /// Whether a tool only reads from the storage. The listing, reading, and
@@ -461,7 +467,7 @@ mod tests {
     /// `admin_` prefix counts as a read for `--read-only`, so a tool that
     /// changes something has to be named here — or start with `add_`,
     /// `delete_`, or `set_`, which the guard reads as a change too.
-    const CHANGING_ADMIN_TOOLS: [&str; 9] = [
+    const CHANGING_ADMIN_TOOLS: [&str; 18] = [
         "admin_add_user",
         "admin_delete_user",
         "admin_set_user_policy",
@@ -471,6 +477,15 @@ mod tests {
         "admin_delete_service_account",
         "admin_set_bucket_quota",
         "admin_delete_bucket_quota",
+        "admin_add_tier",
+        "admin_remove_tier",
+        "admin_set_remote_target",
+        "admin_remove_remote_target",
+        "admin_set_notification_target",
+        "admin_remove_notification_target",
+        "admin_reset_notification_target",
+        "admin_set_audit_target",
+        "admin_remove_audit_target",
     ];
 
     /// Every admin tool is either a read or a change, and the guard, the
@@ -513,8 +528,8 @@ mod tests {
             );
         }
         // Reads and changes together: the admin surface of this release.
-        assert_eq!(admin_tools.len(), 28);
-        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 9);
+        assert_eq!(admin_tools.len(), 42);
+        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 18);
     }
 
     /// Credential issuance and user secret changes are unavailable under
@@ -741,11 +756,14 @@ mod tests {
 
     #[test]
     fn test_bucket_argument_fields_cover_every_tool_schema() {
-        const NON_BUCKET_NAME_FIELDS: [&str; 4] = [
+        const NON_BUCKET_NAME_FIELDS: [&str; 5] = [
             "bucket_key_enabled",
             "bucket_region",
             "max_buckets",
             "restrict_public_buckets",
+            // A tier's bucket lives on the remote storage service, outside
+            // the cluster the --allowed-buckets allowlist governs.
+            "tier_bucket",
         ];
 
         let router = RustfsMcpServer::tool_router();
