@@ -1,6 +1,4 @@
-# RustFS MCP Server — Complete Tools Reference (128 Tools)
-# RustFS MCP Server — Complete Tools Reference (181 Tools)
-# RustFS MCP Server — Complete Tools Reference (181 Tools)
+# RustFS MCP Server — Complete Tools Reference (217 Tools)
 
 <p>
   <a href="../README.md">← Back to README (English)</a> ·
@@ -14,9 +12,7 @@
   <a href="./i18n/README.ar.md">العربية</a>
 </p>
 
-This reference documents all **128 tools** (80 S3-compatible, 48 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
-This reference documents all **181 tools** (84 S3-compatible, 76 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
-This reference documents all **181 tools** (84 S3-compatible, 82 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
+This reference documents all **217 tools** (84 S3-compatible, 133 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
 
 ## MCP Tool Safety Annotations
 
@@ -47,6 +43,7 @@ On top of the annotations, the server enforces its own guardrails at every call:
 - **[Admin (RustFS, behind --enable-admin)](#admin-rustfs-behind---enable-admin)** (6): [`admin_server_info`](#admin_server_info), [`admin_storage_info`](#admin_storage_info), [`admin_cluster_usage`](#admin_cluster_usage), [`admin_runtime_capabilities`](#admin_runtime_capabilities), [`admin_bucket_usage`](#admin_bucket_usage), [`admin_account_info`](#admin_account_info)
 - **[Admin IAM (RustFS, behind --enable-admin)](#admin-iam-rustfs-behind---enable-admin)** (26): [`admin_list_users`](#admin_list_users), [`admin_get_user`](#admin_get_user), [`admin_add_user`](#admin_add_user), [`admin_delete_user`](#admin_delete_user), [`admin_set_user_status`](#admin_set_user_status), [`admin_set_user_secret_key`](#admin_set_user_secret_key), [`admin_set_user_policy`](#admin_set_user_policy), [`admin_list_groups`](#admin_list_groups), [`admin_get_group`](#admin_get_group), [`admin_update_group_members`](#admin_update_group_members), [`admin_set_group_status`](#admin_set_group_status), [`admin_remove_group`](#admin_remove_group), [`admin_list_policies`](#admin_list_policies), [`admin_get_policy`](#admin_get_policy), [`admin_add_policy`](#admin_add_policy), [`admin_delete_policy`](#admin_delete_policy), [`admin_add_service_account`](#admin_add_service_account), [`admin_update_service_account`](#admin_update_service_account), [`admin_list_service_accounts`](#admin_list_service_accounts), [`admin_get_service_account`](#admin_get_service_account), [`admin_delete_service_account`](#admin_delete_service_account), [`admin_temporary_account_info`](#admin_temporary_account_info), [`admin_get_access_key`](#admin_get_access_key), [`admin_list_access_keys_bulk`](#admin_list_access_keys_bulk), [`admin_export_iam`](#admin_export_iam), [`admin_import_iam`](#admin_import_iam)
 - **[Admin Bucket Management (RustFS, behind --enable-admin)](#admin-bucket-management-rustfs-behind---enable-admin)** (8): [`admin_get_bucket_quota`](#admin_get_bucket_quota), [`admin_set_bucket_quota`](#admin_set_bucket_quota), [`admin_delete_bucket_quota`](#admin_delete_bucket_quota), [`admin_bucket_quota_stats`](#admin_bucket_quota_stats), [`admin_list_remote_targets`](#admin_list_remote_targets), [`admin_list_notification_targets`](#admin_list_notification_targets), [`admin_list_notification_arns`](#admin_list_notification_arns), [`admin_list_tiers`](#admin_list_tiers)
+- **[Admin Bucket Operations (RustFS, behind --enable-admin)](#admin-bucket-operations-rustfs-behind---enable-admin)** (16): [`admin_export_bucket_metadata`](#admin_export_bucket_metadata), [`admin_import_bucket_metadata`](#admin_import_bucket_metadata), [`admin_recover_orphaned_bucket`](#admin_recover_orphaned_bucket), [`admin_bucket_durability`](#admin_bucket_durability), [`admin_get_bucket_etag`](#admin_get_bucket_etag), [`admin_set_bucket_etag`](#admin_set_bucket_etag), [`admin_delete_bucket_etag`](#admin_delete_bucket_etag), [`admin_on_demand_migrate`](#admin_on_demand_migrate), [`admin_on_demand_migration_status`](#admin_on_demand_migration_status), [`admin_on_demand_backfill`](#admin_on_demand_backfill), [`admin_integrity_readiness`](#admin_integrity_readiness), [`admin_integrity_inventory`](#admin_integrity_inventory), [`admin_integrity_job_create`](#admin_integrity_job_create), [`admin_integrity_job_status`](#admin_integrity_job_status), [`admin_integrity_job_control`](#admin_integrity_job_control), [`admin_get_hourly_lifecycle`](#admin_get_hourly_lifecycle)
 - **[Admin Diagnostics, Plugins & Batch Jobs (RustFS, behind --enable-admin)](#admin-diagnostics-plugins--batch-jobs-rustfs-behind---enable-admin)** (20): [`admin_get_cluster_snapshot`](#admin_get_cluster_snapshot), [`admin_start_batch_job`](#admin_start_batch_job), [`admin_list_batch_jobs`](#admin_list_batch_jobs), [`admin_get_batch_job_status`](#admin_get_batch_job_status), [`admin_get_batch_job_definition`](#admin_get_batch_job_definition), [`admin_cancel_batch_job`](#admin_cancel_batch_job), [`admin_get_module_switches`](#admin_get_module_switches), [`admin_set_module_switches`](#admin_set_module_switches), [`admin_get_extensions_catalog`](#admin_get_extensions_catalog), [`admin_get_plugins_catalog`](#admin_get_plugins_catalog), [`admin_list_plugin_instances`](#admin_list_plugin_instances), [`admin_add_plugin_instance`](#admin_add_plugin_instance), [`admin_remove_plugin_instance`](#admin_remove_plugin_instance), [`admin_get_gateway_key_inventory`](#admin_get_gateway_key_inventory), [`admin_inspect_archive`](#admin_inspect_archive), [`admin_get_health_info`](#admin_get_health_info), [`admin_get_object_data_cache`](#admin_get_object_data_cache), [`admin_flush_object_data_cache`](#admin_flush_object_data_cache), [`admin_get_tls_debug`](#admin_get_tls_debug), [`admin_list_tls_certificates`](#admin_list_tls_certificates)
 - **[Admin Ops — Heal, Rebalance & Pools (RustFS, behind --enable-admin)](#admin-ops--heal-rebalance--pools-rustfs-behind---enable-admin)** (15): [`admin_heal`](#admin_heal), [`admin_background_heal_status`](#admin_background_heal_status), [`admin_heal_mrf`](#admin_heal_mrf), [`admin_heal_mrf_responsibilities`](#admin_heal_mrf_responsibilities), [`admin_heal_replacement_recovery_status`](#admin_heal_replacement_recovery_status), [`admin_rebalance_start`](#admin_rebalance_start), [`admin_rebalance_status`](#admin_rebalance_status), [`admin_rebalance_stop`](#admin_rebalance_stop), [`admin_pools_list`](#admin_pools_list), [`admin_pools_status`](#admin_pools_status), [`admin_pools_maintenance_status`](#admin_pools_maintenance_status), [`admin_pools_maintenance_enter`](#admin_pools_maintenance_enter), [`admin_pools_maintenance_exit`](#admin_pools_maintenance_exit), [`admin_pools_config_check`](#admin_pools_config_check), [`admin_pools_preflight`](#admin_pools_preflight)
 - **[Admin Remote Tiers & Targets (RustFS, behind --enable-admin)](#admin-remote-tiers--targets-rustfs-behind---enable-admin)** (13): [`admin_add_tier`](#admin_add_tier), [`admin_remove_tier`](#admin_remove_tier), [`admin_tier_stats`](#admin_tier_stats), [`admin_set_remote_target`](#admin_set_remote_target), [`admin_remove_remote_target`](#admin_remove_remote_target), [`admin_replication_metrics`](#admin_replication_metrics), [`admin_replication_diff`](#admin_replication_diff), [`admin_replication_mrf`](#admin_replication_mrf), [`admin_set_notification_target`](#admin_set_notification_target), [`admin_remove_notification_target`](#admin_remove_notification_target), [`admin_list_audit_targets`](#admin_list_audit_targets), [`admin_set_audit_target`](#admin_set_audit_target), [`admin_remove_audit_target`](#admin_remove_audit_target)
@@ -1548,7 +1545,7 @@ List the remote storage tiers configured on the server that lifecycle `Transitio
 
 ## Admin Diagnostics, Plugins & Batch Jobs (RustFS, behind --enable-admin)
 
-Twenty tools cover the diagnostics and plugin surface of the RustFS admin API: the cluster snapshot, the MinIO-compatible batch-job contract, the module switches, the extension and plugin catalogs with their instances, the gateway key inventory, the encrypted inspect archive, host health telemetry, the object data cache, and the TLS runtime views. Like the other admin tools they are hidden and refused without `--enable-admin`, need admin-grade credentials and the `--endpoint-url` of the RustFS listener, and render the raw JSON alongside the curated fields. Thirteen of them read and seven change something (including `admin_inspect_archive`, which writes its archive to a local file, so `--read-only` servers do not serve it). The tools naming a bucket or instance accept only identifiers the storage accepts and refuse anything else before a request is signed. RustFS answers the batch-job family with deliberate compatibility responses: it ships no batch-job execution backend, so `start` is refused with not-implemented, `list` is always empty, and `status`/`describe`/`cancel` answer no-such-job for any well-formed id.
+Twenty tools cover the diagnostics and plugin surface of the RustFS admin API: the cluster snapshot, the MinIO-compatible batch-job contract, the module switches, the extension and plugin catalogs with their instances, the gateway key inventory, the encrypted inspect archive, host health telemetry, the object data cache, and the TLS runtime views. Like the other admin tools they are hidden and refused without `--enable-admin`, need admin-grade credentials and the `--endpoint-url` of the RustFS listener, and render the raw JSON alongside the curated fields. Thirteen of them read and seven change something (including `admin_inspect_archive`, which writes its archive to a local file, so `--read-only` servers do not serve it). The tools validate bucket names and plugin instance ID syntax before signing requests. Gateway key inventory and object-cache flush require an explicit allowed bucket when `--allowed-buckets` is configured. RustFS answers the batch-job family with deliberate compatibility responses: it ships no batch-job execution backend, so `start` is refused with not-implemented, `list` is always empty, and `status`/`describe`/`cancel` answer no-such-job for any well-formed id.
 
 ### `admin_get_cluster_snapshot`
 
@@ -1564,7 +1561,7 @@ Submit a batch job definition to the MinIO-compatible start-job endpoint.
 
 **Parameters:**
 
-- `job_definition` (string, required): The job definition text, e.g. MinIO-style YAML whose top-level key names the job type (`replicate`, `keyrotate`, or `expire`)
+- `job_definition` (string, required): The original YAML text, including its whitespace and comments. The top-level key names the job type (`replicate`, `keyrotate`, or `expire`)
 
 ⚠️ **Backend note:** RustFS ships no batch-job execution backend. The endpoint parses the definition and then answers a deliberate `501 Not Implemented` for a recognized job type (and `400` for anything it cannot classify) instead of faking a start. The tool reports the server's answer verbatim and explains the situation; no job is ever accepted or persisted.
 
@@ -1682,7 +1679,7 @@ Scan stored object keys for names the S3 gateway would refuse after a migration 
 
 **Parameters:**
 
-- `bucket_name` (string, optional): Restrict the scan to one bucket (default: every bucket)
+- `bucket_name` (string, optional): Bucket to scan. Required when `--allowed-buckets` is configured. Otherwise omission scans every bucket.
 - `max_findings` (integer, optional): Maximum findings to list, 1-10000 (default 1000)
 
 The counts (`keys_scanned`, `refused_keys`, per-rule tallies) stay complete even when the findings list is truncated (`findings_truncated`).
@@ -1696,7 +1693,7 @@ Fetch the encrypted drive-metadata inspect archive for one object and save it to
 - `bucket_name` (string, required): Bucket of the object to inspect
 - `object_key` (string, required): Key of the object to inspect
 - `public_key_pem` (string, required): PKCS#8 RSA public key in PEM (2048-8192 bits); the archive is encrypted to it
-- `file_path` (string, required): Local path to save the archive to
+- `file_path` (string, required): Local destination. An existing file is replaced only after the transfer completes.
 
 ⚠️ **Note:** This tool writes the local `file_path`, so a `--read-only` server hides and refuses it. Decrypt the archive with the matching private key (verify the final authenticated digest record), then untar it: it carries sanitized per-drive metadata summaries — version counts, EC layouts, format versions — and never raw object data, raw `xl.meta`, drive paths, endpoints, user metadata, or encryption keys.
 
@@ -1718,8 +1715,8 @@ Flush the object data cache: everything, one bucket, or one object — the remed
 
 **Parameters:**
 
-- `bucket_name` (string, optional): Flush only this bucket
-- `object` (string, optional): Flush only this object key; requires `bucket_name`
+- `bucket_name` (string, optional): Flush this bucket. Required when `--allowed-buckets` is configured.
+- `object` (string, optional): Flush the exact non-empty object key. Requires `bucket_name`.
 
 The answer names the scope (`all`/`bucket`/`object`), the outcome (`removed` or `noop`), and how many keys were dropped.
 
@@ -2318,3 +2315,155 @@ Repair the site replication metadata of this site in two steps: call once with m
 - `mode` (string): `dry-run` (plan and receive a preflight token) or `execute` (apply the repair)
 - `preflight_token` (string, optional): Token from the dry-run answer; required for `execute`, refused by `dry-run`
 - `operation_id` (string, optional): Caller-generated UUID, required for `execute` and refused by `dry-run`
+
+---
+
+## Admin Bucket Operations (RustFS, behind --enable-admin)
+
+Sixteen tools run bucket-level maintenance and migration through the RustFS admin API: metadata export and import, orphaned-bucket recovery, per-bucket durability and ETag-algorithm settings, on-demand migration (source configuration, status, backfill), integrity inspection and jobs, and the hourly lifecycle rules. Like the other admin tools they are hidden and refused without `--enable-admin`, need admin-grade credentials and the `--endpoint-url` of the RustFS listener, and render the raw JSON alongside the curated fields. The tools naming a bucket accept only names the storage accepts as bucket names (3-63 lowercase letters, digits, hyphens, or dots, starting and ending with a letter or digit) and refuse anything else before a request is signed; UUID parameters (incarnation ids, job ids) are checked locally too. Seven of them read and nine change something; under `--read-only` only the reads are served.
+
+### `admin_export_bucket_metadata`
+
+Export bucket metadata (policy, lifecycle, tagging, versioning, encryption, replication, quota, durability, ETag algorithm, ...) as a ZIP archive streamed to a local file. On success, it atomically replaces any existing file at that path. A server started with `--read-only` hides and refuses this tool. A server with `--allowed-buckets` requires an explicit allowed bucket.
+
+Diagnostic mode writes an inspection-only ZIP. The manifest lists unreadable configurations and the exported configurations use the `_diagnostic/` prefix. RustFS refuses to import diagnostic archives even if the manifest says the export is complete.
+
+**Parameters:**
+
+- `bucket_name` (string, optional): Bucket to export. Required under `--allowed-buckets`. Otherwise, omission exports every bucket.
+- `diagnostic` (boolean, optional): Write an inspection-only diagnostic archive
+- `file_path` (string): Local path the ZIP archive is saved to
+
+### `admin_import_bucket_metadata`
+
+Import bucket metadata from an ordinary local `bucket-meta.zip` export: archived buckets are recreated when missing and their policy, lifecycle, tagging, versioning, encryption, replication, targets, and quota settings are applied, replacing what those buckets carry now. The input must be a regular file, and the client rejects compressed archives above 100 MiB before upload. An allowlisted server hides and refuses the tool because the archive can modify buckets outside the allowlist. The server logs entries it cannot apply.
+
+**Parameters:**
+
+- `file_path` (string): Local path of the ZIP archive to import
+
+### `admin_recover_orphaned_bucket`
+
+Recover an orphaned bucket by retiring the metadata generation named by `expected_incarnation_id`. The recovery is refused unless the bucket metadata still carries that incarnation, so a stale generation cannot be resurrected by accident.
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the orphaned bucket
+- `expected_incarnation_id` (string): UUID of the incarnation the recovery expects to retire (never the nil UUID)
+
+### `admin_bucket_durability`
+
+Show the durability tier override of one bucket: `strict`, `file-sync`, `relaxed`, or `none`. Without an override the bucket inherits the process-wide durability mode.
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the S3 bucket
+
+### `admin_get_bucket_etag`
+
+Show the ETag algorithm of one bucket: `md5` (the default) or `xxh3`. Objects written without Content-MD5 derive their ETag from it; a multipart upload keeps the algorithm it was created with.
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the S3 bucket
+
+### `admin_set_bucket_etag`
+
+Set the ETag algorithm of one bucket to `md5` or `xxh3` (the value is normalized, `XXH3` becomes `xxh3`). Clients that never treat the ETag as an MD5 — such as an LLM KV cache — can switch to `xxh3`.
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the S3 bucket
+- `algorithm` (string): `md5` or `xxh3`
+
+### `admin_delete_bucket_etag`
+
+Remove the ETag algorithm setting of one bucket, so objects written without Content-MD5 get MD5 ETags again.
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the S3 bucket
+
+### `admin_on_demand_migrate`
+
+Configure the on-demand migration source of one bucket: an external S3-compatible bucket whose objects are pulled on first access. The server validates the configuration and probes the source (a one-key listing); credentials are never echoed — the answer carries the redacted configuration. With `dry_run` the configuration is validated and probed without saving.
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the S3 bucket to configure
+- `config` (object): On-demand migration configuration the server validates (`provider`, `endpoint`, `region`, source `bucket`, `path_style`, `credentials`, `tls`; see the RustFS admin API for the exact schema)
+- `dry_run` (boolean, optional): Validate and probe without saving
+
+### `admin_on_demand_migration_status`
+
+Show the on-demand migration state of one bucket: configured, enabled, the module switch, provider and endpoint host, circuit breaker, runtime counters, last source error, and the backfill job summary.
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the S3 bucket
+
+### `admin_on_demand_backfill`
+
+Start or cancel the background backfill job that pulls the on-demand migration source of one bucket in bulk. `start` answers 409 while a backfill job holds the lease; `cancel` on a bucket that never had one answers 404.
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the S3 bucket
+- `operation` (string): `start` or `cancel`
+- `prefix` (string, optional): Scope the backfill to a prefix (start only)
+- `skip_existing` (string, optional): What to do with a listed key that already exists locally: `always` (default) or `etag_or_size` (start only)
+- `dry_run` (boolean, optional): Walk the plan without pulling anything (start only)
+
+### `admin_integrity_readiness`
+
+Show the integrity readiness of the server: whether the protected-write and migration prerequisites are in place before a job is created.
+
+**Parameters:** none
+
+### `admin_integrity_inventory`
+
+List the objects of one bucket the integrity jobs can address: an inventory page scoped by an optional prefix, with pagination markers and a page size (default 100).
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the S3 bucket to inspect
+- `prefix` (string, optional): Scope the inventory to a prefix
+- `key_marker` (string, optional): Key the listing continues after
+- `version_marker` (string, optional): Version marker that pairs with `key_marker`
+- `limit` (number, optional): Page size
+
+### `admin_integrity_job_create`
+
+Create an integrity job for one bucket: `audit` verifies explicit source versions against expected SHA-256 digests, `migrate` re-stages them under distinct target keys. The request names 1-64 source versions and bounds the transfer rate (64 KiB/s to 1 GiB/s) and the staging size per object; the job runs with one worker per cluster.
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the S3 bucket the job reads from
+- `job` (object): Job request the server validates: `mode` (`audit` or `migrate`), `items` (each with `key`, optional `version_id`, `expected_sha256`, and for migrate a distinct `target_key`), `bytes_per_second`, `max_object_bytes`
+
+### `admin_integrity_job_status`
+
+Show one integrity job of a bucket: state, progress, and per-item results. The job id is the UUID the creation answered.
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the S3 bucket the job belongs to
+- `job_id` (string): UUID of the integrity job
+
+### `admin_integrity_job_control`
+
+Pause, resume, or cancel a running integrity job of one bucket. A paused job resumes where it stopped; `cancel` retires it.
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the S3 bucket the job belongs to
+- `job_id` (string): UUID of the integrity job
+- `operation` (string): `pause`, `resume`, or `cancel`
+
+### `admin_get_hourly_lifecycle`
+
+Show the hourly lifecycle rules of one bucket: per-rule id, status, hours, and prefix filter, plus the configuration revision. Expired-by-hours deletion runs per hour, separate from the daily S3 lifecycle.
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the S3 bucket
