@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Added
+
+- `presigned_post`: generate a presigned S3 POST policy for browser form uploads (the 109th tool). The answer carries the form action URL, the ordered field table (`key`, `Content-Type` when bound, `policy`, `x-amz-algorithm`, `x-amz-credential`, `x-amz-date`, `x-amz-security-token` when the server runs with `--session-token`, `x-amz-signature`), and a ready-to-paste `curl -F` example. The AWS SDK for Rust has no presigned-POST API, so the policy document (base64 JSON constraining bucket, exact key or key prefix, optional `Content-Type` and `content-length-range`) and its SigV4 signature are computed locally — no request leaves the process — signing with the public `aws_sigv4` key-derivation helpers already in the dependency tree. `key` and `key_prefix` are mutually exclusive, `content_length_min`/`content_length_max` are validated as a pair, and `expires_in_secs` clamps to 1-604800 seconds like `presigned_url`. Not annotated read-only: the policy grants upload access until it expires, so `--read-only` hides it
+
 ### Dependencies
 
 - Widen the direct `http` requirement to `1.6`, the version the AWS SDK stack already resolves to; `cargo update` and `cargo upgrade` report every other dependency current, and the lockfile is unchanged
