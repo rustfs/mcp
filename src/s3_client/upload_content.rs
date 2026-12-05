@@ -46,7 +46,7 @@ impl S3Client {
         );
 
         let mut options = options;
-        validate_upload_options(&mut options)?;
+        let dates = validate_upload_options(&mut options)?;
         ensure_inline_size(content.len())?;
 
         let content_type = resolve_content_type(options.content_type.as_deref(), object_key);
@@ -63,6 +63,7 @@ impl S3Client {
                 .content_type(&content_type)
                 .content_length(size as i64),
             &options,
+            dates,
         );
 
         debug!("Executing S3 put_object request");

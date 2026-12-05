@@ -13,10 +13,11 @@
 // limitations under the License.
 
 use anyhow::{Context, Result};
+use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
-use super::S3Client;
+use super::{Checksum, S3Client, ensure_part_number};
 
 /// Result payload for completing a multipart upload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,6 +40,56 @@ impl S3Client {
         upload_id: &str,
         parts: Vec<(i32, String)>,
     ) -> Result<CompletedMultipartResult> {
+        let parts = parts
+            .into_iter()
+            .map(|(number, etag)| {
+                CompletedPart::builder()
+                    .part_number(number)
+                    .e_tag(etag)
+                    .build()
+            })
+            .collect();
+        self.send_complete_multipart(bucket_name, object_key, upload_id, parts)
+            .await
+    }
+
+    /// Complete an upload using the checksums returned when its parts were uploaded.
+    pub async fn complete_multipart_upload_with_checksums(
+        &self,
+        bucket_name: &str,
+        object_key: &str,
+        upload_id: &str,
+        parts: Vec<(i32, String, Option<Checksum>)>,
+    ) -> Result<CompletedMultipartResult> {
+        let parts = parts.into_iter().map(|(number, etag, checksum)| {
+            let part = CompletedPart::builder().part_number(number).e_tag(etag);
+            let part = match checksum {
+                None => part,
+                Some(Checksum { algorithm, value }) => {
+                    anyhow::ensure!(!value.is_empty(), "Part {number} checksum is empty");
+                    match algorithm.as_str() {
+                        "CRC32" => part.checksum_crc32(value),
+                        "CRC32C" => part.checksum_crc32_c(value),
+                        "CRC64NVME" => part.checksum_crc64_nvme(value),
+                        "SHA1" => part.checksum_sha1(value),
+                        "SHA256" => part.checksum_sha256(value),
+                        _ => anyhow::bail!("Unsupported multipart checksum algorithm '{algorithm}' for part {number}"),
+                    }
+                }
+            };
+            Ok(part.build())
+        }).collect::<Result<Vec<_>>>()?;
+        self.send_complete_multipart(bucket_name, object_key, upload_id, parts)
+            .await
+    }
+
+    async fn send_complete_multipart(
+        &self,
+        bucket_name: &str,
+        object_key: &str,
+        upload_id: &str,
+        mut parts: Vec<CompletedPart>,
+    ) -> Result<CompletedMultipartResult> {
         info!(
             "Completing multipart upload '{}' with {} part(s): s3://{}/{}",
             upload_id,
@@ -51,21 +102,18 @@ impl S3Client {
             anyhow::bail!("No parts provided; at least one uploaded part is required");
         }
 
-        let mut sorted = parts;
-        sorted.sort_by_key(|(number, _)| *number);
-
-        let completed_parts: Vec<aws_sdk_s3::types::CompletedPart> = sorted
-            .iter()
-            .map(|(number, etag)| {
-                aws_sdk_s3::types::CompletedPart::builder()
-                    .part_number(*number)
-                    .e_tag(etag)
-                    .build()
-            })
-            .collect();
-
-        let completed_upload = aws_sdk_s3::types::CompletedMultipartUpload::builder()
-            .set_parts(Some(completed_parts))
+        for part in &parts {
+            ensure_part_number(part.part_number().unwrap_or_default())?;
+        }
+        parts.sort_unstable_by_key(CompletedPart::part_number);
+        anyhow::ensure!(
+            parts
+                .windows(2)
+                .all(|pair| pair[0].part_number() != pair[1].part_number()),
+            "Multipart completion contains a duplicate part number"
+        );
+        let completed_upload = CompletedMultipartUpload::builder()
+            .set_parts(Some(parts))
             .build();
 
         let response = self
@@ -77,9 +125,9 @@ impl S3Client {
             .multipart_upload(completed_upload)
             .send()
             .await
-            .context(format!(
-                "Failed to complete multipart upload for s3://{bucket_name}/{object_key}"
-            ))?;
+            .with_context(|| {
+                format!("Failed to complete multipart upload for s3://{bucket_name}/{object_key}")
+            })?;
 
         info!("Multipart upload completed successfully");
 

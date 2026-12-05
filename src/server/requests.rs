@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::s3_client::PresignMethod;
+use crate::s3_client::{GetObjectOptions, PresignMethod};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -96,7 +96,9 @@ pub struct UploadFileRequest {
     )]
     pub metadata: Option<std::collections::HashMap<String, String>>,
     #[serde(default)]
-    #[schemars(description = "Optional server-side encryption (e.g. AES256 or aws:kms)")]
+    #[schemars(
+        description = "Optional server-side encryption: AES256, aws:kms, or aws:kms:dsse (exact spelling, case-sensitive); not together with the SSE-C pair"
+    )]
     pub server_side_encryption: Option<String>,
     #[serde(default)]
     #[schemars(description = "Optional content disposition header (e.g. attachment; filename=x)")]
@@ -134,7 +136,7 @@ pub struct UploadFileRequest {
     pub checksum_algorithm: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Serve the object with SSE-C: the algorithm is AES256 (exact spelling); sse_customer_key goes with it (TLS recommended; RustFS answers requests over plain HTTP)"
+        description = "Serve the object with SSE-C: the algorithm is AES256 (exact spelling); sse_customer_key goes with it, and neither goes together with server_side_encryption or kms_key_id (TLS recommended; RustFS answers requests over plain HTTP)"
     )]
     pub sse_customer_algorithm: Option<String>,
     #[serde(default)]
@@ -149,7 +151,7 @@ pub struct UploadFileRequest {
     pub object_lock_mode: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "ISO 8601 moment until which the version stays retained (requires object_lock_mode)"
+        description = "ISO 8601 or HTTP-date moment until which the version stays retained (requires object_lock_mode; the storage requires it to lie in the future)"
     )]
     pub object_lock_retain_until_date: Option<String>,
     #[serde(default)]
@@ -162,7 +164,7 @@ pub struct UploadFileRequest {
     pub website_redirect_location: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Expires header served with the object: an ISO 8601 timestamp or an HTTP date (e.g. Sat, 01 Jan 2030 00:00:00 GMT)"
+        description = "Expires header served with the object: an ISO 8601 timestamp or an HTTP date (e.g. Sat, 05 Jan 2030 00:00:00 GMT); an unparseable value is refused"
     )]
     pub expires: Option<String>,
 }
@@ -195,7 +197,9 @@ pub struct UploadContentRequest {
     )]
     pub metadata: Option<std::collections::HashMap<String, String>>,
     #[serde(default)]
-    #[schemars(description = "Optional server-side encryption (e.g. AES256 or aws:kms)")]
+    #[schemars(
+        description = "Optional server-side encryption: AES256, aws:kms, or aws:kms:dsse (exact spelling, case-sensitive); not together with the SSE-C pair"
+    )]
     pub server_side_encryption: Option<String>,
     #[serde(default)]
     #[schemars(description = "Optional content disposition header (e.g. attachment; filename=x)")]
@@ -233,7 +237,7 @@ pub struct UploadContentRequest {
     pub checksum_algorithm: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Serve the object with SSE-C: the algorithm is AES256 (exact spelling); sse_customer_key goes with it (TLS recommended; RustFS answers requests over plain HTTP)"
+        description = "Serve the object with SSE-C: the algorithm is AES256 (exact spelling); sse_customer_key goes with it, and neither goes together with server_side_encryption or kms_key_id (TLS recommended; RustFS answers requests over plain HTTP)"
     )]
     pub sse_customer_algorithm: Option<String>,
     #[serde(default)]
@@ -248,7 +252,7 @@ pub struct UploadContentRequest {
     pub object_lock_mode: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "ISO 8601 moment until which the version stays retained (requires object_lock_mode)"
+        description = "ISO 8601 or HTTP-date moment until which the version stays retained (requires object_lock_mode; the storage requires it to lie in the future)"
     )]
     pub object_lock_retain_until_date: Option<String>,
     #[serde(default)]
@@ -261,7 +265,7 @@ pub struct UploadContentRequest {
     pub website_redirect_location: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Expires header served with the object: an ISO 8601 timestamp or an HTTP date (e.g. Sat, 01 Jan 2030 00:00:00 GMT)"
+        description = "Expires header served with the object: an ISO 8601 timestamp or an HTTP date (e.g. Sat, 05 Jan 2030 00:00:00 GMT); an unparseable value is refused"
     )]
     pub expires: Option<String>,
 }
@@ -609,7 +613,7 @@ pub struct GetObjectRequest {
     pub version_id: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Optional byte range to read, e.g. 'bytes=0-1023' (partial read, supported in both modes)"
+        description = "Optional byte range to read - one range per request: 'bytes=0-1023', 'bytes=1024-' (to the end), or 'bytes=-1024' (the last 1024 bytes); partial read, supported in both modes"
     )]
     pub range: Option<String>,
     #[serde(default)]
@@ -624,12 +628,12 @@ pub struct GetObjectRequest {
     pub if_none_match: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Optional ISO 8601 timestamp; the read succeeds only if the object was modified after this time, otherwise it fails with a not-modified error"
+        description = "Optional timestamp - ISO 8601 (2030-01-05T00:00:00Z) or the HTTP date the listings report as Last Modified (Sat, 05 Jan 2030 00:00:00 GMT); the read succeeds only if the object was modified after this time, otherwise it fails with a not-modified error"
     )]
     pub if_modified_since: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Optional ISO 8601 timestamp; the read succeeds only if the object was not modified after this time, otherwise it fails with a precondition error"
+        description = "Optional timestamp in the same two spellings; the read succeeds only if the object was not modified after this time, otherwise it fails with a precondition error"
     )]
     pub if_unmodified_since: Option<String>,
     #[serde(default = "default_operation_mode")]
@@ -641,33 +645,35 @@ pub struct GetObjectRequest {
     #[schemars(description = "Local file path for download mode (required when mode is download)")]
     pub local_path: Option<String>,
     #[serde(default = "default_max_content_size")]
-    #[schemars(description = "Maximum content size to read in bytes for read mode (default: 1MB)")]
+    #[schemars(
+        description = "Maximum content size to read into memory in bytes for read mode (default: 1MB, at most 100MB); a larger object fails instead of flooding the caller - download mode takes objects of any size"
+    )]
     pub max_content_size: usize,
     #[serde(default)]
     #[schemars(
-        description = "Override the Content-Type the read answers with, without modifying the object (read mode)"
+        description = "Override the GET response Content-Type without modifying the object"
     )]
     pub response_content_type: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Override the Content-Language the read answers with (read mode)")]
+    #[schemars(description = "Override the GET response Content-Language")]
     pub response_content_language: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Override the Expires header the read answers with (read mode)")]
+    #[schemars(description = "Override the GET response Expires header (ISO 8601 or HTTP date)")]
     pub response_expires: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Override the Cache-Control the read answers with (read mode)")]
+    #[schemars(description = "Override the GET response Cache-Control")]
     pub response_cache_control: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Override the Content-Disposition the read answers with, e.g. attachment; filename=x (read mode)"
+        description = "Override the GET response Content-Disposition, e.g. attachment; filename=x"
     )]
     pub response_content_disposition: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Override the Content-Encoding the read answers with (read mode)")]
+    #[schemars(description = "Override the GET response Content-Encoding")]
     pub response_content_encoding: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Ask the storage backend to report the checksum the object was stored with (read mode)"
+        description = "Ask the storage backend to return the object checksum for the SDK to verify when supported (both modes)"
     )]
     pub checksum_mode: bool,
     #[serde(default)]
@@ -680,6 +686,31 @@ pub struct GetObjectRequest {
         description = "SSE-C customer key: the base64-encoded 32-byte key the object was written with; the key's MD5 is computed locally and a bad key fails before the request (both modes)"
     )]
     pub sse_customer_key: Option<String>,
+}
+
+impl GetObjectRequest {
+    pub(super) fn take_s3_options(&mut self) -> GetObjectOptions {
+        GetObjectOptions {
+            version_id: self.version_id.take(),
+            // Both modes display the requested range in their result.
+            range: self.range.clone(),
+            if_modified_since: self.if_modified_since.take(),
+            if_unmodified_since: self.if_unmodified_since.take(),
+            if_match: self.if_match.take(),
+            if_none_match: self.if_none_match.take(),
+            max_content_size: Some(self.max_content_size),
+            response_content_type: self.response_content_type.take(),
+            response_content_language: self.response_content_language.take(),
+            response_expires: self.response_expires.take(),
+            response_cache_control: self.response_cache_control.take(),
+            response_content_disposition: self.response_content_disposition.take(),
+            response_content_encoding: self.response_content_encoding.take(),
+            checksum_mode: self.checksum_mode,
+            sse_customer_algorithm: self.sse_customer_algorithm.take(),
+            sse_customer_key: self.sse_customer_key.take(),
+            sse_customer_key_md5: None,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq)]
@@ -1093,12 +1124,12 @@ pub struct HeadObjectRequest {
     pub if_none_match: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Optional ISO 8601 timestamp; the read succeeds only if the object was modified after this time (304 otherwise)"
+        description = "Optional timestamp - ISO 8601 (2030-01-05T00:00:00Z) or the HTTP date the listings report as Last Modified (Sat, 05 Jan 2030 00:00:00 GMT); the read succeeds only if the object was modified after this time (304 otherwise)"
     )]
     pub if_modified_since: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Optional ISO 8601 timestamp; the read succeeds only if the object was not modified after this time (412 otherwise)"
+        description = "Optional timestamp in the same two spellings; the read succeeds only if the object was not modified after this time (412 otherwise)"
     )]
     pub if_unmodified_since: Option<String>,
 }
@@ -1340,7 +1371,7 @@ pub struct InitiateMultipartUploadRequest {
     pub metadata: Option<std::collections::HashMap<String, String>>,
     #[serde(default)]
     #[schemars(
-        description = "Optional server-side encryption applied to every part and the final object (e.g. AES256 or aws:kms)"
+        description = "Optional server-side encryption applied to every part and the final object: AES256, aws:kms, or aws:kms:dsse (exact spelling, case-sensitive)"
     )]
     pub server_side_encryption: Option<String>,
     #[serde(default)]
@@ -1364,6 +1395,34 @@ pub struct InitiateMultipartUploadRequest {
     #[serde(default)]
     #[schemars(description = "Optional content language header of the final object (e.g. en-US)")]
     pub content_language: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional checksum algorithm the object is stored with (the storage computes each part's): CRC32, CRC32C, SHA1, SHA256, or CRC64NVME (exact spelling, case-sensitive)"
+    )]
+    pub checksum_algorithm: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional retention mode stored with the version: GOVERNANCE or COMPLIANCE (requires object_lock_retain_until_date and a bucket with Object Lock enabled)"
+    )]
+    pub object_lock_mode: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional ISO 8601 or HTTP-date moment until which the version stays retained (requires object_lock_mode; the storage requires it to lie in the future)"
+    )]
+    pub object_lock_retain_until_date: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional legal hold stored with the version: ON or OFF")]
+    pub object_lock_legal_hold_status: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional redirect served from the object when it is requested through the bucket's website endpoint (e.g. /another-key)"
+    )]
+    pub website_redirect_location: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional Expires header served with the object: an ISO 8601 timestamp or an HTTP date (e.g. Sat, 05 Jan 2030 00:00:00 GMT)"
+    )]
+    pub expires: Option<String>,
 }
 
 /// A part recorded for multipart upload completion.
@@ -1373,6 +1432,18 @@ pub struct CompletedPartInput {
     pub part_number: i32,
     #[schemars(description = "ETag returned by upload_part for this part")]
     pub etag: String,
+}
+
+/// MCP input for a completed part with an optional backend checksum.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct CompletedPartWithChecksum {
+    #[serde(flatten)]
+    pub part: CompletedPartInput,
+    #[serde(default)]
+    #[schemars(
+        description = "Algorithm and Base64 checksum value returned by upload_part or upload_part_copy"
+    )]
+    pub checksum: Option<crate::s3_client::Checksum>,
 }
 
 /// Request payload for uploading one multipart part from a local file.
@@ -1390,11 +1461,16 @@ pub struct UploadPartRequest {
     pub upload_id: String,
     #[schemars(description = "Part number (1-10000)")]
     pub part_number: i32,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional checksum algorithm of this part - the tool computes the value: CRC32, CRC32C, SHA1, SHA256, or CRC64NVME. Set it to the algorithm the multipart upload was created with: such an upload only accepts parts carrying a checksum of that algorithm"
+    )]
+    pub checksum_algorithm: Option<String>,
 }
 
 /// Request payload for completing a multipart upload.
 #[derive(Serialize, Deserialize, JsonSchema)]
-pub struct CompleteMultipartUploadRequest {
+pub struct CompleteMultipartUploadRequest<P = CompletedPartInput> {
     #[schemars(description = "Name of the S3 bucket")]
     pub bucket_name: String,
     #[schemars(description = "S3 object key of the final object")]
@@ -1404,7 +1480,7 @@ pub struct CompleteMultipartUploadRequest {
     #[schemars(
         description = "Parts to assemble, in any order (sorted by part number automatically)"
     )]
-    pub parts: Vec<CompletedPartInput>,
+    pub parts: Vec<P>,
 }
 
 /// Request payload for aborting a multipart upload.

@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use anyhow::{Context, Result};
+use aws_sdk_s3::operation::get_object::GetObjectOutput;
+use aws_sdk_s3::types::ChecksumMode;
 use tracing::{debug, info};
 
 use super::S3Client;
@@ -26,149 +28,68 @@ impl S3Client {
         object_key: &str,
         options: GetObjectOptions,
     ) -> Result<GetObjectResult> {
+        self.read_object_content(bucket_name, object_key, options, true)
+            .await
+    }
+
+    /// The MCP read path needs text and type information, so it can reuse
+    /// the received buffer. Public library callers also receive the raw bytes.
+    pub(crate) async fn read_object_content(
+        &self,
+        bucket_name: &str,
+        object_key: &str,
+        options: GetObjectOptions,
+        retain_raw: bool,
+    ) -> Result<GetObjectResult> {
         info!("Getting object: s3://{}/{}", bucket_name, object_key);
 
-        // An SSE-C read only travels as the pair — `AES256` with the key it
-        // was written under — and the pair is validated before anything is
-        // sent, so a half-specified pair or a misspelled algorithm fails
-        // locally instead of leaving as an unencrypted GET.
-        let sse_key_md5 = super::validate_sse_customer_pair(
-            options.sse_customer_algorithm.as_deref(),
-            options.sse_customer_key.as_deref(),
-        )?
-        .or(options.sse_customer_key_md5);
-
-        let mut request = self.client.get_object().bucket(bucket_name).key(object_key);
-
-        if let Some(version_id) = &options.version_id {
-            request = request.version_id(version_id);
-        }
-
-        if let Some(range) = &options.range {
-            request = request.range(range);
-        }
-
-        if let Some(if_match) = &options.if_match {
-            request = request.if_match(if_match);
-        }
-
-        if let Some(if_none_match) = &options.if_none_match {
-            request = request.if_none_match(if_none_match);
-        }
-
-        if let Some(if_modified_since) = &options.if_modified_since {
-            request = request.if_modified_since(
-                aws_sdk_s3::primitives::DateTime::from_str(
-                    if_modified_since,
-                    aws_sdk_s3::primitives::DateTimeFormat::DateTime,
-                )
-                .context("Failed to parse if_modified_since date")?,
-            );
-        }
-
-        if let Some(if_unmodified_since) = &options.if_unmodified_since {
-            request = request.if_unmodified_since(
-                aws_sdk_s3::primitives::DateTime::from_str(
-                    if_unmodified_since,
-                    aws_sdk_s3::primitives::DateTimeFormat::DateTime,
-                )
-                .context("Failed to parse if_unmodified_since date")?,
-            );
-        }
-
-        // The response-header overrides change what this read answers with,
-        // without touching the object itself.
-        if let Some(value) = &options.response_content_type {
-            request = request.response_content_type(value);
-        }
-        if let Some(value) = &options.response_content_language {
-            request = request.response_content_language(value);
-        }
-        if let Some(value) = &options.response_expires {
-            // The SDK types this override as a timestamp; both documented
-            // spellings parse (ISO 8601 or an HTTP date).
-            request = request.response_expires(
-                super::upload_options::parse_amz_date(value)
-                    .context("Failed to parse response_expires date")?,
-            );
-        }
-        if let Some(value) = &options.response_cache_control {
-            request = request.response_cache_control(value);
-        }
-        if let Some(value) = &options.response_content_disposition {
-            request = request.response_content_disposition(value);
-        }
-        if let Some(value) = &options.response_content_encoding {
-            request = request.response_content_encoding(value);
-        }
-        if options.checksum_mode {
-            request = request.checksum_mode(aws_sdk_s3::types::ChecksumMode::Enabled);
-        }
-
-        // An SSE-C-encrypted object only answers reads that carry the key
-        // it was written with.
-        if let Some(key) = &options.sse_customer_key {
-            request = request
-                .sse_customer_algorithm(
-                    options
-                        .sse_customer_algorithm
-                        .as_deref()
-                        .unwrap_or("AES256"),
-                )
-                .sse_customer_key(key);
-            if let Some(key_md5) = &sse_key_md5 {
-                request = request.sse_customer_key_md5(key_md5);
-            }
-        }
-
-        debug!("Executing S3 get_object request");
-        let response = request.send().await.context(format!(
-            "Failed to get object from s3://{bucket_name}/{object_key}"
-        ))?;
-
-        let content_type = response
-            .content_type()
-            .unwrap_or("application/octet-stream")
-            .to_string();
-        let content_length = response.content_length().unwrap_or(0) as u64;
-        let last_modified = response.last_modified().map(|dt| {
-            dt.fmt(aws_sdk_s3::primitives::DateTimeFormat::DateTime)
-                .unwrap()
-        });
-        let etag = response.e_tag().map(|e| e.to_string());
-        let version_id = response.version_id().map(|v| v.to_string());
-
         let max_size = options.max_content_size.unwrap_or(10 * 1024 * 1024);
-        let mut content = Vec::new();
-        let mut byte_stream = response.body;
-        let mut total_read = 0;
+        let response = self
+            .send_get_object(bucket_name, object_key, options)
+            .await?;
+        let declared_size = response
+            .content_length
+            .and_then(|size| u64::try_from(size).ok());
+        if declared_size.is_some_and(|size| size > max_size as u64) {
+            anyhow::bail!("Object size exceeds maximum allowed size of {max_size} bytes");
+        }
 
-        while let Some(bytes_result) = byte_stream
+        // The default MCP read fits in one reservation. Larger or unknown
+        // lengths grow as data arrives.
+        let initial_capacity = declared_size.unwrap_or_default().min(1024 * 1024) as usize;
+        let mut content = Vec::with_capacity(initial_capacity);
+        let mut byte_stream = response.body;
+
+        while let Some(chunk) = byte_stream
             .try_next()
             .await
             .context("Failed to read object content")?
         {
-            if total_read + bytes_result.len() > max_size {
+            if chunk.len() > max_size - content.len() {
                 anyhow::bail!("Object size exceeds maximum allowed size of {max_size} bytes");
             }
-            content.extend_from_slice(&bytes_result);
-            total_read += bytes_result.len();
+            content.extend_from_slice(&chunk);
         }
 
-        debug!("Read {} bytes from object", content.len());
-
+        let content_length = content.len() as u64;
+        let content_type = response
+            .content_type
+            .unwrap_or_else(|| "application/octet-stream".to_string());
         let detected_type = Self::detect_file_type(Some(&content_type), &content);
         debug!("Detected file type: {detected_type:?}");
 
-        let text_content = match &detected_type {
-            DetectedFileType::Text => match std::str::from_utf8(&content) {
-                Ok(text) => Some(text.to_string()),
-                Err(_) => {
-                    debug!("Failed to decode content as UTF-8, treating as binary");
-                    None
-                }
-            },
-            _ => None,
+        let is_text = matches!(detected_type, DetectedFileType::Text);
+        let (content, text_content) = if retain_raw {
+            let text = if is_text {
+                std::str::from_utf8(&content).ok().map(str::to_owned)
+            } else {
+                None
+            };
+            (Some(content), text)
+        } else if is_text {
+            (None, String::from_utf8(content).ok())
+        } else {
+            (None, None)
         };
 
         let result = GetObjectResult {
@@ -176,11 +97,14 @@ impl S3Client {
             key: object_key.to_string(),
             content_type,
             content_length,
-            last_modified,
-            etag,
-            version_id,
+            last_modified: response.last_modified.and_then(|date| {
+                date.fmt(aws_sdk_s3::primitives::DateTimeFormat::DateTime)
+                    .ok()
+            }),
+            etag: response.e_tag,
+            version_id: response.version_id,
             detected_type,
-            content: Some(content),
+            content,
             text_content,
         };
 
@@ -190,6 +114,196 @@ impl S3Client {
         );
 
         Ok(result)
+    }
+
+    /// Build the same validated GET for memory reads and file downloads.
+    pub(super) async fn send_get_object(
+        &self,
+        bucket_name: &str,
+        object_key: &str,
+        options: GetObjectOptions,
+    ) -> Result<GetObjectOutput> {
+        use super::upload_options::parse_amz_date;
+
+        let sse_key_md5 = super::validate_sse_customer_pair(
+            options.sse_customer_algorithm.as_deref(),
+            options.sse_customer_key.as_deref(),
+            options.sse_customer_key_md5.as_deref(),
+        )?;
+        if let Some(range) = &options.range {
+            validate_range_header(range)?;
+        }
+        let modified_since = options
+            .if_modified_since
+            .as_deref()
+            .map(parse_amz_date)
+            .transpose()
+            .context("Failed to parse if_modified_since date")?;
+        let unmodified_since = options
+            .if_unmodified_since
+            .as_deref()
+            .map(parse_amz_date)
+            .transpose()
+            .context("Failed to parse if_unmodified_since date")?;
+        let response_expires = options
+            .response_expires
+            .as_deref()
+            .map(parse_amz_date)
+            .transpose()
+            .context("Failed to parse response_expires date")?;
+
+        self.client
+            .get_object()
+            .bucket(bucket_name)
+            .key(object_key)
+            .set_version_id(options.version_id)
+            .set_range(options.range)
+            .set_if_match(options.if_match)
+            .set_if_none_match(options.if_none_match)
+            .set_if_modified_since(modified_since)
+            .set_if_unmodified_since(unmodified_since)
+            .set_response_content_type(options.response_content_type)
+            .set_response_content_language(options.response_content_language)
+            .set_response_expires(response_expires)
+            .set_response_cache_control(options.response_cache_control)
+            .set_response_content_disposition(options.response_content_disposition)
+            .set_response_content_encoding(options.response_content_encoding)
+            .set_checksum_mode(options.checksum_mode.then_some(ChecksumMode::Enabled))
+            .set_sse_customer_algorithm(options.sse_customer_algorithm)
+            .set_sse_customer_key(options.sse_customer_key)
+            .set_sse_customer_key_md5(sse_key_md5)
+            .send()
+            .await
+            .map_err(|error| {
+                let resource = format!("s3://{bucket_name}/{object_key}");
+                super::conditional_read_failure(&error, &resource).unwrap_or_else(|| {
+                    anyhow::Error::new(error)
+                        .context(format!("Failed to get object from {resource}"))
+                })
+            })
+    }
+}
+
+/// Check the spelling of the `Range` header of a read. S3 serves one byte
+/// range per request — `bytes=<first>-<last>`, `bytes=<first>-`, or
+/// `bytes=-<suffix>` — and answers anything else with an `InvalidRange`
+/// that does not say why; the error here does.
+fn validate_range_header(range: &str) -> Result<()> {
+    let invalid = || {
+        anyhow::anyhow!(
+            "Invalid range '{range}': expected one byte range such as bytes=0-1023, \
+             bytes=1024-, or bytes=-1024"
+        )
+    };
+    // Digits only: a sign, a comma, or a space makes it no byte number.
+    let bytes = |number: &str| {
+        number
+            .bytes()
+            .all(|byte| byte.is_ascii_digit())
+            .then(|| number.parse::<u64>().ok())
+            .flatten()
+    };
+
+    let Some(spec) = range.strip_prefix("bytes=") else {
+        return Err(invalid());
+    };
+    let Some((first, last)) = spec.split_once('-') else {
+        return Err(invalid());
+    };
+    match (first.is_empty(), last.is_empty()) {
+        (false, false) => match (bytes(first), bytes(last)) {
+            (Some(first), Some(last)) if first <= last => Ok(()),
+            (Some(_), Some(last)) => Err(anyhow::anyhow!(
+                "Invalid range '{range}': the last byte ({last}) comes before the first one"
+            )),
+            _ => Err(invalid()),
+        },
+        (false, true) => bytes(first).map(|_| ()).ok_or_else(invalid),
+        (true, false) => bytes(last)
+            .filter(|&length| length > 0)
+            .map(|_| ())
+            .ok_or_else(invalid),
+        (true, true) => Err(invalid()),
+    }
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::*;
+
+    #[test]
+    fn test_range_header_spelling() {
+        for range in ["bytes=0-1023", "bytes=1024-", "bytes=-1024", "bytes=0-0"] {
+            validate_range_header(range).unwrap_or_else(|error| panic!("{range}: {error}"));
+        }
+
+        // No unit, several ranges, reversed bounds, signs, and typos.
+        for range in [
+            "0-1023",
+            "bytes=0-1,5-9",
+            "bytes=5-3",
+            "bytes=",
+            "bytes=-",
+            "bytes=-0",
+            "bytes=+5-9",
+            "bytes= 5-9",
+            "bytes=a-b",
+            "items=0-1",
+        ] {
+            assert!(validate_range_header(range).is_err(), "{range}");
+        }
+
+        let error = validate_range_header("bytes=5-3").unwrap_err().to_string();
+        assert!(error.contains("comes before the first one"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod body_tests {
+    use super::*;
+    use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+    #[tokio::test]
+    async fn test_read_limit_with_declared_and_chunked_lengths() {
+        let endpoint = FakeS3::start(|request| {
+            if request.key == "chunked" {
+                Answer::chunked(200, "hello")
+            } else {
+                Answer::ok("hello")
+            }
+        });
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        for key in ["declared", "chunked"] {
+            let options = GetObjectOptions {
+                max_content_size: Some(4),
+                ..Default::default()
+            };
+            let error = client.get_object("bucket", key, options).await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("maximum allowed size of 4 bytes")
+            );
+        }
+
+        let options = GetObjectOptions {
+            max_content_size: Some(5),
+            ..Default::default()
+        };
+        let public = client
+            .get_object("bucket", "chunked", options.clone())
+            .await
+            .unwrap();
+        assert_eq!(public.content.as_deref(), Some(b"hello".as_slice()));
+        assert_eq!(public.text_content.as_deref(), Some("hello"));
+        assert_eq!(public.content_length, 5);
+        let mcp = client
+            .read_object_content("bucket", "chunked", options, false)
+            .await
+            .unwrap();
+        assert!(mcp.content.is_none());
+        assert_eq!(mcp.text_content, public.text_content);
     }
 }
 
@@ -212,7 +326,7 @@ mod override_tests {
                 GetObjectOptions {
                     response_content_type: Some("application/x-probe".to_string()),
                     response_content_disposition: Some("attachment; filename=x".to_string()),
-                    response_expires: Some("Sat, 01 Jan 2030 00:00:00 GMT".to_string()),
+                    response_expires: Some("Sat, 05 Jan 2030 00:00:00 GMT".to_string()),
                     checksum_mode: true,
                     ..GetObjectOptions::default()
                 },
@@ -234,6 +348,84 @@ mod override_tests {
             "the expires override reaches the query string"
         );
         assert_eq!(request.header("x-amz-checksum-mode"), Some("ENABLED"));
+    }
+}
+
+/// The conditional dates take the HTTP date a listing reports as readily
+/// as ISO 8601; a date or a range that does not parse never leaves.
+#[cfg(test)]
+mod date_tests {
+    use super::*;
+    use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_conditional_dates_accept_the_http_date_a_listing_reports() {
+        let endpoint = FakeS3::start(|_| Answer::ok("hello"));
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        client
+            .get_object(
+                "bucket",
+                "doc.txt",
+                GetObjectOptions {
+                    if_modified_since: Some("Sat, 05 Jan 2030 00:00:00 GMT".to_string()),
+                    if_unmodified_since: Some("2030-01-01T08:00:00+08:00".to_string()),
+                    range: Some("bytes=0-4".to_string()),
+                    ..GetObjectOptions::default()
+                },
+            )
+            .await
+            .expect("the conditional read is sent");
+
+        let request = &endpoint.requests()[0];
+        assert_eq!(
+            request.header("if-modified-since"),
+            Some("Sat, 05 Jan 2030 00:00:00 GMT")
+        );
+        assert!(
+            request.header("if-unmodified-since").is_some(),
+            "an ISO 8601 date with its offset travels too"
+        );
+        assert_eq!(request.header("range"), Some("bytes=0-4"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_unparseable_dates_and_ranges_fail_before_sending() {
+        let endpoint = FakeS3::start(|_| Answer::ok("hello"));
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        let error = client
+            .get_object(
+                "bucket",
+                "doc.txt",
+                GetObjectOptions {
+                    if_modified_since: Some("yesterday".to_string()),
+                    ..GetObjectOptions::default()
+                },
+            )
+            .await
+            .expect_err("no date, no request")
+            .to_string();
+        assert!(
+            error.contains("Failed to parse if_modified_since date"),
+            "{error}"
+        );
+
+        let error = client
+            .get_object(
+                "bucket",
+                "doc.txt",
+                GetObjectOptions {
+                    range: Some("bytes=5-3".to_string()),
+                    ..GetObjectOptions::default()
+                },
+            )
+            .await
+            .expect_err("a reversed range, no request")
+            .to_string();
+        assert!(error.contains("Invalid range 'bytes=5-3'"), "{error}");
+
+        assert!(endpoint.requests().is_empty(), "nothing was sent");
     }
 }
 
@@ -354,5 +546,22 @@ mod sse_c_tests {
         )
         .await;
         assert!(error.contains("32 bytes"), "{error}");
+
+        // A key MD5 without the key is no SSE-C read: the digest is
+        // derived from the key, so it cannot stand in for one.
+        let error = refuse(
+            "key MD5 without the key",
+            &client,
+            &endpoint,
+            GetObjectOptions {
+                sse_customer_key_md5: Some(SSE_KEY_MD5.to_string()),
+                ..GetObjectOptions::default()
+            },
+        )
+        .await;
+        assert!(
+            error.contains("sse_customer_key_md5 is the MD5 of sse_customer_key"),
+            "{error}"
+        );
     }
 }

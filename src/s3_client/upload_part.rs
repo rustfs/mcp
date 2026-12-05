@@ -13,12 +13,10 @@
 // limitations under the License.
 
 use anyhow::{Context, Result};
-use aws_sdk_s3::primitives::ByteStream;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
 use tracing::info;
 
-use super::S3Client;
+use super::{Checksum, S3Client};
 
 /// Result payload for a single multipart part upload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,11 +26,18 @@ pub struct UploadedPart {
     pub size: u64,
 }
 
+/// Options of one part uploaded from a file.
+#[derive(Debug, Clone, Default)]
+pub struct UploadPartOptions {
+    /// Algorithm the part is checksummed with; the SDK computes the value.
+    /// A multipart upload created with a checksum algorithm only accepts
+    /// parts that carry a checksum of that same algorithm.
+    pub checksum_algorithm: Option<String>,
+}
+
 impl S3Client {
-    /// Upload a local file as a single multipart part.
-    ///
-    /// The whole file is sent as one part identified by `part_number`
-    /// (1-10000). Record the returned ETag for the completion call.
+    /// Upload a local file as a single multipart part, with no checksum of
+    /// its own named.
     pub async fn upload_part_from_file(
         &self,
         local_path: &str,
@@ -41,69 +46,109 @@ impl S3Client {
         upload_id: &str,
         part_number: i32,
     ) -> Result<UploadedPart> {
+        self.upload_part(
+            local_path,
+            bucket_name,
+            object_key,
+            upload_id,
+            part_number,
+            UploadPartOptions::default(),
+        )
+        .await
+    }
+
+    /// Upload a local file as a single multipart part.
+    ///
+    /// The whole file is sent as one part identified by `part_number`
+    /// (1-10000). Record the returned ETag for the completion call. When the
+    /// multipart upload was created with a checksum algorithm, the part needs
+    /// the same one in `options`: S3 requires it, and RustFS answers a part
+    /// without it with an internal error.
+    pub async fn upload_part(
+        &self,
+        local_path: &str,
+        bucket_name: &str,
+        object_key: &str,
+        upload_id: &str,
+        part_number: i32,
+        options: UploadPartOptions,
+    ) -> Result<UploadedPart> {
+        self.upload_part_with_checksum(
+            local_path,
+            bucket_name,
+            object_key,
+            upload_id,
+            part_number,
+            options,
+        )
+        .await
+        .map(|(part, _)| part)
+    }
+
+    /// Upload a part and return the checksum S3 returned for completion.
+    pub async fn upload_part_with_checksum(
+        &self,
+        local_path: &str,
+        bucket_name: &str,
+        object_key: &str,
+        upload_id: &str,
+        part_number: i32,
+        options: UploadPartOptions,
+    ) -> Result<(UploadedPart, Option<Checksum>)> {
         info!(
             "Uploading part {} for multipart upload '{}': '{}' -> s3://{}/{}",
             part_number, upload_id, local_path, bucket_name, object_key
         );
 
-        if !(1..=10000).contains(&part_number) {
-            anyhow::bail!("part_number must be between 1 and 10000, got {part_number}");
+        super::ensure_part_number(part_number)?;
+        if let Some(algorithm) = &options.checksum_algorithm {
+            super::upload_options::validate_checksum_algorithm(algorithm)?;
         }
 
-        let path = Path::new(local_path);
-        let canonical_path = path
-            .canonicalize()
-            .context(format!("Failed to resolve file path: {local_path}"))?;
+        let (_, byte_stream, size) = super::upload_file::open_upload_stream(local_path).await?;
 
-        if !canonical_path.exists() {
-            anyhow::bail!("File does not exist: {local_path}");
-        }
-
-        if !canonical_path.is_file() {
-            anyhow::bail!("Path is not a file: {local_path}");
-        }
-
-        let size = tokio::fs::metadata(&canonical_path)
-            .await
-            .context(format!("Failed to read file metadata: {local_path}"))?
-            .len();
-
-        // Stream the part from disk instead of buffering it in memory:
-        // valid multipart parts can be several GiB each.
-        let byte_stream = ByteStream::from_path(&canonical_path)
-            .await
-            .context(format!("Failed to open file for streaming: {local_path}"))?;
-
-        let response = self
+        let mut request = self
             .client
             .upload_part()
             .bucket(bucket_name)
             .key(object_key)
             .upload_id(upload_id)
             .part_number(part_number)
-            .content_length(size as i64)
-            .body(byte_stream)
-            .send()
-            .await
-            .context(format!(
-                "Failed to upload part {part_number} for s3://{bucket_name}/{object_key}"
-            ))?;
+            .content_length(size)
+            .body(byte_stream);
+        // The SDK computes the checksum of the streamed part while it sends.
+        if let Some(algorithm) = &options.checksum_algorithm {
+            request = request.checksum_algorithm(algorithm.as_str().into());
+        }
+
+        let response = request.send().await.context(format!(
+            "Failed to upload part {part_number} for s3://{bucket_name}/{object_key}"
+        ))?;
 
         let etag = response
-            .e_tag()
-            .context("S3 did not return an ETag for the uploaded part")?
-            .to_string();
+            .e_tag
+            .context("S3 did not return an ETag for the uploaded part")?;
+        let checksum = super::upload_options::part_checksum([
+            response.checksum_crc32,
+            response.checksum_crc32_c,
+            response.checksum_sha1,
+            response.checksum_sha256,
+            response.checksum_crc64_nvme,
+        ]);
 
         info!(
             "Part {} uploaded successfully ({} bytes, ETag {})",
             part_number, size, etag
         );
 
-        Ok(UploadedPart {
-            part_number,
-            etag,
-            size,
-        })
+        Ok((
+            UploadedPart {
+                part_number,
+                etag,
+                size: size as u64,
+            },
+            checksum,
+        ))
     }
 }
 

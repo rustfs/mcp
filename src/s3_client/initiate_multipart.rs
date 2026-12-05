@@ -30,21 +30,36 @@ pub struct MultipartInitResult {
 
 impl S3Client {
     /// Initiate a multipart upload and return its upload ID.
+    ///
+    /// The multipart create carries the write options the part tools can
+    /// honor: the object's headers, its server-side encryption, its Object
+    /// Lock record, and its checksum algorithm all belong to the object and
+    /// are set here, once. SSE-C is the exception and is refused: the key
+    /// would have to travel on every part and on completion as well, which
+    /// [`S3Client::upload_part_from_file`] and the completion do not carry.
     pub async fn initiate_multipart_upload(
         &self,
         bucket_name: &str,
         object_key: &str,
-        options: UploadFileOptions,
+        mut options: UploadFileOptions,
     ) -> Result<MultipartInitResult> {
         info!(
             "Initiating multipart upload: s3://{}/{}",
             bucket_name, object_key
         );
 
-        // The multipart create only carries the options both request shapes
-        // share; the SSE-C / Object Lock / checksum write options below are
-        // PutObject-only for now, so the validation runs on a copy.
-        validate_upload_options(&mut options.clone())?;
+        let dates = validate_upload_options(&mut options)?;
+        if options.sse_customer_algorithm.is_some() || options.sse_customer_key.is_some() {
+            anyhow::bail!(
+                "A multipart upload cannot be encrypted with a customer key (SSE-C) through \
+                 these tools: every part and the completion would need the same key. Upload \
+                 the object with upload_file or upload_content instead."
+            );
+        }
+        anyhow::ensure!(
+            options.if_match.is_none() && options.if_none_match.is_none(),
+            "Conditional writes with if_match or if_none_match use upload_file or upload_content."
+        );
 
         let mut request = self
             .client
@@ -84,10 +99,27 @@ impl S3Client {
         if let Some(content_language) = &options.content_language {
             request = request.content_language(content_language);
         }
+        if let Some(redirect) = &options.website_redirect_location {
+            request = request.website_redirect_location(redirect);
+        }
+        if let Some(algorithm) = &options.checksum_algorithm {
+            request = request.checksum_algorithm(algorithm.as_str().into());
+        }
+        if let Some(mode) = &options.object_lock_mode {
+            request = request.object_lock_mode(mode.as_str().into());
+        }
+        if let Some(status) = &options.object_lock_legal_hold_status {
+            request = request.object_lock_legal_hold_status(status.as_str().into());
+        }
 
-        let response = request.send().await.context(format!(
-            "Failed to initiate multipart upload for s3://{bucket_name}/{object_key}"
-        ))?;
+        let response = request
+            .set_object_lock_retain_until_date(dates.retain_until)
+            .set_expires(dates.expires)
+            .send()
+            .await
+            .with_context(|| {
+                format!("Failed to initiate multipart upload for s3://{bucket_name}/{object_key}")
+            })?;
 
         let upload_id = response
             .upload_id()
@@ -107,6 +139,119 @@ impl S3Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+    /// The empty-ish document S3 answers a multipart create with.
+    fn initiate_answer() -> Answer {
+        Answer::ok(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <InitiateMultipartUploadResult><Bucket>bucket</Bucket><Key>big.bin</Key>\
+             <UploadId>upload-1</UploadId></InitiateMultipartUploadResult>",
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_initiate_carries_the_object_write_options() {
+        let endpoint = FakeS3::start(|_| initiate_answer());
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        let result = client
+            .initiate_multipart_upload(
+                "bucket",
+                "big.bin",
+                UploadFileOptions {
+                    content_type: Some("text/plain".to_string()),
+                    checksum_algorithm: Some("SHA256".to_string()),
+                    object_lock_mode: Some("GOVERNANCE".to_string()),
+                    object_lock_retain_until_date: Some("2030-01-01T00:00:00Z".to_string()),
+                    object_lock_legal_hold_status: Some("ON".to_string()),
+                    website_redirect_location: Some("/moved".to_string()),
+                    expires: Some("Sat, 05 Jan 2030 00:00:00 GMT".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("the upload id parses back");
+        assert_eq!(result.upload_id, "upload-1");
+
+        // What belongs to the object is set when the object is created:
+        // its checksum algorithm, its Object Lock record, its headers.
+        let request = &endpoint.requests()[0];
+        assert_eq!(request.method, "POST");
+        assert!(request.has("uploads"));
+        assert_eq!(request.header("x-amz-checksum-algorithm"), Some("SHA256"));
+        assert_eq!(request.header("x-amz-object-lock-mode"), Some("GOVERNANCE"));
+        assert_eq!(
+            request.header("x-amz-object-lock-retain-until-date"),
+            Some("2030-01-01T00:00:00Z")
+        );
+        assert_eq!(request.header("x-amz-object-lock-legal-hold"), Some("ON"));
+        assert_eq!(
+            request.header("x-amz-website-redirect-location"),
+            Some("/moved")
+        );
+        assert!(
+            request.header("expires").is_some(),
+            "the Expires header travels"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_initiate_refuses_sse_c_and_bad_options_before_sending() {
+        let endpoint = FakeS3::start(|_| initiate_answer());
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        // The part tools cannot carry the key, so the upload cannot start.
+        let error = client
+            .initiate_multipart_upload(
+                "bucket",
+                "big.bin",
+                UploadFileOptions {
+                    sse_customer_algorithm: Some("AES256".to_string()),
+                    sse_customer_key: Some(
+                        "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=".to_string(),
+                    ),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("an SSE-C multipart is refused")
+            .to_string();
+        assert!(
+            error.contains("cannot be encrypted with a customer key"),
+            "{error}"
+        );
+
+        // The validation runs on the options that are sent, not on a copy.
+        let error = client
+            .initiate_multipart_upload(
+                "bucket",
+                "big.bin",
+                UploadFileOptions {
+                    expires: Some("tomorrow".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("an unparseable Expires is refused")
+            .to_string();
+        assert!(error.contains("Invalid expires"), "{error}");
+
+        let error = client
+            .initiate_multipart_upload(
+                "bucket",
+                "big.bin",
+                UploadFileOptions {
+                    if_none_match: Some("*".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Conditional writes"));
+
+        assert!(endpoint.requests().is_empty(), "nothing was sent");
+    }
 
     #[test]
     fn test_multipart_init_result_serialization() {
