@@ -4967,7 +4967,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Mint temporary STS credentials (AssumeRoleWithWebIdentity) from an OIDC web identity token, valid for 15 minutes to 12 hours. The token is the authentication: the credentials carry the identity it proves, optionally narrowed by an inline session policy. Not available in read-only mode or on a server started with --allowed-buckets",
+        description = "Mint temporary STS credentials (AssumeRoleWithWebIdentity) from an OIDC web identity token, valid for 15 minutes to 12 hours. The token is the authentication: the credentials carry the identity it proves, optionally narrowed by an inline session policy. The token travels as the request body, so the endpoint must speak HTTPS — plain HTTP is only accepted on a loopback address for a local setup. Not available in read-only mode or on a server started with --allowed-buckets",
         annotations(destructive_hint = false)
     )]
     pub async fn assume_role_with_web_identity(

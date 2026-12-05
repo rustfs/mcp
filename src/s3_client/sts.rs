@@ -238,6 +238,18 @@ pub async fn assume_role_with_web_identity(
     role_session_name: &str,
     policy: Option<&str>,
 ) -> Result<StsCredentials> {
+    // The token is a bearer credential that travels as the request body:
+    // over plain HTTP to a non-loopback endpoint a network observer could
+    // capture and replay it to mint credentials, so the transport has to
+    // be HTTPS, or loopback HTTP for a local setup. The same rule the
+    // SSE-C requests live by.
+    anyhow::ensure!(
+        super::https_or_loopback_endpoint_allowed(config.endpoint_url.as_deref()),
+        "assume_role_with_web_identity sends the web identity token as the request body, \
+         so it requires an HTTPS endpoint or a loopback address for local HTTP: over plain \
+         HTTP to a non-loopback endpoint the token could be captured and replayed"
+    );
+
     let duration_seconds = duration_seconds.clamp(MIN_DURATION_SECONDS, MAX_DURATION_SECONDS);
     info!(
         "Assuming a role with a web identity token for {} second(s) as '{}'",
@@ -391,6 +403,37 @@ mod backend_tests {
         assert!(shown.contains("[redacted]"), "{shown}");
         assert!(!shown.contains("the-secret-key"), "{shown}");
         assert!(!shown.contains("the-session-token"), "{shown}");
+    }
+
+    /// A web identity token travels as a request body, so a non-loopback
+    /// plain-HTTP endpoint is refused before anything is sent; the loopback
+    /// endpoint the other tests use, and an HTTPS one, go through.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_web_identity_token_refuses_plain_http_to_a_non_loopback_endpoint() {
+        let config = Config {
+            access_key_id: Some("key".to_string()),
+            secret_access_key: Some("secret".to_string()),
+            endpoint_url: Some("http://203.0.113.10:9000".to_string()),
+            force_path_style: true,
+            ..Config::default()
+        };
+
+        let error = assume_role_with_web_identity(
+            &config,
+            "not-a-real-token",
+            3600,
+            DEFAULT_ROLE_ARN,
+            DEFAULT_SESSION_NAME,
+            None,
+        )
+        .await
+        .expect_err("plain HTTP to a non-loopback endpoint must not carry the token")
+        .to_string();
+        assert!(
+            error.contains("requires an HTTPS endpoint or a loopback address"),
+            "{error}"
+        );
+        assert!(error.contains("captured and replayed"), "{error}");
     }
 
     fn policy(json: serde_json::Value) -> BTreeMap<String, Value> {
