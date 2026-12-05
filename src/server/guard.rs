@@ -31,8 +31,8 @@ pub(super) const BUCKET_ARGUMENT_FIELDS: [&str; 4] = [
 ];
 
 /// Admin tools that only read but whose names carry no read verb prefix:
-/// the observability tools and the quota stats.
-const NAMED_ADMIN_READ_TOOLS: [&str; 7] = [
+/// the observability tools, the quota stats, and the temporary account info.
+const NAMED_ADMIN_READ_TOOLS: [&str; 8] = [
     "admin_server_info",
     "admin_storage_info",
     "admin_cluster_usage",
@@ -40,6 +40,7 @@ const NAMED_ADMIN_READ_TOOLS: [&str; 7] = [
     "admin_bucket_usage",
     "admin_bucket_quota_stats",
     "admin_account_info",
+    "admin_temporary_account_info",
 ];
 
 /// Whether a tool only reads from the storage. The listing, reading, and
@@ -66,7 +67,6 @@ pub(super) fn is_read_only_tool(name: &str) -> bool {
             && (name.starts_with("admin_get_")
                 || name.starts_with("admin_list_")
                 || name.starts_with("admin_help_")
-                || name.starts_with("admin_export_")
                 || NAMED_ADMIN_READ_TOOLS.contains(&name)))
 }
 
@@ -77,8 +77,8 @@ pub(super) fn is_admin_tool(name: &str) -> bool {
     name.starts_with("admin_")
 }
 
-/// These tools issue credentials or set a user's secret independently of
-/// the MCP bucket allowlist.
+/// These tools issue, set, or expose credentials that are usable
+/// independently of the MCP bucket allowlist.
 fn manages_credentials(name: &str) -> bool {
     matches!(
         name,
@@ -86,6 +86,10 @@ fn manages_credentials(name: &str) -> bool {
             | "assume_role_with_web_identity"
             | "admin_add_service_account"
             | "admin_add_user"
+            | "admin_set_user_secret_key"
+            | "admin_update_service_account"
+            | "admin_export_iam"
+            | "admin_import_iam"
     )
 }
 
@@ -211,7 +215,7 @@ impl ToolGuard {
                 return Err(ErrorData::invalid_params(
                     format!(
                         "The server runs in read-only mode (--read-only): the '{}' tool changes \
-                         the storage and is disabled. Only the listing and reading tools are \
+                         stored state, writes a local file, or issues access and is disabled. Only the listing and reading tools are \
                          served: list_*, get_*, head_*, select_object_content, and the admin_* \
                          reads when --enable-admin is set.",
                         request.name
@@ -237,7 +241,7 @@ impl ToolGuard {
             return Err(ErrorData::invalid_params(
                 format!(
                     "The '{}' tool is disabled while --allowed-buckets is set: the credentials it \
-                     issues or sets would be usable independently of the bucket allowlist.",
+                     issues, sets, or exposes can be used independently of the bucket allowlist.",
                     request.name
                 ),
                 None,
@@ -505,7 +509,7 @@ mod tests {
     /// `admin_` prefix counts as a read for `--read-only`, so a tool that
     /// changes something has to be named here — or start with `add_`,
     /// `delete_`, or `set_`, which the guard reads as a change too.
-    const CHANGING_ADMIN_TOOLS: [&str; 14] = [
+    const CHANGING_ADMIN_TOOLS: [&str; 22] = [
         "admin_add_user",
         "admin_delete_user",
         "admin_set_user_policy",
@@ -515,6 +519,14 @@ mod tests {
         "admin_delete_service_account",
         "admin_set_bucket_quota",
         "admin_delete_bucket_quota",
+        "admin_set_user_status",
+        "admin_set_user_secret_key",
+        "admin_update_service_account",
+        "admin_remove_group",
+        "admin_update_group_members",
+        "admin_set_group_status",
+        "admin_import_iam",
+        "admin_export_iam",
         "admin_set_config_kv",
         "admin_delete_config_kv",
         "admin_clear_config_history",
@@ -562,8 +574,8 @@ mod tests {
             );
         }
         // Reads and changes together: the admin surface of this release.
-        assert_eq!(admin_tools.len(), 36);
-        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 14);
+        assert_eq!(admin_tools.len(), 48);
+        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 22);
     }
 
     /// `--denied-tools` hides and refuses exactly the tools it names, in an
@@ -711,8 +723,8 @@ mod tests {
         assert!(error.contains("--allowed-buckets"), "{error}");
     }
 
-    /// Credential issuance and user secret changes are unavailable under
-    /// the bucket allowlist.
+    /// Credential issuance, secret changes, and IAM archives are unavailable
+    /// under the bucket allowlist.
     #[test]
     fn test_bucket_allowlist_refuses_credential_management_tools() {
         let router = RustfsMcpServer::tool_router();
@@ -722,6 +734,10 @@ mod tests {
             "assume_role_with_web_identity",
             "admin_add_service_account",
             "admin_add_user",
+            "admin_set_user_secret_key",
+            "admin_update_service_account",
+            "admin_export_iam",
+            "admin_import_iam",
         ] {
             let error = guard
                 .check_request(&request(name, None))

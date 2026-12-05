@@ -33,7 +33,7 @@ mod shell_quote;
 // stay stable across the split.
 pub use requests::*;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -6943,6 +6943,32 @@ impl RustfsMcpServer {
         Ok(urlencoding::encode(bucket).into_owned())
     }
 
+    /// The status word the user and group status routes accept, or None for
+    /// anything else: the server answers a bare "invalid status" for the rest.
+    fn admin_account_status(status: &str) -> Option<&'static str> {
+        match status {
+            "enabled" => Some("enabled"),
+            "disabled" => Some("disabled"),
+            _ => None,
+        }
+    }
+
+    /// The group name as the one path segment the group deletion route
+    /// names it by, or the refusal to render: the server decodes the segment,
+    /// trims it, and refuses empty names, path separators, and names over
+    /// 256 bytes, so the tool trims first and sends the same name it checked.
+    fn admin_group_segment(group: &str) -> Result<String, String> {
+        let trimmed = group.trim();
+        if trimmed.is_empty() || trimmed.len() > 256 || trimmed.contains(['/', '\\', '\0']) {
+            return Err(format!(
+                "❌ **Invalid group name '{group}'**\n\n\
+                 A group name is 1-256 characters and carries no slash or backslash."
+            ));
+        }
+        // Encoding keeps the name one path segment whatever it carries.
+        Ok(urlencoding::encode(trimmed).into_owned())
+    }
+
     #[tool(
         description = "Admin: show the server identity and counters (mode, deployment ID, bucket/object counts, usage). Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
@@ -7796,6 +7822,788 @@ impl RustfsMcpServer {
         };
         let fields = vec![("Deleted", format!("service account {}", req.access_key))];
         Self::admin_json_answer("Service account deleted!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: enable or disable an IAM user without touching its credentials, policies, or groups. The calling admin cannot change its own status. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_set_user_status(
+        &self,
+        Parameters(req): Parameters<AdminSetUserStatusRequest>,
+    ) -> String {
+        let Some(status) = Self::admin_account_status(&req.status) else {
+            return format!(
+                "❌ **Invalid status '{}'**\n\n\
+                 The status of a user is 'enabled' or 'disabled'.",
+                req.status
+            );
+        };
+        let path = format!(
+            "/rustfs/admin/v3/set-user-status?accessKey={}&status={status}",
+            urlencoding::encode(&req.access_key)
+        );
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.put_empty(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to set the status of the IAM user '{}'",
+                        req.access_key
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("User", req.access_key.clone()),
+            ("Status", status.to_string()),
+        ];
+        let mut text = Self::admin_json_answer("IAM user status set!", fields, &value);
+        if status == "disabled" {
+            text.push_str(
+                "\n⚠️ **Note:** A disabled user's access keys are refused, but nothing it \
+                 created is removed - re-enable it any time.",
+            );
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: replace an IAM user's secret key. Existing sessions of the user are revoked by the server; service accounts are rotated with admin_update_service_account instead. The secret travels in the tool call - share it carefully. Needs --enable-admin and admin-grade credentials. Unavailable with --allowed-buckets",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_set_user_secret_key(
+        &self,
+        Parameters(req): Parameters<AdminSetUserSecretKeyRequest>,
+    ) -> String {
+        if req.secret_key.len() < 8 {
+            return format!(
+                "❌ **Invalid secret key for '{}'**\n\n\
+                 The new secret key is too short: it needs at least 8 characters.",
+                req.access_key
+            );
+        }
+        let path = format!(
+            "/rustfs/admin/v3/set-user-secret-key?accessKey={}",
+            urlencoding::encode(&req.access_key)
+        );
+        let body = serde_json::json!({ "secret_key": req.secret_key });
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.put_json(&path, &body).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to replace the secret key of the IAM user '{}'",
+                        req.access_key
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![("User", req.access_key.clone())];
+        let mut text = Self::admin_json_answer("IAM user secret key replaced!", fields, &value);
+        text.push_str(
+            "\n⚠️ **Note:** The new key was provided in this call: store it now, it is not \
+             shown again. Credentials made with the old key stop working.",
+        );
+        text
+    }
+
+    #[tool(
+        description = "Admin: update a service account (access key): rotate its secret key, enable or disable it, change its display name or description, or replace its inline session policy. Only the given fields change. Needs --enable-admin and admin-grade credentials. Unavailable with --allowed-buckets",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_update_service_account(
+        &self,
+        Parameters(req): Parameters<AdminUpdateServiceAccountRequest>,
+    ) -> String {
+        if let Some(secret) = &req.new_secret_key
+            && secret.len() < 8
+        {
+            return format!(
+                "❌ **Invalid new secret key for '{}'**\n\n\
+                 The new secret key is too short: it needs at least 8 characters.",
+                req.access_key
+            );
+        }
+        if let Some(status) = &req.new_status
+            && Self::admin_account_status(status).is_none()
+        {
+            return format!(
+                "❌ **Invalid status '{status}'**\n\n\
+                 The status of a service account is 'enabled' or 'disabled'."
+            );
+        }
+        let mut body = serde_json::Map::new();
+        if let Some(secret) = &req.new_secret_key {
+            body.insert(
+                "newSecretKey".into(),
+                serde_json::Value::String(secret.clone()),
+            );
+        }
+        if let Some(status) = &req.new_status {
+            body.insert(
+                "newStatus".into(),
+                serde_json::Value::String(status.clone()),
+            );
+        }
+        if let Some(name) = &req.new_name {
+            body.insert("newName".into(), serde_json::Value::String(name.clone()));
+        }
+        if let Some(description) = &req.new_description {
+            body.insert(
+                "newDescription".into(),
+                serde_json::Value::String(description.clone()),
+            );
+        }
+        if let Some(policy) = &req.new_policy {
+            match serde_json::to_value(policy) {
+                Ok(policy) => {
+                    body.insert("newPolicy".into(), policy);
+                }
+                Err(e) => {
+                    return Self::admin_error("Failed to encode the session policy", e.into());
+                }
+            }
+        }
+        if body.is_empty() {
+            return format!(
+                "❌ **Nothing to update on '{}'**\n\n\
+                 Give at least one of new_secret_key, new_status, new_name, \
+                 new_description, or new_policy. Read the current state first with \
+                 admin_get_service_account.",
+                req.access_key
+            );
+        }
+        let path = format!(
+            "/rustfs/admin/v3/update-service-account?accessKey={}",
+            urlencoding::encode(&req.access_key)
+        );
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin
+            .post_json(&path, &serde_json::Value::Object(body))
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to update the service account '{}'", req.access_key),
+                    e,
+                );
+            }
+        };
+        let mut fields = vec![("Service Account", req.access_key.clone())];
+        for (given, label) in [
+            (req.new_secret_key.as_ref().map(|_| "rotated"), "Secret Key"),
+            (req.new_status.as_deref(), "Status"),
+            (req.new_name.as_deref(), "Name"),
+            (req.new_description.as_deref(), "Description"),
+            (
+                req.new_policy.as_ref().map(|_| "replaced"),
+                "Session Policy",
+            ),
+        ] {
+            if let Some(given) = given {
+                fields.push((label, given.to_string()));
+            }
+        }
+        let mut text = Self::admin_json_answer("Service account updated!", fields, &value);
+        if req.new_secret_key.is_some() {
+            text.push_str(
+                "\n⚠️ **Note:** The new key was provided in this call: store it now, it is \
+                 not shown again. Credentials made with the old key stop working.",
+            );
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: show one service account: parent user, status, effective policy, name, description, expiration. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_get_service_account(
+        &self,
+        Parameters(req): Parameters<AdminAccessKeyRequest>,
+    ) -> String {
+        let path = format!(
+            "/rustfs/admin/v3/info-service-account?accessKey={}",
+            urlencoding::encode(&req.access_key)
+        );
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to read the service account '{}'", req.access_key),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Access Key", req.access_key.clone()),
+            (
+                "Parent User",
+                value
+                    .get("parentUser")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Status",
+                value
+                    .get("accountStatus")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Implied Policy",
+                value
+                    .get("impliedPolicy")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Expiration",
+                value
+                    .get("expiration")
+                    .filter(|v| !v.is_null())
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "none".into()),
+            ),
+        ];
+        Self::admin_json_answer("Service account retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: show one temporary (STS) account: parent user, status, effective policy, expiration. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_temporary_account_info(
+        &self,
+        Parameters(req): Parameters<AdminAccessKeyRequest>,
+    ) -> String {
+        let path = format!(
+            "/rustfs/admin/v3/temporary-account-info?accessKey={}",
+            urlencoding::encode(&req.access_key)
+        );
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to read the temporary account '{}'", req.access_key),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Access Key", req.access_key.clone()),
+            (
+                "Parent User",
+                value
+                    .get("parentUser")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Status",
+                value
+                    .get("accountStatus")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Expiration",
+                value
+                    .get("expiration")
+                    .filter(|v| !v.is_null())
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "none".into()),
+            ),
+        ];
+        Self::admin_json_answer("Temporary account retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: show what kind of identity an access key belongs to (IAM user, service account, or temporary STS credential) with its parent, status, and effective policy. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_get_access_key(
+        &self,
+        Parameters(req): Parameters<AdminAccessKeyRequest>,
+    ) -> String {
+        let path = format!(
+            "/rustfs/admin/v3/info-access-key?accessKey={}",
+            urlencoding::encode(&req.access_key)
+        );
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to read the access key '{}'", req.access_key),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Access Key", req.access_key.clone()),
+            (
+                "Identity Type",
+                value
+                    .get("userType")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Provider",
+                value
+                    .get("userProvider")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("builtin")
+                    .to_string(),
+            ),
+            (
+                "Parent User",
+                value
+                    .get("parentUser")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-")
+                    .to_string(),
+            ),
+            (
+                "Status",
+                value
+                    .get("accountStatus")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+        ];
+        Self::admin_json_answer("Access key retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: list the access keys of several users at once - IAM users, temporary STS credentials, and service accounts, selectable by type. Without arguments it lists the calling identity's keys. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_list_access_keys_bulk(
+        &self,
+        Parameters(req): Parameters<AdminListAccessKeysBulkRequest>,
+    ) -> String {
+        let list_type = req.list_type.as_deref().unwrap_or("all");
+        if !matches!(list_type, "all" | "users-only" | "sts-only" | "svcacc-only") {
+            return format!(
+                "❌ **Invalid list_type '{list_type}'**\n\n\
+                 The type of keys to list is 'all', 'users-only', 'sts-only', or \
+                 'svcacc-only'."
+            );
+        }
+        let all = req.all == Some(true);
+        let users = req.users.clone().unwrap_or_default();
+        if all && !users.is_empty() {
+            return "❌ **Conflicting arguments**\n\n\
+                    Give 'users' or 'all', not both: the bulk listing either names the \
+                    users or covers every one of them."
+                .to_string();
+        }
+        let mut query: Vec<String> = Vec::new();
+        if all {
+            query.push("all=true".to_string());
+        }
+        for user in &users {
+            query.push(format!("users={}", urlencoding::encode(user)));
+        }
+        if list_type != "all" {
+            query.push(format!("listType={list_type}"));
+        }
+        let mut path = "/rustfs/admin/v3/list-access-keys-bulk".to_string();
+        if !query.is_empty() {
+            path.push('?');
+            path.push_str(&query.join("&"));
+        }
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to list the access keys", e),
+        };
+        let mut lines = String::new();
+        let mut total = 0usize;
+        if let Some(per_user) = value.as_object() {
+            for (user, keys) in per_user {
+                if list_type == "users-only" {
+                    total += 1;
+                    lines.push_str(&format!("• {user}: IAM user\n"));
+                    continue;
+                }
+                for (kind, name) in [
+                    ("serviceAccounts", "service account"),
+                    ("stsKeys", "STS credential"),
+                ] {
+                    if let Some(entries) = keys.get(kind).and_then(|v| v.as_array()) {
+                        for entry in entries {
+                            total += 1;
+                            let access_key = entry
+                                .get("accessKey")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("?");
+                            let expiration = entry
+                                .get("expiration")
+                                .filter(|v| !v.is_null())
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("no expiry");
+                            lines.push_str(&format!(
+                                "• {user} / {access_key}: {name}, expires: {expiration}\n"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let fields = vec![("Access Keys", total.to_string())];
+        let mut text = Self::admin_json_answer("Access keys listed!", fields, &value);
+        if !lines.is_empty() {
+            text.push_str(&format!("\n**Keys:**\n{lines}"));
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: delete an empty IAM group. Remove its members first with admin_update_group_members. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_remove_group(
+        &self,
+        Parameters(req): Parameters<AdminGroupRequest>,
+    ) -> String {
+        let group = match Self::admin_group_segment(&req.group) {
+            Ok(group) => group,
+            Err(refusal) => return refusal,
+        };
+        let path = format!("/rustfs/admin/v3/group/{group}");
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.delete_json(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                let mut text = Self::admin_error(
+                    &format!("Failed to delete the IAM group '{}'", req.group),
+                    e,
+                );
+                text.push_str(
+                    "\nℹ️ **Note:** The server deletes empty groups only: remove the \
+                     members first with admin_update_group_members (remove=true).",
+                );
+                return text;
+            }
+        };
+        let fields = vec![("Deleted", format!("IAM group {}", req.group))];
+        Self::admin_json_answer("IAM group deleted!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: add users to, or remove them from, an IAM group (the group is created by the first member add). Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_update_group_members(
+        &self,
+        Parameters(req): Parameters<AdminUpdateGroupMembersRequest>,
+    ) -> String {
+        if req.members.is_empty() {
+            return format!(
+                "❌ **No members given for group '{}'**\n\n\
+                 Name at least one user to {} the group. To delete the group itself, \
+                 remove all members and call admin_remove_group.",
+                req.group,
+                if req.remove { "remove from" } else { "add to" }
+            );
+        }
+        let body = serde_json::json!({
+            "group": req.group,
+            "members": req.members,
+            "groupStatus": "enabled",
+            "isRemove": req.remove,
+        });
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin
+            .put_json("/rustfs/admin/v3/update-group-members", &body)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to {} group '{}'",
+                        if req.remove {
+                            "remove the members from"
+                        } else {
+                            "add the members to"
+                        },
+                        req.group
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Group", req.group.clone()),
+            (
+                if req.remove { "Removed" } else { "Added" },
+                req.members.join(", "),
+            ),
+        ];
+        let mut text = Self::admin_json_answer("Group members updated!", fields, &value);
+        if !req.remove {
+            text.push_str(
+                "\nℹ️ **Note:** Members keep their own policies and gain everything the \
+                 group's policy grants; the group policy is attached with \
+                 admin_set_user_policy (is_group=true).",
+            );
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: enable or disable an IAM group. A disabled group's members lose what the group's policy grants. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_set_group_status(
+        &self,
+        Parameters(req): Parameters<AdminSetGroupStatusRequest>,
+    ) -> String {
+        let Some(status) = Self::admin_account_status(&req.status) else {
+            return format!(
+                "❌ **Invalid status '{}'**\n\n\
+                 The status of a group is 'enabled' or 'disabled'.",
+                req.status
+            );
+        };
+        let path = format!(
+            "/rustfs/admin/v3/set-group-status?group={}&status={status}",
+            urlencoding::encode(&req.group)
+        );
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.put_empty(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to set the status of the IAM group '{}'", req.group),
+                    e,
+                );
+            }
+        };
+        let fields = vec![("Group", req.group.clone()), ("Status", status.to_string())];
+        Self::admin_json_answer("IAM group status set!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: export the whole IAM state (policies, users with secret keys, groups, service accounts, policy mappings) as a ZIP archive saved to a local file. The archive holds every secret key - store it carefully. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_export_iam(
+        &self,
+        Parameters(req): Parameters<AdminExportIamRequest>,
+    ) -> String {
+        let saved: anyhow::Result<_> = async {
+            let admin = self.admin()?;
+            let destination = std::path::PathBuf::from(&req.file_path);
+            let (staged, destination, _) =
+                tokio::task::spawn_blocking(move || crate::s3_client::stage_download(&destination))
+                    .await
+                    .context("IAM export staging task failed")??;
+
+            // The tempfile starts owner-only on Unix. Keep its permissions
+            // even when replacing a destination that other users could read.
+            let (file, staged_path) = staged.into_parts();
+            let mut file = tokio::fs::File::from_std(file);
+            let size = admin.stream_iam_export(&mut file).await?;
+            drop(file);
+            let absolute = destination.to_string_lossy().into_owned();
+            tokio::task::spawn_blocking(move || {
+                staged_path
+                    .persist(destination)
+                    .map_err(|error| error.error)
+            })
+            .await
+            .context("IAM export publication task failed")?
+            .context("Failed to publish the IAM archive")?;
+            Ok((absolute, size))
+        }
+        .await;
+        let (absolute, size) = match saved {
+            Ok(saved) => saved,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to export the IAM state to '{}'", req.file_path),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Saved To", absolute.clone()),
+            ("Size (bytes)", size.to_string()),
+            (
+                "Contents",
+                "policies, users, groups, service accounts, policy mappings".to_string(),
+            ),
+        ];
+        let mut text =
+            Self::admin_json_answer("IAM state exported!", fields, &serde_json::Value::Null);
+        text.push_str(&format!(
+            "\n⚠️ **Note:** The archive at `{absolute}` carries every user's and service \
+             account's secret key. Store it where only admins can read it. Restore it \
+             into a server with admin_import_iam."
+        ));
+        text
+    }
+
+    #[tool(
+        description = "Admin: import IAM entities from a local iam-assets.zip archive (as admin_export_iam saves it): policies (an empty document deletes the policy), users with their secret keys, groups, service accounts, and policy mappings. Existing identities are replaced. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true)
+    )]
+    pub async fn admin_import_iam(
+        &self,
+        Parameters(req): Parameters<AdminImportIamRequest>,
+    ) -> String {
+        // The server refuses imports above 10 MiB of compressed archive.
+        const MAX_IMPORT_BYTES: u64 = 10 * 1024 * 1024;
+        let archive = match tokio::fs::File::open(&req.file_path).await {
+            Ok(file) => file,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to open the archive '{}'", req.file_path),
+                    anyhow::Error::new(e),
+                );
+            }
+        };
+        let metadata = match archive.metadata().await {
+            Ok(metadata) => metadata,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to read the size of '{}'", req.file_path),
+                    anyhow::Error::new(e),
+                );
+            }
+        };
+        if metadata.len() > MAX_IMPORT_BYTES {
+            return format!(
+                "❌ **Archive '{}' is too large**\n\n\
+                 It is {} bytes; the server accepts at most {} bytes of compressed \
+                 archive.",
+                req.file_path,
+                metadata.len(),
+                MAX_IMPORT_BYTES
+            );
+        }
+        if !metadata.is_file() {
+            return format!("❌ **'{}' is not a regular archive file**", req.file_path);
+        }
+        use tokio::io::AsyncReadExt as _;
+        // The file can grow after the metadata lookup. Read at most one
+        // extra byte to distinguish an exact-limit archive from an oversized one.
+        let mut archive = archive.take(MAX_IMPORT_BYTES + 1);
+        let mut payload = Vec::new();
+        if let Err(e) = archive.read_to_end(&mut payload).await {
+            return Self::admin_error(
+                &format!("Failed to read the archive '{}'", req.file_path),
+                anyhow::Error::new(e),
+            );
+        }
+        if payload.len() as u64 > MAX_IMPORT_BYTES {
+            return format!(
+                "❌ **Archive '{}' is too large**\n\nThe server accepts at most {} bytes of compressed archive.",
+                req.file_path, MAX_IMPORT_BYTES
+            );
+        }
+        // A ZIP archive starts with the local file header 'PK\x03\x04' or,
+        // when it holds nothing, with the end-of-archive record 'PK\x05\x06'.
+        if payload.len() < 4 || !payload.starts_with(b"PK") {
+            return format!(
+                "❌ **'{}' is not a ZIP archive**\n\n\
+                 The IAM import expects the iam-assets.zip archive admin_export_iam \
+                 saves, not a JSON document or a single policy file.",
+                req.file_path
+            );
+        }
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.import_iam(payload).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error("Failed to import the IAM state", e);
+            }
+        };
+        let count = |category: &str, entity: &str| -> usize {
+            value
+                .pointer(category)
+                .and_then(|v| v.get(entity))
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0)
+        };
+        let (added, skipped, removed, failed) = (
+            count("/added", "policies")
+                + count("/added", "users")
+                + count("/added", "groups")
+                + count("/added", "serviceAccounts")
+                + count("/added", "userPolicies")
+                + count("/added", "groupPolicies")
+                + count("/added", "stsPolicies"),
+            count("/skipped", "policies")
+                + count("/skipped", "users")
+                + count("/skipped", "groups")
+                + count("/skipped", "serviceAccounts"),
+            count("/removed", "policies")
+                + count("/removed", "users")
+                + count("/removed", "groups")
+                + count("/removed", "serviceAccounts"),
+            count("/failed", "policies")
+                + count("/failed", "users")
+                + count("/failed", "groups")
+                + count("/failed", "serviceAccounts")
+                + count("/failed", "userPolicies")
+                + count("/failed", "groupPolicies")
+                + count("/failed", "stsPolicies"),
+        );
+        let fields = vec![
+            ("Archive", req.file_path.clone()),
+            ("Added", added.to_string()),
+            ("Skipped", skipped.to_string()),
+            ("Removed", removed.to_string()),
+            ("Failed", failed.to_string()),
+        ];
+        let mut text = Self::admin_json_answer("IAM state imported!", fields, &value);
+        if failed > 0 {
+            text.push_str(
+                "\n⚠️ **Note:** Some entities failed - the report in the raw JSON names \
+                 each one and its error. Entries an archive references but does not \
+                 contain are skipped, not failed.",
+            );
+        }
+        text
     }
     #[tool(
         description = "Admin: show the hard quota of one bucket (limit, current usage) as configured on the server. Needs --enable-admin and admin-grade credentials",
@@ -9075,7 +9883,7 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 120);
+        assert_eq!(router.list_all().len(), 132);
 
         // The credential-minting tools are not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
@@ -9101,6 +9909,10 @@ mod tests {
             "admin_list_policies",
             "admin_get_policy",
             "admin_list_service_accounts",
+            "admin_get_service_account",
+            "admin_temporary_account_info",
+            "admin_get_access_key",
+            "admin_list_access_keys_bulk",
             "admin_get_bucket_quota",
             "admin_bucket_quota_stats",
             "admin_list_remote_targets",
@@ -9130,6 +9942,7 @@ mod tests {
             "put_bucket_accelerate_configuration",
             "put_bucket_ownership_controls",
             "delete_bucket_ownership_controls",
+            "admin_export_iam",
             "admin_set_config_kv",
             "admin_delete_config_kv",
             "admin_clear_config_history",
@@ -9798,6 +10611,564 @@ mod tests {
             endpoint.requests()[0].target,
             "/rustfs/admin/v3/quota/probe.bucket-1"
         );
+    }
+
+    /// A server with --enable-admin against a scripted admin endpoint.
+    async fn admin_server(endpoint: &crate::s3_client::fake_s3::FakeS3) -> RustfsMcpServer {
+        RustfsMcpServer::new(Config {
+            access_key_id: Some("key".to_string()),
+            secret_access_key: Some("secret".to_string()),
+            endpoint_url: Some(endpoint.endpoint().to_string()),
+            force_path_style: true,
+            enable_admin: true,
+            ..Config::default()
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_user_status_and_secret_key_hit_their_routes() {
+        use crate::s3_client::fake_s3::{FakeS3, OK};
+
+        let endpoint = FakeS3::start(|_| OK);
+        let server = admin_server(&endpoint).await;
+
+        // An unknown status is refused before anything is signed or sent.
+        let output = server
+            .admin_set_user_status(Parameters(AdminSetUserStatusRequest {
+                access_key: "jane".to_string(),
+                status: "suspended".to_string(),
+            }))
+            .await;
+        assert!(output.contains("Invalid status 'suspended'"), "{output}");
+        assert!(endpoint.requests().is_empty());
+
+        let output = server
+            .admin_set_user_status(Parameters(AdminSetUserStatusRequest {
+                access_key: "jane".to_string(),
+                status: "disabled".to_string(),
+            }))
+            .await;
+        assert!(output.contains("IAM user status set!"), "{output}");
+        let request = &endpoint.requests()[0];
+        assert_eq!(request.method, "PUT");
+        assert_eq!(
+            request.target,
+            "/rustfs/admin/v3/set-user-status?accessKey=jane&status=disabled"
+        );
+
+        // A short secret is refused locally; a valid one travels in the body.
+        let output = server
+            .admin_set_user_secret_key(Parameters(AdminSetUserSecretKeyRequest {
+                access_key: "jane".to_string(),
+                secret_key: "short".to_string(),
+            }))
+            .await;
+        assert!(output.contains("too short"), "{output}");
+
+        let output = server
+            .admin_set_user_secret_key(Parameters(AdminSetUserSecretKeyRequest {
+                access_key: "jane doe".to_string(),
+                secret_key: "correct-horse-battery".to_string(),
+            }))
+            .await;
+        assert!(output.contains("secret key replaced!"), "{output}");
+        let request = &endpoint.requests()[1];
+        assert_eq!(request.method, "PUT");
+        assert_eq!(
+            request.target,
+            "/rustfs/admin/v3/set-user-secret-key?accessKey=jane%20doe"
+        );
+        assert_eq!(
+            request.body_text(),
+            r#"{"secret_key":"correct-horse-battery"}"#
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_update_service_account_sends_only_the_given_fields() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|_| Answer::ok("null"));
+        let server = admin_server(&endpoint).await;
+
+        // Nothing given: the call is refused before anything is sent.
+        let output = server
+            .admin_update_service_account(Parameters(AdminUpdateServiceAccountRequest {
+                access_key: "svc-1".to_string(),
+                new_secret_key: None,
+                new_status: None,
+                new_name: None,
+                new_description: None,
+                new_policy: None,
+            }))
+            .await;
+        assert!(output.contains("Nothing to update"), "{output}");
+        assert!(endpoint.requests().is_empty());
+
+        // A bad status is refused locally; a short secret likewise.
+        for make_failure in [
+            |req: &mut AdminUpdateServiceAccountRequest| req.new_status = Some("on".into()),
+            |req: &mut AdminUpdateServiceAccountRequest| req.new_secret_key = Some("tiny".into()),
+        ] {
+            let mut request = AdminUpdateServiceAccountRequest {
+                access_key: "svc-1".to_string(),
+                new_secret_key: None,
+                new_status: None,
+                new_name: None,
+                new_description: None,
+                new_policy: None,
+            };
+            make_failure(&mut request);
+            let output = server
+                .admin_update_service_account(Parameters(request))
+                .await;
+            assert!(output.starts_with("❌"), "{output}");
+        }
+        assert!(endpoint.requests().is_empty(), "refusals send nothing");
+
+        let output = server
+            .admin_update_service_account(Parameters(AdminUpdateServiceAccountRequest {
+                access_key: "svc/1".to_string(),
+                new_secret_key: Some("rotated-secret-1".to_string()),
+                new_status: Some("disabled".to_string()),
+                new_name: None,
+                new_description: Some("for the nightly job".to_string()),
+                new_policy: Some(
+                    [
+                        ("Version".to_string(), serde_json::json!("2012-10-17")),
+                        ("Statement".to_string(), serde_json::json!([])),
+                    ]
+                    .into_iter()
+                    .collect(),
+                ),
+            }))
+            .await;
+        assert!(output.contains("Service account updated!"), "{output}");
+        assert!(output.contains("rotated"), "{output}");
+        assert!(output.contains("store it now"), "{output}");
+        let request = &endpoint.requests()[0];
+        assert_eq!(request.method, "POST");
+        assert_eq!(
+            request.target,
+            "/rustfs/admin/v3/update-service-account?accessKey=svc%2F1"
+        );
+        let sent: serde_json::Value = serde_json::from_str(&request.body_text()).unwrap();
+        assert_eq!(
+            sent,
+            serde_json::json!({
+                "newSecretKey": "rotated-secret-1",
+                "newStatus": "disabled",
+                "newDescription": "for the nightly job",
+                "newPolicy": {"Version": "2012-10-17", "Statement": []},
+            })
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_service_account_reads_hit_their_routes() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| match request.target.as_str() {
+            t if t.starts_with("/rustfs/admin/v3/info-service-account") => Answer::ok(
+                r#"{"parentUser":"jane","accountStatus":"enabled","impliedPolicy":true,
+                    "name":"nightly","expiration":null}"#,
+            ),
+            t if t.starts_with("/rustfs/admin/v3/temporary-account-info") => Answer::ok(
+                r#"{"parentUser":"sts-user","accountStatus":"enabled","impliedPolicy":false,
+                    "expiration":"2026-12-06T00:00:00Z"}"#,
+            ),
+            _ => Answer::ok(
+                r#"{"accessKey":"key-1","userType":"svc","userProvider":"ldap",
+                    "parentUser":"jane","accountStatus":"enabled"}"#,
+            ),
+        });
+        let server = admin_server(&endpoint).await;
+        let key = |name: &str| {
+            Parameters(AdminAccessKeyRequest {
+                access_key: name.to_string(),
+            })
+        };
+
+        let output = server.admin_get_service_account(key("svc-1")).await;
+        assert!(output.contains("Service account retrieved!"), "{output}");
+        assert!(output.contains("**Parent User:** jane"), "{output}");
+        assert!(output.contains("**Implied Policy:** true"), "{output}");
+        assert!(output.contains("**Expiration:** none"), "{output}");
+
+        let output = server.admin_temporary_account_info(key("sts-key")).await;
+        assert!(output.contains("Temporary account retrieved!"), "{output}");
+        assert!(
+            output.contains("**Expiration:** \"2026-12-06T00:00:00Z\""),
+            "{output}"
+        );
+
+        let output = server.admin_get_access_key(key("key-1")).await;
+        assert!(output.contains("Access key retrieved!"), "{output}");
+        assert!(output.contains("**Identity Type:** svc"), "{output}");
+        assert!(output.contains("**Provider:** ldap"), "{output}");
+
+        let targets: Vec<String> = endpoint
+            .requests()
+            .iter()
+            .map(|request| request.target.clone())
+            .collect();
+        assert_eq!(
+            targets,
+            [
+                "/rustfs/admin/v3/info-service-account?accessKey=svc-1",
+                "/rustfs/admin/v3/temporary-account-info?accessKey=sts-key",
+                "/rustfs/admin/v3/info-access-key?accessKey=key-1",
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_list_access_keys_bulk_builds_the_query_and_validates() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            // The server answers only the key kinds the listType asks for.
+            let svc = serde_json::json!([{"accessKey":"svc-a","parentUser":"alice",
+                "accountStatus":"enabled","impliedPolicy":true,"expiration":null}]);
+            let sts = serde_json::json!([{"accessKey":"sts-a","parentUser":"alice",
+                "accountStatus":"enabled","impliedPolicy":true,
+                "expiration":"2026-12-06T00:00:00Z"}]);
+            let (service_accounts, sts_keys) = match request.query("listType") {
+                Some("svcacc-only") => (svc, serde_json::json!([])),
+                Some("sts-only") => (serde_json::json!([]), sts),
+                Some("users-only") => (serde_json::json!([]), serde_json::json!([])),
+                _ => (svc, sts),
+            };
+            Answer::ok(
+                serde_json::json!({
+                    "alice": {"serviceAccounts": service_accounts, "stsKeys": sts_keys},
+                    "bob": {"serviceAccounts": [], "stsKeys": []},
+                })
+                .to_string(),
+            )
+        });
+        let server = admin_server(&endpoint).await;
+        let make = |users: Option<Vec<&str>>, all: Option<bool>, list_type: Option<&str>| {
+            Parameters(AdminListAccessKeysBulkRequest {
+                users: users.map(|names| names.into_iter().map(str::to_string).collect()),
+                all,
+                list_type: list_type.map(str::to_string),
+            })
+        };
+
+        // Local refusals: a bad list type, and users combined with all.
+        for request in [
+            make(None, None, Some("keys")),
+            make(Some(["a"].into()), Some(true), None),
+        ] {
+            let output = server.admin_list_access_keys_bulk(request).await;
+            assert!(output.starts_with("❌"), "{output}");
+        }
+        assert!(endpoint.requests().is_empty(), "refusals send nothing");
+
+        // Without arguments the server decides: no query at all.
+        let output = server
+            .admin_list_access_keys_bulk(make(None, None, None))
+            .await;
+        assert!(output.contains("Access keys listed!"), "{output}");
+        assert_eq!(
+            endpoint.requests()[0].target,
+            "/rustfs/admin/v3/list-access-keys-bulk"
+        );
+
+        let output = server
+            .admin_list_access_keys_bulk(make(
+                Some(["al ice", "bob"].into()),
+                None,
+                Some("svcacc-only"),
+            ))
+            .await;
+        assert!(output.contains("**Access Keys:** 1"), "{output}");
+        assert!(
+            output.contains("• alice / svc-a: service account"),
+            "{output}"
+        );
+        assert!(
+            !output.contains(": STS credential"),
+            "the curated lines of a svcacc-only list name no STS key: {output}"
+        );
+        assert_eq!(
+            endpoint.requests()[1].target,
+            "/rustfs/admin/v3/list-access-keys-bulk?users=al%20ice&users=bob&listType=svcacc-only"
+        );
+
+        let output = server
+            .admin_list_access_keys_bulk(make(None, Some(true), Some("sts-only")))
+            .await;
+        assert!(output.contains("**Access Keys:** 1"), "{output}");
+        assert!(
+            output.contains("• alice / sts-a: STS credential"),
+            "{output}"
+        );
+        assert_eq!(
+            endpoint.requests()[2].target,
+            "/rustfs/admin/v3/list-access-keys-bulk?all=true&listType=sts-only"
+        );
+
+        let output = server
+            .admin_list_access_keys_bulk(make(None, Some(true), Some("users-only")))
+            .await;
+        assert!(output.contains("**Access Keys:** 2"), "{output}");
+        assert!(output.contains("• alice: IAM user"), "{output}");
+        assert!(output.contains("• bob: IAM user"), "{output}");
+        assert_eq!(
+            endpoint.requests()[3].target,
+            "/rustfs/admin/v3/list-access-keys-bulk?all=true&listType=users-only"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_group_tools_hit_their_routes() {
+        use crate::s3_client::fake_s3::{FakeS3, OK};
+
+        let endpoint = FakeS3::start(|_| OK);
+        let server = admin_server(&endpoint).await;
+
+        // A group name that cannot be a path segment is refused locally.
+        for group in ["", "dev/ops", "a".repeat(257).as_str()] {
+            let output = server
+                .admin_remove_group(Parameters(AdminGroupRequest {
+                    group: group.to_string(),
+                }))
+                .await;
+            assert!(
+                output.starts_with("❌ **Invalid group name"),
+                "{group}: {output}"
+            );
+        }
+        assert!(endpoint.requests().is_empty());
+
+        let output = server
+            .admin_remove_group(Parameters(AdminGroupRequest {
+                group: "dev team".to_string(),
+            }))
+            .await;
+        assert!(output.contains("IAM group deleted!"), "{output}");
+        let request = &endpoint.requests()[0];
+        assert_eq!(request.method, "DELETE");
+        assert_eq!(request.target, "/rustfs/admin/v3/group/dev%20team");
+
+        // No members named: refused before anything is sent.
+        let output = server
+            .admin_update_group_members(Parameters(AdminUpdateGroupMembersRequest {
+                group: "dev team".to_string(),
+                members: Vec::new(),
+                remove: false,
+            }))
+            .await;
+        assert!(output.contains("No members given"), "{output}");
+
+        let output = server
+            .admin_update_group_members(Parameters(AdminUpdateGroupMembersRequest {
+                group: "dev team".to_string(),
+                members: ["jane".to_string(), "john".to_string()].into(),
+                remove: false,
+            }))
+            .await;
+        assert!(output.contains("Group members updated!"), "{output}");
+        assert!(output.contains("**Added:** jane, john"), "{output}");
+        let request = &endpoint.requests()[1];
+        assert_eq!(request.method, "PUT");
+        assert_eq!(request.target, "/rustfs/admin/v3/update-group-members");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&request.body_text()).unwrap(),
+            serde_json::json!({
+                "group": "dev team",
+                "members": ["jane", "john"],
+                "groupStatus": "enabled",
+                "isRemove": false,
+            })
+        );
+
+        let output = server
+            .admin_update_group_members(Parameters(AdminUpdateGroupMembersRequest {
+                group: "dev team".to_string(),
+                members: ["john".to_string()].into(),
+                remove: true,
+            }))
+            .await;
+        assert!(output.contains("**Removed:** john"), "{output}");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&endpoint.requests()[2].body).unwrap()["isRemove"],
+            true
+        );
+
+        // An unknown group status is refused locally.
+        let output = server
+            .admin_set_group_status(Parameters(AdminSetGroupStatusRequest {
+                group: "dev team".to_string(),
+                status: "paused".to_string(),
+            }))
+            .await;
+        assert!(output.contains("Invalid status 'paused'"), "{output}");
+
+        let output = server
+            .admin_set_group_status(Parameters(AdminSetGroupStatusRequest {
+                group: "dev team".to_string(),
+                status: "disabled".to_string(),
+            }))
+            .await;
+        assert!(output.contains("IAM group status set!"), "{output}");
+        let request = &endpoint.requests()[3];
+        assert_eq!(request.method, "PUT");
+        assert_eq!(
+            request.target,
+            "/rustfs/admin/v3/set-group-status?group=dev%20team&status=disabled"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_iam_export_and_import_move_the_local_archive() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        // Exercise an export larger than the buffered admin response cap
+        // and an import at the exact compressed size limit.
+        let mut archive = vec![0; 10 * 1024 * 1024];
+        archive[..4].copy_from_slice(b"PK\x03\x04");
+        let endpoint = FakeS3::start({
+            let archive = archive.clone();
+            move |request| match request.method.as_str() {
+                "GET" => Answer::binary(archive.clone()),
+                _ => Answer::ok(
+                    r#"{"skipped":{"policies":[],"users":[],"groups":[],"serviceAccounts":[]},
+                        "removed":{"policies":["old"],"users":[],"groups":[],"serviceAccounts":[]},
+                        "added":{"policies":["new"],"users":["jane"],"groups":[],"serviceAccounts":[]},
+                        "failed":{"policies":[],"users":[]}}"#,
+                ),
+            }
+        });
+        let server = admin_server(&endpoint).await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let path = dir.path().join("iam-assets.zip");
+        tokio::fs::write(&path, b"previous archive").await.unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+                .await
+                .unwrap();
+        }
+        let output = server
+            .admin_export_iam(Parameters(AdminExportIamRequest {
+                file_path: path.display().to_string(),
+            }))
+            .await;
+        assert!(output.contains("IAM state exported!"), "{output}");
+        assert!(output.contains("secret key"), "{output}");
+        let saved = tokio::fs::read(&path).await.unwrap();
+        assert!(saved == archive, "the archive reaches the file untouched");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = tokio::fs::metadata(&path)
+                .await
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        // The import refuses anything that is not a ZIP archive, and an
+        // archive larger than the server accepts, before sending.
+        let not_a_zip = dir.path().join("policies.json");
+        tokio::fs::write(&not_a_zip, b"{\"policies\": {}}")
+            .await
+            .unwrap();
+        let output = server
+            .admin_import_iam(Parameters(AdminImportIamRequest {
+                file_path: not_a_zip.display().to_string(),
+            }))
+            .await;
+        assert!(output.contains("is not a ZIP archive"), "{output}");
+        assert_eq!(endpoint.requests().len(), 1, "refusals send nothing");
+
+        let too_large = dir.path().join("huge.zip");
+        tokio::fs::write(&too_large, vec![0u8; 10 * 1024 * 1024 + 1])
+            .await
+            .unwrap();
+        let output = server
+            .admin_import_iam(Parameters(AdminImportIamRequest {
+                file_path: too_large.display().to_string(),
+            }))
+            .await;
+        assert!(output.contains("too large"), "{output}");
+        assert_eq!(endpoint.requests().len(), 1, "refusals send nothing");
+
+        let output = server
+            .admin_import_iam(Parameters(AdminImportIamRequest {
+                file_path: path.display().to_string(),
+            }))
+            .await;
+        assert!(output.contains("IAM state imported!"), "{output}");
+        assert!(output.contains("**Added:** 2"), "{output}");
+        assert!(output.contains("**Removed:** 1"), "{output}");
+        assert_eq!(endpoint.requests()[1].method, "PUT");
+        assert_eq!(endpoint.requests()[1].target, "/rustfs/admin/v3/import-iam");
+        assert!(
+            endpoint.requests()[1].body == archive,
+            "the bytes travel as they are"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_admin_iam_export_keeps_the_previous_archive_on_interruption() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let backend = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\nPK\x03\x04",
+                )
+                .await
+                .unwrap();
+        });
+        let server = RustfsMcpServer::new(Config {
+            endpoint_url: Some(endpoint),
+            access_key_id: Some("test_key".into()),
+            secret_access_key: Some("test_secret".into()),
+            enable_admin: true,
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("iam-assets.zip");
+        tokio::fs::write(&path, b"previous archive").await.unwrap();
+
+        let output = server
+            .admin_export_iam(Parameters(AdminExportIamRequest {
+                file_path: path.display().to_string(),
+            }))
+            .await;
+
+        backend.await.unwrap();
+        assert!(
+            output.contains("Failed to read the IAM archive"),
+            "{output}"
+        );
+        assert_eq!(tokio::fs::read(path).await.unwrap(), b"previous archive");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
