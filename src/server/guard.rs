@@ -467,7 +467,7 @@ mod tests {
     /// `admin_` prefix counts as a read for `--read-only`, so a tool that
     /// changes something has to be named here — or start with `add_`,
     /// `delete_`, or `set_`, which the guard reads as a change too.
-    const CHANGING_ADMIN_TOOLS: [&str; 18] = [
+    const CHANGING_ADMIN_TOOLS: [&str; 17] = [
         "admin_add_user",
         "admin_delete_user",
         "admin_set_user_policy",
@@ -483,7 +483,6 @@ mod tests {
         "admin_remove_remote_target",
         "admin_set_notification_target",
         "admin_remove_notification_target",
-        "admin_reset_notification_target",
         "admin_set_audit_target",
         "admin_remove_audit_target",
     ];
@@ -528,8 +527,8 @@ mod tests {
             );
         }
         // Reads and changes together: the admin surface of this release.
-        assert_eq!(admin_tools.len(), 42);
-        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 18);
+        assert_eq!(admin_tools.len(), 41);
+        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 17);
     }
 
     /// Credential issuance and user secret changes are unavailable under

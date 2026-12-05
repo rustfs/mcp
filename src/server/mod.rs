@@ -8512,52 +8512,6 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: reset a notification target instance. The server implements the reset route as a removal of the instance (the same operation as admin_remove_notification_target, kept for consoles that call the reset suffix). Needs --enable-admin and admin-grade credentials; the notify module must be enabled on the server (RUSTFS_NOTIFY_ENABLE=true)",
-        annotations(destructive_hint = true, idempotent_hint = true)
-    )]
-    pub async fn admin_reset_notification_target(
-        &self,
-        Parameters(req): Parameters<AdminTargetNameRequest>,
-    ) -> String {
-        let (target_type, target_name) =
-            match Self::admin_target_segments(&req.target_type, &req.target_name) {
-                Ok(segments) => segments,
-                Err(refusal) => return refusal,
-            };
-        let path = format!("/rustfs/admin/v3/target/{target_type}/{target_name}/reset");
-        let admin = match self.admin() {
-            Ok(admin) => admin,
-            Err(e) => return Self::admin_error("The admin API is not available", e),
-        };
-        let value = match admin.delete_json(&path).await {
-            Ok(v) => v,
-            Err(e) => {
-                return Self::admin_error(
-                    &format!(
-                        "Failed to reset the {} target '{}'",
-                        req.target_type, req.target_name
-                    ),
-                    e,
-                );
-            }
-        };
-        let fields = vec![
-            ("Target", req.target_name.clone()),
-            ("Type", req.target_type.clone()),
-            (
-                "Reset",
-                "removed the instance (the server's reset semantics)".to_string(),
-            ),
-        ];
-        let mut text = Self::admin_json_answer("Notification target reset!", fields, &value);
-        text.push_str(
-            "\nℹ️ **Note:** On this server resetting a notification target removes its \
-             configuration - the same operation as admin_remove_notification_target.",
-        );
-        text
-    }
-
-    #[tool(
         description = "Admin: list the audit targets configured on the server (webhook, Kafka, AMQP, ...) with their health and configuration source. Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
     )]
@@ -9167,7 +9121,7 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 122);
+        assert_eq!(router.list_all().len(), 121);
 
         // The credential-minting tool is not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
@@ -10403,21 +10357,8 @@ mod tests {
             "/rustfs/admin/v3/target/notify_kafka/legacy"
         );
 
-        // The reset route of the same handler answers the reset tool.
-        let output = server
-            .admin_reset_notification_target(Parameters(AdminTargetNameRequest {
-                target_type: "notify_webhook".to_string(),
-                target_name: "primary-hook".to_string(),
-            }))
-            .await;
-        assert!(output.contains("Notification target reset!"), "{output}");
-        assert!(output.contains("removes its configuration"), "{output}");
-        let request = &endpoint.requests()[2];
-        assert_eq!(request.method, "DELETE");
-        assert_eq!(
-            request.target,
-            "/rustfs/admin/v3/target/notify_webhook/primary-hook/reset"
-        );
+        // The reset route shares the removal handler, so the reset suffix
+        // needs no tool of its own: the removal above already covers it.
 
         // A path met character in the type or name is refused unsigned.
         let output = server
@@ -10427,7 +10368,7 @@ mod tests {
             }))
             .await;
         assert!(output.contains("Invalid target type"), "{output}");
-        assert_eq!(endpoint.requests().len(), 3, "refusals sent nothing");
+        assert_eq!(endpoint.requests().len(), 2, "refusals sent nothing");
     }
 
     #[tokio::test(flavor = "multi_thread")]

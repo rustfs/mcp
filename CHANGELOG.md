@@ -6,10 +6,10 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
-- Admin API tools for remote tiers and replication, notification, and audit targets behind `--enable-admin` (14 tools, 122 total; hidden and refused by default as before):
+- Admin API tools for remote tiers and replication, notification, and audit targets behind `--enable-admin` (13 tools, 121 total; hidden and refused by default as before):
   - Remote tiers (ILM transition destinations): `admin_add_tier` (minio, s3, r2, wasabi, rustfs, aliyun, tencent, huaweicloud, azure, gcs — the remote credentials travel once and are never echoed back), `admin_remove_tier`, and the `admin_tier_stats` read (stored inventory, 24-hour transitions, scanner and node coverage)
   - Site replication remote targets and metrics: `admin_set_remote_target` (create or partial-update with the MinIO wire body, answering the target ARN), `admin_remove_remote_target`, and the `admin_replication_metrics`, `admin_replication_diff`, and `admin_replication_mrf` reads (per-target counters, pending/failed versions, durable recovery backlog). The diff and MRF tools read the server's aggregate JSON envelope so each answer stays one document; the diff is a read despite its POST route
-  - Notification target instances: `admin_set_notification_target` (key/value configuration, validated and enabled server-side), `admin_remove_notification_target`, and `admin_reset_notification_target` (the server's reset route is a removal)
+  - Notification target instances: `admin_set_notification_target` (key/value configuration, validated and enabled server-side), and `admin_remove_notification_target` (the server's reset route shares the removal handler, so no reset tool)
   - Audit target instances: `admin_list_audit_targets`, `admin_set_audit_target`, and `admin_remove_audit_target` (the server's removal route carries the reset suffix)
   - Eight of them read and nine change something; the new reads are served under `--read-only` with the other admin reads, and the bucket allowlist still applies to every local bucket the new tools name (a tier's remote bucket is outside the cluster and stays ungoverned)
 
