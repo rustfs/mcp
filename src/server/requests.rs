@@ -2819,3 +2819,137 @@ pub struct AdminSetBucketQuotaRequest {
     )]
     pub quota: i64,
 }
+
+/// Request payload for exporting the bucket metadata archive.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminExportBucketMetadataRequest {
+    #[serde(default)]
+    #[schemars(description = "Optional name of one S3 bucket to export (default: every bucket)")]
+    pub bucket_name: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Set true to export in diagnostic mode: unreadable configurations are listed in a manifest inside the archive instead of failing the export, and the entries land under a diagnostic/ prefix"
+    )]
+    pub diagnostic: Option<bool>,
+    #[schemars(description = "Local file path the ZIP archive is saved to")]
+    pub file_path: String,
+}
+
+/// Request payload for importing the bucket metadata archive.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminImportBucketMetadataRequest {
+    #[schemars(
+        description = "Local path of the bucket metadata ZIP archive to import, as admin_export_bucket_metadata saves it"
+    )]
+    pub file_path: String,
+}
+
+/// Request payload for recovering an orphaned bucket.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminRecoverOrphanedBucketRequest {
+    #[schemars(description = "Name of the orphaned S3 bucket to recover")]
+    pub bucket_name: String,
+    #[schemars(
+        description = "UUID of the bucket incarnation the recovery expects to retire, e.g. 7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c; the recovery is refused unless the metadata still carries that incarnation"
+    )]
+    pub expected_incarnation_id: String,
+}
+
+/// Request payload for setting the ETag algorithm of a bucket.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminSetBucketEtagRequest {
+    #[schemars(description = "Name of the S3 bucket")]
+    pub bucket_name: String,
+    #[schemars(
+        description = "ETag algorithm for objects written without Content-MD5: md5 (the default) or xxh3"
+    )]
+    pub algorithm: String,
+}
+
+/// Request payload for configuring the on-demand migration source of a bucket.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminOnDemandMigrateRequest {
+    #[schemars(description = "Name of the S3 bucket to configure")]
+    pub bucket_name: String,
+    #[schemars(
+        description = "On-demand migration configuration as a JSON object the server validates: provider (aws, azure, gcs, gcs_native, ...), endpoint, region, source bucket, path_style, credentials, tls; see the RustFS admin API for the exact schema"
+    )]
+    pub config: std::collections::BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    #[schemars(
+        description = "Set true to validate and probe the configuration without saving it (the server's dry-run mode)"
+    )]
+    pub dry_run: Option<bool>,
+}
+
+/// Request payload for starting or canceling the on-demand backfill job.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminOnDemandBackfillRequest {
+    #[schemars(description = "Name of the S3 bucket whose backfill job is controlled")]
+    pub bucket_name: String,
+    #[schemars(description = "Control to run: start or cancel")]
+    pub operation: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional prefix to scope the backfill to, e.g. photos/ (an empty string means no prefix; start only)"
+    )]
+    pub prefix: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "What to do with a listed key that already exists locally: always (default, a current local version means the key is done) or etag_or_size (re-pull when the recorded source ETag or size differs; start only)"
+    )]
+    pub skip_existing: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Set true to walk the plan without pulling anything (start only)")]
+    pub dry_run: Option<bool>,
+}
+
+/// Request payload for the integrity inventory of a bucket.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIntegrityInventoryRequest {
+    #[schemars(description = "Name of the S3 bucket to inspect")]
+    pub bucket_name: String,
+    #[serde(default)]
+    #[schemars(description = "Optional prefix to scope the inventory to")]
+    pub prefix: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional key the listing continues after (pagination marker)")]
+    pub key_marker: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional version marker that pairs with key_marker")]
+    pub version_marker: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional page size (default 100)")]
+    pub limit: Option<i32>,
+}
+
+/// Request payload for creating an integrity job.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIntegrityJobCreateRequest {
+    #[schemars(description = "Name of the S3 bucket the job reads from")]
+    pub bucket_name: String,
+    #[schemars(
+        description = "Integrity job request as a JSON object: mode (audit or migrate), items (1-64 objects with key, optional version_id, expected_sha256, and for migrate a distinct target_key), bytes_per_second (64 KiB/s to 1 GiB/s), and max_object_bytes"
+    )]
+    pub job: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+/// Request payload naming one integrity job of a bucket.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIntegrityJobStatusRequest {
+    #[schemars(description = "Name of the S3 bucket the job belongs to")]
+    pub bucket_name: String,
+    #[schemars(description = "UUID of the integrity job")]
+    pub job_id: String,
+}
+
+/// Request payload for pausing, resuming, or canceling an integrity job.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIntegrityJobControlRequest {
+    #[schemars(description = "Name of the S3 bucket the job belongs to")]
+    pub bucket_name: String,
+    #[schemars(description = "UUID of the integrity job")]
+    pub job_id: String,
+    #[schemars(description = "Control to run: pause, resume, or cancel")]
+    pub operation: String,
+}

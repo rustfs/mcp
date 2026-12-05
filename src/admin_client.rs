@@ -136,6 +136,19 @@ impl AdminClient {
     /// `path_and_query` is the already-encoded path with optional query,
     /// e.g. `/rustfs/admin/v3/info`.
     async fn request(&self, method: &str, path_and_query: &str, payload: Vec<u8>) -> Result<Value> {
+        let (parts, body) = self.request_raw(method, path_and_query, payload).await?;
+        Self::parse_json_answer(&parts, &body)
+    }
+
+    /// Issue one signed admin request and answer the raw response, status
+    /// errors included: a non-success status turns into an error quoting a
+    /// bounded excerpt of the body.
+    async fn request_raw(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        payload: Vec<u8>,
+    ) -> Result<(http::response::Parts, Vec<u8>)> {
         debug!("Admin request: {} {}", method, path_and_query);
         anyhow::ensure!(
             path_and_query.starts_with('/'),
@@ -216,13 +229,20 @@ impl AdminClient {
             });
             return Err(anyhow::Error::msg(message));
         }
+        Ok((parts, body))
+    }
 
+    /// Parse one successful answer as JSON. Several admin writes answer
+    /// `200` with an empty body; a successful call with nothing to say
+    /// comes back as JSON null.
+    fn parse_json_answer(parts: &http::response::Parts, body: &[u8]) -> Result<Value> {
+        let status = parts.status;
         // Several admin writes answer `200` with an empty body; a
         // successful call with nothing to say comes back as JSON null.
         if body.is_empty() {
             return Ok(Value::Null);
         }
-        serde_json::from_slice(&body).with_context(|| {
+        serde_json::from_slice(body).with_context(|| {
             let content_type = parts
                 .headers
                 .get(CONTENT_TYPE)
@@ -267,6 +287,14 @@ impl AdminClient {
         self.request("GET", path_and_query, Vec::new()).await
     }
 
+    /// GET an admin path and answer the raw body, whatever format the
+    /// route speaks: the bucket metadata export, for one, answers a ZIP
+    /// archive that no JSON parser can read.
+    pub async fn get_bytes(&self, path_and_query: &str) -> Result<Vec<u8>> {
+        let (_parts, body) = self.request_raw("GET", path_and_query, Vec::new()).await?;
+        Ok(body)
+    }
+
     /// POST a JSON body to an admin path and parse the JSON answer.
     pub async fn post_json(&self, path: &str, body: &Value) -> Result<Value> {
         let payload =
@@ -279,6 +307,14 @@ impl AdminClient {
         let payload =
             serde_json::to_vec(body).context("Failed to encode the admin request body")?;
         self.request("PUT", path_and_query, payload).await
+    }
+
+    /// PUT raw bytes to an admin path and parse the JSON answer: the
+    /// bucket metadata import uploads a ZIP archive and is answered with
+    /// an empty body.
+    pub async fn put_bytes(&self, path_and_query: &str, payload: Vec<u8>) -> Result<Value> {
+        let (parts, body) = self.request_raw("PUT", path_and_query, payload).await?;
+        Self::parse_json_answer(&parts, &body)
     }
 
     /// PUT to an admin path without a body and parse the JSON answer.
@@ -327,6 +363,25 @@ pub fn is_valid_bucket_name(bucket: &str) -> bool {
     }) && !bucket.contains("..")
         && !bucket.contains(".-")
         && !bucket.contains("-.")
+}
+
+/// Whether `value` is the textual form of a UUID (8-4-4-4-12 hex digits)
+/// and not the nil UUID: the admin routes that take a UUID — a job id or
+/// an expected bucket incarnation — refuse everything else, so a caller
+/// hears the real complaint before a request is signed.
+pub fn is_uuid_string(value: &str) -> bool {
+    let groups = value.split('-').collect::<Vec<_>>();
+    if groups.len() != 5
+        || !(groups[0].len() == 8
+            && groups[1].len() == 4
+            && groups[2].len() == 4
+            && groups[3].len() == 4
+            && groups[4].len() == 12)
+    {
+        return false;
+    }
+    let hex = groups.concat();
+    hex.chars().all(|c| c.is_ascii_hexdigit()) && hex.chars().any(|c| c != '0')
 }
 
 #[cfg(test)]
@@ -603,6 +658,68 @@ mod tests {
         assert_eq!(requests[0].method, "POST");
         assert_eq!(requests[0].target, "/rustfs/admin/v3/example");
         assert_eq!(requests[0].body_text(), body.to_string());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_get_bytes_answers_the_raw_body_without_parsing() {
+        // The bucket metadata export answers a ZIP archive, not JSON.
+        let archive: Vec<u8> = [b'P', b'K', 3, 4, 0, 1, 2, 3].into_iter().collect();
+        let endpoint = FakeS3::start({
+            let archive = archive.clone();
+            move |_| Answer::binary(archive.clone())
+        });
+        let client = client(endpoint.endpoint(), None);
+
+        let answered = client
+            .get_bytes("/rustfs/admin/v3/export-bucket-metadata")
+            .await
+            .expect("the raw answer is returned");
+
+        assert_eq!(answered, archive);
+        assert_eq!(
+            endpoint.requests()[0].target,
+            "/rustfs/admin/v3/export-bucket-metadata"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_put_bytes_sends_raw_bytes_and_parses_the_answer() {
+        let endpoint = FakeS3::start(|_| Answer::ok(""));
+        let client = client(endpoint.endpoint(), None);
+        let archive: Vec<u8> = [b'P', b'K', 5, 6].into_iter().collect();
+
+        let value = client
+            .put_bytes("/rustfs/admin/v3/import-bucket-metadata", archive.clone())
+            .await
+            .expect("the empty answer is null");
+
+        assert!(value.is_null());
+        let request = &endpoint.requests()[0];
+        assert_eq!(request.method, "PUT");
+        assert_eq!(request.target, "/rustfs/admin/v3/import-bucket-metadata");
+        assert_eq!(request.body, archive);
+    }
+
+    #[test]
+    fn test_uuid_strings_the_admin_routes_accept() {
+        for value in [
+            "7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c",
+            "00000000-0000-0000-0000-000000000001",
+            "7B2E1C5A-9F3D-4A8B-B6C1-2E9F0A7D8E4C",
+        ] {
+            assert!(is_uuid_string(value), "{value}");
+        }
+        for value in [
+            "",
+            "not-a-uuid",
+            "7b2e1c5a9f3d4a8bb6c12e9f0a7d8e4c",
+            "7b2e1c5a-9f3d-4a8b-b6c1",
+            "7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c0",
+            "7b2e1c5a_9f3d-4a8b-b6c1-2e9f0a7d8e4c",
+            "00000000-0000-0000-0000-000000000000",
+        ] {
+            assert!(!is_uuid_string(value), "{value}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

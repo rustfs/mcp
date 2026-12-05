@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Added
+
+- Sixteen bucket-operations admin tools behind `--enable-admin`: bucket metadata export to and import from a local ZIP archive (`admin_export_bucket_metadata` with an optional bucket filter and diagnostic mode, `admin_import_bucket_metadata`), generation-fenced orphaned-bucket recovery (`admin_recover_orphaned_bucket`), the per-bucket durability tier read (`admin_bucket_durability`), the bucket ETag algorithm (`admin_get_bucket_etag`, `admin_set_bucket_etag` md5/xxh3, `admin_delete_bucket_etag`), on-demand migration (`admin_on_demand_migrate` configures and probes the external source with an optional dry run, `admin_on_demand_migration_status`, `admin_on_demand_backfill` starts or cancels the bulk pull), integrity inspection and jobs (`admin_integrity_readiness`, `admin_integrity_inventory`, `admin_integrity_job_create`, `admin_integrity_job_status`, `admin_integrity_job_control` pause/resume/cancel), and the hourly lifecycle rules read (`admin_get_hourly_lifecycle`). Eight of them read and eight change something; under `--read-only` only the reads are served. Bucket names and UUID parameters (incarnation and job ids) are validated before a request is signed, and the archive tools save to or read from a local `file_path`
+
 ### Dependencies
 
 - Widen the direct `http` requirement to `1.6`, the version the AWS SDK stack already resolves to; `cargo update` and `cargo upgrade` report every other dependency current, and the lockfile is unchanged

@@ -30,8 +30,9 @@ pub(super) const BUCKET_ARGUMENT_FIELDS: [&str; 4] = [
 ];
 
 /// Admin tools that only read but whose names carry no read verb prefix:
-/// the observability tools and the quota stats.
-const NAMED_ADMIN_READ_TOOLS: [&str; 7] = [
+/// the observability tools, the quota stats, and the bucket-ops reads
+/// whose names state their subject, not their verb.
+const NAMED_ADMIN_READ_TOOLS: [&str; 12] = [
     "admin_server_info",
     "admin_storage_info",
     "admin_cluster_usage",
@@ -39,6 +40,11 @@ const NAMED_ADMIN_READ_TOOLS: [&str; 7] = [
     "admin_bucket_usage",
     "admin_bucket_quota_stats",
     "admin_account_info",
+    "admin_bucket_durability",
+    "admin_on_demand_migration_status",
+    "admin_integrity_readiness",
+    "admin_integrity_inventory",
+    "admin_integrity_job_status",
 ];
 
 /// Whether a tool only reads from the storage. The listing, reading, and
@@ -461,7 +467,7 @@ mod tests {
     /// `admin_` prefix counts as a read for `--read-only`, so a tool that
     /// changes something has to be named here — or start with `add_`,
     /// `delete_`, or `set_`, which the guard reads as a change too.
-    const CHANGING_ADMIN_TOOLS: [&str; 9] = [
+    const CHANGING_ADMIN_TOOLS: [&str; 17] = [
         "admin_add_user",
         "admin_delete_user",
         "admin_set_user_policy",
@@ -471,6 +477,14 @@ mod tests {
         "admin_delete_service_account",
         "admin_set_bucket_quota",
         "admin_delete_bucket_quota",
+        "admin_import_bucket_metadata",
+        "admin_recover_orphaned_bucket",
+        "admin_set_bucket_etag",
+        "admin_delete_bucket_etag",
+        "admin_on_demand_migrate",
+        "admin_on_demand_backfill",
+        "admin_integrity_job_create",
+        "admin_integrity_job_control",
     ];
 
     /// Every admin tool is either a read or a change, and the guard, the
@@ -513,8 +527,8 @@ mod tests {
             );
         }
         // Reads and changes together: the admin surface of this release.
-        assert_eq!(admin_tools.len(), 28);
-        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 9);
+        assert_eq!(admin_tools.len(), 44);
+        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 17);
     }
 
     /// Credential issuance and user secret changes are unavailable under
