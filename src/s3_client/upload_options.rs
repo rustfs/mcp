@@ -22,13 +22,13 @@ use super::types::UploadFileOptions;
 
 /// Validate an SSE-C customer key and return its MD5, base64-encoded: the
 /// key has to decode to the 32 bytes AES-256 uses.
-fn compute_sse_customer_key_md5(key: &str) -> Result<String> {
+fn compute_sse_customer_key_md5(prefix: &str, key: &str) -> Result<String> {
     let raw = base64::engine::general_purpose::STANDARD
         .decode(key)
-        .context("sse_customer_key must be a base64-encoded 32-byte key")?;
+        .map_err(|_| anyhow::anyhow!("{prefix}_key must be a base64-encoded 32-byte key"))?;
     if raw.len() != 32 {
         anyhow::bail!(
-            "sse_customer_key must decode to 32 bytes; this one decodes to {}",
+            "{prefix}_key must decode to 32 bytes; this one decodes to {}",
             raw.len()
         );
     }
@@ -51,19 +51,42 @@ pub(crate) fn validate_sse_customer_pair(
             "sse_customer_key_md5 is the MD5 of sse_customer_key and needs the key and \
              sse_customer_algorithm; omit it and it is computed from the key"
         ),
+        _ => Ok(validate_sse_pair("sse_customer", algorithm, key)?.map(|pair| pair.key_md5)),
+    }
+}
+
+/// Validate an SSE-C pair the way the reads do, under the parameter names a
+/// copy uses: `prefix` is `sse_customer` for the copy's destination and
+/// `copy_source_sse_customer` for its source, so a refusal names the field.
+pub(super) struct SseCustomerKey<'a> {
+    pub algorithm: &'static str,
+    pub key: &'a str,
+    pub key_md5: String,
+}
+
+pub(super) fn validate_sse_pair<'a>(
+    prefix: &str,
+    algorithm: Option<&str>,
+    key: Option<&'a str>,
+) -> Result<Option<SseCustomerKey<'a>>> {
+    match (algorithm, key) {
         (None, None) => Ok(None),
         (Some(algorithm), Some(key)) => {
             if algorithm != "AES256" {
-                anyhow::bail!("sse_customer_algorithm must be \"AES256\"");
+                anyhow::bail!("{prefix}_algorithm must be \"AES256\"");
             }
-            Ok(Some(compute_sse_customer_key_md5(key)?))
+            Ok(Some(SseCustomerKey {
+                algorithm: "AES256",
+                key,
+                key_md5: compute_sse_customer_key_md5(prefix, key)?,
+            }))
         }
         (algorithm, key) => {
             anyhow::bail!(
-                "sse_customer_algorithm and sse_customer_key go together: got \
+                "{prefix}_algorithm and {prefix}_key go together: got \
                  algorithm={algorithm:?}, key={}",
                 key.is_some()
-            )
+            );
         }
     }
 }

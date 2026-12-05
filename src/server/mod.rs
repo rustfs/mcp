@@ -3693,6 +3693,10 @@ impl RustfsMcpServer {
             kms_key_id: req.kms_key_id.clone(),
             tagging: req.tagging.clone(),
             tagging_directive: req.tagging_directive.clone(),
+            sse_customer_algorithm: req.sse_customer_algorithm.clone(),
+            sse_customer_key: req.sse_customer_key.clone(),
+            copy_source_sse_customer_algorithm: req.copy_source_sse_customer_algorithm.clone(),
+            copy_source_sse_customer_key: req.copy_source_sse_customer_key.clone(),
         };
 
         match self
@@ -3761,6 +3765,7 @@ impl RustfsMcpServer {
                      **Error:** {:#}\n\n\
                      **Possible causes:**\n\
                      • Source object (or the requested source version) does not exist\n\
+                     • The source object is SSE-C-encrypted and the copy_source_sse_customer_algorithm / copy_source_sse_customer_key pair is missing\n\
                      • AWS credentials lack permissions to read the source or write the destination\n\
                      • Destination bucket does not exist or is not accessible\n\
                      • Source and destination are in different regions (not supported by the storage backend)\n\
@@ -3802,6 +3807,8 @@ impl RustfsMcpServer {
                     if_none_match: req.if_none_match.clone(),
                     if_modified_since: req.if_modified_since.clone(),
                     if_unmodified_since: req.if_unmodified_since.clone(),
+                    sse_customer_algorithm: req.sse_customer_algorithm.clone(),
+                    sse_customer_key: req.sse_customer_key.clone(),
                 },
             )
             .await
@@ -3846,6 +3853,15 @@ impl RustfsMcpServer {
                 }
                 if let Some(ref sse) = result.server_side_encryption {
                     result_text.push_str(&format!("**Server-Side Encryption:** {sse}\n"));
+                }
+                if let Some(ref algorithm) = result.sse_customer_algorithm {
+                    result_text.push_str(&format!(
+                        "**Server-Side Encryption:** {algorithm} (SSE-C, customer key MD5 {})\n",
+                        result
+                            .sse_customer_key_md5
+                            .as_deref()
+                            .unwrap_or("not reported")
+                    ));
                 }
                 if let Some(parts_count) = result.parts_count {
                     result_text.push_str(&format!("**Parts Count:** {parts_count}\n"));
@@ -3904,6 +3920,7 @@ impl RustfsMcpServer {
                      **Error:** {:#}\n\n\
                      **Possible causes:**\n\
                      • Object does not exist in the specified bucket\n\
+                     • The object is SSE-C-encrypted: such an object answers 400 without sse_customer_algorithm and sse_customer_key\n\
                      • AWS credentials lack permissions to read this object's metadata\n\
                      • Bucket does not exist or is not accessible\n\
                      • Version ID is invalid (for versioned objects)\n\
@@ -5857,7 +5874,7 @@ impl RustfsMcpServer {
 
         match self
             .s3_client
-            .upload_part_copy_with_checksum(
+            .upload_part_copy_with_source_encryption(
                 &req.bucket_name,
                 &req.object_key,
                 &req.upload_id,
@@ -5866,6 +5883,8 @@ impl RustfsMcpServer {
                 &req.source_key,
                 req.source_version_id.as_deref(),
                 range,
+                req.copy_source_sse_customer_algorithm.as_deref(),
+                req.copy_source_sse_customer_key.as_deref(),
             )
             .await
         {
@@ -5958,6 +5977,7 @@ impl RustfsMcpServer {
                      **Possible causes:**\n\
                      • Upload ID is invalid, expired, or was aborted\n\
                      • Source object (or the requested source version) does not exist\n\
+                     • The source object is SSE-C-encrypted and the copy_source_sse_customer_algorithm / copy_source_sse_customer_key pair is missing\n\
                      • The part is smaller than 5 MB but is not the last part (all other parts must be at least 5 MB)\n\
                      • The range lies outside the source object\n\
                      • Source bucket is in a different region (not supported by the storage backend)\n\

@@ -35,6 +35,13 @@ pub struct HeadObjectResult {
     /// How the version is encrypted at rest, when the storage backend
     /// reports it (AES256, aws:kms, ...).
     pub server_side_encryption: Option<String>,
+    /// The SSE-C the read named and the storage backend confirmed: the
+    /// algorithm (`AES256`) and the MD5 of the customer key it decrypted
+    /// with. A version under a customer key answers nothing else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sse_customer_algorithm: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sse_customer_key_md5: Option<String>,
     pub version_id: Option<String>,
     pub user_metadata: std::collections::HashMap<String, String>,
     /// Retention mode of the version, when it carries a retention period.
@@ -58,7 +65,7 @@ pub struct HeadObjectResult {
 /// The options of a metadata read: which version, which part of a
 /// multipart object, and the RFC 7232 conditional reads that turn the
 /// answer into `304 Not Modified` or `412 PreconditionFailed`.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct HeadObjectOptions {
     pub version_id: Option<String>,
     /// Read the metadata of one part of a multipart object (1-10000); the
@@ -69,6 +76,29 @@ pub struct HeadObjectOptions {
     /// ISO 8601 timestamps for the date conditionals.
     pub if_modified_since: Option<String>,
     pub if_unmodified_since: Option<String>,
+    /// The SSE-C pair a version written with a customer key needs to be
+    /// read at all: without it the storage backend answers `400`, not the
+    /// metadata.
+    pub sse_customer_algorithm: Option<String>,
+    pub sse_customer_key: Option<String>,
+}
+
+impl std::fmt::Debug for HeadObjectOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeadObjectOptions")
+            .field("version_id", &self.version_id)
+            .field("part_number", &self.part_number)
+            .field("if_match", &self.if_match)
+            .field("if_none_match", &self.if_none_match)
+            .field("if_modified_since", &self.if_modified_since)
+            .field("if_unmodified_since", &self.if_unmodified_since)
+            .field("sse_customer_algorithm", &self.sse_customer_algorithm)
+            .field(
+                "sse_customer_key",
+                &self.sse_customer_key.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
 }
 
 /// Parse the `x-amz-restore` header, e.g.
@@ -178,6 +208,19 @@ impl S3Client {
                 .context("Failed to parse if_unmodified_since date")?;
             request = request.if_unmodified_since(date);
         }
+        // A version under a customer key is not readable without it, its
+        // metadata included. The key's MD5 goes along: the backends refuse
+        // a pair without it.
+        if let Some(pair) = super::validate_sse_pair(
+            "sse_customer",
+            options.sse_customer_algorithm.as_deref(),
+            options.sse_customer_key.as_deref(),
+        )? {
+            request = request
+                .sse_customer_algorithm(pair.algorithm)
+                .sse_customer_key(pair.key)
+                .sse_customer_key_md5(pair.key_md5.as_str());
+        }
 
         let response = match request.send().await {
             Ok(response) => response,
@@ -232,6 +275,8 @@ impl S3Client {
             server_side_encryption: response
                 .server_side_encryption()
                 .map(|sse| sse.as_str().to_string()),
+            sse_customer_algorithm: response.sse_customer_algorithm().map(str::to_string),
+            sse_customer_key_md5: response.sse_customer_key_md5().map(str::to_string),
             version_id: response.version_id().map(|v| v.to_string()),
             user_metadata: response.metadata().cloned().unwrap_or_default(),
             object_lock_mode,
@@ -275,6 +320,8 @@ mod tests {
             content_language: Some("en-US".to_string()),
             storage_class: Some("STANDARD".to_string()),
             server_side_encryption: Some("AES256".to_string()),
+            sse_customer_algorithm: Some("AES256".to_string()),
+            sse_customer_key_md5: Some("V3TvT/tj7W6+pjtmO2Hfkw==".to_string()),
             version_id: Some("v1".to_string()),
             user_metadata: std::collections::HashMap::from([(
                 "author".to_string(),
@@ -439,6 +486,123 @@ mod tests {
             "the date conditional travels as a header"
         );
         assert!(request.header("if-unmodified-since").is_some());
+    }
+
+    /// An object under a customer key is read with the pair — the key's
+    /// MD5 travels along, since the backends refuse a pair without it — and
+    /// the answer confirms the algorithm and that MD5.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_head_carries_the_customer_key_and_reports_it() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3, OK};
+
+        const KEY: &str = "MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MEA=";
+        const KEY_MD5: &str = "V3TvT/tj7W6+pjtmO2Hfkw==";
+
+        let endpoint = FakeS3::start(|_| {
+            Answer::with_headers(
+                200,
+                "",
+                vec![
+                    ("x-amz-server-side-encryption-customer-algorithm", "AES256"),
+                    ("x-amz-server-side-encryption-customer-key-md5", KEY_MD5),
+                ],
+            )
+        });
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        let head = client
+            .head_object_detailed(
+                "bucket",
+                "secret.txt",
+                HeadObjectOptions {
+                    sse_customer_algorithm: Some("AES256".to_string()),
+                    sse_customer_key: Some(KEY.to_string()),
+                    ..HeadObjectOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(head.sse_customer_algorithm.as_deref(), Some("AES256"));
+        assert_eq!(head.sse_customer_key_md5.as_deref(), Some(KEY_MD5));
+
+        let request = &endpoint.requests()[0];
+        assert_eq!(
+            request.header("x-amz-server-side-encryption-customer-algorithm"),
+            Some("AES256")
+        );
+        assert_eq!(
+            request.header("x-amz-server-side-encryption-customer-key"),
+            Some(KEY)
+        );
+        assert_eq!(
+            request.header("x-amz-server-side-encryption-customer-key-md5"),
+            Some(KEY_MD5)
+        );
+
+        // A plain object reports no customer key, and none is sent.
+        let endpoint = FakeS3::start(|_| OK);
+        let head = S3Client::for_endpoint(endpoint.endpoint())
+            .head_object("bucket", "plain.txt", None)
+            .await
+            .unwrap();
+        assert_eq!(head.sse_customer_algorithm, None);
+        assert_eq!(head.sse_customer_key_md5, None);
+        assert!(
+            endpoint.requests()[0]
+                .header("x-amz-server-side-encryption-customer-key")
+                .is_none()
+        );
+    }
+
+    /// A broken pair is refused before anything is sent, by naming the
+    /// field: the backends answer it with a bare `400`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_head_refuses_a_broken_customer_key_pair_before_sending() {
+        use crate::s3_client::fake_s3::{FakeS3, OK};
+
+        const KEY: &str = "MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MEA=";
+
+        let endpoint = FakeS3::start(|_| OK);
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        for (algorithm, key, reason) in [
+            (
+                Some("AES256"),
+                None,
+                "sse_customer_algorithm and sse_customer_key go together",
+            ),
+            (
+                None,
+                Some(KEY),
+                "sse_customer_algorithm and sse_customer_key go together",
+            ),
+            (
+                Some("aes256"),
+                Some(KEY),
+                "sse_customer_algorithm must be \"AES256\"",
+            ),
+            (
+                Some("AES256"),
+                Some("c2hvcnQ="),
+                "sse_customer_key must decode to 32 bytes",
+            ),
+        ] {
+            let error = client
+                .head_object_detailed(
+                    "bucket",
+                    "secret.txt",
+                    HeadObjectOptions {
+                        sse_customer_algorithm: algorithm.map(str::to_string),
+                        sse_customer_key: key.map(str::to_string),
+                        ..HeadObjectOptions::default()
+                    },
+                )
+                .await
+                .expect_err("the pair is refused");
+            let error = format!("{error:#}");
+            assert!(error.contains(reason), "{error}");
+        }
+        assert!(endpoint.requests().is_empty());
     }
 
     /// The conditional dates take the HTTP date a listing reports, like the

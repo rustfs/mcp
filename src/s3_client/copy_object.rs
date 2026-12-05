@@ -16,11 +16,13 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
 
+use super::HeadObjectOptions;
 use super::S3Client;
 use super::head_object::HeadObjectResult;
+use super::upload_options::{SseCustomerKey, validate_sse_pair};
 
 /// Options for server-side object copy.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct CopyObjectOptions {
     pub content_type: Option<String>,
     pub storage_class: Option<String>,
@@ -49,6 +51,15 @@ pub struct CopyObjectOptions {
     /// KMS key to encrypt the copy with; needs `server_side_encryption` of
     /// `aws:kms` or `aws:kms:dsse`.
     pub kms_key_id: Option<String>,
+    /// The SSE-C pair to store the copy with: the destination's customer
+    /// key. Not together with the server-managed encryption.
+    pub sse_customer_algorithm: Option<String>,
+    pub sse_customer_key: Option<String>,
+    /// The SSE-C pair the source version is encrypted with, when it is: a
+    /// copy reads the source, and a version under a customer key is not
+    /// readable without the key.
+    pub copy_source_sse_customer_algorithm: Option<String>,
+    pub copy_source_sse_customer_key: Option<String>,
     /// URL-encoded tag set to store on the copy, e.g. `tier=critical`.
     pub tagging: Option<String>,
     /// Whether the copy keeps (`COPY`, the S3 default) or replaces
@@ -56,9 +67,62 @@ pub struct CopyObjectOptions {
     pub tagging_directive: Option<String>,
 }
 
+impl std::fmt::Debug for CopyObjectOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CopyObjectOptions")
+            .field("content_type", &self.content_type)
+            .field("storage_class", &self.storage_class)
+            .field("cache_control", &self.cache_control)
+            .field("source_version_id", &self.source_version_id)
+            .field("metadata", &self.metadata)
+            .field("content_disposition", &self.content_disposition)
+            .field("content_encoding", &self.content_encoding)
+            .field("content_language", &self.content_language)
+            .field("copy_source_if_match", &self.copy_source_if_match)
+            .field("copy_source_if_none_match", &self.copy_source_if_none_match)
+            .field(
+                "copy_source_if_modified_since",
+                &self.copy_source_if_modified_since,
+            )
+            .field(
+                "copy_source_if_unmodified_since",
+                &self.copy_source_if_unmodified_since,
+            )
+            .field("server_side_encryption", &self.server_side_encryption)
+            .field("kms_key_id", &self.kms_key_id)
+            .field("sse_customer_algorithm", &self.sse_customer_algorithm)
+            .field(
+                "sse_customer_key",
+                &self.sse_customer_key.as_ref().map(|_| "[redacted]"),
+            )
+            .field(
+                "copy_source_sse_customer_algorithm",
+                &self.copy_source_sse_customer_algorithm,
+            )
+            .field(
+                "copy_source_sse_customer_key",
+                &self
+                    .copy_source_sse_customer_key
+                    .as_ref()
+                    .map(|_| "[redacted]"),
+            )
+            .field("tagging", &self.tagging)
+            .field("tagging_directive", &self.tagging_directive)
+            .finish()
+    }
+}
+
+/// The SSE-C pairs of a copy, validated: the one the copy is stored with
+/// (its destination) and the one its source is encrypted with.
+struct CopyEncryption<'a> {
+    destination: Option<SseCustomerKey<'a>>,
+    source: Option<SseCustomerKey<'a>>,
+}
+
 /// Validate the copy options that S3 would otherwise refuse on the wire,
 /// before anything is sent.
-pub(super) fn validate_copy_options(options: &CopyObjectOptions) -> Result<()> {
+fn validate_copy_options(options: &CopyObjectOptions) -> Result<CopyEncryption<'_>> {
+    let encryption = copy_encryption(options)?;
     if options.kms_key_id.is_some()
         && !matches!(
             options.server_side_encryption.as_deref(),
@@ -67,6 +131,18 @@ pub(super) fn validate_copy_options(options: &CopyObjectOptions) -> Result<()> {
     {
         anyhow::bail!(
             "kms_key_id requires server_side_encryption to be \"aws:kms\" or \"aws:kms:dsse\""
+        );
+    }
+
+    // The copy is stored with one kind of encryption: RustFS answers a
+    // request naming both with "a request may name a server-managed
+    // encryption algorithm or a customer-provided key, not both".
+    if encryption.destination.is_some()
+        && (options.server_side_encryption.is_some() || options.kms_key_id.is_some())
+    {
+        anyhow::bail!(
+            "sse_customer_algorithm and sse_customer_key go alone: a request names either \
+             server_side_encryption (with kms_key_id) or a customer-provided key, not both"
         );
     }
 
@@ -89,7 +165,24 @@ pub(super) fn validate_copy_options(options: &CopyObjectOptions) -> Result<()> {
         );
     }
 
-    Ok(())
+    Ok(encryption)
+}
+
+/// Validate the two SSE-C pairs a copy can name. The messages name the
+/// parameters as the copy spells them.
+fn copy_encryption(options: &CopyObjectOptions) -> Result<CopyEncryption<'_>> {
+    Ok(CopyEncryption {
+        destination: validate_sse_pair(
+            "sse_customer",
+            options.sse_customer_algorithm.as_deref(),
+            options.sse_customer_key.as_deref(),
+        )?,
+        source: validate_sse_pair(
+            "copy_source_sse_customer",
+            options.copy_source_sse_customer_algorithm.as_deref(),
+            options.copy_source_sse_customer_key.as_deref(),
+        )?,
+    })
 }
 
 /// Result payload for server-side object copy.
@@ -243,7 +336,7 @@ impl S3Client {
             options.source_version_id.as_deref(),
         );
 
-        validate_copy_options(&options)?;
+        let encryption = validate_copy_options(&options)?;
 
         let mut request = self
             .client
@@ -251,6 +344,21 @@ impl S3Client {
             .bucket(destination_bucket)
             .key(destination_key)
             .copy_source(copy_source);
+
+        // The source's key decrypts what is read; the destination's key
+        // encrypts what is stored. Each travels with its MD5.
+        if let Some(pair) = &encryption.source {
+            request = request
+                .copy_source_sse_customer_algorithm(pair.algorithm)
+                .copy_source_sse_customer_key(pair.key)
+                .copy_source_sse_customer_key_md5(pair.key_md5.as_str());
+        }
+        if let Some(pair) = &encryption.destination {
+            request = request
+                .sse_customer_algorithm(pair.algorithm)
+                .sse_customer_key(pair.key)
+                .sse_customer_key_md5(pair.key_md5.as_str());
+        }
 
         // The source conditionals apply whatever the metadata directives do.
         if let Some(if_match) = &options.copy_source_if_match {
@@ -299,11 +407,24 @@ impl S3Client {
         {
             // Read the source version's current headers so that anything not
             // overridden is preserved instead of being reset by REPLACE.
+            // The source metadata is read with the source's own key: a
+            // version under a customer key answers nothing without it.
             let source_meta = self
-                .head_object(
+                .head_object_detailed(
                     source_bucket,
                     source_key,
-                    options.source_version_id.as_deref(),
+                    HeadObjectOptions {
+                        version_id: options.source_version_id.clone(),
+                        sse_customer_algorithm: encryption
+                            .source
+                            .as_ref()
+                            .map(|pair| pair.algorithm.to_string()),
+                        sse_customer_key: encryption
+                            .source
+                            .as_ref()
+                            .map(|pair| pair.key.to_string()),
+                        ..HeadObjectOptions::default()
+                    },
                 )
                 .await
                 .context(format!(
@@ -346,6 +467,14 @@ impl S3Client {
         ))?;
 
         let copy_result = response.copy_object_result();
+        let server_side_encryption = if encryption.destination.is_some() {
+            Some("AES256 (SSE-C)".to_string())
+        } else {
+            response
+                .server_side_encryption()
+                .map(|sse| sse.as_str().to_string())
+        };
+
         let result = CopyObjectResultData {
             source_bucket: source_bucket.to_string(),
             source_key: source_key.to_string(),
@@ -360,9 +489,7 @@ impl S3Client {
             // CopyObjectOutput does not echo these back; report what was applied.
             content_type: effective.as_ref().and_then(|m| m.content_type.clone()),
             storage_class: options.storage_class,
-            server_side_encryption: response
-                .server_side_encryption()
-                .map(|sse| sse.as_str().to_string()),
+            server_side_encryption,
         };
 
         info!(
@@ -442,6 +569,8 @@ mod tests {
             content_language: Some("en-US".to_string()),
             storage_class: Some("STANDARD".to_string()),
             server_side_encryption: None,
+            sse_customer_algorithm: None,
+            sse_customer_key_md5: None,
             version_id: None,
             user_metadata: std::collections::HashMap::from([(
                 "owner".to_string(),
@@ -526,6 +655,190 @@ mod tests {
             ..CopyObjectOptions::default()
         };
         assert!(validate_copy_options(&valid).is_ok());
+    }
+
+    /// A copy names two customer keys: the source's, which decrypts what is
+    /// read, and the destination's, which encrypts what is stored. A REPLACE
+    /// copy reads the source metadata with the source key.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_copy_carries_the_source_and_destination_customer_keys() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        const SOURCE_KEY: &str = "MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MEA=";
+        const SOURCE_MD5: &str = "V3TvT/tj7W6+pjtmO2Hfkw==";
+        const DESTINATION_KEY: &str = "MTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTE=";
+        const DESTINATION_MD5: &str = "GoDL8oWeAZVZNl1r5Hh5Tg==";
+
+        let endpoint = FakeS3::start(|request| {
+            if request.method == "HEAD" {
+                Answer::with_headers(
+                    200,
+                    "",
+                    vec![
+                        ("content-type", "text/plain"),
+                        ("x-amz-server-side-encryption-customer-algorithm", "AES256"),
+                    ],
+                )
+            } else {
+                Answer::ok("<CopyObjectResult><ETag>\"e\"</ETag></CopyObjectResult>")
+            }
+        });
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        let result = client
+            .copy_object(
+                "src",
+                "secret.txt",
+                "dst",
+                "copy.txt",
+                CopyObjectOptions {
+                    content_type: Some("text/x-copy".to_string()),
+                    copy_source_sse_customer_algorithm: Some("AES256".to_string()),
+                    copy_source_sse_customer_key: Some(SOURCE_KEY.to_string()),
+                    sse_customer_algorithm: Some("AES256".to_string()),
+                    sse_customer_key: Some(DESTINATION_KEY.to_string()),
+                    ..CopyObjectOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        // The answer does not echo SSE-C: it is reported from what was
+        // applied, spelled apart from the server-managed AES256.
+        assert_eq!(
+            result.server_side_encryption.as_deref(),
+            Some("AES256 (SSE-C)")
+        );
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 2);
+        let (head, copy) = (&requests[0], &requests[1]);
+
+        // The metadata read before REPLACE goes out with the source key.
+        assert_eq!(head.method, "HEAD");
+        assert_eq!(head.bucket, "src");
+        assert_eq!(
+            head.header("x-amz-server-side-encryption-customer-key"),
+            Some(SOURCE_KEY)
+        );
+
+        assert_eq!(copy.method, "PUT");
+        assert_eq!(
+            copy.header("x-amz-copy-source-server-side-encryption-customer-algorithm"),
+            Some("AES256")
+        );
+        assert_eq!(
+            copy.header("x-amz-copy-source-server-side-encryption-customer-key"),
+            Some(SOURCE_KEY)
+        );
+        assert_eq!(
+            copy.header("x-amz-copy-source-server-side-encryption-customer-key-md5"),
+            Some(SOURCE_MD5)
+        );
+        assert_eq!(
+            copy.header("x-amz-server-side-encryption-customer-algorithm"),
+            Some("AES256")
+        );
+        assert_eq!(
+            copy.header("x-amz-server-side-encryption-customer-key"),
+            Some(DESTINATION_KEY)
+        );
+        assert_eq!(
+            copy.header("x-amz-server-side-encryption-customer-key-md5"),
+            Some(DESTINATION_MD5)
+        );
+    }
+
+    #[test]
+    fn test_copy_options_debug_redacts_customer_keys() {
+        let options = CopyObjectOptions {
+            sse_customer_key: Some("destination-secret".to_owned()),
+            copy_source_sse_customer_key: Some("source-secret".to_owned()),
+            ..CopyObjectOptions::default()
+        };
+        let debug = format!("{options:?}");
+        assert!(!debug.contains("destination-secret") && !debug.contains("source-secret"));
+    }
+
+    /// Both pairs follow the rule of the reads, each refused by its own
+    /// name, and the destination key cannot travel with the server-managed
+    /// encryption. The source key can: it decrypts, it does not encrypt.
+    #[test]
+    fn test_copy_customer_keys_are_validated_by_name_and_cannot_mix() {
+        const KEY: &str = "MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MEA=";
+
+        fn refusal(options: &CopyObjectOptions) -> String {
+            let error = validate_copy_options(options)
+                .err()
+                .expect("the options are refused");
+            format!("{error:#}")
+        }
+
+        let (source_algorithm, source_key) = (Some("AES256".to_string()), Some(KEY.to_string()));
+        let (destination_algorithm, destination_key) =
+            (Some("AES256".to_string()), Some(KEY.to_string()));
+
+        let half_source = CopyObjectOptions {
+            copy_source_sse_customer_key: source_key.clone(),
+            ..CopyObjectOptions::default()
+        };
+        assert!(
+            refusal(&half_source).contains(
+                "copy_source_sse_customer_algorithm and copy_source_sse_customer_key go together"
+            ),
+            "{}",
+            refusal(&half_source)
+        );
+        let bad_source = CopyObjectOptions {
+            copy_source_sse_customer_algorithm: Some("aes256".to_string()),
+            copy_source_sse_customer_key: source_key.clone(),
+            ..CopyObjectOptions::default()
+        };
+        assert!(
+            refusal(&bad_source).contains("copy_source_sse_customer_algorithm must be \"AES256\""),
+            "{}",
+            refusal(&bad_source)
+        );
+
+        let half_destination = CopyObjectOptions {
+            sse_customer_algorithm: destination_algorithm.clone(),
+            ..CopyObjectOptions::default()
+        };
+        assert!(
+            refusal(&half_destination)
+                .contains("sse_customer_algorithm and sse_customer_key go together"),
+            "{}",
+            refusal(&half_destination)
+        );
+
+        for server_managed in [
+            CopyObjectOptions {
+                server_side_encryption: Some("AES256".to_string()),
+                ..CopyObjectOptions::default()
+            },
+            CopyObjectOptions {
+                server_side_encryption: Some("aws:kms".to_string()),
+                kms_key_id: Some("key-123".to_string()),
+                ..CopyObjectOptions::default()
+            },
+        ] {
+            let mixed = CopyObjectOptions {
+                sse_customer_algorithm: destination_algorithm.clone(),
+                sse_customer_key: destination_key.clone(),
+                ..server_managed
+            };
+            let error = refusal(&mixed);
+            assert!(error.contains("not both"), "{error}");
+        }
+
+        // The source key decrypts what is read and the copy is stored with
+        // the server-managed encryption: the two travel together.
+        let decrypt_only = CopyObjectOptions {
+            copy_source_sse_customer_algorithm: source_algorithm,
+            copy_source_sse_customer_key: source_key,
+            server_side_encryption: Some("AES256".to_string()),
+            ..CopyObjectOptions::default()
+        };
+        assert!(validate_copy_options(&decrypt_only).is_ok());
     }
 
     /// The copy's encryption, tags, and source date conditionals travel as

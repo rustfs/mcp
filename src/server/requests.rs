@@ -986,6 +986,26 @@ pub struct CopyObjectRequest {
         description = "Whether the copy keeps the source tags (COPY) or replaces them (REPLACE); tagging requires REPLACE"
     )]
     pub tagging_directive: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Store the copy with SSE-C: the algorithm is AES256 (exact spelling) and goes together with sse_customer_key; neither goes together with server_side_encryption or kms_key_id"
+    )]
+    pub sse_customer_algorithm: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "The base64-encoded 32-byte customer key the copy is stored with, together with sse_customer_algorithm; the key's MD5 is computed locally and a malformed key fails before the request"
+    )]
+    pub sse_customer_key: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Read an SSE-C-encrypted source object: the algorithm is AES256 (exact spelling) and goes together with copy_source_sse_customer_key; a source written with a customer key answers 400 without the pair"
+    )]
+    pub copy_source_sse_customer_algorithm: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "The base64-encoded 32-byte key the source object was written with, together with copy_source_sse_customer_algorithm; the key's MD5 is computed locally and a malformed key fails before the request"
+    )]
+    pub copy_source_sse_customer_key: Option<String>,
 }
 
 /// Request payload for reading a bucket's website configuration.
@@ -1132,6 +1152,16 @@ pub struct HeadObjectRequest {
         description = "Optional timestamp in the same two spellings; the read succeeds only if the object was not modified after this time (412 otherwise)"
     )]
     pub if_unmodified_since: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Read the metadata of an SSE-C-encrypted object: the algorithm is AES256 (exact spelling) and goes together with sse_customer_key; without the pair such an object answers 400, not its metadata"
+    )]
+    pub sse_customer_algorithm: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "The base64-encoded 32-byte key an SSE-C-encrypted object was written with, together with sse_customer_algorithm; the key's MD5 is computed locally and a malformed key fails before the request"
+    )]
+    pub sse_customer_key: Option<String>,
 }
 
 /// Request payload for restoring an archived object version.
@@ -1560,6 +1590,16 @@ pub struct UploadPartCopyRequest {
         description = "Optional byte range of the source object copied as this part, as \"<start>-<end>\" (zero-based, inclusive byte offsets), e.g. \"0-5242879\" for the first 5 MB (5,242,880 bytes); when omitted the whole source object becomes the part"
     )]
     pub range: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Read an SSE-C-encrypted source object: the algorithm is AES256 (exact spelling) and goes together with copy_source_sse_customer_key; a source written with a customer key answers 400 without the pair"
+    )]
+    pub copy_source_sse_customer_algorithm: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "The base64-encoded 32-byte key the source object was written with, together with copy_source_sse_customer_algorithm; the key's MD5 is computed locally and a malformed key fails before the request"
+    )]
+    pub copy_source_sse_customer_key: Option<String>,
 }
 
 #[cfg(test)]
