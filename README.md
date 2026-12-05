@@ -69,6 +69,8 @@ Use the published multi-arch Docker image (`rustfs/mcp:latest`, supporting `linu
 
 > **Local endpoint tip:** On macOS and Windows, `host.docker.internal:9000` reaches a RustFS/MinIO server running on your host. On Linux, pass `"--network", "host"` in `args` and use `http://localhost:9000`. Omit `AWS_ENDPOINT_URL` to connect directly to AWS S3.
 
+> **Admin API and presigned POST (v0.9.4+):** The HTTP hostnames in these examples work for ordinary S3 requests where supported, but admin API endpoints and presigned POST destinations require HTTPS unless the URL uses a literal loopback IP. For native setups or Linux host networking, use `http://127.0.0.1:9000` (or `http://[::1]:9000` if listening on IPv6) when RustFS is reachable there. On Docker Desktop, use `https://host.docker.internal:9000` or another reachable HTTPS endpoint with a trusted certificate for its hostname.
+
 ### Option 2: Install via Cargo (`crates.io`)
 
 ```bash
