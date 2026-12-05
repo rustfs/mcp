@@ -60,7 +60,7 @@ pub struct RustfsMcpServer {
 }
 
 /// How much of the backend's raw JSON one admin answer appends.
-const MAX_ADMIN_RAW_JSON_CHARS: usize = 64 * 1024;
+const MAX_ADMIN_RAW_JSON_BYTES: usize = 64 * 1024;
 
 impl RustfsMcpServer {
     /// The configuration the server was built with, for the tools that
@@ -6029,7 +6029,7 @@ impl RustfsMcpServer {
 
     /// Render one admin read: the curated fields, then the raw JSON the
     /// backend answered with, so the caller can read anything the summary
-    /// leaves out. A larger answer is cut at [`MAX_ADMIN_RAW_JSON_CHARS`]
+    /// leaves out. A larger answer is cut at [`MAX_ADMIN_RAW_JSON_BYTES`]
     /// and says so: a big deployment answers a cluster usage or a user
     /// listing with megabytes of JSON, which would flood the caller.
     fn admin_json_answer(
@@ -6043,18 +6043,14 @@ impl RustfsMcpServer {
         }
         let raw = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
         result_text.push_str("\n**Raw JSON:**\n");
-        // `char_indices` counts characters, so the cut never splits one.
-        match raw.char_indices().nth(MAX_ADMIN_RAW_JSON_CHARS) {
-            None => result_text.push_str(&format!("```json\n{raw}\n```")),
-            Some((cut, _)) => {
-                let total = raw.chars().count();
-                result_text.push_str(&format!(
-                    "```json\n{}\n```\n\nℹ️ The JSON is truncated: it shows the first \
-                     {MAX_ADMIN_RAW_JSON_CHARS} of {total} characters. The fields listed above \
-                     are complete.",
-                    &raw[..cut]
-                ));
-            }
+        let cut = raw.floor_char_boundary(MAX_ADMIN_RAW_JSON_BYTES);
+        result_text.push_str(&format!("```json\n{}\n```", &raw[..cut]));
+        if cut < raw.len() {
+            result_text.push_str(&format!(
+                "\n\nℹ️ The JSON is truncated: it shows the first {cut} of {} bytes. \
+                 The fields listed above are complete.",
+                raw.len()
+            ));
         }
         result_text
     }
@@ -7121,7 +7117,11 @@ impl RustfsMcpServer {
             ),
             (
                 "Used (%)",
-                Self::admin_number(&value, "usage_percentage", "not measured yet"),
+                if quota_set {
+                    Self::admin_number(&value, "usage_percentage", "not measured yet")
+                } else {
+                    "not applicable (no quota set)".to_string()
+                },
             ),
         ];
         let mut text =
@@ -8013,27 +8013,90 @@ mod tests {
         assert!(text.ends_with("```"), "{text}");
         assert!(text.contains("\"mode\": \"distributed\""), "{text}");
 
-        // An answer over the cap is cut on a character boundary — the
-        // padding is multibyte — and the cut is announced.
-        let padding = "文".repeat(MAX_ADMIN_RAW_JSON_CHARS + 10);
-        let huge = serde_json::json!({ "padding": padding });
+        for (length, truncated) in [
+            (MAX_ADMIN_RAW_JSON_BYTES, false),
+            (MAX_ADMIN_RAW_JSON_BYTES + 1, true),
+        ] {
+            let value = serde_json::json!("a".repeat(length - 2));
+            let text = RustfsMcpServer::admin_json_answer("Server info!", Vec::new(), &value);
+            assert_eq!(text.contains("The JSON is truncated"), truncated);
+        }
+
+        // The byte cap falls inside a multibyte character in this fixture.
+        let padding = "文".repeat(MAX_ADMIN_RAW_JSON_BYTES / 3 + 10);
+        let huge = serde_json::json!({ "payloads": padding });
         let text = RustfsMcpServer::admin_json_answer("Server info!", Vec::new(), &huge);
-        assert!(
-            text.contains(&format!(
-                "The JSON is truncated: it shows the first {MAX_ADMIN_RAW_JSON_CHARS} of"
-            )),
-            "{text}"
-        );
+        assert!(text.contains("The JSON is truncated"), "{text}");
         assert!(
             text.ends_with("The fields listed above are complete."),
             "{text}"
         );
-        // The JSON block stops at the cap; only the heading and the note follow.
-        assert!(
-            text.chars().count() < MAX_ADMIN_RAW_JSON_CHARS + 300,
-            "{} characters",
-            text.chars().count()
-        );
+        let (raw, _) = text
+            .split_once("```json\n")
+            .and_then(|(_, block)| block.split_once("\n```"))
+            .expect("the raw JSON block is present");
+        let expected = serde_json::to_string_pretty(&huge).unwrap();
+        assert!(!expected.is_char_boundary(MAX_ADMIN_RAW_JSON_BYTES));
+        assert!(expected.starts_with(raw));
+        assert_eq!(raw.len(), MAX_ADMIN_RAW_JSON_BYTES - 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_quota_stats_distinguish_no_limit_and_unmeasured_usage() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            let (limit, usage, percent) = match request.target.rsplit('/').next() {
+                Some("no-quota") => (None, Some(256), None),
+                Some("unmeasured") => (Some(1024), None, None),
+                Some("empty") => (Some(1024), Some(0), Some(0)),
+                Some("measured") => (Some(1024), Some(256), Some(25)),
+                _ => unreachable!("unexpected quota stats request"),
+            };
+            Answer::ok(
+                serde_json::json!({
+                    "quota_limit": limit,
+                    "current_usage": usage,
+                    "remaining_quota": limit.zip(usage).map(|(limit, usage)| limit - usage),
+                    "usage_percentage": percent,
+                })
+                .to_string(),
+            )
+        });
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".to_string()),
+            secret_access_key: Some("secret".to_string()),
+            endpoint_url: Some(endpoint.endpoint().to_string()),
+            enable_admin: true,
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+
+        for (bucket_name, usage, status, show_scan_note) in [
+            ("no-quota", "256", "not applicable (no quota set)", false),
+            ("unmeasured", "not measured yet", "not measured yet", true),
+            ("empty", "0", "0", false),
+            ("measured", "256", "25", false),
+        ] {
+            let output = server
+                .admin_bucket_quota_stats(Parameters(AdminBucketRequest {
+                    bucket_name: bucket_name.to_string(),
+                }))
+                .await;
+            assert!(
+                output.contains(&format!("**Used (%):** {status}\n")),
+                "{output}"
+            );
+            assert!(
+                output.contains(&format!("**Current Usage (bytes):** {usage}\n")),
+                "{output}"
+            );
+            assert_eq!(
+                output.contains("The server measures bucket usage"),
+                show_scan_note
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
