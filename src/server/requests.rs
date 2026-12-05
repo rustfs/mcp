@@ -2519,7 +2519,7 @@ mod tests {
 pub struct AssumeRoleRequest {
     #[serde(default = "default_sts_duration")]
     #[schemars(
-        description = "Validity of the credentials in seconds, 900-43200 (default: 3600); RustFS clamps into this window"
+        description = "Validity of the credentials in seconds, 900-43200 (default: 3600); a value outside this window is refused"
     )]
     pub duration_seconds: i32,
     #[serde(default)]
@@ -2532,7 +2532,7 @@ pub struct AssumeRoleRequest {
     pub role_session_name: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Inline session policy as a JSON object (Version + Statement) that narrows the credentials below the caller's own permissions"
+        description = "Inline session policy as a JSON object that narrows the credentials below the caller's own permissions: Version \"2012-10-17\" (the only one RustFS takes) and a Statement array - a single statement object is accepted and sent as an array - of at most 2048 characters as sent; a policy without a statement, with an empty Version, or with an unknown top-level key is refused"
     )]
     pub policy: Option<std::collections::BTreeMap<String, serde_json::Value>>,
 }

@@ -56,6 +56,26 @@ pub(super) fn is_admin_tool(name: &str) -> bool {
     name.starts_with("admin_")
 }
 
+/// The tools that mint credentials of their own. Credentials are not bound
+/// to the bucket allowlist — they carry what this server's own credentials
+/// may do — so on an allowlisted server these tools would hand out a way
+/// around the list.
+pub(super) fn mints_credentials(name: &str) -> bool {
+    matches!(name, "assume_role" | "admin_add_service_account")
+}
+
+/// Name the JSON kind of a value that is not the string a bucket name
+/// has to be.
+fn kind_of(value: &Value) -> &'static str {
+    match value {
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        _ => "null",
+    }
+}
+
 /// What the server may do, from the `--read-only` and
 /// `--allowed-buckets` options.
 #[derive(Debug, Clone, Default)]
@@ -91,6 +111,9 @@ impl ToolGuard {
         if is_admin_tool(tool.name.as_ref()) && !self.admin_enabled {
             return false;
         }
+        if self.allowed_buckets.is_some() && mints_credentials(tool.name.as_ref()) {
+            return false;
+        }
         !self.read_only || is_read_only_tool(tool.name.as_ref())
     }
 
@@ -107,9 +130,10 @@ impl ToolGuard {
         self.allowed_buckets.as_deref()
     }
 
-    /// Refuse a tool call that would leave the read-only tools or name a
-    /// bucket outside the allowlist. The error reaches the MCP client as
-    /// the tool call's failure, so the model can adjust its next call.
+    /// Refuse a tool call that would leave the read-only tools, mint
+    /// credentials on an allowlisted server, or name a bucket outside the
+    /// allowlist. The error reaches the MCP client as the tool call's
+    /// failure, so the model can adjust its next call.
     pub(crate) fn check_request(&self, request: &CallToolRequestParams) -> Result<(), ErrorData> {
         if is_admin_tool(&request.name) && !self.admin_enabled {
             return Err(ErrorData::invalid_params(
@@ -124,8 +148,9 @@ impl ToolGuard {
                 return Err(ErrorData::invalid_params(
                     format!(
                         "The server runs in read-only mode (--read-only): the '{}' tool changes \
-                         the storage and is disabled. Only listing and reading tools (list_*, \
-                         get_*, head_*, select_object_content) are served.",
+                         the storage and is disabled. Only the listing and reading tools are \
+                         served: list_*, get_*, head_*, select_object_content, and the admin_* \
+                         reads when --enable-admin is set.",
                         request.name
                     ),
                     None,
@@ -145,6 +170,18 @@ impl ToolGuard {
             }
         }
 
+        if self.allowed_buckets.is_some() && mints_credentials(&request.name) {
+            return Err(ErrorData::invalid_params(
+                format!(
+                    "The '{}' tool is disabled while --allowed-buckets is set: the credentials it \
+                     mints carry the permissions of this server's own credentials, which are not \
+                     limited to the allowed buckets.",
+                    request.name
+                ),
+                None,
+            ));
+        }
+
         if let (Some(allowed), Some(arguments)) =
             (&self.allowed_buckets, request.arguments.as_ref())
         {
@@ -152,8 +189,21 @@ impl ToolGuard {
                 let Some(bucket) = arguments.get(field) else {
                     continue;
                 };
+                // A bucket name is a string. Anything but a string (or a
+                // null, which the tools read as an omitted argument) is
+                // refused here rather than left to the tool: the guard only
+                // lets a call through whose buckets it has read.
                 let Value::String(bucket) = bucket else {
-                    continue;
+                    if bucket.is_null() {
+                        continue;
+                    }
+                    return Err(ErrorData::invalid_params(
+                        format!(
+                            "The '{field}' argument must be a bucket name (a string), not {}.",
+                            kind_of(bucket)
+                        ),
+                        None,
+                    ));
                 };
                 self.ensure_bucket_allowed(allowed, bucket)?;
             }
@@ -164,12 +214,25 @@ impl ToolGuard {
                 && let Some(Value::Array(rules)) = arguments.get("rules")
             {
                 for rule in rules {
-                    let Some(destination_bucket) = rule
-                        .get("destination")
-                        .and_then(|dest| dest.get("bucket"))
-                        .and_then(Value::as_str)
-                    else {
+                    let Some(destination) = rule.get("destination") else {
                         continue;
+                    };
+                    let Some(destination_bucket) = destination.get("bucket") else {
+                        continue;
+                    };
+                    let destination_bucket = match destination_bucket {
+                        Value::String(bucket) => bucket,
+                        Value::Null => continue,
+                        other => {
+                            return Err(ErrorData::invalid_params(
+                                format!(
+                                    "The 'rules[].destination.bucket' argument must be a bucket \
+                                     name or an S3 bucket ARN (a string), not {}.",
+                                    kind_of(other)
+                                ),
+                                None,
+                            ));
+                        }
                     };
                     let bucket_name = destination_bucket
                         .strip_prefix("arn:aws:s3:::")
@@ -331,7 +394,7 @@ mod tests {
             .filter(|name| is_admin_tool(name))
             .collect();
         assert!(
-            admin_names.len() >= 6,
+            !admin_names.is_empty(),
             "the admin tools are registered: {admin_names:?}"
         );
 
@@ -373,6 +436,180 @@ mod tests {
         assert!(
             error.contains("The bucket 'other' is not allowed"),
             "{error}"
+        );
+    }
+
+    /// The admin tools that change something. Every other tool under the
+    /// `admin_` prefix counts as a read for `--read-only`, so a tool that
+    /// changes something has to be named here — or start with `add_`,
+    /// `delete_`, or `set_`, which the guard reads as a change too.
+    const CHANGING_ADMIN_TOOLS: [&str; 9] = [
+        "admin_add_user",
+        "admin_delete_user",
+        "admin_set_user_policy",
+        "admin_add_policy",
+        "admin_delete_policy",
+        "admin_add_service_account",
+        "admin_delete_service_account",
+        "admin_set_bucket_quota",
+        "admin_delete_bucket_quota",
+    ];
+
+    /// Every admin tool is either a read or a change, and the guard, the
+    /// tool's own annotation, and the list above agree on which. A tool
+    /// added without landing in that list fails here until it is classified.
+    #[test]
+    fn test_admin_tools_split_into_reads_and_changes() {
+        let router = RustfsMcpServer::tool_router();
+        let admin_tools: Vec<Tool> = router
+            .list_all()
+            .into_iter()
+            .filter(|tool| is_admin_tool(tool.name.as_ref()))
+            .collect();
+
+        for tool in &admin_tools {
+            let name = tool.name.as_ref();
+            let annotated_read_only = tool
+                .annotations
+                .as_ref()
+                .and_then(|a| a.read_only_hint)
+                .unwrap_or(false);
+            let listed_as_change = CHANGING_ADMIN_TOOLS.contains(&name);
+            assert_eq!(
+                is_read_only_tool(name),
+                !listed_as_change,
+                "admin tool '{name}': the guard and CHANGING_ADMIN_TOOLS disagree"
+            );
+            assert_eq!(
+                is_read_only_tool(name),
+                annotated_read_only,
+                "admin tool '{name}': the guard and its own annotation disagree"
+            );
+        }
+
+        let registered: Vec<&str> = admin_tools.iter().map(|tool| tool.name.as_ref()).collect();
+        for name in CHANGING_ADMIN_TOOLS {
+            assert!(
+                registered.contains(&name),
+                "CHANGING_ADMIN_TOOLS names '{name}', which is not registered"
+            );
+        }
+        // Reads and changes together: the admin surface of this release.
+        assert_eq!(admin_tools.len(), 28);
+        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 9);
+    }
+
+    /// The tools that mint credentials are refused, and not advertised,
+    /// on a server with a bucket allowlist: credentials carry the server's
+    /// own permissions, not the list.
+    #[test]
+    fn test_bucket_allowlist_refuses_the_tools_that_mint_credentials() {
+        let router = RustfsMcpServer::tool_router();
+        let guard = ToolGuard::new(false, true, vec!["prod-data".to_string()]);
+        for name in ["assume_role", "admin_add_service_account"] {
+            let error = guard
+                .check_request(&request(name, None))
+                .unwrap_err()
+                .message;
+            assert!(
+                error.contains(&format!(
+                    "The '{name}' tool is disabled while --allowed-buckets"
+                )),
+                "{error}"
+            );
+            assert!(!guard.is_tool_visible(router.get(name).unwrap()), "{name}");
+
+            // With no allowlist configured the tool is served as before.
+            assert!(
+                ToolGuard::new(false, true, Vec::new())
+                    .check_request(&request(name, None))
+                    .is_ok()
+            );
+        }
+        // With the admin tools off, the admin one stays behind its own gate.
+        assert!(
+            !ToolGuard::new(false, false, vec!["prod-data".to_string()])
+                .is_tool_visible(router.get("admin_add_service_account").unwrap())
+        );
+
+        // The refusal names the tool before the bucket fields are read.
+        let error = guard
+            .check_request(&request(
+                "assume_role",
+                Some(arguments(&[("bucket_name", "other")])),
+            ))
+            .unwrap_err()
+            .message;
+        assert!(error.contains("mint"), "{error}");
+    }
+
+    /// A bucket argument that is not a string is refused rather than
+    /// skipped: the guard lets a call through only whose buckets it read.
+    #[test]
+    fn test_bucket_allowlist_refuses_bucket_arguments_that_are_not_strings() {
+        let guard = ToolGuard::new(false, false, vec!["prod-data".to_string()]);
+
+        for (value, kind) in [
+            (json!(["prod-data", "other"]), "an array"),
+            (json!({"name": "other"}), "an object"),
+            (json!(42), "a number"),
+            (json!(true), "a boolean"),
+        ] {
+            let mut call = serde_json::Map::new();
+            call.insert("bucket_name".to_string(), value);
+            let error = guard
+                .check_request(&request("delete_bucket", Some(call)))
+                .unwrap_err()
+                .message;
+            assert!(
+                error.contains(&format!(
+                    "The 'bucket_name' argument must be a bucket name (a string), not {kind}."
+                )),
+                "{error}"
+            );
+        }
+
+        // A null is an omitted argument: the tool reports the missing field.
+        let mut call = serde_json::Map::new();
+        call.insert("bucket_name".to_string(), Value::Null);
+        call.insert("source_bucket".to_string(), json!("prod-data"));
+        assert!(
+            guard
+                .check_request(&request("copy_object", Some(call)))
+                .is_ok()
+        );
+
+        // The nested replication destination is held to the same rule.
+        let replication: serde_json::Map<String, Value> = serde_json::from_value(json!({
+            "bucket_name": "prod-data",
+            "role": "arn:aws:iam::123456789012:role/repl",
+            "rules": [
+                {
+                    "status": "enabled",
+                    "destination": { "bucket": ["arn:aws:s3:::dr-assets"] }
+                }
+            ]
+        }))
+        .unwrap();
+        let error = guard
+            .check_request(&request("put_bucket_replication", Some(replication)))
+            .unwrap_err()
+            .message;
+        assert!(
+            error.contains(
+                "The 'rules[].destination.bucket' argument must be a bucket name or an S3 \
+                 bucket ARN (a string), not an array."
+            ),
+            "{error}"
+        );
+
+        // Without an allowlist the guard does not read bucket arguments.
+        let mut call = serde_json::Map::new();
+        call.insert("bucket_name".to_string(), json!([1]));
+        assert!(
+            ToolGuard::new(false, false, Vec::new())
+                .check_request(&request("delete_bucket", Some(call)))
+                .is_ok()
         );
     }
 
