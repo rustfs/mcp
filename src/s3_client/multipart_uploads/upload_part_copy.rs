@@ -18,7 +18,7 @@ use aws_sdk_s3::primitives::{DateTime, DateTimeFormat};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
 
-use super::super::{S3Client, ensure_part_number};
+use super::super::{Checksum, S3Client, ensure_part_number, upload_options::part_checksum};
 
 /// Inclusive byte range of the source object copied into one part.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,6 +170,33 @@ impl S3Client {
         source_version_id: Option<&str>,
         range: Option<CopyRange>,
     ) -> Result<CopiedPart> {
+        self.upload_part_copy_with_checksum(
+            bucket_name,
+            object_key,
+            upload_id,
+            part_number,
+            source_bucket,
+            source_key,
+            source_version_id,
+            range,
+        )
+        .await
+        .map(|(part, _)| part)
+    }
+
+    /// Copy a part and return the checksum S3 returned for completion.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upload_part_copy_with_checksum(
+        &self,
+        bucket_name: &str,
+        object_key: &str,
+        upload_id: &str,
+        part_number: i32,
+        source_bucket: &str,
+        source_key: &str,
+        source_version_id: Option<&str>,
+        range: Option<CopyRange>,
+    ) -> Result<(CopiedPart, Option<Checksum>)> {
         info!(
             "Copying part {} for multipart upload '{}': s3://{}/{} -> s3://{}/{}",
             part_number, upload_id, source_bucket, source_key, bucket_name, object_key
@@ -206,7 +233,16 @@ impl S3Client {
             part_number, source_bucket, source_key, result.etag
         );
 
-        Ok(result)
+        let checksum = response.copy_part_result.and_then(|part| {
+            part_checksum([
+                part.checksum_crc32,
+                part.checksum_crc32_c,
+                part.checksum_sha1,
+                part.checksum_sha256,
+                part.checksum_crc64_nvme,
+            ])
+        });
+        Ok((result, checksum))
     }
 }
 

@@ -18,7 +18,7 @@ use tracing::info;
 
 use super::S3Client;
 use super::types::UploadFileOptions;
-use super::upload_options::{parse_amz_date, validate_upload_options};
+use super::upload_options::validate_upload_options;
 
 /// Result payload for multipart upload initiation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,7 +48,7 @@ impl S3Client {
             bucket_name, object_key
         );
 
-        validate_upload_options(&mut options)?;
+        let dates = validate_upload_options(&mut options)?;
         if options.sse_customer_algorithm.is_some() || options.sse_customer_key.is_some() {
             anyhow::bail!(
                 "A multipart upload cannot be encrypted with a customer key (SSE-C) through \
@@ -56,6 +56,10 @@ impl S3Client {
                  the object with upload_file or upload_content instead."
             );
         }
+        anyhow::ensure!(
+            options.if_match.is_none() && options.if_none_match.is_none(),
+            "Conditional writes with if_match or if_none_match use upload_file or upload_content."
+        );
 
         let mut request = self
             .client
@@ -108,20 +112,14 @@ impl S3Client {
             request = request.object_lock_legal_hold_status(status.as_str().into());
         }
 
-        // The dates were validated with the rest of the options, so they
-        // parse here; the `?` only spells out which one it was.
-        if let Some(date) = &options.object_lock_retain_until_date {
-            let date = parse_amz_date(date).context("Invalid object_lock_retain_until_date")?;
-            request = request.object_lock_retain_until_date(date);
-        }
-        if let Some(expires) = &options.expires {
-            let expires = parse_amz_date(expires).context("Invalid expires")?;
-            request = request.expires(expires);
-        }
-
-        let response = request.send().await.context(format!(
-            "Failed to initiate multipart upload for s3://{bucket_name}/{object_key}"
-        ))?;
+        let response = request
+            .set_object_lock_retain_until_date(dates.retain_until)
+            .set_expires(dates.expires)
+            .send()
+            .await
+            .with_context(|| {
+                format!("Failed to initiate multipart upload for s3://{bucket_name}/{object_key}")
+            })?;
 
         let upload_id = response
             .upload_id()
@@ -238,6 +236,19 @@ mod tests {
             .expect_err("an unparseable Expires is refused")
             .to_string();
         assert!(error.contains("Invalid expires"), "{error}");
+
+        let error = client
+            .initiate_multipart_upload(
+                "bucket",
+                "big.bin",
+                UploadFileOptions {
+                    if_none_match: Some("*".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Conditional writes"));
 
         assert!(endpoint.requests().is_empty(), "nothing was sent");
     }

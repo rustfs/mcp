@@ -13,10 +13,11 @@
 // limitations under the License.
 
 use anyhow::{Context, Result};
+use aws_sdk_s3::{primitives::DateTimeFormat, types::Part};
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
-use super::S3Client;
+use super::{Checksum, S3Client, upload_options::part_checksum};
 
 /// Information about an already-uploaded part.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,12 +36,43 @@ impl S3Client {
         object_key: &str,
         upload_id: &str,
     ) -> Result<Vec<PartInfo>> {
+        self.list_parts_as(bucket_name, object_key, upload_id, PartInfo::from)
+            .await
+    }
+
+    /// List uploaded parts with their backend checksums when available.
+    pub async fn list_parts_with_checksums(
+        &self,
+        bucket_name: &str,
+        object_key: &str,
+        upload_id: &str,
+    ) -> Result<Vec<(PartInfo, Option<Checksum>)>> {
+        self.list_parts_as(bucket_name, object_key, upload_id, |mut part| {
+            let checksum = part_checksum([
+                part.checksum_crc32.take(),
+                part.checksum_crc32_c.take(),
+                part.checksum_sha1.take(),
+                part.checksum_sha256.take(),
+                part.checksum_crc64_nvme.take(),
+            ]);
+            (PartInfo::from(part), checksum)
+        })
+        .await
+    }
+
+    async fn list_parts_as<T>(
+        &self,
+        bucket_name: &str,
+        object_key: &str,
+        upload_id: &str,
+        mut project: impl FnMut(Part) -> T,
+    ) -> Result<Vec<T>> {
         debug!(
             "Listing parts for multipart upload '{}': s3://{}/{}",
             upload_id, bucket_name, object_key
         );
 
-        let mut parts: Vec<PartInfo> = Vec::new();
+        let mut parts = Vec::new();
         let mut request = self
             .client
             .list_parts()
@@ -52,19 +84,18 @@ impl S3Client {
         // marker while the response is truncated so the caller always sees
         // the complete inventory.
         loop {
-            let response = request.send().await.context(format!(
-                "Failed to list parts for s3://{bucket_name}/{object_key}"
-            ))?;
+            let mut response = request.send().await.with_context(|| {
+                format!("Failed to list parts for s3://{bucket_name}/{object_key}")
+            })?;
 
-            parts.extend(response.parts().iter().map(|part| PartInfo {
-                part_number: part.part_number().unwrap_or(0),
-                etag: part.e_tag().map(|e| e.to_string()),
-                size: part.size(),
-                last_modified: part.last_modified().map(|dt| {
-                    dt.fmt(aws_sdk_s3::primitives::DateTimeFormat::DateTime)
-                        .unwrap()
-                }),
-            }));
+            parts.extend(
+                response
+                    .parts
+                    .take()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(&mut project),
+            );
 
             match response.is_truncated() {
                 Some(true) => match response.next_part_number_marker() {
@@ -86,6 +117,19 @@ impl S3Client {
         debug!("Found {} part(s)", parts.len());
 
         Ok(parts)
+    }
+}
+
+impl From<Part> for PartInfo {
+    fn from(part: Part) -> Self {
+        Self {
+            part_number: part.part_number.unwrap_or_default(),
+            etag: part.e_tag,
+            size: part.size,
+            last_modified: part
+                .last_modified
+                .and_then(|date| date.fmt(DateTimeFormat::DateTime).ok()),
+        }
     }
 }
 

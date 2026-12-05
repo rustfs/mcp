@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::s3_client::{DetectedFileType, GetObjectOptions};
+use crate::s3_client::DetectedFileType;
+use std::fmt::Write as _;
 use tracing::{debug, error};
 
 use super::RustfsMcpServer;
@@ -24,7 +25,7 @@ use super::requests::GetObjectRequest;
 const MAX_READ_BYTES: usize = 100 * 1024 * 1024;
 
 impl RustfsMcpServer {
-    pub(super) async fn handle_read_mode(&self, req: GetObjectRequest) -> String {
+    pub(super) async fn handle_read_mode(&self, mut req: GetObjectRequest) -> String {
         // Reading into memory is for content the caller can take in: an
         // empty allowance would refuse every object, and an unbounded one
         // would buffer whatever the bucket holds.
@@ -38,51 +39,10 @@ impl RustfsMcpServer {
             );
         }
 
-        let mut options = GetObjectOptions {
-            version_id: req.version_id.clone(),
-            range: req.range.clone(),
-            if_modified_since: req.if_modified_since.clone(),
-            if_unmodified_since: req.if_unmodified_since.clone(),
-            if_match: req.if_match.clone(),
-            if_none_match: req.if_none_match.clone(),
-            max_content_size: Some(req.max_content_size),
-            response_content_type: req.response_content_type.clone(),
-            response_content_language: req.response_content_language.clone(),
-            response_expires: req.response_expires.clone(),
-            response_cache_control: req.response_cache_control.clone(),
-            response_content_disposition: req.response_content_disposition.clone(),
-            response_content_encoding: req.response_content_encoding.clone(),
-            checksum_mode: req.checksum_mode,
-            sse_customer_algorithm: req.sse_customer_algorithm.clone(),
-            sse_customer_key: req.sse_customer_key.clone(),
-            sse_customer_key_md5: None,
-        };
-
-        // An SSE-C read needs the key's MD5; compute and validate it here,
-        // so a bad key fails before anything is sent.
-        if options.sse_customer_key.is_some() {
-            match crate::s3_client::compute_sse_customer_key_md5(
-                options.sse_customer_key.as_deref().unwrap_or_default(),
-            ) {
-                Ok(key_md5) => options.sse_customer_key_md5 = Some(key_md5),
-                Err(e) => {
-                    error!(
-                        "Invalid SSE-C key for s3://{}/{}: {:#}",
-                        req.bucket_name, req.object_key, e
-                    );
-                    return format!(
-                        "❌ **Failed to read object from S3 bucket '{}'**\n\n\
-                         **Object Key:** {}\n\
-                         **Error:** {e:#}\n",
-                        req.bucket_name, req.object_key
-                    );
-                }
-            }
-        }
-
+        let options = req.take_s3_options();
         match self
             .s3_client
-            .get_object(&req.bucket_name, &req.object_key, options)
+            .read_object_content(&req.bucket_name, &req.object_key, options, false)
             .await
         {
             Ok(result) => {
@@ -103,12 +63,18 @@ impl RustfsMcpServer {
                                 result_text
                                     .push_str(&format!("**Range:** {range} (partial read)\n"));
                             }
-                            result_text.push_str(&format!(
+                            write!(
+                                result_text,
                                 "**File Size:** {} bytes\n\
                                  **Content Type:** {}\n\n\
-                                 **Content:**\n```\n{}\n```",
-                                result.content_length, result.content_type, text_content
-                            ));
+                                 **Content:**\n```\n",
+                                result.content_length, result.content_type
+                            )
+                            .expect("writing to a String cannot fail");
+                            let closing_fence = "\n```";
+                            result_text.reserve(text_content.len() + closing_fence.len());
+                            result_text.push_str(text_content);
+                            result_text.push_str(closing_fence);
                             result_text
                         } else {
                             format!(
