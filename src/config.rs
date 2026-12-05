@@ -412,20 +412,69 @@ mod tests {
         assert!(blank.normalized_denied_tools().is_empty());
     }
 
+    /// The command line arguments after the harness's `--` separator,
+    /// which libtest passes through to the test process.
+    fn args_after_separator() -> Vec<String> {
+        let mut args = std::env::args().skip_while(|arg| arg != "--");
+        args.next();
+        args.collect()
+    }
+
     /// `--denied-tools` also reads `RUSTFS_MCP_DENIED_TOOLS`, and the command
-    /// line takes precedence over it. The variable name belongs to this test:
-    /// no other test in this binary asserts on `denied_tools`, so the window
-    /// in which the process environment holds the value cannot fail them.
+    /// line takes precedence over it. Each assertion runs in a child process
+    /// that inherits the variable through its own environment: `set_var` in
+    /// this shared test process would be an unsafe race against every other
+    /// test reading the environment, native libraries included (the same
+    /// shape the admin client's trust-store test uses). The child's own
+    /// command line travels after `--`, which the harness passes through.
     #[test]
     fn test_config_denied_tools_env_variable() {
-        #[allow(unsafe_code)] // the standard library guards setenv in this edition
-        unsafe {
-            std::env::set_var(
-                "RUSTFS_MCP_DENIED_TOOLS",
-                " delete_object ,, admin_delete_user, delete_object ",
+        let test_binary = std::env::current_exe().unwrap();
+        for (child, passthrough_args) in [
+            ("config::tests::denied_tools_env_child", Vec::<&str>::new()),
+            (
+                "config::tests::denied_tools_cli_wins_over_env_child",
+                vec!["--denied-tools", "presigned_url"],
+            ),
+        ] {
+            let output = std::process::Command::new(&test_binary)
+                .env(
+                    "RUSTFS_MCP_DENIED_TOOLS",
+                    " delete_object ,, admin_delete_user, delete_object ",
+                )
+                .args(["--exact", child, "--"])
+                .args(&passthrough_args)
+                .output()
+                .expect("run the env parse in a child with its own environment");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            // The harness names its stream by capture mode, so look in both.
+            let reported = format!("{stdout}{stderr}");
+            assert!(
+                output.status.success() && reported.contains("1 passed"),
+                "{child}: {stdout}\n{stderr}"
             );
         }
+    }
 
+    /// The child of `test_config_denied_tools_env_variable`: the variable
+    /// arrives through the inherited environment and no CLI list is given.
+    /// The suite also runs this test standalone, where the parent set no
+    /// variable and there is nothing to assert.
+    #[test]
+    fn denied_tools_env_child() {
+        let passthrough: Vec<String> = args_after_separator();
+        assert!(
+            passthrough.is_empty(),
+            "the parent passes no command line to this child: {passthrough:?}"
+        );
+        let Some(list) = std::env::var("RUSTFS_MCP_DENIED_TOOLS").ok() else {
+            return;
+        };
+        assert_eq!(
+            list, " delete_object ,, admin_delete_user, delete_object ",
+            "the parent sets the variable this child parses"
+        );
         let from_env = Config::try_parse_from([
             "rustfs-mcp",
             "--access-key-id",
@@ -438,27 +487,36 @@ mod tests {
             from_env.normalized_denied_tools(),
             vec!["delete_object".to_string(), "admin_delete_user".to_string()]
         );
+    }
 
-        // The command line overrides the environment.
-        let from_cli = Config::try_parse_from([
-            "rustfs-mcp",
-            "--access-key-id",
-            "AKIAEXAMPLE",
-            "--secret-access-key",
-            "SECRETEXAMPLE",
-            "--denied-tools",
-            "presigned_url",
-        ])
-        .unwrap();
+    /// The other child: the CLI list arrives after `--`, so it wins over
+    /// the inherited environment variable.
+    #[test]
+    fn denied_tools_cli_wins_over_env_child() {
+        let passthrough = args_after_separator();
+        if passthrough.is_empty() {
+            // The suite also runs this test standalone without the parent's
+            // command line; nothing to assert there.
+            return;
+        }
+        assert_eq!(
+            passthrough,
+            vec!["--denied-tools", "presigned_url"],
+            "the parent passes the CLI list this child parses"
+        );
+        let mut argv = vec![
+            "rustfs-mcp".to_string(),
+            "--access-key-id".to_string(),
+            "AKIAEXAMPLE".to_string(),
+            "--secret-access-key".to_string(),
+            "SECRETEXAMPLE".to_string(),
+        ];
+        argv.extend(passthrough);
+        let from_cli = Config::try_parse_from(argv).unwrap();
         assert_eq!(
             from_cli.normalized_denied_tools(),
             vec!["presigned_url".to_string()]
         );
-
-        #[allow(unsafe_code)] // the standard library guards setenv in this edition
-        unsafe {
-            std::env::remove_var("RUSTFS_MCP_DENIED_TOOLS");
-        }
     }
 
     /// The default log filter names this crate's target. It used to name
