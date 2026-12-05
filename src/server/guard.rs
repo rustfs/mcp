@@ -56,12 +56,13 @@ pub(super) fn is_admin_tool(name: &str) -> bool {
     name.starts_with("admin_")
 }
 
-/// The tools that mint credentials of their own. Credentials are not bound
-/// to the bucket allowlist — they carry what this server's own credentials
-/// may do — so on an allowlisted server these tools would hand out a way
-/// around the list.
-pub(super) fn mints_credentials(name: &str) -> bool {
-    matches!(name, "assume_role" | "admin_add_service_account")
+/// These tools issue credentials or set a user's secret independently of
+/// the MCP bucket allowlist.
+fn manages_credentials(name: &str) -> bool {
+    matches!(
+        name,
+        "assume_role" | "admin_add_service_account" | "admin_add_user"
+    )
 }
 
 /// Name the JSON kind of a value that is not the string a bucket name
@@ -111,7 +112,7 @@ impl ToolGuard {
         if is_admin_tool(tool.name.as_ref()) && !self.admin_enabled {
             return false;
         }
-        if self.allowed_buckets.is_some() && mints_credentials(tool.name.as_ref()) {
+        if self.allowed_buckets.is_some() && manages_credentials(tool.name.as_ref()) {
             return false;
         }
         !self.read_only || is_read_only_tool(tool.name.as_ref())
@@ -130,7 +131,7 @@ impl ToolGuard {
         self.allowed_buckets.as_deref()
     }
 
-    /// Refuse a tool call that would leave the read-only tools, mint
+    /// Refuse a tool call that would leave the read-only tools, manage
     /// credentials on an allowlisted server, or name a bucket outside the
     /// allowlist. The error reaches the MCP client as the tool call's
     /// failure, so the model can adjust its next call.
@@ -170,12 +171,11 @@ impl ToolGuard {
             }
         }
 
-        if self.allowed_buckets.is_some() && mints_credentials(&request.name) {
+        if self.allowed_buckets.is_some() && manages_credentials(&request.name) {
             return Err(ErrorData::invalid_params(
                 format!(
                     "The '{}' tool is disabled while --allowed-buckets is set: the credentials it \
-                     mints carry the permissions of this server's own credentials, which are not \
-                     limited to the allowed buckets.",
+                     issues or sets would be usable independently of the bucket allowlist.",
                     request.name
                 ),
                 None,
@@ -499,14 +499,13 @@ mod tests {
         assert_eq!(CHANGING_ADMIN_TOOLS.len(), 9);
     }
 
-    /// The tools that mint credentials are refused, and not advertised,
-    /// on a server with a bucket allowlist: credentials carry the server's
-    /// own permissions, not the list.
+    /// Credential issuance and user secret changes are unavailable under
+    /// the bucket allowlist.
     #[test]
-    fn test_bucket_allowlist_refuses_the_tools_that_mint_credentials() {
+    fn test_bucket_allowlist_refuses_credential_management_tools() {
         let router = RustfsMcpServer::tool_router();
         let guard = ToolGuard::new(false, true, vec!["prod-data".to_string()]);
-        for name in ["assume_role", "admin_add_service_account"] {
+        for name in ["assume_role", "admin_add_service_account", "admin_add_user"] {
             let error = guard
                 .check_request(&request(name, None))
                 .unwrap_err()
@@ -540,7 +539,7 @@ mod tests {
             ))
             .unwrap_err()
             .message;
-        assert!(error.contains("mint"), "{error}");
+        assert!(error.contains("credentials"), "{error}");
     }
 
     /// A bucket argument that is not a string is refused rather than

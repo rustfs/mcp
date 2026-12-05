@@ -6562,7 +6562,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: create an IAM user (or update one) with a secret key and enabled/disabled status. The secret travels in the tool call - share it carefully. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: create an IAM user (or update one) with a secret key and enabled/disabled status. The secret travels in the tool call - share it carefully. Needs --enable-admin and admin-grade credentials. Unavailable with --allowed-buckets",
         annotations(destructive_hint = true, idempotent_hint = true)
     )]
     pub async fn admin_add_user(&self, Parameters(req): Parameters<AdminAddUserRequest>) -> String {

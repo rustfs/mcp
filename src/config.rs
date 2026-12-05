@@ -125,7 +125,7 @@ pub struct Config {
         long = "allowed-buckets",
         env = "RUSTFS_MCP_ALLOWED_BUCKETS",
         value_delimiter = ',',
-        help = "Comma-separated bucket names the tools may touch (e.g. prod-data,dr-assets); every tool call naming another bucket is refused, and the tools that mint credentials (assume_role, admin_add_service_account) are disabled, since credentials are not bound to the list"
+        help = "Comma-separated bucket names the tools may touch (e.g. prod-data,dr-assets); every tool call naming another bucket is refused, and credential management tools (assume_role, admin_add_service_account, admin_add_user) are disabled"
     )]
     pub allowed_buckets: Vec<String>,
 }

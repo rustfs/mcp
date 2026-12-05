@@ -1151,6 +1151,8 @@ Show one IAM user's status, attached policy, groups, and update time.
 
 ### `admin_add_user`
 
+This tool is unavailable with `--allowed-buckets` because it can set a user secret that works outside the MCP server.
+
 Create an IAM user, or update an existing one, with a secret key and enabled/disabled status. The secret travels in this call and is not shown again.
 
 **WARNING: Without an attached policy the user can do nothing; with a policy it acts with that identity - share the secret carefully!**
