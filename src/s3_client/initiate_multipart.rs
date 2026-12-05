@@ -34,9 +34,9 @@ impl S3Client {
     /// The multipart create carries the write options the part tools can
     /// honor: the object's headers, its server-side encryption, its Object
     /// Lock record, and its checksum algorithm all belong to the object and
-    /// are set here, once. SSE-C is the exception and is refused: the key
-    /// would have to travel on every part and on completion as well, which
-    /// [`S3Client::upload_part_from_file`] and the completion do not carry.
+    /// are set here, once. For SSE-C, use the same customer key with
+    /// [`S3Client::upload_part_with_sse`], [`S3Client::upload_part_copy_with_encryption`],
+    /// and [`S3Client::complete_multipart_upload_with_sse`].
     pub async fn initiate_multipart_upload(
         &self,
         bucket_name: &str,
@@ -49,12 +49,8 @@ impl S3Client {
         );
 
         let dates = validate_upload_options(&mut options)?;
-        if options.sse_customer_algorithm.is_some() || options.sse_customer_key.is_some() {
-            anyhow::bail!(
-                "A multipart upload cannot be encrypted with a customer key (SSE-C) through \
-                 these tools: every part and the completion would need the same key. Upload \
-                 the object with upload_file or upload_content instead."
-            );
+        if options.sse_customer_key.is_some() {
+            self.ensure_multipart_sse_transport()?;
         }
         anyhow::ensure!(
             options.if_match.is_none() && options.if_none_match.is_none(),
@@ -83,6 +79,16 @@ impl S3Client {
         }
         if let Some(sse) = &options.server_side_encryption {
             request = request.server_side_encryption(sse.as_str().into());
+        }
+        if let (Some(algorithm), Some(key), Some(md5)) = (
+            &options.sse_customer_algorithm,
+            &options.sse_customer_key,
+            &options.sse_customer_key_md5,
+        ) {
+            request = request
+                .sse_customer_algorithm(algorithm)
+                .sse_customer_key(key)
+                .sse_customer_key_md5(md5);
         }
         if let Some(kms_key_id) = &options.ssekms_key_id {
             request = request.ssekms_key_id(kms_key_id);
@@ -197,30 +203,9 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_initiate_refuses_sse_c_and_bad_options_before_sending() {
+    async fn test_initiate_refuses_bad_options_before_sending() {
         let endpoint = FakeS3::start(|_| initiate_answer());
         let client = S3Client::for_endpoint(endpoint.endpoint());
-
-        // The part tools cannot carry the key, so the upload cannot start.
-        let error = client
-            .initiate_multipart_upload(
-                "bucket",
-                "big.bin",
-                UploadFileOptions {
-                    sse_customer_algorithm: Some("AES256".to_string()),
-                    sse_customer_key: Some(
-                        "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=".to_string(),
-                    ),
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect_err("an SSE-C multipart is refused")
-            .to_string();
-        assert!(
-            error.contains("cannot be encrypted with a customer key"),
-            "{error}"
-        );
 
         // The validation runs on the options that are sent, not on a copy.
         let error = client

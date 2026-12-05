@@ -62,7 +62,7 @@ pub struct ListObjectsResult {
 }
 
 /// Options for uploading a local file to S3.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct UploadFileOptions {
     pub content_type: Option<String>,
     pub metadata: Option<std::collections::HashMap<String, String>>,
@@ -107,6 +107,46 @@ pub struct UploadFileOptions {
     pub website_redirect_location: Option<String>,
     /// `Expires` header served with the object (ISO 8601 or HTTP date).
     pub expires: Option<String>,
+}
+
+impl std::fmt::Debug for UploadFileOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UploadFileOptions")
+            .field("content_type", &self.content_type)
+            .field("metadata", &self.metadata)
+            .field("storage_class", &self.storage_class)
+            .field("server_side_encryption", &self.server_side_encryption)
+            .field("ssekms_key_id", &self.ssekms_key_id)
+            .field("tagging", &self.tagging)
+            .field("cache_control", &self.cache_control)
+            .field("content_disposition", &self.content_disposition)
+            .field("content_encoding", &self.content_encoding)
+            .field("content_language", &self.content_language)
+            .field("if_match", &self.if_match)
+            .field("if_none_match", &self.if_none_match)
+            .field("checksum_algorithm", &self.checksum_algorithm)
+            .field("sse_customer_algorithm", &self.sse_customer_algorithm)
+            .field(
+                "sse_customer_key",
+                &self.sse_customer_key.as_ref().map(|_| "[redacted]"),
+            )
+            .field(
+                "sse_customer_key_md5",
+                &self.sse_customer_key_md5.as_ref().map(|_| "[redacted]"),
+            )
+            .field("object_lock_mode", &self.object_lock_mode)
+            .field(
+                "object_lock_retain_until_date",
+                &self.object_lock_retain_until_date,
+            )
+            .field(
+                "object_lock_legal_hold_status",
+                &self.object_lock_legal_hold_status,
+            )
+            .field("website_redirect_location", &self.website_redirect_location)
+            .field("expires", &self.expires)
+            .finish()
+    }
 }
 
 /// Options for reading/downloading an object from S3.

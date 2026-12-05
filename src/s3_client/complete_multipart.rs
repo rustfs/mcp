@@ -46,6 +46,7 @@ impl S3Client {
             object_key,
             upload_id,
             parts.into_iter().map(|(number, etag)| (number, etag, None)),
+            (None, None),
         )
         .await
     }
@@ -56,11 +57,38 @@ impl S3Client {
         bucket_name: &str,
         object_key: &str,
         upload_id: &str,
+        parts: Vec<(i32, String, Option<Checksum>)>,
+    ) -> Result<CompletedMultipartResult> {
+        self.complete_multipart_upload_with_sse(
+            bucket_name,
+            object_key,
+            upload_id,
+            parts,
+            (None, None),
+        )
+        .await
+    }
+
+    /// Complete a multipart upload using part ETags and available checksums.
+    /// Parts are sorted by part number. For SSE-C, pass the (algorithm, Base64 key)
+    /// pair from initiation.
+    pub async fn complete_multipart_upload_with_sse(
+        &self,
+        bucket_name: &str,
+        object_key: &str,
+        upload_id: &str,
         mut parts: Vec<(i32, String, Option<Checksum>)>,
+        sse: (Option<&str>, Option<&str>),
     ) -> Result<CompletedMultipartResult> {
         parts.sort_unstable_by_key(|(number, _, _)| *number);
-        self.complete_sorted_multipart_parts(bucket_name, object_key, upload_id, parts.into_iter())
-            .await
+        self.complete_sorted_multipart_parts(
+            bucket_name,
+            object_key,
+            upload_id,
+            parts.into_iter(),
+            sse,
+        )
+        .await
     }
 
     /// Consume a part-number-ordered iterator and build the SDK input once.
@@ -70,7 +98,12 @@ impl S3Client {
         object_key: &str,
         upload_id: &str,
         parts: impl ExactSizeIterator<Item = (i32, String, Option<Checksum>)> + Send,
+        sse: (Option<&str>, Option<&str>),
     ) -> Result<CompletedMultipartResult> {
+        let sse = super::validate_sse_pair("sse_customer", sse.0, sse.1)?;
+        if sse.is_some() {
+            self.ensure_multipart_sse_transport()?;
+        }
         info!(
             "Completing multipart upload '{}' with {} part(s): s3://{}/{}",
             upload_id,
@@ -84,18 +117,22 @@ impl S3Client {
             .set_parts(Some(parts))
             .build();
 
-        let response = self
+        let mut request = self
             .client
             .complete_multipart_upload()
             .bucket(bucket_name)
             .key(object_key)
             .upload_id(upload_id)
-            .multipart_upload(completed_upload)
-            .send()
-            .await
-            .with_context(|| {
-                format!("Failed to complete multipart upload for s3://{bucket_name}/{object_key}")
-            })?;
+            .multipart_upload(completed_upload);
+        if let Some(sse) = sse {
+            request = request
+                .sse_customer_algorithm(sse.algorithm)
+                .sse_customer_key(sse.key)
+                .sse_customer_key_md5(sse.key_md5.as_str());
+        }
+        let response = request.send().await.with_context(|| {
+            format!("Failed to complete multipart upload for s3://{bucket_name}/{object_key}")
+        })?;
 
         info!("Multipart upload completed successfully");
 

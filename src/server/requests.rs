@@ -1394,6 +1394,33 @@ pub struct DeleteBucketCorsRequest {
     pub bucket_name: String,
 }
 
+/// Extend multipart tool inputs while keeping their existing Rust request types.
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct MultipartSseRequest<R> {
+    #[serde(flatten)]
+    pub(crate) request: R,
+    #[serde(default)]
+    #[schemars(
+        description = "AES256 for the SSE-C destination. Use with sse_customer_key and match the pair supplied at initiation on later requests."
+    )]
+    pub(crate) sse_customer_algorithm: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Base64-encoded 32-byte destination customer key. The MD5 is computed locally. For a copy, provide a separate copy_source key for an SSE-C source."
+    )]
+    pub(crate) sse_customer_key: Option<String>,
+}
+
+impl<R> From<R> for MultipartSseRequest<R> {
+    fn from(request: R) -> Self {
+        Self {
+            request,
+            sse_customer_algorithm: None,
+            sse_customer_key: None,
+        }
+    }
+}
+
 /// Request payload for initiating a multipart upload.
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct InitiateMultipartUploadRequest {

@@ -36,9 +36,13 @@ impl S3Client {
         object_key: &str,
         upload_id: &str,
     ) -> Result<Vec<PartInfo>> {
-        self.list_parts_as(bucket_name, object_key, upload_id, |part, _| {
-            PartInfo::from(part)
-        })
+        self.list_parts_as(
+            bucket_name,
+            object_key,
+            upload_id,
+            (None, None),
+            |part, _| PartInfo::from(part),
+        )
         .await
     }
 
@@ -49,19 +53,38 @@ impl S3Client {
         object_key: &str,
         upload_id: &str,
     ) -> Result<Vec<(PartInfo, Option<Checksum>)>> {
-        self.list_parts_as(bucket_name, object_key, upload_id, |mut part, algorithm| {
-            let checksum = part_checksum(
-                algorithm,
-                [
-                    part.checksum_crc32.take(),
-                    part.checksum_crc32_c.take(),
-                    part.checksum_sha1.take(),
-                    part.checksum_sha256.take(),
-                    part.checksum_crc64_nvme.take(),
-                ],
-            );
-            (PartInfo::from(part), checksum)
-        })
+        self.list_parts_with_sse(bucket_name, object_key, upload_id, (None, None))
+            .await
+    }
+
+    /// List all uploaded parts and their available checksums. For an SSE-C upload,
+    /// the supplied (algorithm, Base64 key) pair is sent on every page.
+    pub async fn list_parts_with_sse(
+        &self,
+        bucket_name: &str,
+        object_key: &str,
+        upload_id: &str,
+        sse: (Option<&str>, Option<&str>),
+    ) -> Result<Vec<(PartInfo, Option<Checksum>)>> {
+        self.list_parts_as(
+            bucket_name,
+            object_key,
+            upload_id,
+            sse,
+            |mut part, algorithm| {
+                let checksum = part_checksum(
+                    algorithm,
+                    [
+                        part.checksum_crc32.take(),
+                        part.checksum_crc32_c.take(),
+                        part.checksum_sha1.take(),
+                        part.checksum_sha256.take(),
+                        part.checksum_crc64_nvme.take(),
+                    ],
+                );
+                (PartInfo::from(part), checksum)
+            },
+        )
         .await
     }
 
@@ -70,8 +93,13 @@ impl S3Client {
         bucket_name: &str,
         object_key: &str,
         upload_id: &str,
+        sse: (Option<&str>, Option<&str>),
         mut project: impl FnMut(Part, Option<&str>) -> T,
     ) -> Result<Vec<T>> {
+        let sse = super::validate_sse_pair("sse_customer", sse.0, sse.1)?;
+        if sse.is_some() {
+            self.ensure_multipart_sse_transport()?;
+        }
         debug!(
             "Listing parts for multipart upload '{}': s3://{}/{}",
             upload_id, bucket_name, object_key
@@ -79,25 +107,29 @@ impl S3Client {
 
         let mut parts = Vec::new();
         let mut marker = None;
-        let mut last_number = 0u32;
+        let mut last_marker = 0;
         let mut checksum_algorithm = None;
 
         // S3 returns at most 1,000 parts per page; follow the part number
         // marker while the response is truncated so the caller always sees
         // the complete inventory.
         loop {
-            let mut response = self
+            let mut request = self
                 .client
                 .list_parts()
                 .bucket(bucket_name)
                 .key(object_key)
                 .upload_id(upload_id)
-                .set_part_number_marker(marker.take())
-                .send()
-                .await
-                .with_context(|| {
-                    format!("Failed to list parts for s3://{bucket_name}/{object_key}")
-                })?;
+                .set_part_number_marker(marker.take());
+            if let Some(sse) = &sse {
+                request = request
+                    .sse_customer_algorithm(sse.algorithm)
+                    .sse_customer_key(sse.key)
+                    .sse_customer_key_md5(sse.key_md5.as_str());
+            }
+            let mut response = request.send().await.with_context(|| {
+                format!("Failed to list parts for s3://{bucket_name}/{object_key}")
+            })?;
 
             if let Some(algorithm) = response.checksum_algorithm.take() {
                 anyhow::ensure!(
@@ -111,14 +143,19 @@ impl S3Client {
             let algorithm = checksum_algorithm
                 .as_ref()
                 .map(|algorithm| algorithm.as_str());
-            parts.extend(
-                response
-                    .parts
-                    .take()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|part| project(part, algorithm)),
-            );
+            let mut last_part = last_marker;
+            for part in response.parts.take().unwrap_or_default() {
+                let number = part
+                    .part_number
+                    .context("ListParts response omitted a part number")?;
+                super::ensure_part_number(number).context("Invalid ListParts part number")?;
+                anyhow::ensure!(
+                    number > last_part,
+                    "ListParts returned a duplicate or out-of-order part number"
+                );
+                last_part = number;
+                parts.push(project(part, algorithm));
+            }
 
             if response.is_truncated != Some(true) {
                 break;
@@ -127,13 +164,19 @@ impl S3Client {
                 .next_part_number_marker
                 .context("Truncated ListParts response omitted the next part number marker")?;
             let next_number = next
-                .parse::<u32>()
+                .parse::<i32>()
+                .context("Invalid ListParts part number marker")?;
+            super::ensure_part_number(next_number)
                 .context("Invalid ListParts part number marker")?;
             anyhow::ensure!(
-                next_number > last_number,
+                next_number > last_marker,
                 "ListParts did not advance its part number marker"
             );
-            last_number = next_number;
+            anyhow::ensure!(
+                last_part == last_marker || next_number == last_part,
+                "ListParts marker did not match the last part on the page"
+            );
+            last_marker = next_number;
             marker = Some(next);
         }
 
@@ -194,6 +237,7 @@ mod tests {
         for (marker, requests) in [
             ("", 1),
             ("<NextPartNumberMarker>1</NextPartNumberMarker>", 2),
+            ("<NextPartNumberMarker>10001</NextPartNumberMarker>", 1),
         ] {
             let backend = FakeS3::start(move |_| {
                 Answer::ok(format!(
@@ -207,6 +251,39 @@ mod tests {
                 .unwrap_err();
             assert!(result.to_string().contains("part number marker"));
             assert_eq!(backend.requests().len(), requests);
+        }
+    }
+
+    #[tokio::test]
+    async fn list_parts_rejects_malformed_part_numbers_and_skipping_markers() {
+        for (body, expected) in [
+            (
+                "<Part><ETag>no-number</ETag></Part>",
+                "omitted a part number",
+            ),
+            (
+                "<Part><PartNumber>1</PartNumber></Part><Part><PartNumber>1</PartNumber></Part>",
+                "duplicate or out-of-order",
+            ),
+            (
+                "<Part><PartNumber>10001</PartNumber></Part>",
+                "Invalid ListParts part number",
+            ),
+            (
+                "<IsTruncated>true</IsTruncated><NextPartNumberMarker>4</NextPartNumberMarker><Part><PartNumber>2</PartNumber></Part>",
+                "marker did not match",
+            ),
+        ] {
+            let backend = FakeS3::start(move |_| {
+                Answer::ok(format!("<ListPartsResult>{body}</ListPartsResult>"))
+            });
+            let client = S3Client::for_endpoint(backend.endpoint());
+            let error = client
+                .list_parts("bucket", "key", "upload-1")
+                .await
+                .unwrap_err();
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+            assert_eq!(backend.requests().len(), 1);
         }
     }
 

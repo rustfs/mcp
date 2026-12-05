@@ -81,13 +81,7 @@ pub(super) fn validate_sse_pair<'a>(
                 key_md5: compute_sse_customer_key_md5(prefix, key)?,
             }))
         }
-        (algorithm, key) => {
-            anyhow::bail!(
-                "{prefix}_algorithm and {prefix}_key go together: got \
-                 algorithm={algorithm:?}, key={}",
-                key.is_some()
-            );
-        }
+        _ => anyhow::bail!("{prefix}_algorithm and {prefix}_key go together"),
     }
 }
 
