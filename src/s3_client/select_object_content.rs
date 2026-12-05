@@ -21,7 +21,7 @@ use aws_sdk_s3::types::{
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
 
-use super::S3Client;
+use super::{S3Client, validate_sse_pair};
 
 /// The highest cap on the records a select keeps in its answer. A query on
 /// a large object can return far more than a tool response should carry,
@@ -287,6 +287,42 @@ impl S3Client {
         scan_range: Option<(i64, i64)>,
         max_output_bytes: Option<i64>,
     ) -> Result<SelectContentResult> {
+        self.select_object_content_with_sse_customer_key(
+            bucket_name,
+            object_key,
+            expression,
+            input_format,
+            compression,
+            csv_options,
+            json_type,
+            output_format,
+            scan_range,
+            max_output_bytes,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Run an S3 Select query with an optional SSE-C algorithm and customer key.
+    /// Both arguments are required for an SSE-C object; the key MD5 is computed locally.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn select_object_content_with_sse_customer_key(
+        &self,
+        bucket_name: &str,
+        object_key: &str,
+        expression: &str,
+        input_format: SelectInputFormat,
+        compression: SelectCompression,
+        csv_options: &Option<SelectCsvOptions>,
+        json_type: Option<SelectJsonType>,
+        output_format: Option<SelectOutputFormat>,
+        scan_range: Option<(i64, i64)>,
+        max_output_bytes: Option<i64>,
+        sse_customer_algorithm: Option<&str>,
+        sse_customer_key: Option<&str>,
+    ) -> Result<SelectContentResult> {
+        let sse = validate_sse_pair("sse_customer", sse_customer_algorithm, sse_customer_key)?;
         info!(
             "Running a select query on s3://{}/{} ({:?} input)",
             bucket_name, object_key, input_format
@@ -370,6 +406,13 @@ impl S3Client {
 
         if let Some((start, end)) = scan_range {
             request = request.scan_range(ScanRange::builder().start(start).end(end).build());
+        }
+
+        if let Some(sse) = sse {
+            request = request
+                .sse_customer_algorithm(sse.algorithm)
+                .sse_customer_key(sse.key)
+                .sse_customer_key_md5(sse.key_md5.as_str());
         }
 
         let response = request.send().await.context(format!(
@@ -461,6 +504,58 @@ impl S3Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_select_validates_and_sends_sse_customer_key() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        const KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        const MD5: &str = "cLyPS3KoaSFGi/joRB3OUQ==";
+        let endpoint = FakeS3::start(|_| Answer::error(403, "AccessDenied", "Denied by test"));
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+        let call = |algorithm, key| {
+            client.select_object_content_with_sse_customer_key(
+                "data",
+                "log.csv",
+                "SELECT * FROM S3Object",
+                SelectInputFormat::Csv,
+                SelectCompression::None,
+                &None,
+                None,
+                None,
+                None,
+                None,
+                algorithm,
+                key,
+            )
+        };
+        let invalid = call(Some("AES256"), Some("not-base64")).await.unwrap_err();
+        assert!(invalid.to_string().contains("sse_customer_key"));
+        assert!(!invalid.to_string().contains("not-base64"));
+        let missing = call(None, Some(KEY)).await.unwrap_err();
+        assert!(missing.to_string().contains("go together"));
+        assert!(endpoint.requests().is_empty());
+
+        let response = call(Some("AES256"), Some(KEY)).await.unwrap_err();
+        assert!(format!("{response:#}").contains("AccessDenied"));
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert!(request.has("select"));
+        assert_eq!(
+            request.header("x-amz-server-side-encryption-customer-algorithm"),
+            Some("AES256")
+        );
+        assert_eq!(
+            request.header("x-amz-server-side-encryption-customer-key"),
+            Some(KEY)
+        );
+        assert_eq!(
+            request.header("x-amz-server-side-encryption-customer-key-md5"),
+            Some(MD5)
+        );
+        assert!(!request.body_text().contains(KEY));
+    }
 
     /// The error and everything behind it, the way a tool response shows it.
     fn shown(error: anyhow::Error) -> String {
