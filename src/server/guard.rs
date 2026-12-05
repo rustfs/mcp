@@ -32,7 +32,7 @@ pub(super) const BUCKET_ARGUMENT_FIELDS: [&str; 4] = [
 
 /// Admin tools that only read but whose names carry no read verb prefix:
 /// observability, quota, temporary account, and KMS status tools.
-const NAMED_ADMIN_READ_TOOLS: [&str; 11] = [
+const NAMED_ADMIN_READ_TOOLS: [&str; 15] = [
     "admin_server_info",
     "admin_storage_info",
     "admin_cluster_usage",
@@ -43,6 +43,10 @@ const NAMED_ADMIN_READ_TOOLS: [&str; 11] = [
     "admin_kms_status",
     "admin_kms_describe_key",
     "admin_kms_key_status",
+    "admin_tier_stats",
+    "admin_replication_metrics",
+    "admin_replication_diff",
+    "admin_replication_mrf",
     "admin_temporary_account_info",
 ];
 
@@ -512,7 +516,7 @@ mod tests {
     /// `admin_` prefix counts as a read for `--read-only`, so a tool that
     /// changes something has to be named here — or start with `add_`,
     /// `delete_`, or `set_`, which the guard reads as a change too.
-    const CHANGING_ADMIN_TOOLS: [&str; 32] = [
+    const CHANGING_ADMIN_TOOLS: [&str; 40] = [
         "admin_add_user",
         "admin_delete_user",
         "admin_set_user_policy",
@@ -530,6 +534,14 @@ mod tests {
         "admin_set_group_status",
         "admin_import_iam",
         "admin_export_iam",
+        "admin_add_tier",
+        "admin_remove_tier",
+        "admin_set_remote_target",
+        "admin_remove_remote_target",
+        "admin_set_notification_target",
+        "admin_remove_notification_target",
+        "admin_set_audit_target",
+        "admin_remove_audit_target",
         "admin_kms_create_key",
         "admin_kms_generate_data_key",
         "admin_kms_delete_key",
@@ -587,8 +599,8 @@ mod tests {
             );
         }
         // Reads and changes together: the admin surface of this release.
-        assert_eq!(admin_tools.len(), 63);
-        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 32);
+        assert_eq!(admin_tools.len(), 76);
+        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 40);
     }
 
     /// `--denied-tools` hides and refuses exactly the tools it names, in an
@@ -969,6 +981,27 @@ mod tests {
     }
 
     #[test]
+    fn test_bucket_allowlist_accepts_external_tier_bucket_and_checks_replication_source() {
+        let guard = ToolGuard::new(false, true, vec!["prod-data".into()], Vec::new());
+        assert!(
+            guard
+                .check_request(&request(
+                    "admin_add_tier",
+                    Some(arguments(&[("tier_bucket", "external-archive")])),
+                ))
+                .is_ok()
+        );
+        assert!(
+            guard
+                .check_request(&request(
+                    "admin_set_remote_target",
+                    Some(arguments(&[("bucket_name", "outside-scope")])),
+                ))
+                .is_err()
+        );
+    }
+
+    #[test]
     fn test_bucket_argument_fields_cover_every_tool_schema() {
         const NON_BUCKET_NAME_FIELDS: [&str; 4] = [
             "bucket_key_enabled",
@@ -987,7 +1020,12 @@ mod tests {
                 continue;
             };
             for field in properties.keys() {
-                if field.contains("bucket") && !NON_BUCKET_NAME_FIELDS.contains(&field.as_str()) {
+                // This field names the external destination of a tier, not a local bucket.
+                let remote_tier_bucket = tool.name == "admin_add_tier" && field == "tier_bucket";
+                if field.contains("bucket")
+                    && !NON_BUCKET_NAME_FIELDS.contains(&field.as_str())
+                    && !remote_tier_bucket
+                {
                     assert!(
                         BUCKET_ARGUMENT_FIELDS.contains(&field.as_str()),
                         "tool '{}' defines bucket field '{}' missing from BUCKET_ARGUMENT_FIELDS",

@@ -6976,6 +6976,30 @@ impl RustfsMcpServer {
         Ok(urlencoding::encode(bucket).into_owned())
     }
 
+    /// Any identifier an admin route carries as one path segment (a tier
+    /// name, a target type, a target instance name): non-empty, no path
+    /// separator, no query or fragment introducer.
+    fn admin_path_segment(value: &str, label: &str) -> Result<String, String> {
+        let value = value.trim();
+        if value.is_empty() || value.contains('/') || value.contains('?') || value.contains('#') {
+            return Err(format!(
+                "❌ **Invalid {label} '{value}'**\n\n\
+                 It must be one non-empty path segment without '/', '?' or '#'."
+            ));
+        }
+        Ok(urlencoding::encode(value).into_owned())
+    }
+
+    /// The target type and instance name an admin target route names by.
+    fn admin_target_segments(
+        target_type: &str,
+        target_name: &str,
+    ) -> Result<(String, String), String> {
+        let target_type = Self::admin_path_segment(target_type, "target type")?;
+        let target_name = Self::admin_path_segment(target_name, "target name")?;
+        Ok((target_type, target_name))
+    }
+
     /// The status word the user and group status routes accept, or None for
     /// anything else: the server answers a bare "invalid status" for the rest.
     fn admin_account_status(status: &str) -> Option<&'static str> {
@@ -8975,6 +8999,1062 @@ impl RustfsMcpServer {
     }
 
     #[tool(
+        description = "Admin: show the remote tier statistics (cluster-wide stored inventory per tier, transitions of the last 24 hours, scanner and node coverage). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_tier_stats(
+        &self,
+        Parameters(req): Parameters<AdminTierStatsRequest>,
+    ) -> String {
+        let mut path = "/rustfs/admin/v3/tier-stats".to_string();
+        if let Some(tier) = req
+            .tier
+            .as_deref()
+            .map(str::trim)
+            .filter(|tier| !tier.is_empty())
+        {
+            path.push_str(&format!("?tier={}", urlencoding::encode(tier)));
+        }
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to read the tier statistics", e),
+        };
+        let mut lines = String::new();
+        if let Some(tiers) = value.get("tiers").and_then(|v| v.as_array()) {
+            for tier in tiers {
+                let name = tier.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+                let kind = tier.get("type").and_then(|v| v.as_str()).unwrap_or("?");
+                let inventory = tier.get("inventory");
+                let stored = inventory
+                    .and_then(|inv| inv.get("totalSize"))
+                    .and_then(|v| v.as_u64())
+                    .map(|size| format!("{size} bytes"))
+                    .unwrap_or_else(|| "not accounted yet".to_string());
+                let objects = inventory
+                    .and_then(|inv| inv.get("numObjects"))
+                    .and_then(|v| v.as_u64())
+                    .map(|count| format!("across {count} object(s)"))
+                    .unwrap_or_else(|| "(object count unknown)".to_string());
+                let transitions = tier
+                    .pointer("/transitionsLast24h/totalSize")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let transitioned = tier
+                    .pointer("/transitionsLast24h/numObjects")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                lines.push_str(&format!(
+                    "• {name} ({kind}): stored {stored} {objects}; transitions (24h): {transitioned} object(s), {transitions} bytes\n"
+                ));
+            }
+        }
+        let coverage = match (
+            value
+                .pointer("/activity/nodesReporting")
+                .and_then(|v| v.as_u64()),
+            value
+                .pointer("/activity/nodesExpected")
+                .and_then(|v| v.as_u64()),
+        ) {
+            (Some(reporting), Some(expected)) => {
+                format!("{reporting} of {expected} nodes reporting")
+            }
+            _ => "?".to_string(),
+        };
+        let fields = vec![
+            (
+                "Contract Version",
+                Self::admin_number(&value, "contractVersion", "?"),
+            ),
+            (
+                "Stored Inventory",
+                value
+                    .pointer("/inventory/status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            ("Activity Coverage", coverage),
+        ];
+        let mut text = Self::admin_json_answer("Tier statistics retrieved!", fields, &value);
+        if !lines.is_empty() {
+            text.push_str(&format!("\n**Tiers:**\n{lines}"));
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: add a remote storage tier that lifecycle transition rules move cold objects to (minio, s3, r2, wasabi, rustfs, aliyun, tencent, huaweicloud, azure, or gcs). The remote credentials travel in this call and are never echoed back. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_add_tier(&self, Parameters(req): Parameters<AdminAddTierRequest>) -> String {
+        const TIER_TYPES: [&str; 10] = [
+            "minio",
+            "s3",
+            "r2",
+            "wasabi",
+            "rustfs",
+            "aliyun",
+            "tencent",
+            "huaweicloud",
+            "azure",
+            "gcs",
+        ];
+        const STORAGE_CLASS_TYPES: [&str; 3] = ["s3", "rustfs", "gcs"];
+        let tier_type = req.tier_type.trim().to_ascii_lowercase();
+        if !TIER_TYPES.contains(&tier_type.as_str()) {
+            return format!(
+                "❌ **Unsupported tier type '{}'**\n\n\
+                 Supported types: {}.",
+                req.tier_type,
+                TIER_TYPES.join(", ")
+            );
+        }
+        let name = req.name.trim();
+        if name.is_empty() {
+            return "❌ **Missing tier name**\n\n\
+                    The tier name addresses the tier in lifecycle transition rules; the server \
+                    requires an UPPERCASE name, e.g. WARM-MINIO."
+                .to_string();
+        }
+        let access_key = req.access_key.as_deref().map(str::trim).unwrap_or("");
+        let secret_key = req.secret_key.as_deref().map(str::trim).unwrap_or("");
+        let gcs_creds = req.gcs_creds.as_deref().map(str::trim).unwrap_or("");
+        if tier_type == "gcs" {
+            if gcs_creds.is_empty() {
+                return "❌ **gcs tiers need gcs_creds**\n\n\
+                        A GCS tier authenticates with the service-account credentials JSON, not \
+                        with an access/secret key pair."
+                    .to_string();
+            }
+        } else if access_key.is_empty() || secret_key.is_empty() {
+            return format!(
+                "❌ **Missing remote credentials**\n\n\
+                 access_key and secret_key are required for a {tier_type} tier."
+            );
+        }
+        let storage_class = req.storage_class.as_deref().map(str::trim).unwrap_or("");
+        if !storage_class.is_empty() && !STORAGE_CLASS_TYPES.contains(&tier_type.as_str()) {
+            return format!(
+                "❌ **storage_class applies to {} tiers only**\n\n\
+                 The {tier_type} tier type has no remote storage class.",
+                STORAGE_CLASS_TYPES.join(", ")
+            );
+        }
+
+        if tier_type == "azure"
+            && [
+                &req.azure_tenant_id,
+                &req.azure_client_id,
+                &req.azure_client_secret,
+            ]
+            .into_iter()
+            .any(|value| {
+                value
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty())
+            })
+        {
+            return "❌ **Azure tiers do not support service-principal credentials**. Use the storage account name and account key."
+                .to_string();
+        }
+        let region = req
+            .region
+            .as_deref()
+            .map(str::trim)
+            .filter(|region| !region.is_empty());
+        if tier_type == "wasabi" && region.is_none() {
+            return "❌ **Wasabi tiers require a non-empty region**.".to_string();
+        }
+
+        let mut backend = serde_json::Map::new();
+        backend.insert("name".into(), serde_json::Value::String(name.to_string()));
+        backend.insert(
+            "endpoint".into(),
+            serde_json::Value::String(req.endpoint.clone()),
+        );
+        backend.insert(
+            "bucket".into(),
+            serde_json::Value::String(req.tier_bucket.clone()),
+        );
+        if let Some(prefix) = req
+            .prefix
+            .as_deref()
+            .map(str::trim)
+            .filter(|prefix| !prefix.is_empty())
+        {
+            backend.insert(
+                "prefix".into(),
+                serde_json::Value::String(prefix.to_string()),
+            );
+        }
+        if let Some(region) = region {
+            backend.insert(
+                "region".into(),
+                serde_json::Value::String(region.to_string()),
+            );
+        }
+        if tier_type == "gcs" {
+            backend.insert(
+                "creds".into(),
+                serde_json::Value::String(gcs_creds.to_string()),
+            );
+        } else {
+            backend.insert(
+                "accessKey".into(),
+                serde_json::Value::String(access_key.to_string()),
+            );
+            backend.insert(
+                "secretKey".into(),
+                serde_json::Value::String(secret_key.to_string()),
+            );
+        }
+        if !storage_class.is_empty() {
+            backend.insert(
+                "storageClass".into(),
+                serde_json::Value::String(storage_class.to_string()),
+            );
+        }
+        let mut body = serde_json::Map::new();
+        body.insert("type".into(), serde_json::Value::String(tier_type.clone()));
+        body.insert(tier_type.clone(), serde_json::Value::Object(backend));
+
+        let mut path = "/rustfs/admin/v3/tier".to_string();
+        if req.force.unwrap_or(false) {
+            path.push_str("?force=true");
+        }
+        let value = match self
+            .admin_put(&path, &serde_json::Value::Object(body))
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error(&format!("Failed to add the tier '{name}'"), e),
+        };
+        let fields = vec![
+            ("Tier", name.to_string()),
+            ("Type", tier_type.clone()),
+            ("Remote Bucket", req.tier_bucket.clone()),
+            ("Endpoint", req.endpoint.clone()),
+            (
+                "Prefix",
+                req.prefix.clone().unwrap_or_else(|| "-".to_string()),
+            ),
+        ];
+        let mut text = Self::admin_json_answer("Remote tier added!", fields, &value);
+        text.push_str(
+            "\nℹ️ **Note:** The remote credentials were sent to the server once and are not \
+             echoed back. The server verifies the remote backend and refuses a tier whose \
+             remote backend is not empty unless force was set. Reference the tier by its name \
+             in a lifecycle transition rule (put_bucket_lifecycle) to move objects to it.",
+        );
+        text
+    }
+
+    #[tool(
+        description = "Admin: remove a remote storage tier. Objects already transitioned to it stay on the remote service; lifecycle rules still naming the tier must be updated (or force must be set). Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_remove_tier(
+        &self,
+        Parameters(req): Parameters<AdminRemoveTierRequest>,
+    ) -> String {
+        let tier = match Self::admin_path_segment(&req.tier_name, "tier name") {
+            Ok(tier) => tier,
+            Err(refusal) => return refusal,
+        };
+        let mut path = format!("/rustfs/admin/v3/tier/{tier}");
+        if req.force.unwrap_or(false) {
+            path.push_str("?force=true");
+        }
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.delete_json(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to remove the tier '{}'", req.tier_name),
+                    e,
+                );
+            }
+        };
+        let fields = vec![("Deleted", format!("tier {}", req.tier_name))];
+        let mut text = Self::admin_json_answer("Remote tier removed!", fields, &value);
+        text.push_str(
+            "\nℹ️ **Note:** Objects already transitioned to this tier stay on the remote \
+             service. The server refuses to remove a tier still referenced by a lifecycle \
+             rule unless force was set - update those rules with put_bucket_lifecycle.",
+        );
+        text
+    }
+
+    #[tool(
+        description = "Admin: configure the remote replication target a bucket replicates into (endpoint, credentials, remote bucket). The remote credentials travel in this call and are never echoed back. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_set_remote_target(
+        &self,
+        Parameters(req): Parameters<AdminSetRemoteTargetRequest>,
+    ) -> String {
+        let bucket = match Self::admin_bucket_segment(&req.bucket_name) {
+            Ok(bucket) => bucket,
+            Err(refusal) => return refusal,
+        };
+        let target_type = req
+            .target_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|target_type| !target_type.is_empty())
+            .unwrap_or("replication");
+        if target_type != "replication" && target_type != "ilm" {
+            return format!(
+                "❌ **Unsupported target type '{target_type}'**\n\n\
+                 A remote target serves either 'replication' (bucket replication) or 'ilm' \
+                 (lifecycle transition)."
+            );
+        }
+        let update = req.update.unwrap_or(false);
+        let arn = req.arn.as_deref().map(str::trim).unwrap_or("");
+        if update && arn.is_empty() {
+            return "❌ **Updating a remote target needs arn**\n\n\
+                    Set arn to the target's ARN (admin_list_remote_targets reports them) when \
+                    update is true."
+                .to_string();
+        }
+        let endpoint = req.endpoint.trim();
+        let target_bucket = req.target_bucket.trim();
+        let access_key = req.access_key.as_deref().map(str::trim).unwrap_or("");
+        let secret_key = req.secret_key.as_deref().map(str::trim).unwrap_or("");
+        let session_token = req.session_token.as_deref().map(str::trim).unwrap_or("");
+        let region = req
+            .region
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let storage_class = req
+            .storage_class
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+
+        let connection_requested = !endpoint.is_empty()
+            || !target_bucket.is_empty()
+            || req.access_key.is_some()
+            || req.secret_key.is_some()
+            || req.session_token.is_some()
+            || req.secure.is_some()
+            || req.skip_tls_verify.is_some()
+            || req.ca_cert_pem.is_some();
+        let set_connection = !update || connection_requested;
+        if set_connection && (access_key.is_empty() || secret_key.is_empty()) {
+            return "❌ **Missing remote credentials**. Set both access_key and secret_key when creating a target or replacing its connection."
+                .to_string();
+        }
+        if set_connection && (endpoint.is_empty() || target_bucket.is_empty()) {
+            return "❌ **Missing remote connection settings**. Set both endpoint and target_bucket when creating a target or replacing its connection."
+                .to_string();
+        }
+        if update && (region.is_some() || storage_class.is_some()) {
+            return "❌ **region and storage_class are creation-only settings**. RustFS does not update them on an existing target."
+                .to_string();
+        }
+
+        let mut query = format!("bucket={bucket}");
+        if update {
+            query.push_str("&update=true");
+            let mut groups = [
+                (set_connection, "&creds=true"),
+                (req.replication_sync.is_some(), "&sync=true"),
+                (req.disable_proxy.is_some(), "&proxy=true"),
+                (req.bandwidth_limit.is_some(), "&bandwidth=true"),
+                (req.path.is_some(), "&path=true"),
+            ]
+            .into_iter()
+            .filter_map(|(selected, flag)| selected.then_some(flag))
+            .peekable();
+            if groups.peek().is_none() {
+                return "❌ **No remote target changes requested**. Supply a connection, sync, proxy, bandwidth, or path setting to update."
+                    .to_string();
+            }
+            query.extend(groups);
+        }
+        let path = format!("/rustfs/admin/v3/set-remote-target?{query}");
+
+        let mut body = serde_json::Map::new();
+        body.insert(
+            "type".into(),
+            serde_json::Value::String(target_type.to_string()),
+        );
+        body.insert("api".into(), serde_json::Value::String("s3v4".to_string()));
+        if update {
+            body.insert("arn".into(), serde_json::Value::String(arn.to_string()));
+        }
+        if set_connection {
+            let secure = req.secure.unwrap_or_else(|| {
+                endpoint
+                    .split_once("://")
+                    .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
+            });
+            body.insert(
+                "endpoint".into(),
+                serde_json::Value::String(endpoint.to_string()),
+            );
+            body.insert(
+                "targetbucket".into(),
+                serde_json::Value::String(target_bucket.to_string()),
+            );
+            body.insert(
+                "credentials".into(),
+                remote_target_credentials(access_key, secret_key, session_token),
+            );
+            body.insert("secure".into(), serde_json::Value::Bool(secure));
+        }
+        if let Some(path_style) = req.path.as_deref() {
+            body.insert(
+                "path".into(),
+                serde_json::Value::String(path_style.trim().to_string()),
+            );
+        }
+        if let Some(region) = region {
+            body.insert(
+                "region".into(),
+                serde_json::Value::String(region.to_string()),
+            );
+        }
+        if let Some(bandwidth) = req.bandwidth_limit {
+            body.insert("bandwidthlimit".into(), serde_json::Value::from(bandwidth));
+        }
+        if let Some(sync) = req.replication_sync {
+            body.insert("replicationSync".into(), serde_json::Value::Bool(sync));
+        }
+        if let Some(storage_class) = storage_class {
+            body.insert(
+                "storageclass".into(),
+                serde_json::Value::String(storage_class.to_string()),
+            );
+        }
+        if let Some(skip) = req.skip_tls_verify {
+            body.insert("skipTlsVerify".into(), serde_json::Value::Bool(skip));
+        }
+        if let Some(ca) = req.ca_cert_pem.as_deref().filter(|ca| !ca.is_empty()) {
+            body.insert(
+                "caCertPem".into(),
+                serde_json::Value::String(ca.to_string()),
+            );
+        }
+        if let Some(disable_proxy) = req.disable_proxy {
+            body.insert(
+                "disableProxy".into(),
+                serde_json::Value::Bool(disable_proxy),
+            );
+        }
+
+        let value = match self
+            .admin_put(&path, &serde_json::Value::Object(body))
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to configure the remote target of bucket '{}'",
+                        req.bucket_name
+                    ),
+                    e,
+                );
+            }
+        };
+        let mut fields = vec![
+            ("Bucket", req.bucket_name.clone()),
+            (
+                "ARN",
+                value
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            ("Mode", if update { "update" } else { "create" }.to_string()),
+        ];
+        if set_connection {
+            fields.extend([
+                ("Endpoint", endpoint.to_string()),
+                ("Target Bucket", target_bucket.to_string()),
+            ]);
+        }
+        let mut text = Self::admin_json_answer("Remote target configured!", fields, &value);
+        if set_connection {
+            text.push_str("\nℹ️ **Note:** Remote credentials are sent to the server and omitted from this answer.");
+        }
+        if !update {
+            text.push_str(
+                "\nℹ️ **Note:** Point a bucket replication rule at the ARN with put_bucket_replication. The source bucket must have versioning enabled.",
+            );
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: remove one of a bucket's remote replication targets by ARN. Replication rules still referencing the ARN must be removed first. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_remove_remote_target(
+        &self,
+        Parameters(req): Parameters<AdminRemoveRemoteTargetRequest>,
+    ) -> String {
+        let bucket = match Self::admin_bucket_segment(&req.bucket_name) {
+            Ok(bucket) => bucket,
+            Err(refusal) => return refusal,
+        };
+        let arn = req.arn.trim();
+        if arn.is_empty() {
+            return "❌ **Missing arn**\n\n\
+                    Set arn to the target's ARN (admin_list_remote_targets reports them)."
+                .to_string();
+        }
+        let path = format!(
+            "/rustfs/admin/v3/remove-remote-target?bucket={bucket}&arn={}",
+            urlencoding::encode(arn)
+        );
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.delete_json(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to remove the remote target of bucket '{}'",
+                        req.bucket_name
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Bucket", req.bucket_name.clone()),
+            ("Removed", arn.to_string()),
+        ];
+        let mut text = Self::admin_json_answer("Remote target removed!", fields, &value);
+        text.push_str(
+            "\nℹ️ **Note:** The server refuses to remove a target that replication rules still \
+             reference - remove those rules with put_bucket_replication first.",
+        );
+        text
+    }
+
+    #[tool(
+        description = "Admin: show the replication metrics of one bucket (replicated, replica, failed, queued, per-target counters). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_replication_metrics(
+        &self,
+        Parameters(req): Parameters<AdminBucketRequest>,
+    ) -> String {
+        let bucket = match Self::admin_bucket_segment(&req.bucket_name) {
+            Ok(bucket) => bucket,
+            Err(refusal) => return refusal,
+        };
+        let path = format!("/rustfs/admin/v3/replicationmetrics?bucket={bucket}");
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to read the replication metrics of bucket '{}'",
+                        req.bucket_name
+                    ),
+                    e,
+                );
+            }
+        };
+        let stat = |pointer: &str, unit: &str| {
+            value
+                .pointer(pointer)
+                .and_then(|v| v.as_f64())
+                .map(|number| format!("{number} {unit}"))
+                .unwrap_or_else(|| "?".into())
+        };
+        let coverage = match (
+            value.get("observed_node_count").and_then(|v| v.as_u64()),
+            value.get("expected_node_count").and_then(|v| v.as_u64()),
+            value.get("cluster_complete").and_then(|v| v.as_bool()),
+        ) {
+            (Some(observed), Some(expected), Some(complete)) if complete => {
+                format!("{observed} of {expected} nodes (cluster complete)")
+            }
+            (Some(observed), Some(expected), _) => {
+                format!("{observed} of {expected} nodes (partial)")
+            }
+            _ => "?".to_string(),
+        };
+        let fields = vec![
+            ("Bucket", req.bucket_name.clone()),
+            ("Replicated", stat("/replicationCount", "object(s)")),
+            (
+                "Replicated (bytes)",
+                stat("/completedReplicationSize", "bytes"),
+            ),
+            ("Replica (incoming)", stat("/replicaCount", "object(s)")),
+            ("Failed", stat("/failed/totals/count", "object(s)")),
+            ("Failed (bytes)", stat("/failed/totals/bytes", "bytes")),
+            ("Queued Now", stat("/queued/curr/count", "object(s)")),
+            ("Coverage", coverage),
+        ];
+        let mut lines = String::new();
+        if let Some(targets) = value.get("Stats").and_then(|v| v.as_object()) {
+            for (arn, target) in targets {
+                let replicated = target
+                    .get("replicationCount")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into());
+                let failed = target
+                    .pointer("/failed/totals/count")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into());
+                let failed_size = target
+                    .pointer("/failed/totals/bytes")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into());
+                lines.push_str(&format!(
+                    "• {arn}: replicated {replicated}, failed {failed} ({failed_size} bytes)\n"
+                ));
+            }
+        }
+        let mut text = Self::admin_json_answer("Replication metrics retrieved!", fields, &value);
+        if !lines.is_empty() {
+            text.push_str(&format!("\n**Per-target:**\n{lines}"));
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: list the object versions of one bucket whose replication is still pending or has failed (a scan of up to 10000 versions). Read-only despite being a POST on the wire. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_replication_diff(
+        &self,
+        Parameters(req): Parameters<AdminReplicationDiffRequest>,
+    ) -> String {
+        let bucket = match Self::admin_bucket_segment(&req.bucket_name) {
+            Ok(bucket) => bucket,
+            Err(refusal) => return refusal,
+        };
+        let path = format!("/rustfs/admin/v3/replication/diff?bucket={bucket}&aggregate=true");
+        // The prefix travels in the JSON body - the shape the handler keeps
+        // for RustFS clients - so it never doubles up in the query.
+        let body = serde_json::json!({ "prefix": req.prefix.as_deref().unwrap_or("") });
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.post_json(&path, &body).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to compute the replication diff of bucket '{}'",
+                        req.bucket_name
+                    ),
+                    e,
+                );
+            }
+        };
+        let prefix_label = match req.prefix.as_deref().map(str::trim) {
+            Some(prefix) if !prefix.is_empty() => prefix.to_string(),
+            _ => "the whole bucket".to_string(),
+        };
+        let entries = value.get("Entries").and_then(|v| v.as_array());
+        let fields = vec![
+            ("Bucket", req.bucket_name.clone()),
+            ("Scanned Prefix", prefix_label),
+            (
+                "Pending/Failed Versions",
+                entries
+                    .map(|entries| entries.len().to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Versions Scanned",
+                value
+                    .get("ScannedVersions")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Complete Scan",
+                match value.get("IsTruncated").and_then(|v| v.as_bool()) {
+                    Some(false) => "yes".to_string(),
+                    Some(true) => "no (scan hit the server's version cap)".to_string(),
+                    None => "?".to_string(),
+                },
+            ),
+        ];
+        let mut lines = String::new();
+        let mut omitted = 0;
+        if let Some(entries) = entries {
+            for (index, entry) in entries.iter().enumerate() {
+                let object = entry.get("object").and_then(|v| v.as_str()).unwrap_or("?");
+                let version = entry
+                    .get("versionId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-");
+                let status = entry.get("rStatus").and_then(|v| v.as_str()).unwrap_or("?");
+                let size = Self::admin_number(entry, "Size", "?");
+                let line = format!("• {object} (version {version}): {status}, {size} bytes\n");
+                if line.len() > MAX_ADMIN_RAW_JSON_BYTES - lines.len() {
+                    omitted = entries.len() - index;
+                    break;
+                }
+                lines.push_str(&line);
+            }
+        }
+        let mut text = Self::admin_json_answer("Replication diff retrieved!", fields, &value);
+        if !lines.is_empty() {
+            text.push_str(&format!("\n**Pending/failed versions:**\n{lines}"));
+        }
+        if omitted > 0 {
+            let _ = writeln!(
+                text,
+                "\nPreview entries omitted: {omitted}. Use a narrower prefix to see more."
+            );
+        }
+        if value.get("IsTruncated").and_then(|v| v.as_bool()) == Some(true) {
+            text.push_str(
+                "\nℹ️ **Note:** The scan stopped at the server's version cap, so the diff is \
+                 partial - re-run it with a narrower prefix.",
+            );
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: show the failed-replication backlog (MRF) of one bucket (per-target failed and durable recovery totals, queue health). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_replication_mrf(
+        &self,
+        Parameters(req): Parameters<AdminBucketRequest>,
+    ) -> String {
+        let bucket = match Self::admin_bucket_segment(&req.bucket_name) {
+            Ok(bucket) => bucket,
+            Err(refusal) => return refusal,
+        };
+        let path = format!("/rustfs/admin/v3/replication/mrf?bucket={bucket}&aggregate=true");
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to read the replication backlog of bucket '{}'",
+                        req.bucket_name
+                    ),
+                    e,
+                );
+            }
+        };
+        let available = |name: &str| value.get(name).and_then(|v| v.as_bool()) == Some(true);
+        let runtime_available = available("RuntimeStatsAvailable");
+        let durable_available = available("DurableBacklogAvailable");
+        let per_target_durable_available =
+            durable_available && available("PerTargetDurableEntriesAvailable");
+        let counters = |count: &str, size: &str, available| {
+            if available {
+                format!(
+                    "{} object(s), {} bytes",
+                    Self::admin_number(&value, count, "unknown"),
+                    Self::admin_number(&value, size, "unknown"),
+                )
+            } else {
+                "unknown".to_string()
+            }
+        };
+        let coverage = match (
+            value.get("ObservedNodeCount").and_then(|v| v.as_u64()),
+            value.get("ExpectedNodeCount").and_then(|v| v.as_u64()),
+            value.get("ClusterComplete").and_then(|v| v.as_bool()),
+        ) {
+            (Some(observed), Some(expected), Some(complete)) if complete => {
+                format!("{observed} of {expected} nodes (cluster complete)")
+            }
+            (Some(observed), Some(expected), _) => {
+                format!("{observed} of {expected} nodes (partial)")
+            }
+            _ => "?".to_string(),
+        };
+        let fields = vec![
+            ("Bucket", req.bucket_name.clone()),
+            (
+                "Failed",
+                counters("TotalFailedCount", "TotalFailedSize", runtime_available),
+            ),
+            (
+                "Queued",
+                counters("QueuedCount", "QueuedSize", runtime_available),
+            ),
+            (
+                "Durable Backlog",
+                counters("DurableCount", "DurableSize", durable_available),
+            ),
+            ("Coverage", coverage),
+        ];
+        let mut lines = String::new();
+        if let Some(targets) = value.get("Targets").and_then(|v| v.as_array()) {
+            for target in targets {
+                let arn = target.get("ARN").and_then(|v| v.as_str()).unwrap_or("?");
+                let failed = if runtime_available {
+                    Self::admin_number(target, "FailedCount", "unknown")
+                } else {
+                    "unknown".to_string()
+                };
+                let durable = if per_target_durable_available {
+                    Self::admin_number(target, "DurableCount", "unknown")
+                } else {
+                    "unknown".to_string()
+                };
+                lines.push_str(&format!("• {arn}: failed {failed}, durable {durable}\n"));
+            }
+        }
+        let mut text = Self::admin_json_answer("Replication backlog retrieved!", fields, &value);
+        if !lines.is_empty() {
+            text.push_str(&format!("\n**Per-target:**\n{lines}"));
+        }
+        if !runtime_available {
+            text.push_str("\nℹ️ **Note:** Runtime replication statistics are unavailable.");
+        }
+        if !durable_available {
+            text.push_str("\nℹ️ **Note:** The durable backlog ledger is unavailable.");
+        } else if !per_target_durable_available {
+            text.push_str("\nℹ️ **Note:** Durable backlog entries cannot all be attributed to individual targets.");
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: configure a notification target instance (webhook, Kafka, AMQP, MQTT, MySQL, NATS, PostgreSQL, Redis, or Pulsar) that bucket notification rules deliver into. The keys are validated against the target type and the target is enabled; secret values travel in this call and are never echoed back. Needs --enable-admin and admin-grade credentials; the notify module must be enabled on the server (RUSTFS_NOTIFY_ENABLE=true)",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_set_notification_target(
+        &self,
+        Parameters(req): Parameters<AdminSetTargetRequest>,
+    ) -> String {
+        let (target_type, target_name) =
+            match Self::admin_target_segments(&req.target_type, &req.target_name) {
+                Ok(segments) => segments,
+                Err(refusal) => return refusal,
+            };
+        let path = format!("/rustfs/admin/v3/target/{target_type}/{target_name}");
+        let body = target_key_values_body(&req.key_values);
+        let value = match self.admin_put(&path, &body).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to configure the {} target '{}'",
+                        req.target_type, req.target_name
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Target", req.target_name.clone()),
+            ("Type", req.target_type.clone()),
+            ("Keys", target_keys_line(&req.key_values)),
+        ];
+        let mut text = Self::admin_json_answer("Notification target configured!", fields, &value);
+        text.push_str(
+            "\nℹ️ **Note:** The values were sent to the server once and are not echoed back. \
+             The server enables the target (the 'enable' key is set to on) and validates the \
+             keys against the target type. A target managed by environment variables cannot \
+             be changed here. Reference its ARN (admin_list_notification_arns) in \
+             put_bucket_notification rules.",
+        );
+        text
+    }
+
+    #[tool(
+        description = "Admin: remove a notification target instance. Bucket notification rules still delivering into it stop working. Needs --enable-admin and admin-grade credentials; the notify module must be enabled on the server (RUSTFS_NOTIFY_ENABLE=true)",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_remove_notification_target(
+        &self,
+        Parameters(req): Parameters<AdminTargetNameRequest>,
+    ) -> String {
+        let (target_type, target_name) =
+            match Self::admin_target_segments(&req.target_type, &req.target_name) {
+                Ok(segments) => segments,
+                Err(refusal) => return refusal,
+            };
+        let path = format!("/rustfs/admin/v3/target/{target_type}/{target_name}/reset");
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.delete_json(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to remove the {} target '{}'",
+                        req.target_type, req.target_name
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Target", req.target_name.clone()),
+            ("Type", req.target_type.clone()),
+            ("Removed", "yes".to_string()),
+        ];
+        let mut text = Self::admin_json_answer("Notification target removed!", fields, &value);
+        text.push_str(
+            "\nℹ️ **Note:** Bucket notification rules that deliver into this target must be \
+             updated (put_bucket_notification). The server refuses changes to a target \
+             managed by environment variables.",
+        );
+        text
+    }
+
+    #[tool(
+        description = "Admin: list the audit targets configured on the server (webhook, Kafka, AMQP, ...) with their health and configuration source. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_list_audit_targets(&self) -> String {
+        let value = match self.admin_get("/rustfs/admin/v3/audit/target/list").await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to list the audit targets", e),
+        };
+        let mut lines = String::new();
+        if let Some(endpoints) = value.get("audit_endpoints").and_then(|v| v.as_array()) {
+            for endpoint in endpoints {
+                let name = endpoint
+                    .get("account_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                let service = endpoint
+                    .get("service")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                let status = endpoint
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                let reason = endpoint
+                    .get("health_reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                let source = endpoint
+                    .get("source")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                lines.push_str(&format!(
+                    "• {name} ({service}): {status} - {reason} [{source}]\n"
+                ));
+            }
+        }
+        let fields = vec![(
+            "Audit Targets",
+            value
+                .get("audit_endpoints")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len().to_string())
+                .unwrap_or_else(|| "?".into()),
+        )];
+        let mut text = Self::admin_json_answer("Audit targets listed!", fields, &value);
+        if !lines.is_empty() {
+            text.push_str(&format!("\n**Endpoints:**\n{lines}"));
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: configure an audit target instance (webhook, Kafka, AMQP, MQTT, NATS, or Pulsar) the server ships audit logs to. The keys are validated against the target type and the target is enabled; secret values travel in this call and are never echoed back. Needs --enable-admin and admin-grade credentials; the audit module must be enabled on the server (RUSTFS_AUDIT_ENABLE=true)",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_set_audit_target(
+        &self,
+        Parameters(req): Parameters<AdminSetTargetRequest>,
+    ) -> String {
+        let (target_type, target_name) =
+            match Self::admin_target_segments(&req.target_type, &req.target_name) {
+                Ok(segments) => segments,
+                Err(refusal) => return refusal,
+            };
+        let path = format!("/rustfs/admin/v3/audit/target/{target_type}/{target_name}");
+        let body = target_key_values_body(&req.key_values);
+        let value = match self.admin_put(&path, &body).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to configure the {} target '{}'",
+                        req.target_type, req.target_name
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Target", req.target_name.clone()),
+            ("Type", req.target_type.clone()),
+            ("Keys", target_keys_line(&req.key_values)),
+        ];
+        let mut text = Self::admin_json_answer("Audit target configured!", fields, &value);
+        text.push_str(
+            "\nℹ️ **Note:** The values were sent to the server once and are not echoed back. \
+             The server enables the target (the 'enable' key is set to on) and validates the \
+             keys against the target type. A target managed by environment variables cannot \
+             be changed here. Verify it with admin_list_audit_targets.",
+        );
+        text
+    }
+
+    #[tool(
+        description = "Admin: remove an audit target instance, so the server stops shipping audit logs to it. The server's removal route carries the reset suffix. Needs --enable-admin and admin-grade credentials; the audit module must be enabled on the server (RUSTFS_AUDIT_ENABLE=true)",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_remove_audit_target(
+        &self,
+        Parameters(req): Parameters<AdminTargetNameRequest>,
+    ) -> String {
+        let (target_type, target_name) =
+            match Self::admin_target_segments(&req.target_type, &req.target_name) {
+                Ok(segments) => segments,
+                Err(refusal) => return refusal,
+            };
+        let path = format!("/rustfs/admin/v3/audit/target/{target_type}/{target_name}/reset");
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.delete_json(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to remove the {} target '{}'",
+                        req.target_type, req.target_name
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Target", req.target_name.clone()),
+            ("Type", req.target_type.clone()),
+            ("Removed", "yes".to_string()),
+        ];
+        let mut text = Self::admin_json_answer("Audit target removed!", fields, &value);
+        text.push_str(
+            "\nℹ️ **Note:** Audit logs stop flowing to this target. A target managed by \
+             environment variables cannot be changed here.",
+        );
+        text
+    }
+    #[tool(
         description = "Admin: read the current server config entries of one subsystem, optionally of one named target (key like notify_webhook or notify_webhook:primary). The server shows sensitive values as *redacted*. Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
     )]
@@ -10285,6 +11365,53 @@ fn format_kv_pair(key: &str, value: &str) -> String {
     format!(r#"{key}="{escaped}""#)
 }
 
+/// The `credentials` object of a `set-remote-target` body.
+fn remote_target_credentials(
+    access_key: &str,
+    secret_key: &str,
+    session_token: &str,
+) -> serde_json::Value {
+    let mut credentials = serde_json::Map::new();
+    credentials.insert(
+        "accessKey".into(),
+        serde_json::Value::String(access_key.to_string()),
+    );
+    credentials.insert(
+        "secretKey".into(),
+        serde_json::Value::String(secret_key.to_string()),
+    );
+    if !session_token.is_empty() {
+        credentials.insert(
+            "sessionToken".into(),
+            serde_json::Value::String(session_token.to_string()),
+        );
+    }
+    serde_json::Value::Object(credentials)
+}
+
+/// The `key_values` body of a notification or audit target configuration.
+fn target_key_values_body(
+    key_values: &std::collections::BTreeMap<String, String>,
+) -> serde_json::Value {
+    let pairs: Vec<serde_json::Value> = key_values
+        .iter()
+        .map(|(key, value)| serde_json::json!({ "key": key, "value": value }))
+        .collect();
+    serde_json::json!({ "key_values": pairs })
+}
+
+/// The configured keys, sorted, with the values left out: they may carry
+/// secrets and were sent to the server once already.
+fn target_keys_line(key_values: &std::collections::BTreeMap<String, String>) -> String {
+    let mut keys: Vec<&str> = key_values.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    if keys.is_empty() {
+        "(none)".to_string()
+    } else {
+        keys.join(", ")
+    }
+}
+
 /// The number of entries a list answer carries, for the summary line.
 fn users_count(value: &serde_json::Value) -> String {
     value
@@ -10765,7 +11892,7 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 147);
+        assert_eq!(router.list_all().len(), 160);
 
         // The credential-minting tools are not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
@@ -10806,6 +11933,10 @@ mod tests {
             "admin_kms_key_status",
             "admin_list_kms_keys",
             "admin_get_kms_key",
+            "admin_tier_stats",
+            "admin_replication_metrics",
+            "admin_replication_diff",
+            "admin_replication_mrf",
             "admin_get_config_kv",
             "admin_help_config_kv",
             "admin_list_config_history",
@@ -11604,6 +12735,970 @@ mod tests {
                 "force_immediate": null,
                 "confirm_key_id": null,
             })
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_add_tier_builds_the_provider_wire_body() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|_| Answer::ok("null"));
+        let server = admin_server(&endpoint).await;
+
+        let output = server
+            .admin_add_tier(Parameters(AdminAddTierRequest {
+                tier_type: "MinIO".to_string(),
+                name: "WARM-MINIO".to_string(),
+                endpoint: "http://peer.example.com:9000".to_string(),
+                tier_bucket: "cold-archive".to_string(),
+                access_key: Some("remote-key".to_string()),
+                secret_key: Some("remote-secret".to_string()),
+                prefix: Some("tiered/".to_string()),
+                region: Some("us-east-1".to_string()),
+                storage_class: None,
+                gcs_creds: None,
+                azure_tenant_id: None,
+                azure_client_id: None,
+                azure_client_secret: None,
+                force: Some(true),
+            }))
+            .await;
+
+        assert!(output.contains("Remote tier added!"), "{output}");
+        assert!(output.contains("WARM-MINIO"), "{output}");
+        // The secret was sent once, to the server only.
+        assert!(!output.contains("remote-secret"), "{output}");
+
+        let request = &endpoint.requests()[0];
+        assert_eq!(request.method, "PUT");
+        assert_eq!(request.target, "/rustfs/admin/v3/tier?force=true");
+        let body: serde_json::Value =
+            serde_json::from_str(&request.body_text()).expect("JSON body");
+        assert_eq!(body["type"], "minio");
+        assert_eq!(body["minio"]["name"], "WARM-MINIO");
+        assert_eq!(body["minio"]["endpoint"], "http://peer.example.com:9000");
+        assert_eq!(body["minio"]["accessKey"], "remote-key");
+        assert_eq!(body["minio"]["secretKey"], "remote-secret");
+        assert_eq!(body["minio"]["bucket"], "cold-archive");
+        assert_eq!(body["minio"]["prefix"], "tiered/");
+        assert_eq!(body["minio"]["region"], "us-east-1");
+
+        // A GCS tier carries the service-account credentials instead of a
+        // key pair, and a storage class only where the backend defines one.
+        let output = server
+            .admin_add_tier(Parameters(AdminAddTierRequest {
+                tier_type: "gcs".to_string(),
+                name: "COLD-GCS".to_string(),
+                endpoint: String::new(),
+                tier_bucket: "cold-bucket".to_string(),
+                access_key: None,
+                secret_key: None,
+                prefix: None,
+                region: Some("us-east1".to_string()),
+                storage_class: Some("NEARLINE".to_string()),
+                gcs_creds: Some(r#"{"type":"service_account"}"#.to_string()),
+                azure_tenant_id: None,
+                azure_client_id: None,
+                azure_client_secret: None,
+                force: None,
+            }))
+            .await;
+        assert!(output.contains("Remote tier added!"), "{output}");
+        let request = &endpoint.requests()[1];
+        assert_eq!(request.target, "/rustfs/admin/v3/tier");
+        let body: serde_json::Value =
+            serde_json::from_str(&request.body_text()).expect("JSON body");
+        assert_eq!(body["type"], "gcs");
+        assert!(body["gcs"].get("accessKey").is_none(), "{}", body["gcs"]);
+        assert_eq!(body["gcs"]["creds"], r#"{"type":"service_account"}"#);
+        assert_eq!(body["gcs"]["storageClass"], "NEARLINE");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_add_tier_refuses_undefined_shapes_before_sending() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|_| Answer::ok("null"));
+        let server = admin_server(&endpoint).await;
+        let base = AdminAddTierRequest {
+            tier_type: "minio".to_string(),
+            name: "WARM-MINIO".to_string(),
+            endpoint: "http://peer.example.com:9000".to_string(),
+            tier_bucket: "cold-archive".to_string(),
+            access_key: None,
+            secret_key: None,
+            prefix: None,
+            region: None,
+            storage_class: None,
+            gcs_creds: None,
+            azure_tenant_id: None,
+            azure_client_id: None,
+            azure_client_secret: None,
+            force: None,
+        };
+
+        // Unknown type.
+        let output = server
+            .admin_add_tier(Parameters(AdminAddTierRequest {
+                tier_type: "glacier".to_string(),
+                ..base.clone()
+            }))
+            .await;
+        assert!(
+            output.contains("Unsupported tier type 'glacier'"),
+            "{output}"
+        );
+
+        // A key-pair tier without credentials.
+        let output = server.admin_add_tier(Parameters(base.clone())).await;
+        assert!(
+            output.contains("access_key and secret_key are required for a minio tier"),
+            "{output}"
+        );
+
+        // A storage class where the backend has none.
+        let output = server
+            .admin_add_tier(Parameters(AdminAddTierRequest {
+                access_key: Some("k".to_string()),
+                secret_key: Some("s".to_string()),
+                storage_class: Some("NEARLINE".to_string()),
+                ..base.clone()
+            }))
+            .await;
+        assert!(
+            output.contains("storage_class applies to s3, rustfs, gcs tiers only"),
+            "{output}"
+        );
+
+        // A GCS tier without its credentials JSON.
+        let output = server
+            .admin_add_tier(Parameters(AdminAddTierRequest {
+                tier_type: "gcs".to_string(),
+                ..base
+            }))
+            .await;
+        assert!(output.contains("gcs tiers need gcs_creds"), "{output}");
+
+        assert!(endpoint.requests().is_empty(), "nothing was sent");
+        let base = serde_json::json!({
+            "tier_type": "wasabi",
+            "name": "WARM",
+            "endpoint": "https://s3.us-east-1.wasabisys.com",
+            "tier_bucket": "cold-storage",
+            "access_key": "fake-key",
+            "secret_key": "fake-secret",
+        });
+        for (changes, expected) in [
+            (
+                serde_json::json!({}),
+                "Wasabi tiers require a non-empty region",
+            ),
+            (
+                serde_json::json!({"region":" "}),
+                "Wasabi tiers require a non-empty region",
+            ),
+            (
+                serde_json::json!({"tier_type":"azure","storage_class":"STANDARD"}),
+                "storage_class applies to s3, rustfs, gcs tiers only",
+            ),
+            (
+                serde_json::json!({"tier_type":"azure","azure_tenant_id":"some-tenant"}),
+                "Azure tiers do not support service-principal credentials",
+            ),
+        ] {
+            let mut request = base.clone();
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(changes.as_object().unwrap().clone());
+            let request = serde_json::from_value(request).unwrap();
+            let output = server.admin_add_tier(Parameters(request)).await;
+            assert!(output.contains(expected), "{output}");
+            assert!(endpoint.requests().is_empty(), "refusals must stay local");
+        }
+
+        let mut request = base;
+        request["region"] = serde_json::json!(" us-east-1 ");
+        let request = serde_json::from_value(request).unwrap();
+        let output = server.admin_add_tier(Parameters(request)).await;
+        assert!(output.contains("Remote tier added!"), "{output}");
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["wasabi"]["region"], "us-east-1");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_remove_tier_sends_delete_and_refuses_odd_names() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|_| Answer::ok("null"));
+        let server = admin_server(&endpoint).await;
+
+        let output = server
+            .admin_remove_tier(Parameters(AdminRemoveTierRequest {
+                tier_name: "WARM MINIO".to_string(),
+                force: None,
+            }))
+            .await;
+        assert!(output.contains("Remote tier removed!"), "{output}");
+        let request = &endpoint.requests()[0];
+        assert_eq!(request.method, "DELETE");
+        assert_eq!(request.target, "/rustfs/admin/v3/tier/WARM%20MINIO");
+
+        let output = server
+            .admin_remove_tier(Parameters(AdminRemoveTierRequest {
+                tier_name: "WARM-MINIO".to_string(),
+                force: Some(true),
+            }))
+            .await;
+        assert!(output.contains("Remote tier removed!"), "{output}");
+        assert_eq!(
+            endpoint.requests()[1].target,
+            "/rustfs/admin/v3/tier/WARM-MINIO?force=true"
+        );
+
+        // A name that would change the route is turned away unsigned.
+        for tier_name in ["../tier/HOT", "", "a?b"] {
+            let output = server
+                .admin_remove_tier(Parameters(AdminRemoveTierRequest {
+                    tier_name: tier_name.to_string(),
+                    force: None,
+                }))
+                .await;
+            assert!(
+                output.contains(&format!("Invalid tier name '{tier_name}'")),
+                "{tier_name}: {output}"
+            );
+        }
+        assert_eq!(endpoint.requests().len(), 2, "refusals sent nothing");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_set_remote_target_sends_the_minio_wire_body() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint =
+            FakeS3::start(|_| Answer::ok(r#""arn:rustfs:replication:us-east-1:12345:cold""#));
+        let server = admin_server(&endpoint).await;
+
+        let output = server
+            .admin_set_remote_target(Parameters(AdminSetRemoteTargetRequest {
+                bucket_name: "prod-data".to_string(),
+                endpoint: "https://peer.example.com:9000".to_string(),
+                target_bucket: "cold-store".to_string(),
+                target_type: Some("replication".to_string()),
+                access_key: Some("remote-key".to_string()),
+                secret_key: Some("remote-secret".to_string()),
+                session_token: None,
+                arn: None,
+                update: None,
+                secure: None,
+                path: Some("auto".to_string()),
+                region: None,
+                bandwidth_limit: None,
+                replication_sync: None,
+                storage_class: None,
+                skip_tls_verify: None,
+                ca_cert_pem: None,
+                disable_proxy: Some(true),
+            }))
+            .await;
+
+        assert!(output.contains("Remote target configured!"), "{output}");
+        assert!(
+            output.contains("arn:rustfs:replication:us-east-1:12345:cold"),
+            "{output}"
+        );
+        assert!(!output.contains("remote-secret"), "{output}");
+
+        let request = &endpoint.requests()[0];
+        assert_eq!(request.method, "PUT");
+        assert_eq!(
+            request.target,
+            "/rustfs/admin/v3/set-remote-target?bucket=prod-data"
+        );
+        let body: serde_json::Value =
+            serde_json::from_str(&request.body_text()).expect("JSON body");
+        assert_eq!(body["endpoint"], "https://peer.example.com:9000");
+        assert_eq!(body["targetbucket"], "cold-store");
+        assert_eq!(body["type"], "replication");
+        assert_eq!(body["api"], "s3v4");
+        assert_eq!(body["secure"], true);
+        assert_eq!(body["path"], "auto");
+        assert_eq!(body["disableProxy"], true);
+        assert_eq!(body["credentials"]["accessKey"], "remote-key");
+        assert_eq!(body["credentials"]["secretKey"], "remote-secret");
+        assert!(body.get("arn").is_none());
+        assert!(body.get("region").is_none());
+
+        // A partial update names the ARN and may leave the credentials out:
+        // the server overlays only the requested groups.
+        let output = server
+            .admin_set_remote_target(Parameters(AdminSetRemoteTargetRequest {
+                bucket_name: "prod-data".to_string(),
+                endpoint: String::new(),
+                target_bucket: String::new(),
+                target_type: Some("ilm".to_string()),
+                access_key: None,
+                secret_key: None,
+                session_token: None,
+                arn: Some("arn:rustfs:ilm:us-east-1:12345:warm".to_string()),
+                update: Some(true),
+                secure: None,
+                path: None,
+                region: None,
+                bandwidth_limit: Some(104857600),
+                replication_sync: Some(true),
+                storage_class: None,
+                skip_tls_verify: None,
+                ca_cert_pem: None,
+                disable_proxy: None,
+            }))
+            .await;
+        assert!(output.contains("Remote target configured!"), "{output}");
+        let request = &endpoint.requests()[1];
+        assert_eq!(
+            request.target,
+            "/rustfs/admin/v3/set-remote-target?bucket=prod-data&update=true&sync=true&bandwidth=true"
+        );
+        let body: serde_json::Value =
+            serde_json::from_str(&request.body_text()).expect("JSON body");
+        assert_eq!(body["type"], "ilm");
+        assert_eq!(body["arn"], "arn:rustfs:ilm:us-east-1:12345:warm");
+        assert_eq!(body["bandwidthlimit"], 104857600);
+        assert_eq!(body["replicationSync"], true);
+        assert!(body.get("credentials").is_none(), "{body}");
+        assert!(body.get("endpoint").is_none(), "{body}");
+        assert!(body.get("targetbucket").is_none(), "{body}");
+
+        let request = serde_json::from_value(serde_json::json!({
+            "bucket_name": "prod-data",
+            "arn": "arn:rustfs:replication:us-east-1:12345:cold",
+            "update": true,
+            "endpoint": "https://peer.example.com:9000",
+            "target_bucket": "cold-store",
+            "access_key": "remote-key",
+            "secret_key": "remote-secret",
+            "secure": false,
+            "disable_proxy": false,
+            "path": "off"
+        }))
+        .unwrap();
+        let output = server.admin_set_remote_target(Parameters(request)).await;
+        assert!(output.contains("Remote target configured!"), "{output}");
+        let requests = endpoint.requests();
+        assert_eq!(
+            requests[2].target,
+            "/rustfs/admin/v3/set-remote-target?bucket=prod-data&update=true&creds=true&proxy=true&path=true"
+        );
+        let body: serde_json::Value = serde_json::from_slice(&requests[2].body).unwrap();
+        assert_eq!(
+            body["secure"], false,
+            "an explicit setting overrides the scheme"
+        );
+        assert_eq!(body["credentials"]["accessKey"], "remote-key");
+        assert_eq!(body["credentials"]["secretKey"], "remote-secret");
+        assert_eq!(body["disableProxy"], false);
+        assert_eq!(body["path"], "off");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_set_remote_target_refuses_undefined_shapes_before_sending() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|_| Answer::ok(r#""arn:rustfs:replication:x""#));
+        let server = admin_server(&endpoint).await;
+        let base = AdminSetRemoteTargetRequest {
+            bucket_name: "prod-data".to_string(),
+            endpoint: "peer.example.com:9000".to_string(),
+            target_bucket: "cold-store".to_string(),
+            target_type: Some("replication".to_string()),
+            access_key: None,
+            secret_key: None,
+            session_token: None,
+            arn: None,
+            update: None,
+            secure: None,
+            path: None,
+            region: None,
+            bandwidth_limit: None,
+            replication_sync: None,
+            storage_class: None,
+            skip_tls_verify: None,
+            ca_cert_pem: None,
+            disable_proxy: None,
+        };
+
+        // A create without the remote credentials.
+        let output = server
+            .admin_set_remote_target(Parameters(base.clone()))
+            .await;
+        assert!(output.contains("Missing remote credentials"), "{output}");
+
+        // An update without the ARN to update.
+        let output = server
+            .admin_set_remote_target(Parameters(AdminSetRemoteTargetRequest {
+                update: Some(true),
+                ..base.clone()
+            }))
+            .await;
+        assert!(
+            output.contains("Updating a remote target needs arn"),
+            "{output}"
+        );
+
+        for (change, expected) in [
+            (serde_json::json!({}), "No remote target changes requested"),
+            (
+                serde_json::json!({"endpoint":"https://peer.example.com:9000","access_key":"k"}),
+                "Missing remote credentials",
+            ),
+            (
+                serde_json::json!({"access_key":"k","secret_key":"s"}),
+                "Missing remote connection settings",
+            ),
+            (
+                serde_json::json!({"region":"us-east-1"}),
+                "creation-only settings",
+            ),
+        ] {
+            let mut request = serde_json::json!({
+                "bucket_name": "prod-data",
+                "arn": "arn:rustfs:replication:us-east-1:12345:cold",
+                "update": true,
+            });
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(change.as_object().unwrap().clone());
+            let request = serde_json::from_value(request).unwrap();
+            let output = server.admin_set_remote_target(Parameters(request)).await;
+            assert!(output.contains(expected), "{output}");
+        }
+
+        // A target type the server does not define.
+        let output = server
+            .admin_set_remote_target(Parameters(AdminSetRemoteTargetRequest {
+                target_type: Some("queue".to_string()),
+                ..base
+            }))
+            .await;
+        assert!(
+            output.contains("Unsupported target type 'queue'"),
+            "{output}"
+        );
+
+        assert!(endpoint.requests().is_empty(), "nothing was sent");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_remove_remote_target_sends_bucket_and_arn() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|_| Answer::ok("null"));
+        let server = admin_server(&endpoint).await;
+
+        let output = server
+            .admin_remove_remote_target(Parameters(AdminRemoveRemoteTargetRequest {
+                bucket_name: "prod-data".to_string(),
+                arn: "arn:rustfs:replication:us-east-1:12345:cold".to_string(),
+            }))
+            .await;
+
+        assert!(output.contains("Remote target removed!"), "{output}");
+        let request = &endpoint.requests()[0];
+        assert_eq!(request.method, "DELETE");
+        assert!(
+            request
+                .target
+                .starts_with("/rustfs/admin/v3/remove-remote-target?"),
+            "{}",
+            request.target
+        );
+        assert_eq!(request.query("bucket"), Some("prod-data"));
+        assert_eq!(
+            request.query("arn"),
+            Some("arn:rustfs:replication:us-east-1:12345:cold")
+        );
+
+        // An empty ARN is refused before anything is sent.
+        let output = server
+            .admin_remove_remote_target(Parameters(AdminRemoveRemoteTargetRequest {
+                bucket_name: "prod-data".to_string(),
+                arn: "  ".to_string(),
+            }))
+            .await;
+        assert!(output.contains("Missing arn"), "{output}");
+        assert_eq!(endpoint.requests().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_replication_reads_render_the_aggregate_answers() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            match (
+                request.method.as_str(),
+                request.target.split('?').next().unwrap_or(""),
+            ) {
+                ("GET", "/rustfs/admin/v3/replicationmetrics") => Answer::ok(
+                    serde_json::json!({
+                        "Stats": {
+                            "arn:rustfs:replication:us-east-1:12345:cold": {
+                                "replicationCount": 12,
+                                "failed": { "totals": { "count": 3, "bytes": 300 } },
+                            }
+                        },
+                        "replicationCount": 12,
+                        "completedReplicationSize": 4096,
+                        "replicaCount": 1,
+                        "replicaSize": 128,
+                        "failed": { "totals": { "count": 3, "bytes": 300 } },
+                        "queued": { "curr": { "count": 2, "bytes": 64 } },
+                        "cluster_complete": true,
+                        "observed_node_count": 2,
+                        "expected_node_count": 2,
+                    })
+                    .to_string(),
+                ),
+                ("POST", "/rustfs/admin/v3/replication/diff") => Answer::ok(
+                    serde_json::json!({
+                        "Entries": [
+                            { "object": "a.bin", "versionId": "m-45", "Size": 12,
+                              "deletemarker": false, "rStatus": "PENDING" },
+                            { "object": "b.bin", "Size": 0,
+                              "deletemarker": true, "rStatus": "FAILED" }
+                        ],
+                        "IsTruncated": true,
+                        "ScannedVersions": 240
+                    })
+                    .to_string(),
+                ),
+                ("GET", "/rustfs/admin/v3/replication/mrf") => Answer::ok(
+                    serde_json::json!({
+                        "Bucket": "prod-data",
+                        "Targets": [
+                            { "ARN": "arn:rustfs:replication:us-east-1:12345:cold",
+                              "FailedCount": 3, "FailedSize": 300,
+                              "DurableCount": 5, "DurableSize": 500 }
+                        ],
+                        "TotalFailedCount": 3,
+                        "TotalFailedSize": 300,
+                        "QueuedCount": 2,
+                        "QueuedSize": 64,
+                        "RuntimeStatsAvailable": true,
+                        "DurableBacklogAvailable": true,
+                        "PerTargetDurableEntriesAvailable": true,
+                        "DurableCount": 5,
+                        "DurableSize": 500,
+                        "ClusterComplete": true,
+                        "ObservedNodeCount": 2,
+                        "ExpectedNodeCount": 2
+                    })
+                    .to_string(),
+                ),
+                _ => Answer::error(400, "InvalidRequest", "unexpected test operation"),
+            }
+        });
+        let server = admin_server(&endpoint).await;
+
+        let output = server
+            .admin_replication_metrics(Parameters(AdminBucketRequest {
+                bucket_name: "prod-data".to_string(),
+            }))
+            .await;
+        assert!(
+            output.contains("Replication metrics retrieved!"),
+            "{output}"
+        );
+        assert!(
+            output.contains("2 of 2 nodes (cluster complete)"),
+            "{output}"
+        );
+        assert!(
+            output.contains(
+                "• arn:rustfs:replication:us-east-1:12345:cold: replicated 12, failed 3 (300 bytes)"
+            ),
+            "{output}"
+        );
+
+        let output = server
+            .admin_replication_diff(Parameters(AdminReplicationDiffRequest {
+                bucket_name: "prod-data".to_string(),
+                prefix: Some("reports/".to_string()),
+            }))
+            .await;
+        assert!(output.contains("Replication diff retrieved!"), "{output}");
+        assert!(
+            output.contains("• a.bin (version m-45): PENDING, 12 bytes"),
+            "{output}"
+        );
+        assert!(
+            output.contains("scan stopped at the server's version cap"),
+            "{output}"
+        );
+        // The prefix travels in the JSON body, the aggregate flag in the query.
+        let request = &endpoint.requests()[1];
+        assert_eq!(request.method, "POST");
+        assert_eq!(
+            request.target,
+            "/rustfs/admin/v3/replication/diff?bucket=prod-data&aggregate=true"
+        );
+        let body: serde_json::Value =
+            serde_json::from_str(&request.body_text()).expect("JSON body");
+        assert_eq!(body["prefix"], "reports/");
+
+        let output = server
+            .admin_replication_mrf(Parameters(AdminBucketRequest {
+                bucket_name: "prod-data".to_string(),
+            }))
+            .await;
+        assert!(
+            output.contains("Replication backlog retrieved!"),
+            "{output}"
+        );
+        assert!(output.contains("3 object(s), 300 bytes"), "{output}");
+        assert!(
+            output.contains("• arn:rustfs:replication:us-east-1:12345:cold: failed 3, durable 5"),
+            "{output}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_replication_diff_bounds_large_previews() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|_| {
+            let object = "文".repeat(300);
+            let entries =
+                vec![serde_json::json!({"object":object,"Size":1,"rStatus":"FAILED"}); 300];
+            Answer::ok(
+                serde_json::json!({
+                    "Entries": entries, "ScannedVersions": 450, "IsTruncated": false,
+                })
+                .to_string(),
+            )
+        });
+        let server = admin_server(&endpoint).await;
+        let output = server
+            .admin_replication_diff(Parameters(AdminReplicationDiffRequest {
+                bucket_name: "prod-data".into(),
+                prefix: None,
+            }))
+            .await;
+        assert!(output.contains("**Pending/Failed Versions:** 300"));
+        assert!(output.contains("**Versions Scanned:** 450"));
+        assert!(output.contains("Preview entries omitted: "));
+        let (_, preview) = output.split_once("**Pending/failed versions:**\n").unwrap();
+        let (lines, omitted) = preview.split_once("\nPreview entries omitted: ").unwrap();
+        let omitted: usize = omitted.split('.').next().unwrap().parse().unwrap();
+        assert!(lines.len() <= MAX_ADMIN_RAW_JSON_BYTES);
+        assert_eq!(lines.lines().count() + omitted, 300);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_replication_mrf_reports_missing_sources_as_unknown() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            let ledger = request.query("bucket") == Some("ledger-only");
+            Answer::ok(
+                serde_json::json!({
+                    "Targets": [{"ARN":"target-one","FailedCount":0,"DurableCount":0}],
+                    "TotalFailedCount": 0,
+                    "TotalFailedSize": 0,
+                    "QueuedCount": 0,
+                    "QueuedSize": 0,
+                    "RuntimeStatsAvailable": false,
+                    "DurableBacklogAvailable": ledger,
+                    "PerTargetDurableEntriesAvailable": !ledger,
+                    "DurableCount": if ledger { 5 } else { 0 },
+                    "DurableSize": if ledger { 500 } else { 0 },
+                })
+                .to_string(),
+            )
+        });
+        let server = admin_server(&endpoint).await;
+        for (bucket, total, note) in [
+            (
+                "ledger-only",
+                "**Durable Backlog:** 5 object(s), 500 bytes",
+                "cannot all be attributed",
+            ),
+            (
+                "no-ledger",
+                "**Durable Backlog:** unknown",
+                "ledger is unavailable",
+            ),
+        ] {
+            let output = server
+                .admin_replication_mrf(Parameters(AdminBucketRequest {
+                    bucket_name: bucket.into(),
+                }))
+                .await;
+            for expected in [
+                "**Failed:** unknown",
+                "**Queued:** unknown",
+                "• target-one: failed unknown, durable unknown",
+                "Runtime replication statistics are unavailable",
+                total,
+                note,
+            ] {
+                assert!(output.contains(expected), "missing {expected}: {output}");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_tier_stats_preserves_unknown_inventory() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|_| {
+            Answer::ok(
+                r#"{"contractVersion":2,"tiers":[{"name":"WARM","type":"MINIO","transitionsLast24h":{"numObjects":1,"totalSize":9}}]}"#,
+            )
+        });
+        let server = admin_server(&endpoint).await;
+        let output = server
+            .admin_tier_stats(Parameters(AdminTierStatsRequest { tier: None }))
+            .await;
+        assert!(output.contains("WARM (MINIO): stored not accounted yet (object count unknown); transitions (24h): 1 object(s), 9 bytes"), "{output}");
+        assert!(!output.contains("0 object(s)"), "{output}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_tier_stats_renders_the_contract_v2_answer() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            assert_eq!(
+                request.target, "/rustfs/admin/v3/tier-stats?tier=WARM-MINIO",
+                "{}",
+                request.target
+            );
+            Answer::ok(
+                serde_json::json!({
+                    "contractVersion": 2,
+                    "inventory": { "status": "accounted", "updatedAt": "2026-01-01T00:00:00Z" },
+                    "activity": { "status": "complete", "nodesReporting": 1, "nodesExpected": 1 },
+                    "tiers": [
+                        {
+                            "name": "WARM-MINIO",
+                            "type": "minio",
+                            "inventory": { "totalSize": 1024, "numVersions": 3, "numObjects": 2 },
+                            "transitionsLast24h": { "totalSize": 512, "numVersions": 1, "numObjects": 1 }
+                        }
+                    ]
+                })
+                .to_string(),
+            )
+        });
+        let server = admin_server(&endpoint).await;
+
+        let output = server
+            .admin_tier_stats(Parameters(AdminTierStatsRequest {
+                tier: Some("WARM-MINIO".to_string()),
+            }))
+            .await;
+
+        assert!(output.contains("Tier statistics retrieved!"), "{output}");
+        assert!(output.contains("**Contract Version:** 2"), "{output}");
+        assert!(output.contains("1 of 1 nodes reporting"), "{output}");
+        assert!(
+            output.contains("• WARM-MINIO (minio): stored 1024 bytes across 2 object(s); transitions (24h): 1 object(s), 512 bytes"),
+            "{output}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_notification_target_tools_build_and_redact() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            match (
+                request.method.as_str(),
+                request.target.split('?').next().unwrap_or(""),
+            ) {
+                ("PUT", "/rustfs/admin/v3/target/notify_webhook/primary-hook") => {
+                    Answer::ok("null")
+                }
+                ("DELETE", "/rustfs/admin/v3/target/notify_kafka/legacy/reset") => {
+                    Answer::ok("null")
+                }
+                ("DELETE", "/rustfs/admin/v3/target/notify_webhook/primary-hook/reset") => {
+                    Answer::ok("null")
+                }
+                _ => Answer::error(400, "InvalidRequest", "unexpected test operation"),
+            }
+        });
+        let server = admin_server(&endpoint).await;
+
+        let mut key_values = std::collections::BTreeMap::new();
+        key_values.insert(
+            "endpoint".to_string(),
+            "http://127.0.0.1:3000/hook".to_string(),
+        );
+        key_values.insert("auth_token".to_string(), "sekret-token".to_string());
+        let output = server
+            .admin_set_notification_target(Parameters(AdminSetTargetRequest {
+                target_type: "notify_webhook".to_string(),
+                target_name: "primary-hook".to_string(),
+                key_values: key_values.clone(),
+            }))
+            .await;
+
+        assert!(
+            output.contains("Notification target configured!"),
+            "{output}"
+        );
+        // The keys are listed, the secret values are not echoed.
+        assert!(output.contains("auth_token, endpoint"), "{output}");
+        assert!(!output.contains("sekret-token"), "{output}");
+        assert!(!output.contains("/hook"), "{output}");
+        let request = &endpoint.requests()[0];
+        assert_eq!(request.method, "PUT");
+        let body: serde_json::Value =
+            serde_json::from_str(&request.body_text()).expect("JSON body");
+        let pairs: Vec<(String, String)> = body["key_values"]
+            .as_array()
+            .expect("key_values array")
+            .iter()
+            .map(|kv| {
+                (
+                    kv["key"].as_str().expect("key").to_string(),
+                    kv["value"].as_str().expect("value").to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("auth_token".to_string(), "sekret-token".to_string()),
+                (
+                    "endpoint".to_string(),
+                    "http://127.0.0.1:3000/hook".to_string()
+                ),
+            ]
+        );
+
+        let output = server
+            .admin_remove_notification_target(Parameters(AdminTargetNameRequest {
+                target_type: "notify_kafka".to_string(),
+                target_name: "legacy".to_string(),
+            }))
+            .await;
+        assert!(output.contains("Notification target removed!"), "{output}");
+        let request = &endpoint.requests()[1];
+        assert_eq!(request.method, "DELETE");
+        assert_eq!(
+            request.target,
+            "/rustfs/admin/v3/target/notify_kafka/legacy/reset"
+        );
+
+        // A path met character in the type or name is refused unsigned.
+        let output = server
+            .admin_remove_notification_target(Parameters(AdminTargetNameRequest {
+                target_type: "notify_webhook/../../target".to_string(),
+                target_name: "hook".to_string(),
+            }))
+            .await;
+        assert!(output.contains("Invalid target type"), "{output}");
+        assert_eq!(endpoint.requests().len(), 2, "refusals sent nothing");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_audit_target_tools_build_list_and_remove() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            match (
+                request.method.as_str(),
+                request.target.split('?').next().unwrap_or(""),
+            ) {
+                ("GET", "/rustfs/admin/v3/audit/target/list") => Answer::ok(
+                    serde_json::json!({
+                        "audit_endpoints": [
+                            {
+                                "account_id": "main",
+                                "service": "audit_webhook",
+                                "status": "online",
+                                "health_state": "online",
+                                "health_reason": "reachable",
+                                "source": "config"
+                            },
+                            {
+                                "account_id": "side",
+                                "service": "audit_kafka",
+                                "status": "offline",
+                                "health_state": "offline",
+                                "health_reason": "unreachable",
+                                "source": "env"
+                            }
+                        ]
+                    })
+                    .to_string(),
+                ),
+                ("PUT", "/rustfs/admin/v3/audit/target/audit_webhook/main") => Answer::ok("null"),
+                ("DELETE", "/rustfs/admin/v3/audit/target/audit_webhook/main/reset") => {
+                    Answer::ok("null")
+                }
+                _ => Answer::error(400, "InvalidRequest", "unexpected test operation"),
+            }
+        });
+        let server = admin_server(&endpoint).await;
+
+        let output = server.admin_list_audit_targets().await;
+        assert!(output.contains("Audit targets listed!"), "{output}");
+        assert!(output.contains("**Audit Targets:** 2"), "{output}");
+        assert!(
+            output.contains("• main (audit_webhook): online - reachable [config]"),
+            "{output}"
+        );
+        assert!(
+            output.contains("• side (audit_kafka): offline - unreachable [env]"),
+            "{output}"
+        );
+
+        let mut key_values = std::collections::BTreeMap::new();
+        key_values.insert(
+            "endpoint".to_string(),
+            "http://127.0.0.1:3001/audit".to_string(),
+        );
+        key_values.insert("auth_token".to_string(), "audit-sekret".to_string());
+        let output = server
+            .admin_set_audit_target(Parameters(AdminSetTargetRequest {
+                target_type: "audit_webhook".to_string(),
+                target_name: "main".to_string(),
+                key_values,
+            }))
+            .await;
+        assert!(output.contains("Audit target configured!"), "{output}");
+        assert!(!output.contains("audit-sekret"), "{output}");
+        let request = &endpoint.requests()[1];
+        assert_eq!(request.method, "PUT");
+        assert_eq!(
+            request.target,
+            "/rustfs/admin/v3/audit/target/audit_webhook/main"
+        );
+        let body: serde_json::Value =
+            serde_json::from_str(&request.body_text()).expect("JSON body");
+        assert_eq!(body["key_values"][0]["key"], "auth_token");
+        assert_eq!(body["key_values"][0]["value"], "audit-sekret");
+
+        // The removal route of the server carries the reset suffix.
+        let output = server
+            .admin_remove_audit_target(Parameters(AdminTargetNameRequest {
+                target_type: "audit_webhook".to_string(),
+                target_name: "main".to_string(),
+            }))
+            .await;
+        assert!(output.contains("Audit target removed!"), "{output}");
+        let request = &endpoint.requests()[2];
+        assert_eq!(request.method, "DELETE");
+        assert_eq!(
+            request.target,
+            "/rustfs/admin/v3/audit/target/audit_webhook/main/reset"
         );
     }
 
