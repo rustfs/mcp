@@ -41,6 +41,8 @@ use rmcp::{
     service::{NotificationContext, RequestContext},
     tool, tool_handler, tool_router,
 };
+use serde::{Serialize, Serializer};
+use std::{fmt::Write as _, io};
 use tracing::{debug, error, info};
 
 use crate::config::Config;
@@ -61,6 +63,59 @@ pub struct RustfsMcpServer {
 
 /// How much of the backend's raw JSON one admin answer appends.
 const MAX_ADMIN_RAW_JSON_BYTES: usize = 64 * 1024;
+
+/// Present enough of each string for the preview without scanning a large
+/// string in full. JSON escaping can only increase its serialized length.
+struct AdminJsonPreview<'a>(&'a serde_json::Value);
+
+impl AdminJsonPreview<'_> {
+    fn string(value: &str) -> &str {
+        // Round down to a UTF-8 boundary with up to three extra bytes so
+        // a clipped string still fills the writer's entire budget.
+        &value[..value.floor_char_boundary(MAX_ADMIN_RAW_JSON_BYTES + 3)]
+    }
+}
+
+impl Serialize for AdminJsonPreview<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            serde_json::Value::String(value) => serializer.serialize_str(Self::string(value)),
+            serde_json::Value::Array(items) => serializer.collect_seq(items.iter().map(Self)),
+            serde_json::Value::Object(entries) => serializer.collect_map(
+                entries
+                    .iter()
+                    .map(|(key, value)| (Self::string(key), Self(value))),
+            ),
+            scalar => scalar.serialize(serializer),
+        }
+    }
+}
+
+/// Stop pretty-printing once the output reaches the admin preview limit.
+struct AdminJsonPrefix(Vec<u8>);
+
+impl io::Write for AdminJsonPrefix {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let count = bytes.len().min(MAX_ADMIN_RAW_JSON_BYTES - self.0.len());
+        self.0.extend_from_slice(&bytes[..count]);
+        Ok(count)
+    }
+
+    #[inline]
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if bytes.len() <= MAX_ADMIN_RAW_JSON_BYTES - self.0.len() {
+            self.0.extend_from_slice(bytes);
+            return Ok(());
+        }
+        self.write(bytes)?;
+        Err(io::ErrorKind::WriteZero.into())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 impl RustfsMcpServer {
     /// The configuration the server was built with, for the tools that
@@ -6039,18 +6094,29 @@ impl RustfsMcpServer {
     ) -> String {
         let mut result_text = format!("✅ **{label}**\n\n");
         for (name, rendered) in fields {
-            result_text.push_str(&format!("**{name}:** {rendered}\n"));
+            writeln!(result_text, "**{name}:** {rendered}")
+                .expect("writing to a String cannot fail");
         }
-        let raw = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
-        result_text.push_str("\n**Raw JSON:**\n");
-        let cut = raw.floor_char_boundary(MAX_ADMIN_RAW_JSON_BYTES);
-        result_text.push_str(&format!("```json\n{}\n```", &raw[..cut]));
-        if cut < raw.len() {
-            result_text.push_str(&format!(
-                "\n\nℹ️ The JSON is truncated: it shows the first {cut} of {} bytes. \
-                 The fields listed above are complete.",
-                raw.len()
-            ));
+        let mut prefix = AdminJsonPrefix(Vec::with_capacity(128));
+        let truncated = match serde_json::to_writer_pretty(&mut prefix, &AdminJsonPreview(value)) {
+            Ok(()) => false,
+            Err(error) if error.io_error_kind() == Some(io::ErrorKind::WriteZero) => true,
+            Err(error) => {
+                debug!(%error, "Unable to render the admin JSON preview");
+                result_text.push_str("\n**Raw JSON:** unavailable");
+                return result_text;
+            }
+        };
+        // The serializer produces UTF-8. A short write can split its last character.
+        let raw = str::from_utf8(&prefix.0).unwrap_or_else(|error| {
+            str::from_utf8(&prefix.0[..error.valid_up_to()]).expect("valid UTF-8 prefix")
+        });
+        result_text.push_str("\n**Raw JSON:**\n```json\n");
+        result_text.push_str(raw);
+        result_text.push_str("\n```");
+        if truncated {
+            result_text
+                .push_str("\n\nℹ️ The JSON is truncated. The fields listed above are complete.");
         }
         result_text
     }
@@ -8039,6 +8105,21 @@ mod tests {
         assert!(!expected.is_char_boundary(MAX_ADMIN_RAW_JSON_BYTES));
         assert!(expected.starts_with(raw));
         assert_eq!(raw.len(), MAX_ADMIN_RAW_JSON_BYTES - 2);
+
+        let escaped = "\"\\\n文".repeat(MAX_ADMIN_RAW_JSON_BYTES / 2);
+        for value in [
+            serde_json::json!([{"payload": escaped}]),
+            serde_json::json!([{(escaped): true}]),
+        ] {
+            let raw = serde_json::to_string_pretty(&value).unwrap();
+            let text = RustfsMcpServer::admin_json_answer("Server info!", Vec::new(), &value);
+            let cut = raw.floor_char_boundary(MAX_ADMIN_RAW_JSON_BYTES);
+            let (preview, _) = text
+                .split_once("```json\n")
+                .and_then(|(_, block)| block.split_once("\n```"))
+                .expect("the raw JSON block is present");
+            assert_eq!(preview, &raw[..cut]);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

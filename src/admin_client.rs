@@ -29,16 +29,17 @@
 use anyhow::{Context, Result};
 use aws_credential_types::Credentials;
 use aws_sigv4::http_request::{
-    SignableBody, SignableRequest, SignatureLocation, SigningSettings, sign,
+    PayloadChecksumKind, SignableBody, SignableRequest, SigningSettings, sign,
 };
 use aws_sigv4::sign::v4;
 use aws_smithy_http_client::Connector;
 use aws_smithy_http_client::tls;
 use aws_smithy_runtime_api::client::http::{HttpConnector, HttpConnectorSettings};
+use aws_smithy_runtime_api::client::identity::Identity;
 use aws_smithy_runtime_api::client::orchestrator::HttpRequest;
 use aws_smithy_types::body::SdkBody;
 use aws_smithy_types::byte_stream::ByteStream;
-use http::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue, LOCATION};
+use http::header::{ACCEPT, CONTENT_TYPE, HOST, HeaderValue, LOCATION};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -55,11 +56,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 /// The biggest admin answer this client reads.
 const MAX_BODY: usize = 8 * 1024 * 1024;
+/// Bound the reservation made from a response length before reading any bytes.
+const MAX_INITIAL_BODY_CAPACITY: usize = 64 * 1024;
 /// How much of a failed answer's body the error quotes.
 const ERROR_EXCERPT_CHARS: usize = 400;
-
-const X_AMZ_CONTENT_SHA256: &str = "x-amz-content-sha256";
-const X_AMZ_SECURITY_TOKEN: &str = "x-amz-security-token";
 
 /// A SigV4-signed JSON client for the RustFS admin API.
 #[derive(Debug, Clone)]
@@ -69,7 +69,7 @@ pub struct AdminClient {
     /// The `host` every request is signed and sent with.
     host: HeaderValue,
     connector: Arc<Connector>,
-    credentials: Credentials,
+    identity: Identity,
     region: String,
 }
 
@@ -119,13 +119,14 @@ impl AdminClient {
             host: HeaderValue::from_str(authority)
                 .context("The endpoint URL has characters a host header cannot carry")?,
             connector: Arc::new(connector),
-            credentials: Credentials::new(
+            identity: Credentials::new(
                 config.access_key_id(),
                 config.secret_access_key(),
                 config.normalized_session_token().map(str::to_string),
                 None,
                 "rustfs-mcp-admin",
-            ),
+            )
+            .into(),
             region: config.region.clone(),
         })
     }
@@ -134,7 +135,7 @@ impl AdminClient {
     ///
     /// `path_and_query` is the already-encoded path with optional query,
     /// e.g. `/rustfs/admin/v3/info`.
-    async fn request(&self, method: &str, path_and_query: &str, payload: &[u8]) -> Result<Value> {
+    async fn request(&self, method: &str, path_and_query: &str, payload: Vec<u8>) -> Result<Value> {
         debug!("Admin request: {} {}", method, path_and_query);
         anyhow::ensure!(
             path_and_query.starts_with('/'),
@@ -147,40 +148,20 @@ impl AdminClient {
             .path_and_query()
             .context("The admin request has no path")?;
 
-        let payload_sha256 = {
-            use sha2::Digest;
-            let digest = sha2::Sha256::digest(payload);
-            digest
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>()
-        };
-
-        // The signature covers the host, the payload digest, the session
-        // token when the credentials are temporary, and whatever the signer
-        // adds (x-amz-date and the authorization itself).
-        let mut signed_headers: Vec<(&'static str, String)> = vec![
-            ("host", self.host.to_str()?.to_string()),
-            (X_AMZ_CONTENT_SHA256, payload_sha256),
-        ];
-        if let Some(token) = self.credentials.session_token() {
-            signed_headers.push((X_AMZ_SECURITY_TOKEN, token.to_string()));
-        }
         let signable = SignableRequest::new(
             method,
             request_target.as_str(),
-            signed_headers
-                .iter()
-                .map(|(name, value)| (*name, value.as_str())),
-            SignableBody::Bytes(payload),
+            std::iter::once(("host", self.host.to_str()?)),
+            SignableBody::Bytes(&payload),
         )
         .context("Failed to prepare the admin request for signing")?;
 
-        let identity = self.credentials.clone().into();
         let mut settings = SigningSettings::default();
-        settings.signature_location = SignatureLocation::Headers;
+        // SigV4 computes one digest for the canonical request and this S3 header.
+        // The signer also adds and signs the session token from the identity.
+        settings.payload_checksum_kind = PayloadChecksumKind::XAmzSha256;
         let params = v4::SigningParams::builder()
-            .identity(&identity)
+            .identity(&self.identity)
             .region(&self.region)
             .name("s3")
             .time(SystemTime::now())
@@ -193,27 +174,17 @@ impl AdminClient {
         let mut request = http::Request::builder()
             .method(method)
             .uri(uri)
-            .body(SdkBody::from(payload.to_vec()))
+            .header(HOST, self.host.clone())
+            .header(ACCEPT, "application/json")
+            .header(CONTENT_TYPE, "application/json")
+            .body(SdkBody::from(payload))
             .context("Failed to build the admin request")?;
-        {
-            let headers = request.headers_mut();
-            for (name, value) in &signed_headers {
-                headers.insert(
-                    HeaderName::from_static(name),
-                    HeaderValue::from_str(value)
-                        .context("A header of the admin request carries invalid characters")?,
-                );
-            }
-            headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-            // Inserting replaces, so a header the signer repeats is sent once.
-            for (name, value) in instructions.headers() {
-                let name = HeaderName::from_bytes(name.as_bytes())
-                    .context("The signer named a header HTTP cannot carry")?;
-                let value = HeaderValue::from_str(value)
-                    .context("The signer produced a header value HTTP cannot carry")?;
-                headers.insert(name, value);
-            }
+        let (headers, _) = instructions.into_parts();
+        for header in headers {
+            let mut value = HeaderValue::from_str(header.value())
+                .context("The signer produced a header value HTTP cannot carry")?;
+            value.set_sensitive(header.sensitive());
+            request.headers_mut().insert(header.name(), value);
         }
         let request = HttpRequest::try_from(request)
             .context("Failed to prepare the admin request for the transport")?;
@@ -293,39 +264,43 @@ impl AdminClient {
 
     /// GET an admin path and parse the JSON answer.
     pub async fn get_json(&self, path_and_query: &str) -> Result<Value> {
-        self.request("GET", path_and_query, b"").await
+        self.request("GET", path_and_query, Vec::new()).await
     }
 
     /// POST a JSON body to an admin path and parse the JSON answer.
     pub async fn post_json(&self, path: &str, body: &Value) -> Result<Value> {
-        self.request("POST", path, body.to_string().as_bytes())
-            .await
+        let payload =
+            serde_json::to_vec(body).context("Failed to encode the admin request body")?;
+        self.request("POST", path, payload).await
     }
 
     /// PUT a JSON body to an admin path and parse the JSON answer.
     pub async fn put_json(&self, path_and_query: &str, body: &Value) -> Result<Value> {
-        self.request("PUT", path_and_query, body.to_string().as_bytes())
-            .await
+        let payload =
+            serde_json::to_vec(body).context("Failed to encode the admin request body")?;
+        self.request("PUT", path_and_query, payload).await
     }
 
     /// PUT to an admin path without a body and parse the JSON answer.
     pub async fn put_empty(&self, path_and_query: &str) -> Result<Value> {
-        self.request("PUT", path_and_query, b"").await
+        self.request("PUT", path_and_query, Vec::new()).await
     }
 
     /// DELETE an admin path and parse the JSON answer.
     pub async fn delete_json(&self, path_and_query: &str) -> Result<Value> {
-        self.request("DELETE", path_and_query, b"").await
+        self.request("DELETE", path_and_query, Vec::new()).await
     }
 }
 
 /// Read an answer body up to `max` bytes, whatever framing the server used.
 async fn read_capped(body: SdkBody, max: usize) -> Result<Vec<u8>> {
+    let length = body.content_length().unwrap_or_default();
+    anyhow::ensure!(length <= max as u64, "The admin answer exceeds {max} bytes");
     let mut stream = ByteStream::new(body);
-    let mut buffer = Vec::new();
+    let mut buffer = Vec::with_capacity(length.min(MAX_INITIAL_BODY_CAPACITY as u64) as usize);
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.context("Failed to read the admin answer")?;
-        if buffer.len() + chunk.len() > max {
+        if chunk.len() > max - buffer.len() {
             anyhow::bail!("The admin answer exceeds {max} bytes");
         }
         buffer.extend_from_slice(&chunk);
@@ -358,6 +333,9 @@ pub fn is_valid_bucket_name(bucket: &str) -> bool {
 mod tests {
     use super::*;
     use crate::s3_client::fake_s3::{Answer, FakeS3, OK};
+
+    const X_AMZ_CONTENT_SHA256: &str = "x-amz-content-sha256";
+    const X_AMZ_SECURITY_TOKEN: &str = "x-amz-security-token";
 
     fn client(endpoint: &str, session_token: Option<&str>) -> AdminClient {
         let config = Config {
@@ -488,9 +466,8 @@ mod tests {
             .unwrap()
             .try_into()
             .unwrap();
-        let identity = client.credentials.clone().into();
         let params = v4::SigningParams::builder()
-            .identity(&identity)
+            .identity(&client.identity)
             .region(&client.region)
             .name("s3")
             .time(time)
@@ -864,5 +841,21 @@ mod tests {
             .expect_err("a body over the cap is refused")
             .to_string();
         assert_eq!(error, "The admin answer exceeds 64 bytes");
+    }
+
+    #[tokio::test]
+    async fn test_read_capped_enforces_the_limit_without_a_declared_length() {
+        let endpoint = FakeS3::start(|_| Answer::chunked(200, "1234567890"));
+        let client = client(endpoint.endpoint(), None);
+        let request = http::Request::get(endpoint.endpoint())
+            .body(SdkBody::empty())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let response = client.connector.call(request).await.unwrap();
+        let body = response.try_into_http1x().unwrap().into_body();
+        assert_eq!(body.content_length(), None);
+        let error = read_capped(body, 8).await.unwrap_err();
+        assert_eq!(error.to_string(), "The admin answer exceeds 8 bytes");
     }
 }
