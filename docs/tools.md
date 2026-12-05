@@ -1084,7 +1084,9 @@ Mint temporary STS credentials with `AssumeRole`: the credentials carry the call
 
 ## Admin (RustFS, behind --enable-admin)
 
-Six read-only tools talk to the RustFS admin API — a RustFS-only JSON surface served on the same listener as S3 under `/rustfs/admin/...`, SigV4-signed with the same credentials and additionally authorized with admin IAM actions. They are hidden and refused unless the server was started with `--enable-admin`, they need admin-grade credentials, and `--endpoint-url` has to name that listener, `http://` or `https://`: the admin calls ride on the same HTTP client as the S3 and STS calls, so TLS endpoints work with the certificates the system trusts (a private CA is trusted once `SSL_CERT_FILE` names its PEM bundle) and temporary credentials sign their session token the way the S3 tools do. Every answer renders the curated fields plus the raw JSON, cut at 64 KiB for the answers a large deployment gives, so nothing the backend reports is hidden.
+Six read-only tools talk to the RustFS admin API, a RustFS-only JSON surface served on the same listener as S3 under `/rustfs/admin/...`. The tools require `--enable-admin` and admin-grade credentials. Requests use SigV4 with the S3 credentials, including the session token when present, and RustFS authorizes them with admin IAM actions.
+
+Set `--endpoint-url` to the HTTP or HTTPS listener. When it includes a path prefix, the client signs the complete path it sends. Use the listener root for a proxy that strips prefixes before RustFS verifies the signature. For HTTPS, use the system trust store or set `SSL_CERT_FILE` to the PEM bundle for your private CA. The request and response body share a 60-second transport deadline. Each answer includes curated fields and up to 64 KiB of raw JSON, with a notice when the JSON is truncated.
 
 ### `admin_server_info`
 
@@ -1279,7 +1281,7 @@ Remove the hard quota of one bucket: its storage is then limited only by the clu
 
 ### `admin_bucket_quota_stats`
 
-Show the quota statistics of one bucket: limit vs current usage and the percentage used. The server measures bucket usage in the background: until its scan has seen the bucket, the usage figures read "not measured yet" — ask again a minute after the first writes.
+Show the quota limit, current usage, and percentage of quota used for one bucket. The server measures usage in the background, so usage reads "not measured yet" before the first measurement. The percentage is "not applicable" when no quota is set.
 
 **Parameters:**
 

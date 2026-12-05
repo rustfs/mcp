@@ -42,6 +42,7 @@ use http::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue, LOCATION};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+use tokio::time::{Instant, timeout_at};
 use tracing::{debug, info};
 
 use crate::config::Config;
@@ -50,8 +51,8 @@ use crate::config::Config;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long the transport waits for the TCP connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long the transport waits for the next bytes of an answer.
-const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the connector waits for the response headers.
+const RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 /// The biggest admin answer this client reads.
 const MAX_BODY: usize = 8 * 1024 * 1024;
 /// How much of a failed answer's body the error quotes.
@@ -63,7 +64,7 @@ const X_AMZ_SECURITY_TOKEN: &str = "x-amz-security-token";
 /// A SigV4-signed JSON client for the RustFS admin API.
 #[derive(Debug, Clone)]
 pub struct AdminClient {
-    /// Scheme, host, and port of the endpoint, without a trailing slash.
+    /// Endpoint origin and optional proxy path prefix, without a trailing slash.
     base_url: String,
     /// The `host` every request is signed and sent with.
     host: HeaderValue,
@@ -77,43 +78,44 @@ impl AdminClient {
     pub fn new(config: &Config) -> Result<Self> {
         info!("Initializing the admin API client");
 
-        let endpoint = config
-            .endpoint_url
-            .as_deref()
-            .context(
-                "The admin API tools need --endpoint-url: they talk to the same listener \
+        let endpoint = config.endpoint_url.as_deref().context(
+            "The admin API tools need --endpoint-url: they talk to the same listener \
                  that serves S3",
-            )?
-            .trim_end_matches('/');
-        let uri: http::Uri = format!("{endpoint}/")
+        )?;
+        let uri: http::Uri = endpoint
             .parse()
-            .with_context(|| format!("'{endpoint}' is not a valid endpoint URL"))?;
-        if !matches!(uri.scheme_str(), Some("http" | "https")) {
-            anyhow::bail!(
-                "The admin API tools need an http:// or https:// endpoint URL, got '{endpoint}'"
-            );
-        }
+            .context("Invalid --endpoint-url for the admin API tools")?;
+        let Some(scheme @ ("http" | "https")) = uri.scheme_str() else {
+            anyhow::bail!("The admin API tools need an http:// or https:// endpoint URL");
+        };
         let authority = uri
             .authority()
-            .with_context(|| format!("'{endpoint}' names no host"))?
+            .context("The admin endpoint URL names no host")?
             .as_str();
+        if uri.query().is_some() || endpoint.contains('#') || authority.contains('@') {
+            anyhow::bail!(
+                "The admin endpoint URL cannot contain a query, fragment, or user information"
+            );
+        }
 
-        // The TLS-capable connector serves plain HTTP too: the scheme of
-        // each request decides whether TLS is used.
-        let connector = Connector::builder()
-            .connector_settings(
-                HttpConnectorSettings::builder()
-                    .connect_timeout(CONNECT_TIMEOUT)
-                    .read_timeout(READ_TIMEOUT)
-                    .build(),
-            )
-            .tls_provider(tls::Provider::Rustls(
-                tls::rustls_provider::CryptoMode::AwsLc,
-            ))
-            .build();
+        let builder = Connector::builder().connector_settings(
+            HttpConnectorSettings::builder()
+                .connect_timeout(CONNECT_TIMEOUT)
+                .read_timeout(RESPONSE_HEADER_TIMEOUT)
+                .build(),
+        );
+        let connector = if scheme == "https" {
+            builder
+                .tls_provider(tls::Provider::Rustls(
+                    tls::rustls_provider::CryptoMode::AwsLc,
+                ))
+                .build()
+        } else {
+            builder.build_http()
+        };
 
         Ok(Self {
-            base_url: format!("{}://{authority}", uri.scheme_str().unwrap_or("http")),
+            base_url: format!("{scheme}://{authority}{}", uri.path().trim_end_matches('/')),
             host: HeaderValue::from_str(authority)
                 .context("The endpoint URL has characters a host header cannot carry")?,
             connector: Arc::new(connector),
@@ -134,6 +136,16 @@ impl AdminClient {
     /// e.g. `/rustfs/admin/v3/info`.
     async fn request(&self, method: &str, path_and_query: &str, payload: &[u8]) -> Result<Value> {
         debug!("Admin request: {} {}", method, path_and_query);
+        anyhow::ensure!(
+            path_and_query.starts_with('/'),
+            "The admin request path must start with '/'"
+        );
+        let uri: http::Uri = format!("{}{path_and_query}", self.base_url)
+            .parse()
+            .context("Invalid URI for the admin request")?;
+        let request_target = uri
+            .path_and_query()
+            .context("The admin request has no path")?;
 
         let payload_sha256 = {
             use sha2::Digest;
@@ -156,7 +168,7 @@ impl AdminClient {
         }
         let signable = SignableRequest::new(
             method,
-            path_and_query,
+            request_target.as_str(),
             signed_headers
                 .iter()
                 .map(|(name, value)| (*name, value.as_str())),
@@ -180,7 +192,7 @@ impl AdminClient {
 
         let mut request = http::Request::builder()
             .method(method)
-            .uri(format!("{}{path_and_query}", self.base_url))
+            .uri(uri)
             .body(SdkBody::from(payload.to_vec()))
             .context("Failed to build the admin request")?;
         {
@@ -205,38 +217,9 @@ impl AdminClient {
         }
         let request = HttpRequest::try_from(request)
             .context("Failed to prepare the admin request for the transport")?;
+        let (parts, body) = self.send(request, Instant::now() + REQUEST_TIMEOUT).await?;
 
-        // The certificate failure is the common HTTPS misconfiguration, so
-        // that case names the way out; the transport's own message follows.
-        let unreachable = if self.base_url.starts_with("https://") {
-            "The admin endpoint could not be reached (a server certificate from a private \
-             CA is trusted once SSL_CERT_FILE names the CA's PEM bundle)"
-        } else {
-            "The admin endpoint could not be reached"
-        };
-        let response = tokio::time::timeout(REQUEST_TIMEOUT, self.connector.call(request))
-            .await
-            .context("Timed out waiting for the admin endpoint")?
-            .map_err(anyhow::Error::new)
-            .context(unreachable)?;
-        let response = response
-            .try_into_http1x()
-            .context("The admin answer is not a valid HTTP response")?;
-        let status = response.status();
-        let content_type = response
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or("none")
-            .to_string();
-        let location = response
-            .headers()
-            .get(LOCATION)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_string);
-
-        let body = read_capped(response.into_body(), MAX_BODY).await?;
-
+        let status = parts.status;
         if !status.is_success() {
             let excerpt: String = String::from_utf8_lossy(&body)
                 .chars()
@@ -244,9 +227,14 @@ impl AdminClient {
                 .collect();
             let mut message = format!("The admin API answered {status}");
             // A proxy or an ingress in front of RustFS may answer a redirect.
-            if let Some(location) = location {
+            if status.is_redirection()
+                && let Some(location) = parts
+                    .headers
+                    .get(LOCATION)
+                    .and_then(|value| value.to_str().ok())
+            {
                 message.push_str(&format!(
-                    " and redirects to {location}: pass that endpoint in --endpoint-url"
+                    " and redirects to {location} (check --endpoint-url and ingress routing)"
                 ));
             }
             message.push_str(": ");
@@ -264,15 +252,54 @@ impl AdminClient {
             return Ok(Value::Null);
         }
         serde_json::from_slice(&body).with_context(|| {
+            let content_type = parts
+                .headers
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("none");
             format!(
                 "The admin answer is not valid JSON (status {status}, content type {content_type})"
             )
         })
     }
 
+    /// Send and consume the HTTP response under the caller's single transport deadline.
+    async fn send(
+        &self,
+        request: HttpRequest,
+        deadline: Instant,
+    ) -> Result<(http::response::Parts, Vec<u8>)> {
+        let response = timeout_at(deadline, self.connector.call(request))
+            .await
+            .context("Timed out waiting for the admin endpoint")?
+            .map_err(anyhow::Error::new)
+            .with_context(|| {
+                if self.base_url.starts_with("https://") {
+                    "The admin endpoint could not be reached (a server certificate from a private \
+                     CA is trusted once SSL_CERT_FILE names the CA's PEM bundle)"
+                } else {
+                    "The admin endpoint could not be reached"
+                }
+            })?;
+        let (parts, body) = response
+            .try_into_http1x()
+            .context("The admin answer is not a valid HTTP response")?
+            .into_parts();
+        let body = timeout_at(deadline, read_capped(body, MAX_BODY))
+            .await
+            .context("Timed out reading the admin answer body")??;
+        Ok((parts, body))
+    }
+
     /// GET an admin path and parse the JSON answer.
     pub async fn get_json(&self, path_and_query: &str) -> Result<Value> {
         self.request("GET", path_and_query, b"").await
+    }
+
+    /// POST a JSON body to an admin path and parse the JSON answer.
+    pub async fn post_json(&self, path: &str, body: &Value) -> Result<Value> {
+        self.request("POST", path, body.to_string().as_bytes())
+            .await
     }
 
     /// PUT a JSON body to an admin path and parse the JSON answer.
@@ -429,6 +456,134 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn test_request_sends_and_signs_the_endpoint_path_prefix() {
+        use aws_smithy_types::date_time::{DateTime, Format};
+
+        let endpoint = FakeS3::start(|_| Answer::ok("null"));
+        let client = client(
+            &format!("{}/storage/", endpoint.endpoint()),
+            Some("test-session-token"),
+        );
+
+        client
+            .get_json("/rustfs/admin/v3/info?prefix=a%20b")
+            .await
+            .expect("the admin answer parses");
+
+        let requests = endpoint.requests();
+        let request = &requests[0];
+        assert_eq!(request.target, "/storage/rustfs/admin/v3/info?prefix=a%20b");
+
+        let date = request.header("x-amz-date").expect("the signing timestamp");
+        let timestamp = format!(
+            "{}-{}-{}T{}:{}:{}Z",
+            &date[..4],
+            &date[4..6],
+            &date[6..8],
+            &date[9..11],
+            &date[11..13],
+            &date[13..15]
+        );
+        let time = DateTime::from_str(&timestamp, Format::DateTime)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let identity = client.credentials.clone().into();
+        let params = v4::SigningParams::builder()
+            .identity(&identity)
+            .region(&client.region)
+            .name("s3")
+            .time(time)
+            .settings(SigningSettings::default())
+            .build()
+            .unwrap();
+        let headers = ["host", X_AMZ_CONTENT_SHA256, X_AMZ_SECURITY_TOKEN]
+            .map(|name| (name, request.header(name).expect("a signed header")));
+        let received = SignableRequest::new(
+            &request.method,
+            &request.target,
+            headers.into_iter(),
+            SignableBody::Bytes(&request.body),
+        )
+        .unwrap();
+        let expected = sign(received, &params.into()).unwrap();
+        let (expected, _) = expected.into_parts();
+        assert_eq!(
+            request.header("authorization"),
+            expected
+                .headers()
+                .find_map(|(name, value)| (name == "authorization").then_some(value))
+        );
+    }
+
+    #[test]
+    fn test_plain_http_ignores_a_missing_ca_bundle() {
+        let test_binary = std::env::current_exe().unwrap();
+        let output = std::process::Command::new(&test_binary)
+            .env("SSL_CERT_FILE", test_binary.join("absent-ca.pem"))
+            .env_remove("SSL_CERT_DIR")
+            .args([
+                "--exact",
+                "admin_client::tests::test_request_sends_and_signs_the_endpoint_path_prefix",
+            ])
+            .output()
+            .expect(
+                "run the HTTP request in a separate process with its own trust-store environment",
+            );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_transport_deadline_covers_reading_the_body() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let client = client(&endpoint, None);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n")
+                .await
+                .unwrap();
+            // The body is still being produced while the caller's deadline elapses.
+            let _ = stream.read_line(&mut line).await;
+        });
+        let request = http::Request::get(format!("{endpoint}/rustfs/admin/v3/info"))
+            .body(SdkBody::empty())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let result = timeout_at(
+            deadline + Duration::from_secs(2),
+            client.send(request, deadline),
+        )
+        .await;
+        server.abort();
+        let error = result
+            .expect("the transport enforced its own deadline")
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Timed out reading the admin answer body");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn test_put_signs_and_sends_the_json_body() {
         let endpoint = FakeS3::start(|_| OK);
         let client = client(endpoint.endpoint(), None);
@@ -453,6 +608,24 @@ mod tests {
         );
         assert_eq!(request.header("content-type"), Some("application/json"));
         assert_eq!(request.header("accept"), Some("application/json"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_post_json_sends_the_compatibility_request() {
+        let endpoint = FakeS3::start(|_| Answer::ok(r#"{"ok":true}"#));
+        let client = client(endpoint.endpoint(), None);
+        let body = serde_json::json!({ "example": 1 });
+
+        let value = client
+            .post_json("/rustfs/admin/v3/example", &body)
+            .await
+            .expect("the POST answer parses");
+
+        assert_eq!(value, serde_json::json!({ "ok": true }));
+        let requests = endpoint.requests();
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].target, "/rustfs/admin/v3/example");
+        assert_eq!(requests[0].body_text(), body.to_string());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -608,6 +781,24 @@ mod tests {
             .expect_err("only HTTP and HTTPS are spoken")
             .to_string();
         assert!(error.contains("http:// or https://"), "{error}");
+
+        for endpoint in [
+            "https://rustfs.example.com/storage?region=local",
+            "https://rustfs.example.com/storage#fragment",
+            "https://user@rustfs.example.com",
+        ] {
+            let config = Config {
+                endpoint_url: Some(endpoint.to_string()),
+                ..missing.clone()
+            };
+            let error = AdminClient::new(&config).expect_err("ambiguous endpoint must be rejected");
+            assert!(
+                error
+                    .to_string()
+                    .contains("The admin endpoint URL cannot contain"),
+                "{error}"
+            );
+        }
 
         // Both HTTP and HTTPS endpoints build a client, IPv6 literals too.
         for endpoint in [
