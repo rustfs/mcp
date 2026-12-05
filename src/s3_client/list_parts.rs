@@ -13,10 +13,11 @@
 // limitations under the License.
 
 use anyhow::{Context, Result};
+use aws_sdk_s3::{primitives::DateTimeFormat, types::Part};
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
-use super::S3Client;
+use super::{Checksum, S3Client, upload_options::part_checksum};
 
 /// Information about an already-uploaded part.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,52 +36,105 @@ impl S3Client {
         object_key: &str,
         upload_id: &str,
     ) -> Result<Vec<PartInfo>> {
+        self.list_parts_as(bucket_name, object_key, upload_id, |part, _| {
+            PartInfo::from(part)
+        })
+        .await
+    }
+
+    /// List uploaded parts with their backend checksums when available.
+    pub async fn list_parts_with_checksums(
+        &self,
+        bucket_name: &str,
+        object_key: &str,
+        upload_id: &str,
+    ) -> Result<Vec<(PartInfo, Option<Checksum>)>> {
+        self.list_parts_as(bucket_name, object_key, upload_id, |mut part, algorithm| {
+            let checksum = part_checksum(
+                algorithm,
+                [
+                    part.checksum_crc32.take(),
+                    part.checksum_crc32_c.take(),
+                    part.checksum_sha1.take(),
+                    part.checksum_sha256.take(),
+                    part.checksum_crc64_nvme.take(),
+                ],
+            );
+            (PartInfo::from(part), checksum)
+        })
+        .await
+    }
+
+    async fn list_parts_as<T>(
+        &self,
+        bucket_name: &str,
+        object_key: &str,
+        upload_id: &str,
+        mut project: impl FnMut(Part, Option<&str>) -> T,
+    ) -> Result<Vec<T>> {
         debug!(
             "Listing parts for multipart upload '{}': s3://{}/{}",
             upload_id, bucket_name, object_key
         );
 
-        let mut parts: Vec<PartInfo> = Vec::new();
-        let mut request = self
-            .client
-            .list_parts()
-            .bucket(bucket_name)
-            .key(object_key)
-            .upload_id(upload_id);
+        let mut parts = Vec::new();
+        let mut marker = None;
+        let mut last_number = 0u32;
+        let mut checksum_algorithm = None;
 
         // S3 returns at most 1,000 parts per page; follow the part number
         // marker while the response is truncated so the caller always sees
         // the complete inventory.
         loop {
-            let response = request.send().await.context(format!(
-                "Failed to list parts for s3://{bucket_name}/{object_key}"
-            ))?;
+            let mut response = self
+                .client
+                .list_parts()
+                .bucket(bucket_name)
+                .key(object_key)
+                .upload_id(upload_id)
+                .set_part_number_marker(marker.take())
+                .send()
+                .await
+                .with_context(|| {
+                    format!("Failed to list parts for s3://{bucket_name}/{object_key}")
+                })?;
 
-            parts.extend(response.parts().iter().map(|part| PartInfo {
-                part_number: part.part_number().unwrap_or(0),
-                etag: part.e_tag().map(|e| e.to_string()),
-                size: part.size(),
-                last_modified: part.last_modified().map(|dt| {
-                    dt.fmt(aws_sdk_s3::primitives::DateTimeFormat::DateTime)
-                        .unwrap()
-                }),
-            }));
-
-            match response.is_truncated() {
-                Some(true) => match response.next_part_number_marker() {
-                    Some(marker) => {
-                        request = self
-                            .client
-                            .list_parts()
-                            .bucket(bucket_name)
-                            .key(object_key)
-                            .upload_id(upload_id)
-                            .part_number_marker(marker);
-                    }
-                    None => break,
-                },
-                _ => break,
+            if let Some(algorithm) = response.checksum_algorithm.take() {
+                anyhow::ensure!(
+                    checksum_algorithm
+                        .as_ref()
+                        .is_none_or(|previous| previous == &algorithm),
+                    "ListParts changed its checksum algorithm between pages"
+                );
+                checksum_algorithm = Some(algorithm);
             }
+            let algorithm = checksum_algorithm
+                .as_ref()
+                .map(|algorithm| algorithm.as_str());
+            parts.extend(
+                response
+                    .parts
+                    .take()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|part| project(part, algorithm)),
+            );
+
+            if response.is_truncated != Some(true) {
+                break;
+            }
+            let next = response
+                .next_part_number_marker
+                .context("Truncated ListParts response omitted the next part number marker")?;
+            let next_number = next
+                .parse::<u32>()
+                .context("Invalid ListParts part number marker")?;
+            anyhow::ensure!(
+                next_number > last_number,
+                "ListParts did not advance its part number marker"
+            );
+            last_number = next_number;
+            marker = Some(next);
         }
 
         debug!("Found {} part(s)", parts.len());
@@ -89,9 +143,72 @@ impl S3Client {
     }
 }
 
+impl From<Part> for PartInfo {
+    fn from(part: Part) -> Self {
+        Self {
+            part_number: part.part_number.unwrap_or_default(),
+            etag: part.e_tag,
+            size: part.size,
+            last_modified: part
+                .last_modified
+                .and_then(|date| date.fmt(DateTimeFormat::DateTime).ok()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+    #[tokio::test]
+    async fn list_parts_uses_negotiated_checksum_across_pages() {
+        let backend = FakeS3::start(|request| {
+            if request.query("part-number-marker") == Some("1") {
+                return Answer::ok(
+                    "<ListPartsResult><IsTruncated>false</IsTruncated><Part><PartNumber>2</PartNumber><ETag>two</ETag><ChecksumCRC32>other</ChecksumCRC32><ChecksumSHA256>second</ChecksumSHA256></Part></ListPartsResult>",
+                );
+            }
+            Answer::ok(
+                "<ListPartsResult><IsTruncated>true</IsTruncated><NextPartNumberMarker>1</NextPartNumberMarker><ChecksumAlgorithm>SHA256</ChecksumAlgorithm><Part><PartNumber>1</PartNumber><ETag>one</ETag><ChecksumCRC32>other</ChecksumCRC32><ChecksumSHA256>first</ChecksumSHA256></Part></ListPartsResult>",
+            )
+        });
+        let client = S3Client::for_endpoint(backend.endpoint());
+        let parts = client
+            .list_parts_with_checksums("bucket", "key", "upload-1")
+            .await
+            .unwrap();
+        assert_eq!(parts.len(), 2);
+        let checksum = parts[0].1.as_ref().unwrap();
+        assert_eq!(
+            (checksum.algorithm.as_str(), checksum.value.as_str()),
+            ("SHA256", "first")
+        );
+        assert_eq!(parts[1].0.part_number, 2);
+        assert_eq!(parts[1].1.as_ref().unwrap().value, "second");
+        assert_eq!(backend.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn list_parts_rejects_truncated_results_that_cannot_advance() {
+        for (marker, requests) in [
+            ("", 1),
+            ("<NextPartNumberMarker>1</NextPartNumberMarker>", 2),
+        ] {
+            let backend = FakeS3::start(move |_| {
+                Answer::ok(format!(
+                    "<ListPartsResult><IsTruncated>true</IsTruncated>{marker}</ListPartsResult>"
+                ))
+            });
+            let client = S3Client::for_endpoint(backend.endpoint());
+            let result = client
+                .list_parts("bucket", "key", "upload-1")
+                .await
+                .unwrap_err();
+            assert!(result.to_string().contains("part number marker"));
+            assert_eq!(backend.requests().len(), requests);
+        }
+    }
 
     #[test]
     fn test_part_info_serialization() {

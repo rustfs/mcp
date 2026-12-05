@@ -155,6 +155,9 @@ impl S3Client {
             request = request.version_id(version_id);
         }
         if let Some(part_number) = options.part_number {
+            // Anything outside the range is a typo the backend answers with
+            // a bare `InvalidArgument`.
+            super::ensure_part_number(part_number)?;
             request = request.part_number(part_number);
         }
         if let Some(if_match) = &options.if_match {
@@ -163,23 +166,17 @@ impl S3Client {
         if let Some(if_none_match) = &options.if_none_match {
             request = request.if_none_match(if_none_match);
         }
+        // The same two spellings the reads accept: the HTTP date S3 reports,
+        // or ISO 8601.
         if let Some(if_modified_since) = &options.if_modified_since {
-            request = request.if_modified_since(
-                aws_sdk_s3::primitives::DateTime::from_str(
-                    if_modified_since,
-                    aws_sdk_s3::primitives::DateTimeFormat::DateTime,
-                )
-                .context("Failed to parse if_modified_since date")?,
-            );
+            let date = super::upload_options::parse_amz_date(if_modified_since)
+                .context("Failed to parse if_modified_since date")?;
+            request = request.if_modified_since(date);
         }
         if let Some(if_unmodified_since) = &options.if_unmodified_since {
-            request = request.if_unmodified_since(
-                aws_sdk_s3::primitives::DateTime::from_str(
-                    if_unmodified_since,
-                    aws_sdk_s3::primitives::DateTimeFormat::DateTime,
-                )
-                .context("Failed to parse if_unmodified_since date")?,
-            );
+            let date = super::upload_options::parse_amz_date(if_unmodified_since)
+                .context("Failed to parse if_unmodified_since date")?;
+            request = request.if_unmodified_since(date);
         }
 
         let response = match request.send().await {
@@ -189,28 +186,11 @@ impl S3Client {
                 // without an S3 error code: `304` carries no body at all,
                 // and `412` on a HEAD does not either. Name the outcome
                 // instead of passing the bare status through.
-                let status = match &err {
-                    aws_sdk_s3::error::SdkError::ServiceError(context) => {
-                        Some(context.raw().status().as_u16())
-                    }
-                    aws_sdk_s3::error::SdkError::ResponseError(context) => {
-                        Some(context.raw().status().as_u16())
-                    }
-                    _ => None,
-                };
-                if status == Some(304) {
-                    anyhow::bail!(
-                        "The object is not modified: the conditional read matched \
-                         (if_none_match or if_modified_since), so there is nothing new \
-                         to report"
-                    );
-                }
-                if status == Some(412) {
-                    anyhow::bail!(
-                        "Precondition failed: a conditional read did not hold \
-                         (if_match or if_unmodified_since) for \
-                         s3://{bucket_name}/{object_key}"
-                    );
+                if let Some(failure) = super::conditional_read_failure(
+                    &err,
+                    &format!("s3://{bucket_name}/{object_key}"),
+                ) {
+                    return Err(failure);
                 }
                 return Err(err).context(format!(
                     "Failed to fetch metadata for s3://{bucket_name}/{object_key}"
@@ -218,9 +198,9 @@ impl S3Client {
             }
         };
 
-        let last_modified = response.last_modified().map(|dt| {
+        let last_modified = response.last_modified().and_then(|dt| {
             dt.fmt(aws_sdk_s3::primitives::DateTimeFormat::DateTime)
-                .unwrap()
+                .ok()
         });
 
         // A version can carry a retention period, a legal hold, or both;
@@ -459,6 +439,53 @@ mod tests {
             "the date conditional travels as a header"
         );
         assert!(request.header("if-unmodified-since").is_some());
+    }
+
+    /// The conditional dates take the HTTP date a listing reports, like the
+    /// reads do, and a part number outside 1-10000 is refused before it
+    /// reaches the backend.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_head_dates_accept_the_http_spelling_and_the_part_number_is_checked() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|_| Answer::with_headers(200, "", vec![("etag", "\"e\"")]));
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        client
+            .head_object_detailed(
+                "bucket",
+                "doc.txt",
+                HeadObjectOptions {
+                    if_modified_since: Some("Sat, 05 Jan 2030 00:00:00 GMT".to_string()),
+                    ..HeadObjectOptions::default()
+                },
+            )
+            .await
+            .expect("the conditional read is sent");
+        assert_eq!(
+            endpoint.requests()[0].header("if-modified-since"),
+            Some("Sat, 05 Jan 2030 00:00:00 GMT")
+        );
+
+        for part_number in [0, -1, 10001] {
+            let error = client
+                .head_object_detailed(
+                    "bucket",
+                    "doc.txt",
+                    HeadObjectOptions {
+                        part_number: Some(part_number),
+                        ..HeadObjectOptions::default()
+                    },
+                )
+                .await
+                .expect_err("only parts 1 to 10000 exist")
+                .to_string();
+            assert!(
+                error.contains("part_number must be between 1 and 10000"),
+                "{error}"
+            );
+        }
+        assert_eq!(endpoint.requests().len(), 1, "only the valid read was sent");
     }
 
     /// A failed conditional read arrives as a bare `304` or `412` without

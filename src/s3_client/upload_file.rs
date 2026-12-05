@@ -14,7 +14,7 @@
 
 use anyhow::{Context, Result};
 use aws_sdk_s3::primitives::ByteStream;
-use std::path::Path;
+use std::path::PathBuf;
 use tracing::{debug, info};
 
 use super::S3Client;
@@ -36,26 +36,8 @@ impl S3Client {
         );
 
         let mut options = options;
-        validate_upload_options(&mut options)?;
-
-        let path = Path::new(local_path);
-        let canonical_path = path
-            .canonicalize()
-            .context(format!("Failed to resolve file path: {local_path}"))?;
-
-        if !canonical_path.exists() {
-            anyhow::bail!("File does not exist: {local_path}");
-        }
-
-        if !canonical_path.is_file() {
-            anyhow::bail!("Path is not a file: {local_path}");
-        }
-
-        let metadata = tokio::fs::metadata(&canonical_path)
-            .await
-            .context(format!("Failed to read file metadata: {local_path}"))?;
-
-        let file_size = metadata.len();
+        let dates = validate_upload_options(&mut options)?;
+        let (canonical_path, byte_stream, file_size) = open_upload_stream(local_path).await?;
         debug!("File size: {file_size} bytes");
 
         let content_type = options.content_type.clone().unwrap_or_else(|| {
@@ -66,12 +48,6 @@ impl S3Client {
             detected
         });
 
-        // Stream the file from disk instead of buffering it in memory:
-        // uploads can be several GiB large.
-        let byte_stream = ByteStream::from_path(&canonical_path)
-            .await
-            .context(format!("Failed to open file for streaming: {local_path}"))?;
-
         let request = apply_put_object_options(
             self.client
                 .put_object()
@@ -79,8 +55,9 @@ impl S3Client {
                 .key(object_key)
                 .body(byte_stream)
                 .content_type(&content_type)
-                .content_length(file_size as i64),
+                .content_length(file_size),
             &options,
+            dates,
         );
 
         debug!("Executing S3 put_object request");
@@ -99,7 +76,7 @@ impl S3Client {
             etag,
             location,
             version_id,
-            file_size,
+            file_size: file_size as u64,
             content_type,
             upload_id: None,
         };
@@ -111,4 +88,21 @@ impl S3Client {
 
         Ok(upload_result)
     }
+}
+
+/// Use a retryable SDK file stream and derive Content-Length from that stream.
+pub(super) async fn open_upload_stream(local_path: &str) -> Result<(PathBuf, ByteStream, i64)> {
+    let path = tokio::fs::canonicalize(local_path)
+        .await
+        .with_context(|| format!("Failed to resolve file path: {local_path}"))?;
+    let metadata = tokio::fs::metadata(&path)
+        .await
+        .with_context(|| format!("Failed to read file metadata: {local_path}"))?;
+    anyhow::ensure!(metadata.is_file(), "Path is not a file: {local_path}");
+    let stream = ByteStream::from_path(&path)
+        .await
+        .with_context(|| format!("Failed to open file for streaming: {local_path}"))?;
+    let length = i64::try_from(stream.size_hint().0)
+        .context("File size exceeds the S3 Content-Length range")?;
+    Ok((path, stream, length))
 }

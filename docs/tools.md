@@ -115,26 +115,28 @@ List objects in an S3 bucket with optional prefix filtering, directory-style bro
 
 Retrieve an object from S3 with two operation modes: read content directly or download to a file. Supports byte-range partial reads and conditional reads.
 
+Download mode streams to a temporary file next to the destination and replaces the destination after the body is fully read and any SDK-supported checksum is verified. The destination directory must be writable.
+
 **Parameters:**
 
 - `bucket_name` (string): Source S3 bucket
 - `object_key` (string): S3 object key
 - `version_id` (string, optional): Version ID for versioned objects
-- `range` (string, optional): Byte range to read, e.g. `bytes=0-1023` (partial read, both modes)
+- `range` (string, optional): One byte range to read — `bytes=0-1023`, `bytes=1024-` (to the end), or `bytes=-1024` (the last 1024 bytes); partial read in both modes. Anything else (no `bytes=`, several ranges, a last byte before the first) fails locally
 - `if_match` (string, optional): ETag or wildcard; succeeds only if the object's ETag matches (both modes)
 - `if_none_match` (string, optional): ETag or wildcard; succeeds only if the object's ETag differs (both modes)
-- `if_modified_since` (string, optional): ISO 8601 timestamp; succeeds only if the object was modified after this time
-- `if_unmodified_since` (string, optional): ISO 8601 timestamp; succeeds only if the object was not modified after this time
+- `if_modified_since` (string, optional): Timestamp — ISO 8601 (`2030-01-05T00:00:00Z`) or the HTTP date the listings report as `Last Modified` (`Sat, 05 Jan 2030 00:00:00 GMT`), so a listed timestamp can be echoed back as it is; succeeds only if the object was modified after this time (both modes). A failed condition is reported as "not modified" rather than as a bare error
+- `if_unmodified_since` (string, optional): Timestamp in the same two spellings; succeeds only if the object was not modified after this time (both modes; a failed condition is reported as "precondition failed")
 - `mode` (string, optional): Operation mode - "read" (default) returns content directly, "download" saves to local file
 - `local_path` (string, optional): Local file path (required when mode is "download")
-- `max_content_size` (number, optional): Maximum content size in bytes for read mode (default: 1MB)
-- `response_content_type` (string, optional): Override the `Content-Type` this read answers with, without modifying the object (read mode)
-- `response_content_language` (string, optional): Override the `Content-Language` this read answers with (read mode)
-- `response_expires` (string, optional): Override the `Expires` header this read answers with (read mode)
-- `response_cache_control` (string, optional): Override the `Cache-Control` this read answers with (read mode)
-- `response_content_disposition` (string, optional): Override the `Content-Disposition` this read answers with, e.g. `attachment; filename=x` (read mode)
-- `response_content_encoding` (string, optional): Override the `Content-Encoding` this read answers with (read mode)
-- `checksum_mode` (boolean, optional): Ask the storage backend to report the checksum the object was stored with (read mode; default false)
+- `max_content_size` (number, optional): Maximum content size in bytes for read mode (default: 1MB, at most 100MB). A larger object fails with a size error instead of flooding the caller; download mode takes objects of any size
+- `response_content_type` (string, optional): Override the GET response `Content-Type` without modifying the object
+- `response_content_language` (string, optional): Override the GET response `Content-Language`
+- `response_expires` (string, optional): Override the GET response `Expires` header using ISO 8601 or an HTTP date
+- `response_cache_control` (string, optional): Override the GET response `Cache-Control`
+- `response_content_disposition` (string, optional): Override the GET response `Content-Disposition`
+- `response_content_encoding` (string, optional): Override the GET response `Content-Encoding`
+- `checksum_mode` (boolean, optional): Request the stored checksum so the SDK can verify the response when supported (both modes, default false)
 - `sse_customer_algorithm` (string, optional): `AES256` (exact spelling); goes together with `sse_customer_key` (both modes; half-specified pairs and non-`AES256` algorithms fail locally)
 - `sse_customer_key` (string, optional): The base64-encoded 32-byte key an SSE-C-encrypted object was written with; the key's MD5 is computed locally and a bad key fails before the request (both modes)
 
@@ -151,7 +153,7 @@ Upload a local file to S3 with automatic MIME type detection.
 - `storage_class` (string, optional): S3 storage class (RustFS accepts `STANDARD` and `REDUCED_REDUNDANCY` on writes and answers `InvalidStorageClass` for anything else — archive classes belong to lifecycle transitions, which restore_object can retrieve from)
 - `cache_control` (string, optional): Cache control header
 - `metadata` (object, optional): User metadata key-value pairs (`x-amz-meta-*`)
-- `server_side_encryption` (string, optional): Server-side encryption (e.g. `AES256`, `aws:kms`, `aws:kms:dsse`)
+- `server_side_encryption` (string, optional): Server-side encryption: `AES256`, `aws:kms`, or `aws:kms:dsse` (exact spelling, case-sensitive; anything else fails locally). Not together with the SSE-C pair: a request names either the server-managed encryption or a customer key
 - `kms_key_id` (string, optional): KMS key ID to encrypt the object with (requires `server_side_encryption` of `aws:kms` or `aws:kms:dsse`)
 - `tagging` (string, optional): URL-encoded tag set to store on the object (e.g. `tier=critical&env=prod`)
 - `content_disposition` (string, optional): Content disposition header
@@ -163,10 +165,10 @@ Upload a local file to S3 with automatic MIME type detection.
 - `sse_customer_algorithm` (string, optional): `AES256` (exact spelling); `sse_customer_key` goes with it
 - `sse_customer_key` (string, optional): A base64-encoded 32-byte SSE-C key whose MD5 the tool computes locally; reads of the object need the same key (TLS is the S3 requirement; RustFS also answers SSE-C over plain HTTP and only warns)
 - `object_lock_mode` (string, optional): Retention stored with the version, `GOVERNANCE` or `COMPLIANCE`; pairs with `object_lock_retain_until_date` and needs a bucket with Object Lock enabled (`create_bucket` with `object_lock_enabled`)
-- `object_lock_retain_until_date` (string, optional): ISO 8601 moment until which the version stays retained (requires `object_lock_mode`)
+- `object_lock_retain_until_date` (string, optional): ISO 8601 or HTTP-date moment until which the version stays retained (requires `object_lock_mode`); the storage refuses a moment in the past, judged by its own clock
 - `object_lock_legal_hold_status` (string, optional): Legal hold stored with the version, `ON` or `OFF`
 - `website_redirect_location` (string, optional): Serves a redirect from the object when it is requested through the bucket's website endpoint (e.g. `/another-key`)
-- `expires` (string, optional): `Expires` header served with the object, as an ISO 8601 timestamp or an HTTP date (e.g. `Sat, 01 Jan 2030 00:00:00 GMT`)
+- `expires` (string, optional): `Expires` header served with the object, as an ISO 8601 timestamp or an HTTP date (e.g. `Sat, 05 Jan 2030 00:00:00 GMT`); a value that parses as neither fails the upload instead of being dropped
 
 ### `upload_content`
 
@@ -181,7 +183,7 @@ Upload text content held in memory — notes, JSON, code — straight to S3 with
 - `storage_class` (string, optional): S3 storage class (RustFS accepts `STANDARD` and `REDUCED_REDUNDANCY` on writes and answers `InvalidStorageClass` for anything else — archive classes belong to lifecycle transitions, which restore_object can retrieve from)
 - `cache_control` (string, optional): Cache control header
 - `metadata` (object, optional): User metadata key-value pairs (`x-amz-meta-*`)
-- `server_side_encryption` (string, optional): Server-side encryption (e.g. `AES256`, `aws:kms`, `aws:kms:dsse`)
+- `server_side_encryption` (string, optional): Server-side encryption: `AES256`, `aws:kms`, or `aws:kms:dsse` (exact spelling, case-sensitive; anything else fails locally). Not together with the SSE-C pair: a request names either the server-managed encryption or a customer key
 - `kms_key_id` (string, optional): KMS key ID to encrypt the object with (requires `server_side_encryption` of `aws:kms` or `aws:kms:dsse`)
 - `tagging` (string, optional): URL-encoded tag set to store on the object (e.g. `tier=critical&env=prod`)
 - `content_disposition` (string, optional): Content disposition header
@@ -193,10 +195,10 @@ Upload text content held in memory — notes, JSON, code — straight to S3 with
 - `sse_customer_algorithm` (string, optional): `AES256` (exact spelling); `sse_customer_key` goes with it
 - `sse_customer_key` (string, optional): A base64-encoded 32-byte SSE-C key whose MD5 the tool computes locally; reads of the object need the same key (TLS is the S3 requirement; RustFS also answers SSE-C over plain HTTP and only warns)
 - `object_lock_mode` (string, optional): Retention stored with the version, `GOVERNANCE` or `COMPLIANCE`; pairs with `object_lock_retain_until_date` and needs a bucket with Object Lock enabled (`create_bucket` with `object_lock_enabled`)
-- `object_lock_retain_until_date` (string, optional): ISO 8601 moment until which the version stays retained (requires `object_lock_mode`)
+- `object_lock_retain_until_date` (string, optional): ISO 8601 or HTTP-date moment until which the version stays retained (requires `object_lock_mode`); the storage refuses a moment in the past, judged by its own clock
 - `object_lock_legal_hold_status` (string, optional): Legal hold stored with the version, `ON` or `OFF`
 - `website_redirect_location` (string, optional): Serves a redirect from the object when it is requested through the bucket's website endpoint (e.g. `/another-key`)
-- `expires` (string, optional): `Expires` header served with the object, as an ISO 8601 timestamp or an HTTP date (e.g. `Sat, 01 Jan 2030 00:00:00 GMT`)
+- `expires` (string, optional): `Expires` header served with the object, as an ISO 8601 timestamp or an HTTP date (e.g. `Sat, 05 Jan 2030 00:00:00 GMT`); a value that parses as neither fails the upload instead of being dropped
 
 Use `upload_file` for content larger than 5 MB or for binary data.
 
@@ -238,11 +240,11 @@ Retrieve metadata (size, ETag, content type, storage class, server-side encrypti
 - `bucket_name` (string): Name of the S3 bucket
 - `object_key` (string): S3 object key
 - `version_id` (string, optional): Version ID for versioned objects
-- `part_number` (number, optional): Part number (1-10000) to read the metadata of one part of a multipart object; the answer reports the part and `parts_count` when the storage backend provides them (AWS S3 does, RustFS does not)
+- `part_number` (number, optional): Part number (1-10000; anything else fails locally) to read the metadata of one part of a multipart object; the answer reports the part and `parts_count` when the storage backend provides them (AWS S3 does, RustFS does not)
 - `if_match` (string, optional): ETag; succeeds only if the object's ETag matches (`412 PreconditionFailed` otherwise)
 - `if_none_match` (string, optional): ETag or wildcard; succeeds only if the object's ETag differs (`304 Not Modified` on a match)
-- `if_modified_since` (string, optional): ISO 8601 timestamp; succeeds only if the object was modified after this time (`304` otherwise)
-- `if_unmodified_since` (string, optional): ISO 8601 timestamp; succeeds only if the object was not modified after this time (`412` otherwise)
+- `if_modified_since` (string, optional): Timestamp in ISO 8601 (`2030-01-05T00:00:00Z`) or as the HTTP date the listings report (`Sat, 05 Jan 2030 00:00:00 GMT`); succeeds only if the object was modified after this time (`304` otherwise)
+- `if_unmodified_since` (string, optional): Timestamp in the same two spellings; succeeds only if the object was not modified after this time (`412` otherwise)
 
 ### `get_object_attributes`
 
@@ -340,7 +342,7 @@ Permanently delete multiple objects (up to 1,000 per request) from an S3 bucket 
 
 ### `initiate_multipart_upload`
 
-Start a multipart upload for a large file and get an upload ID for the subsequent part tools.
+Start a multipart upload for a large file and get an upload ID for the subsequent part tools. What belongs to the object as a whole — its headers, its server-side encryption, its tags, its checksum algorithm, its Object Lock record — is set here, when the object is created, and applies once the upload is completed. SSE-C is not available for multipart uploads through these tools (`upload_part` and `complete_multipart_upload` would need the customer key on every request): `upload_file` and `upload_content` serve SSE-C objects.
 
 **Parameters:**
 
@@ -350,16 +352,22 @@ Start a multipart upload for a large file and get an upload ID for the subsequen
 - `storage_class` (string, optional): S3 storage class (RustFS accepts `STANDARD` and `REDUCED_REDUNDANCY` on writes and answers `InvalidStorageClass` for anything else — archive classes belong to lifecycle transitions, which restore_object can retrieve from)
 - `cache_control` (string, optional): Cache control header
 - `metadata` (object, optional): User metadata key-value pairs (x-amz-meta-*)
-- `server_side_encryption` (string, optional): Server-side encryption applied to every part and the final object (e.g. `AES256` or `aws:kms`)
+- `server_side_encryption` (string, optional): Server-side encryption applied to every part and the final object: `AES256`, `aws:kms`, or `aws:kms:dsse` (exact spelling, case-sensitive)
 - `kms_key_id` (string, optional): KMS key to encrypt with when `server_side_encryption` is `aws:kms` or `aws:kms:dsse`
 - `tagging` (string, optional): URL-encoded tag set to store on the object once it is assembled, e.g. `tier=critical`
 - `content_disposition` (string, optional): Content disposition header of the final object (e.g. `attachment; filename=x`)
 - `content_encoding` (string, optional): Content encoding header of the final object (e.g. `gzip`)
 - `content_language` (string, optional): Content language header of the final object (e.g. `en-US`)
+- `checksum_algorithm` (string, optional): Checksum algorithm the object is stored with (the storage computes each part's): `CRC32`, `CRC32C`, `SHA1`, `SHA256`, or `CRC64NVME` (exact spelling, case-sensitive; RustFS answers the algorithm with `x-amz-checksum-type: COMPOSITE`). Every part then has to be uploaded by `upload_part` with the same `checksum_algorithm` — RustFS refuses a part without it, with an `InternalError` that names nothing (RustFS main); `upload_part_copy` needs nothing, the storage computes a copied part's checksum. The answer spells this out
+- `object_lock_mode` (string, optional): Retention stored with the completed version, `GOVERNANCE` or `COMPLIANCE`; pairs with `object_lock_retain_until_date` and needs a bucket with Object Lock enabled — the answer spells out that completing the upload locks the version
+- `object_lock_retain_until_date` (string, optional): ISO 8601 or HTTP-date moment until which the version stays retained (requires `object_lock_mode`; the storage refuses a moment in the past)
+- `object_lock_legal_hold_status` (string, optional): Legal hold stored with the completed version, `ON` or `OFF`
+- `website_redirect_location` (string, optional): Redirect served from the object when it is requested through the bucket's website endpoint (e.g. `/another-key`)
+- `expires` (string, optional): `Expires` header served with the object, as an ISO 8601 timestamp or an HTTP date
 
 ### `upload_part`
 
-Upload a local file as a single multipart part (part numbers 1-10000). Each part (except the last) must be at least 5 MB.
+Upload a local file as a single multipart part (part numbers 1-10000). Each part (except the last) must be at least 5 MB. An uploaded part under that size is accepted and answered with a note: fine as the last part of the upload, refused by `complete_multipart_upload` (`EntityTooSmall`) as any other part.
 
 **Parameters:**
 
@@ -368,10 +376,11 @@ Upload a local file as a single multipart part (part numbers 1-10000). Each part
 - `object_key` (string): S3 object key of the final object
 - `upload_id` (string): Upload ID from initiate_multipart_upload
 - `part_number` (number): Part number, 1-10000
+- `checksum_algorithm` (string, optional): Checksum algorithm of this part, the tool computing the value while it streams the file: `CRC32`, `CRC32C`, `SHA1`, `SHA256`, or `CRC64NVME` (exact spelling, case-sensitive). Set it to the algorithm `initiate_multipart_upload` named: a multipart upload created with a checksum algorithm only accepts parts carrying one of that algorithm, and RustFS answers a part without it with an `InternalError`. Leave it out for an upload that named none
 
 ### `upload_part_copy`
 
-Upload one part of a multipart upload by copying an existing object server-side, without downloading it. The part is either the whole source object or an inclusive byte range of it (`range` as `"<start>-<end>"`), which lets the agent assemble a large object from data already in S3. Record the returned ETag for `complete_multipart_upload`. Each part except the last must cover at least 5 MB.
+Upload one part of a multipart upload by copying an existing object server-side, without downloading it. The part is either the whole source object or an inclusive byte range of it (`range` as `"<start>-<end>"`), which lets the agent assemble a large object from data already in S3. Record the returned ETag for `complete_multipart_upload`. Each part except the last must cover at least 5 MB; a copied part under that size is answered with a note saying so.
 
 **Parameters:**
 
@@ -386,7 +395,7 @@ Upload one part of a multipart upload by copying an existing object server-side,
 
 ### `list_parts`
 
-List the parts uploaded so far for a multipart upload, including each part's ETag for complete_multipart_upload.
+List the parts uploaded so far, including each part's ETag and checksum when the backend reports one.
 
 **Parameters:**
 
@@ -416,7 +425,7 @@ Assemble the uploaded parts into the final object. Parts are sorted by part numb
 - `bucket_name` (string): Target S3 bucket
 - `object_key` (string): S3 object key of the final object
 - `upload_id` (string): Upload ID from initiate_multipart_upload
-- `parts` (array): Part number + ETag pairs collected from upload_part / list_parts
+- `parts` (array): Objects with `part_number` and `etag`, plus an optional `checksum` object containing `algorithm` and the Base64 `value` returned by `upload_part`, `upload_part_copy`, or `list_parts`. Include the checksum of each part for an Amazon S3 composite-checksum upload.
 
 ### `abort_multipart_upload`
 

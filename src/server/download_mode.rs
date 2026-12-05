@@ -12,16 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::s3_client::GetObjectOptions;
 use tracing::{error, info};
 
 use super::RustfsMcpServer;
 use super::requests::GetObjectRequest;
 
 impl RustfsMcpServer {
-    pub(super) async fn handle_download_mode(&self, req: GetObjectRequest) -> String {
-        let local_path = match req.local_path {
-            Some(ref path) => path,
+    pub(super) async fn handle_download_mode(&self, mut req: GetObjectRequest) -> String {
+        let local_path = match req.local_path.take() {
+            Some(path) => path,
             None => {
                 return "❌ **Error:** local_path is required when using download mode.\n\n\
                         **Example:**\n```json\n{\n  \"mode\": \"download\",\n  \"local_path\": \"/path/to/save/file.ext\"\n}\n```"
@@ -29,47 +28,10 @@ impl RustfsMcpServer {
             }
         };
 
-        let mut options = GetObjectOptions {
-            version_id: req.version_id.clone(),
-            range: req.range.clone(),
-            if_modified_since: req.if_modified_since.clone(),
-            if_unmodified_since: req.if_unmodified_since.clone(),
-            if_match: req.if_match.clone(),
-            if_none_match: req.if_none_match.clone(),
-            sse_customer_algorithm: req.sse_customer_algorithm.clone(),
-            sse_customer_key: req.sse_customer_key.clone(),
-            ..GetObjectOptions::default()
-        };
-
-        // An SSE-C download needs the key's MD5; compute and validate it
-        // here, so a bad key fails before anything is sent.
-        if options.sse_customer_key.is_some() {
-            match crate::s3_client::compute_sse_customer_key_md5(
-                options.sse_customer_key.as_deref().unwrap_or_default(),
-            ) {
-                Ok(key_md5) => options.sse_customer_key_md5 = Some(key_md5),
-                Err(e) => {
-                    error!(
-                        "Invalid SSE-C key for s3://{}/{}: {:#}",
-                        req.bucket_name, req.object_key, e
-                    );
-                    return format!(
-                        "❌ **Failed to download file from S3**\n\n\
-                         **S3 Location:** s3://{}/{}\n\
-                         **Local Path:** {}\n\
-                         **Error:** {e:#}\n\n\
-                         **Note:** sse_customer_key must be a base64-encoded \
-                         32-byte key, and it goes together with \
-                         sse_customer_algorithm \"AES256\".\n",
-                        req.bucket_name, req.object_key, local_path
-                    );
-                }
-            }
-        }
-
+        let options = req.take_s3_options();
         match self
             .s3_client
-            .download_object_to_file(&req.bucket_name, &req.object_key, local_path, options)
+            .download_object_to_file(&req.bucket_name, &req.object_key, &local_path, options)
             .await
         {
             Ok((bytes_downloaded, absolute_path)) => {

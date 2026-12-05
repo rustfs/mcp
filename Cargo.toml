@@ -100,6 +100,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 # File handling and MIME type detection
 mime_guess = { version = "2.0.5" }
+tempfile = "3.27.0"
 
 # SSE-C key MD5 and base64 encoding (already in the dependency tree via the AWS SDK)
 md-5 = "0.11"
