@@ -3,7 +3,7 @@
 # RustFS MCP Server
 
 <p align="center">
-  <strong>AI アシスタント向けの本格的な S3 オブジェクトストレージ管理・操作サーバー — 単一 Rust バイナリに 108 の MCP ツールを搭載</strong>
+  <strong>AI アシスタント向けの本格的な S3 オブジェクトストレージ管理・操作サーバー — 単一 Rust バイナリに 217 の MCP ツールを搭載</strong>
 </p>
 
 <p align="center">
@@ -18,7 +18,7 @@
 
 <p align="center">
   <a href="https://docs.rustfs.com/">📖 ドキュメント</a> ·
-  <a href="../tools.md">🛠️ 全 108 ツール詳細リファレンス</a> ·
+  <a href="../tools.md">🛠️ 全 217 ツール詳細リファレンス</a> ·
   <a href="https://github.com/rustfs/mcp/issues">🐛 バグ報告</a> ·
   <a href="https://github.com/rustfs/rustfs/discussions">💬 ディスカッション</a>
 </p>
@@ -99,11 +99,11 @@ cargo install rustfs-mcp
 
 ## 🎯 なぜ RustFS MCP を選ぶのか？
 
-多くの S3 MCP サーバーは基本的な `list` / `get` / `put` / `delete` のみに留まっています。**RustFS MCP Server** は、本番運用レベルの S3 管理とデータ操作を AI エージェントに提供するために設計されており、**21 分野・全 108 ツール** をメモリ安全な単一 Rust バイナリに集約し、**RustFS**・**AWS S3**・**MinIO** の 3 バックエンドで動作検証済みです。
+多くの S3 MCP サーバーは基本的な `list` / `get` / `put` / `delete` のみに留まっています。**RustFS MCP Server** は、本番運用レベルの S3 管理とデータ操作を AI エージェントに提供するために設計されており、**28 分野・全 217 ツール** をメモリ安全な単一 Rust バイナリに集約し、**RustFS**・**AWS S3**・**MinIO** の 3 バックエンドで動作検証済みです。
 
 | 比較項目 | 一般的な S3 MCP サーバー | RustFS MCP Server |
 | --- | --- | --- |
-| **S3 対応範囲** | 5〜10 個の基本 CRUD ツール（`list`, `get`, `put`, `delete`） | **108 ツール**：パブリックアクセスブロック＆ポリシーステータス、バケット所有権コントロール、転送アクセラレーション、Glacier 復元＆S3 Select、ライフサイクル、バケット間レプリケーション、Object Lock（WORM 保持・リーガルホールド）、マルチパートアップロード＆サーバー側 `upload_part_copy`、バージョニング、暗号化（SSE-S3/KMS/DSSE）、バケットポリシー＆リードバック検証付き ACL、CORS、イベント通知、アクセスログ、静的ウェブサイト、タグ管理、リクエスト元払い、署名付き URL、条件付き書き込み＆範囲読み取り、STS `assume_role` 一時認証情報、RustFS 管理 API ツール（`--enable-admin` 必須） |
+| **S3 対応範囲** | 5〜10 個の基本 CRUD ツール（`list`, `get`, `put`, `delete`） | **217 ツール**：パブリックアクセスブロック＆ポリシーステータス、バケット所有権コントロール、転送アクセラレーション、Glacier 復元＆S3 Select、ライフサイクル、バケット間レプリケーション、Object Lock（WORM 保持・リーガルホールド）、マルチパートアップロード＆サーバー側 `upload_part_copy`、バージョニング、暗号化（SSE-S3/KMS/DSSE）、バケットポリシー＆リードバック検証付き ACL、CORS、イベント通知、アクセスログ、静的ウェブサイト、タグ管理、リクエスト元払い、署名付き URL、条件付き書き込み＆範囲読み取り、STS `assume_role` 一時認証情報、RustFS 管理 API ツール（`--enable-admin` 必須） |
 | **AI エージェント向け安全設計** | クライアントへの安全性ヒントが乏しい | 全ツールに **MCP アノテーション**（`readOnlyHint`, `destructiveHint`, `idempotentHint`）を付与、サーバー側 `--read-only` モードと `--allowed-buckets` 許可リスト、一時的な STS `--session-token` サポート、変更前のローカル検証、ACL・レプリケーション削除後のリードバック確認、完全な SDK エラー原因チェーン（`{:#}`）を返却 |
 | **マルチバックエンド互換** | AWS 専用またはエラー解析が不安定 | **RustFS**・**AWS S3**・**MinIO** 間の仕様差を吸収（Object Lock／パブリックアクセスブロック／所有権コントロール未設定時の統一挙動、RustFS サイトレプリケーションの残存検出、ACL 非適用サーバーの検知、空 PUT による設定クリア） |
 | **配布とランタイム** | Python/Node 実行環境と依存パッケージ群 | 単一ネイティブ **Rust** バイナリ＋ビルド済みリリースアーカイブ（`cargo-binstall`）＋公開済みマルチアーキテクチャ Docker イメージ（`linux/amd64`, `linux/arm64`）、オプションの Linux `io_uring`、**Apache-2.0** ライセンス |
@@ -119,7 +119,7 @@ Docker Hub からマルチアーキテクチャ公式イメージ（`linux/amd64
 ```bash
 docker pull rustfs/mcp:latest
 # バージョンを固定する場合：
-docker pull rustfs/mcp:0.9.3
+docker pull rustfs/mcp:0.9.4
 ```
 
 コンテナ内からローカルファイルをアップロード（`upload_file`, `upload_part`）したり、ローカルにダウンロード保存（`get_object` の `download` モード）したい場合は、ホストディレクトリをマウントしてください：
@@ -319,9 +319,9 @@ claude mcp add rustfs \
 
 ---
 
-## 🛠️ 対応 S3 ツール一覧（全 108 ツール）
+## 🛠️ 対応 S3 ツール一覧（全 217 ツール）
 
-すべてのツールに MCP アノテーション（`readOnlyHint`, `destructiveHint`, `idempotentHint`）が付与されており、クライアントが確認ダイアログ要否を自動判定できます。全 108 ツールの詳細なパラメータ・警告・RustFS / AWS S3 / MinIO 間の挙動差については **[`docs/tools.md`](../tools.md)** をご覧ください。
+すべてのツールに MCP アノテーション（`readOnlyHint`, `destructiveHint`, `idempotentHint`）が付与されており、クライアントが確認ダイアログ要否を自動判定できます。全 217 ツールの詳細なパラメータ・警告・RustFS / AWS S3 / MinIO 間の挙動差については **[`docs/tools.md`](../tools.md)** をご覧ください。
 
 | カテゴリ | 数 | ツール一覧 |
 | --- | :---: | --- |
@@ -346,6 +346,13 @@ claude mcp add rustfs \
 | **[管理（RustFS、--enable-admin 必須）](../tools.md#admin-rustfs-behind---enable-admin)** | 6 | `admin_server_info`, `admin_storage_info`, `admin_cluster_usage`, `admin_runtime_capabilities`, `admin_bucket_usage`, `admin_account_info` |
 | **[管理 IAM（RustFS、--enable-admin 必須）](../tools.md#admin-iam-rustfs-behind---enable-admin)** | 14 | `admin_list_users`, `admin_get_user`, `admin_add_user`, `admin_delete_user`, `admin_set_user_policy`, `admin_list_groups`, `admin_get_group`, `admin_list_policies`, `admin_get_policy`, `admin_add_policy`, `admin_delete_policy`, `admin_add_service_account`, `admin_list_service_accounts`, `admin_delete_service_account` |
 | **[バケット管理（RustFS、--enable-admin 必須）](../tools.md#admin-bucket-management-rustfs-behind---enable-admin)** | 8 | `admin_get_bucket_quota`, `admin_set_bucket_quota`, `admin_delete_bucket_quota`, `admin_bucket_quota_stats`, `admin_list_tiers`, `admin_list_remote_targets`, `admin_list_notification_targets`, `admin_list_notification_arns` |
+| **[バケット操作（RustFS、--enable-admin 必須）](../tools.md#admin-bucket-operations-rustfs-behind---enable-admin)** | 16 | `admin_export_bucket_metadata`, `admin_import_bucket_metadata`, `admin_recover_orphaned_bucket`, `admin_bucket_durability`, `admin_get_bucket_etag`, `admin_set_bucket_etag`, `admin_delete_bucket_etag`, `admin_on_demand_migrate`, `admin_on_demand_migration_status`, `admin_on_demand_backfill`, `admin_integrity_readiness`, `admin_integrity_inventory`, `admin_integrity_job_create`, `admin_integrity_job_status`, `admin_integrity_job_control`, `admin_get_hourly_lifecycle` |
+| **[運用管理：heal・リバランス・プール（RustFS、--enable-admin 必須）](../tools.md#admin-ops--heal-rebalance--pools-rustfs-behind---enable-admin)** | 15 | `admin_heal`, `admin_background_heal_status`, `admin_heal_mrf`, `admin_heal_mrf_responsibilities`, `admin_heal_replacement_recovery_status`, `admin_rebalance_start`, `admin_rebalance_status`, `admin_rebalance_stop`, `admin_pools_list`, `admin_pools_status`, `admin_pools_maintenance_status`, `admin_pools_maintenance_enter`, `admin_pools_maintenance_exit`, `admin_pools_config_check`, `admin_pools_preflight` |
+| **[リモート階層とターゲット（RustFS、--enable-admin 必須）](../tools.md#admin-remote-tiers--targets-rustfs-behind---enable-admin)** | 13 | `admin_add_tier`, `admin_remove_tier`, `admin_tier_stats`, `admin_set_remote_target`, `admin_remove_remote_target`, `admin_replication_metrics`, `admin_replication_diff`, `admin_replication_mrf`, `admin_set_notification_target`, `admin_remove_notification_target`, `admin_list_audit_targets`, `admin_set_audit_target`, `admin_remove_audit_target` |
+| **[サイトレプリケーション（RustFS、--enable-admin 必須）](../tools.md#admin-site-replication-rustfs-behind---enable-admin)** | 6 | `admin_site_replication_info`, `admin_site_replication_status`, `admin_site_replication_metainfo`, `admin_site_replication_repair_status`, `admin_site_replication_resync`, `admin_site_replication_repair` |
+| **[設定管理（RustFS、--enable-admin 必須）](../tools.md#admin-config-rustfs-behind---enable-admin)** | 8 | `admin_get_config_kv`, `admin_set_config_kv`, `admin_delete_config_kv`, `admin_help_config_kv`, `admin_list_config_history`, `admin_clear_config_history`, `admin_restore_config_history`, `admin_set_config` |
+| **[KMS キー管理（RustFS、--enable-admin 必須）](../tools.md#admin-kms-rustfs-behind---enable-admin)** | 15 | `admin_kms_status`, `admin_kms_describe_key`, `admin_kms_key_status`, `admin_list_kms_keys`, `admin_get_kms_key`, `admin_kms_create_key`, `admin_kms_generate_data_key`, `admin_kms_delete_key`, `admin_kms_cancel_key_deletion`, `admin_kms_enable_key`, `admin_kms_disable_key`, `admin_kms_rotate_key`, `admin_kms_tag_key`, `admin_kms_untag_key`, `admin_kms_update_key_description` |
+| **[診断・プラグイン・バッチジョブ（RustFS、--enable-admin 必須）](../tools.md#admin-diagnostics-plugins--batch-jobs-rustfs-behind---enable-admin)** | 20 | `admin_get_cluster_snapshot`, `admin_start_batch_job`, `admin_list_batch_jobs`, `admin_get_batch_job_status`, `admin_get_batch_job_definition`, `admin_cancel_batch_job`, `admin_get_module_switches`, `admin_set_module_switches`, `admin_get_extensions_catalog`, `admin_get_plugins_catalog`, `admin_list_plugin_instances`, `admin_add_plugin_instance`, `admin_remove_plugin_instance`, `admin_get_gateway_key_inventory`, `admin_inspect_archive`, `admin_get_health_info`, `admin_get_object_data_cache`, `admin_flush_object_data_cache`, `admin_get_tls_debug`, `admin_list_tls_certificates` |
 
 ---
 
@@ -359,7 +366,7 @@ rustfs-mcp/
 │   ├── config.rs                  # 設定管理、STS トークン、ガードレール用 CLI・環境変数オプション
 │   ├── admin_client.rs             # RustFS 管理 API クライアント（HTTPS 対応トランスポート、SigV4 署名）
 │   ├── server/                    # MCP プロトコル層
-│   │   ├── mod.rs                 # ツール登録（rmcp tool_router）と 108 ツールハンドラ
+│   │   ├── mod.rs                 # ツール登録（rmcp tool_router）と 217 ツールハンドラ
 │   │   ├── guard.rs               # 実行時の --read-only と --allowed-buckets 強制
 │   │   ├── requests.rs            # ツールリクエスト型定義（JSON スキーマ）
 │   │   ├── read_mode.rs           # get_object 読み込みモード処理
@@ -399,7 +406,7 @@ rustfs-mcp/
 │       ├── website/               # 静的ウェブサイト設定
 │       └── …                      # 個別操作ファイル（get_object, restore_object, select_object_content 等）
 ├── docs/
-│   ├── tools.md                   # 全 108 ツールの完全パラメータリファレンス
+│   ├── tools.md                   # 全 217 ツールの完全パラメータリファレンス
 │   └── i18n/                      # 多言語 README・利用ガイド（8 言語）
 ├── Dockerfile                     # ルート配置マルチステージ Dockerfile（io-uring 対応）
 └── Cargo.toml                     # クレートメタデータ、Feature、cargo-binstall 設定
