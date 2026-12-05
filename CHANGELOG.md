@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Added
+
+- Twenty admin API tools for diagnostics, plugins, and batch jobs (total now 128 tools, 48 of them admin; thirteen of the new ones read, seven change something, and under `--read-only` only the reads are served):
+  - Cluster and host: `admin_get_cluster_snapshot` (runtime readiness, topology, membership, peer health, RPC planes, workload admission, usage freshness, pool meta write gate) and `admin_get_health_info` (CPU, memory, process, OS, and per-drive throughput and latency)
+  - Batch jobs, MinIO-compatible with honest compatibility answers — RustFS ships no batch-job execution backend, so `admin_start_batch_job` reports the deliberate not-implemented refusal, `admin_list_batch_jobs` is always empty, `admin_get_batch_job_status` / `admin_get_batch_job_definition` / `admin_cancel_batch_job` answer no-such-job for any well-formed id
+  - Modules and extensions: `admin_get_module_switches` / `admin_set_module_switches` (enable or disable the notify and audit modules cluster-wide), `admin_get_extensions_catalog`, and `admin_get_plugins_catalog`
+  - Plugin instances: `admin_list_plugin_instances` (with the domain, service, status, source, diagnostic, and paging filters), `admin_add_plugin_instance` (writes the instance's key-values; the `***redacted***` placeholder preserves stored secrets), and `admin_remove_plugin_instance`
+  - Data and TLS diagnostics: `admin_get_gateway_key_inventory` (stored keys the S3 gateway would refuse, per bucket and rule), `admin_get_object_data_cache` / `admin_flush_object_data_cache` (stats; flush everything, a bucket, or one object), `admin_get_tls_debug`, and `admin_list_tls_certificates`
+  - `admin_inspect_archive`: fetches the encrypted drive-metadata inspect archive for one object (RSA-OAEP + AES-256-GCM framed, sanitized summaries only) and saves it to a local `file_path`; it writes the local file, so a `--read-only` server hides and refuses it
+
 ### Dependencies
 
 - Widen the direct `http` requirement to `1.6`, the version the AWS SDK stack already resolves to; `cargo update` and `cargo upgrade` report every other dependency current, and the lockfile is unchanged

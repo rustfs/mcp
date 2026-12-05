@@ -56,6 +56,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 /// The biggest admin answer this client reads.
 const MAX_BODY: usize = 8 * 1024 * 1024;
+/// The biggest binary artifact this client saves: the inspect archive bounds
+/// its payload at 16 MiB on the server, and the authenticated framing adds a
+/// fixed header plus a record header and tag per 64 KiB chunk on top.
+pub(crate) const MAX_ARCHIVE_BODY: usize = 17 * 1024 * 1024;
 /// Bound the reservation made from a response length before reading any bytes.
 const MAX_INITIAL_BODY_CAPACITY: usize = 64 * 1024;
 /// How much of a failed answer's body the error quotes.
@@ -136,6 +140,38 @@ impl AdminClient {
     /// `path_and_query` is the already-encoded path with optional query,
     /// e.g. `/rustfs/admin/v3/info`.
     async fn request(&self, method: &str, path_and_query: &str, payload: Vec<u8>) -> Result<Value> {
+        let (parts, body) = self
+            .request_raw(method, path_and_query, payload, MAX_BODY)
+            .await?;
+
+        // Several admin writes answer `200` with an empty body; a
+        // successful call with nothing to say comes back as JSON null.
+        if body.is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_slice(&body).with_context(|| {
+            let content_type = parts
+                .headers
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("none");
+            let status = parts.status;
+            format!(
+                "The admin answer is not valid JSON (status {status}, content type {content_type})"
+            )
+        })
+    }
+
+    /// Issue one signed admin request and hand back the raw answer bytes with
+    /// the response headers, without parsing anything. Used for the admin
+    /// endpoints whose answer is a bounded binary artifact rather than JSON.
+    async fn request_raw(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        payload: Vec<u8>,
+        max_body: usize,
+    ) -> Result<(http::response::Parts, Vec<u8>)> {
         debug!("Admin request: {} {}", method, path_and_query);
         anyhow::ensure!(
             path_and_query.starts_with('/'),
@@ -188,7 +224,9 @@ impl AdminClient {
         }
         let request = HttpRequest::try_from(request)
             .context("Failed to prepare the admin request for the transport")?;
-        let (parts, body) = self.send(request, Instant::now() + REQUEST_TIMEOUT).await?;
+        let (parts, body) = self
+            .send(request, Instant::now() + REQUEST_TIMEOUT, max_body)
+            .await?;
 
         let status = parts.status;
         if !status.is_success() {
@@ -217,21 +255,7 @@ impl AdminClient {
             return Err(anyhow::Error::msg(message));
         }
 
-        // Several admin writes answer `200` with an empty body; a
-        // successful call with nothing to say comes back as JSON null.
-        if body.is_empty() {
-            return Ok(Value::Null);
-        }
-        serde_json::from_slice(&body).with_context(|| {
-            let content_type = parts
-                .headers
-                .get(CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or("none");
-            format!(
-                "The admin answer is not valid JSON (status {status}, content type {content_type})"
-            )
-        })
+        Ok((parts, body))
     }
 
     /// Send and consume the HTTP response under the caller's single transport deadline.
@@ -239,6 +263,7 @@ impl AdminClient {
         &self,
         request: HttpRequest,
         deadline: Instant,
+        max_body: usize,
     ) -> Result<(http::response::Parts, Vec<u8>)> {
         let response = timeout_at(deadline, self.connector.call(request))
             .await
@@ -256,7 +281,7 @@ impl AdminClient {
             .try_into_http1x()
             .context("The admin answer is not a valid HTTP response")?
             .into_parts();
-        let body = timeout_at(deadline, read_capped(body, MAX_BODY))
+        let body = timeout_at(deadline, read_capped(body, max_body))
             .await
             .context("Timed out reading the admin answer body")??;
         Ok((parts, body))
@@ -272,6 +297,24 @@ impl AdminClient {
         let payload =
             serde_json::to_vec(body).context("Failed to encode the admin request body")?;
         self.request("POST", path, payload).await
+    }
+
+    /// POST an admin path without a body and parse the JSON answer.
+    pub async fn post_empty(&self, path: &str) -> Result<Value> {
+        self.request("POST", path, Vec::new()).await
+    }
+
+    /// POST a JSON body to an admin path whose answer is a bounded binary
+    /// artifact, and hand the bytes back unparsed.
+    ///
+    /// `max_body` must cover what the endpoint can stream: the inspect
+    /// archive caps its payload at 16 MiB on the server, and the framing adds
+    /// a small constant plus a header and tag per 64 KiB chunk.
+    pub async fn post_raw(&self, path: &str, body: &Value, max_body: usize) -> Result<Vec<u8>> {
+        let payload =
+            serde_json::to_vec(body).context("Failed to encode the admin request body")?;
+        let (_parts, bytes) = self.request_raw("POST", path, payload, max_body).await?;
+        Ok(bytes)
     }
 
     /// PUT a JSON body to an admin path and parse the JSON answer.
@@ -550,7 +593,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(1);
         let result = timeout_at(
             deadline + Duration::from_secs(2),
-            client.send(request, deadline),
+            client.send(request, deadline, MAX_BODY),
         )
         .await;
         server.abort();

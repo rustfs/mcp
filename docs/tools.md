@@ -1,4 +1,4 @@
-# RustFS MCP Server — Complete Tools Reference (108 Tools)
+# RustFS MCP Server — Complete Tools Reference (128 Tools)
 
 <p>
   <a href="../README.md">← Back to README (English)</a> ·
@@ -12,7 +12,7 @@
   <a href="./i18n/README.ar.md">العربية</a>
 </p>
 
-This reference documents all **108 tools** (80 S3-compatible, 28 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
+This reference documents all **128 tools** (80 S3-compatible, 48 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
 
 ## MCP Tool Safety Annotations
 
@@ -41,6 +41,7 @@ Every tool carries MCP tool annotations that clients can use to decide which cal
 - **[Admin (RustFS, behind --enable-admin)](#admin-rustfs-behind---enable-admin)** (6): [`admin_server_info`](#admin_server_info), [`admin_storage_info`](#admin_storage_info), [`admin_cluster_usage`](#admin_cluster_usage), [`admin_runtime_capabilities`](#admin_runtime_capabilities), [`admin_bucket_usage`](#admin_bucket_usage), [`admin_account_info`](#admin_account_info)
 - **[Admin IAM (RustFS, behind --enable-admin)](#admin-iam-rustfs-behind---enable-admin)** (14): [`admin_list_users`](#admin_list_users), [`admin_get_user`](#admin_get_user), [`admin_add_user`](#admin_add_user), [`admin_delete_user`](#admin_delete_user), [`admin_set_user_policy`](#admin_set_user_policy), [`admin_list_groups`](#admin_list_groups), [`admin_get_group`](#admin_get_group), [`admin_list_policies`](#admin_list_policies), [`admin_get_policy`](#admin_get_policy), [`admin_add_policy`](#admin_add_policy), [`admin_delete_policy`](#admin_delete_policy), [`admin_add_service_account`](#admin_add_service_account), [`admin_list_service_accounts`](#admin_list_service_accounts), [`admin_delete_service_account`](#admin_delete_service_account)
 - **[Admin Bucket Management (RustFS, behind --enable-admin)](#admin-bucket-management-rustfs-behind---enable-admin)** (8): [`admin_get_bucket_quota`](#admin_get_bucket_quota), [`admin_set_bucket_quota`](#admin_set_bucket_quota), [`admin_delete_bucket_quota`](#admin_delete_bucket_quota), [`admin_bucket_quota_stats`](#admin_bucket_quota_stats), [`admin_list_remote_targets`](#admin_list_remote_targets), [`admin_list_notification_targets`](#admin_list_notification_targets), [`admin_list_notification_arns`](#admin_list_notification_arns), [`admin_list_tiers`](#admin_list_tiers)
+- **[Admin Diagnostics, Plugins & Batch Jobs (RustFS, behind --enable-admin)](#admin-diagnostics-plugins--batch-jobs-rustfs-behind---enable-admin)** (20): [`admin_get_cluster_snapshot`](#admin_get_cluster_snapshot), [`admin_start_batch_job`](#admin_start_batch_job), [`admin_list_batch_jobs`](#admin_list_batch_jobs), [`admin_get_batch_job_status`](#admin_get_batch_job_status), [`admin_get_batch_job_definition`](#admin_get_batch_job_definition), [`admin_cancel_batch_job`](#admin_cancel_batch_job), [`admin_get_module_switches`](#admin_get_module_switches), [`admin_set_module_switches`](#admin_set_module_switches), [`admin_get_extensions_catalog`](#admin_get_extensions_catalog), [`admin_get_plugins_catalog`](#admin_get_plugins_catalog), [`admin_list_plugin_instances`](#admin_list_plugin_instances), [`admin_add_plugin_instance`](#admin_add_plugin_instance), [`admin_remove_plugin_instance`](#admin_remove_plugin_instance), [`admin_get_gateway_key_inventory`](#admin_get_gateway_key_inventory), [`admin_inspect_archive`](#admin_inspect_archive), [`admin_get_health_info`](#admin_get_health_info), [`admin_get_object_data_cache`](#admin_get_object_data_cache), [`admin_flush_object_data_cache`](#admin_flush_object_data_cache), [`admin_get_tls_debug`](#admin_get_tls_debug), [`admin_list_tls_certificates`](#admin_list_tls_certificates)
 
 ---
 
@@ -1349,5 +1350,194 @@ List the ARNs of the notification targets, for use in `put_bucket_notification` 
 ### `admin_list_tiers`
 
 List the remote storage tiers configured on the server that lifecycle `Transition` rules move cold objects to (S3, MinIO, GCS, Azure, ...).
+
+**Parameters:** none
+
+## Admin Diagnostics, Plugins & Batch Jobs (RustFS, behind --enable-admin)
+
+Twenty tools cover the diagnostics and plugin surface of the RustFS admin API: the cluster snapshot, the MinIO-compatible batch-job contract, the module switches, the extension and plugin catalogs with their instances, the gateway key inventory, the encrypted inspect archive, host health telemetry, the object data cache, and the TLS runtime views. Like the other admin tools they are hidden and refused without `--enable-admin`, need admin-grade credentials and the `--endpoint-url` of the RustFS listener, and render the raw JSON alongside the curated fields. Thirteen of them read and seven change something (including `admin_inspect_archive`, which writes its archive to a local file, so `--read-only` servers do not serve it). The tools naming a bucket or instance accept only identifiers the storage accepts and refuse anything else before a request is signed. RustFS answers the batch-job family with deliberate compatibility responses: it ships no batch-job execution backend, so `start` is refused with not-implemented, `list` is always empty, and `status`/`describe`/`cancel` answer no-such-job for any well-formed id.
+
+### `admin_get_cluster_snapshot`
+
+Read the cluster health snapshot: runtime readiness and degraded reasons, topology, node and drive membership, peer health, RPC control/data planes, workload admission, usage freshness, and the pool meta write gate. The single richest answer for "is the cluster healthy right now".
+
+**Parameters:** none
+
+Under `--read-only` this tool stays served (with `--enable-admin` set). The snapshot is a point-in-time read; the summary flags under `snapshot.summary` name which component is under pressure and why.
+
+### `admin_start_batch_job`
+
+Submit a batch job definition to the MinIO-compatible start-job endpoint.
+
+**Parameters:**
+
+- `job_definition` (string, required): The job definition text, e.g. MinIO-style YAML whose top-level key names the job type (`replicate`, `keyrotate`, or `expire`)
+
+⚠️ **Backend note:** RustFS ships no batch-job execution backend. The endpoint parses the definition and then answers a deliberate `501 Not Implemented` for a recognized job type (and `400` for anything it cannot classify) instead of faking a start. The tool reports the server's answer verbatim and explains the situation; no job is ever accepted or persisted.
+
+### `admin_list_batch_jobs`
+
+List the batch jobs on the server, optionally filtered by job type.
+
+**Parameters:**
+
+- `job_type` (string, optional): Filter by `replicate`, `keyrotate`, or `expire` (anything else is refused by the server)
+
+ℹ️ **Note:** With no batch-job backend, the list is always empty by design.
+
+### `admin_get_batch_job_status`
+
+Read the status of one batch job by id (`GET /v3/status-job`).
+
+**Parameters:**
+
+- `job_id` (string, required): Id of the batch job
+
+A well-formed id is answered with a no-such-job error (RustFS cannot have started any job).
+
+### `admin_get_batch_job_definition`
+
+Read the definition of one batch job by id (`GET /v3/describe-job`).
+
+**Parameters:**
+
+- `job_id` (string, required): Id of the batch job
+
+A well-formed id is answered with a no-such-job error for the same reason.
+
+### `admin_cancel_batch_job`
+
+Cancel one batch job by id (`DELETE /v3/cancel-job`).
+
+**Parameters:**
+
+- `job_id` (string, required): Id of the batch job
+
+A well-formed id is answered with a no-such-job error; nothing is fabricated as cancelled.
+
+### `admin_get_module_switches`
+
+Show the module switches: whether the event notification and audit modules are enabled right now, what is persisted, and where each setting comes from (console, environment, default). The notify/audit instance tools refuse to run against a disabled module, so check here first when they do.
+
+**Parameters:** none
+
+### `admin_set_module_switches`
+
+Enable or disable the event notification and audit modules cluster-wide. Persists the switches, reloads the notification and audit runtimes locally, and signals the peers to do the same.
+
+**Parameters:**
+
+- `notify_enabled` (boolean, required): Whether the event notification module is enabled
+- `audit_enabled` (boolean, required): Whether the audit module is enabled
+
+The write is refused when an environment variable overrides one of the switches: the persisted value would never win. The answer carries the new runtime and persisted values; a `module switches persisted but runtime convergence failed` error names which part did not converge.
+
+### `admin_get_extensions_catalog`
+
+Read the extension catalog: the built-in extension schemas, the ops-diagnostics and ops-profiler runtime contracts, the cluster snapshot discovery, and the external plugin flow gate (signature/provenance/sandbox requirements and the circuit breaker).
+
+**Parameters:** none
+
+### `admin_get_plugins_catalog`
+
+Read the plugin catalog: every built-in target plugin with its packaging, runtime contract, supported notify/audit domains, per-domain configuration fields, and the names of its secret fields (names only — values are never in the catalog).
+
+**Parameters:** none
+
+### `admin_list_plugin_instances`
+
+List the plugin instances — the configured and running notification and audit targets — with status, health, configuration source, and diagnostic codes.
+
+**Parameters:**
+
+- `domain` (string, optional): Filter by `notify` or `audit`
+- `service` (string, optional): Filter by service, e.g. `webhook`, `kafka`, `amqp`, `redis`
+- `status` (string, optional): Filter by `online` or `offline`
+- `source` (string, optional): Filter by configuration source: `config`, `env`, `mixed`, or `runtime`
+- `diagnostic_code` (string, optional): Filter by `module_disabled`, `instance_disabled`, `environment_managed`, `mixed_source`, `not_loaded_in_runtime`, or `runtime_offline`
+- `enabled` (boolean, optional): Filter by enabled state
+- `q` (string, optional): Substring matched against instance id, plugin id, subsystem, account, and service
+- `limit` (integer, optional): Maximum number of instances to return
+- `marker` (string, optional): Instance id to start after (the `next_marker` of the previous page)
+
+A truncated page names its `next_marker` in the answer. Secret configuration values are redacted to `***redacted***` in every instance.
+
+### `admin_add_plugin_instance`
+
+Create or replace the configuration of one plugin instance (a notification or audit target): the PUT of the MinIO-compatible instance contract. Setting `enable: on` plus the target's fields installs the instance; the runtime picks it up and converges cluster-wide.
+
+**Parameters:**
+
+- `instance_id` (string, required): Id shaped `plugin-id:domain:name`, e.g. `builtin:webhook:notify:primary` (domain is `notify` or `audit`)
+- `key_values` (array, required): Configuration keys to set, e.g. `[{"key":"endpoint","value":"https://example.com/hook"},{"key":"enable","value":"on"}]`; each key is validated against the plugin's schema
+
+ℹ️ **Note:** GET answers redact secret fields. Sending the `***redacted***` placeholder back as a value keeps the stored secret unchanged; the placeholder is invalid for any non-secret key or when no secret is stored. Environment-managed instances cannot be edited.
+
+### `admin_remove_plugin_instance`
+
+Remove the configuration of one plugin instance, so the target stops and disappears from the persisted config.
+
+**Parameters:**
+
+- `instance_id` (string, required): Id shaped `plugin-id:domain:name`, e.g. `builtin:webhook:audit:primary`
+
+Environment-managed instances are refused (change the environment instead); a disabled notify/audit module refuses the whole operation.
+
+### `admin_get_gateway_key_inventory`
+
+Scan stored object keys for names the S3 gateway would refuse after a migration (encoded separators, empty/overlong keys, NUL and control characters, absolute/UNC paths, traversal segments) and report them per bucket, so they can be copied to safe keys before switching.
+
+**Parameters:**
+
+- `bucket_name` (string, optional): Restrict the scan to one bucket (default: every bucket)
+- `max_findings` (integer, optional): Maximum findings to list, 1-10000 (default 1000)
+
+The counts (`keys_scanned`, `refused_keys`, per-rule tallies) stay complete even when the findings list is truncated (`findings_truncated`).
+
+### `admin_inspect_archive`
+
+Fetch the encrypted drive-metadata inspect archive for one object and save it to a local file. The archive is a `RFSINSP1` framed stream (RSA-OAEP-SHA256-wrapped AES-256-GCM records over a tar of per-drive JSON summaries), bounded at 16 MiB and 30 seconds server-side.
+
+**Parameters:**
+
+- `bucket_name` (string, required): Bucket of the object to inspect
+- `object_key` (string, required): Key of the object to inspect
+- `public_key_pem` (string, required): PKCS#8 RSA public key in PEM (2048-8192 bits); the archive is encrypted to it
+- `file_path` (string, required): Local path to save the archive to
+
+⚠️ **Note:** This tool writes the local `file_path`, so a `--read-only` server hides and refuses it. Decrypt the archive with the matching private key (verify the final authenticated digest record), then untar it: it carries sanitized per-drive metadata summaries — version counts, EC layouts, format versions — and never raw object data, raw `xl.meta`, drive paths, endpoints, user metadata, or encryption keys.
+
+### `admin_get_health_info`
+
+Read the host and storage telemetry of the server node: CPU model and usage, memory and swap, OS and kernel, process CPU/memory, and per-drive state, space, throughput, and latency. The MinIO `perf-net`, `perf-drive-obd`, `config-obd`, and `sys-services` probe families are listed as unsupported rather than reported empty.
+
+**Parameters:** none
+
+### `admin_get_object_data_cache`
+
+Read the object data cache statistics: mode, disabled flag, entries against the cap (with the peak), lookups, hits, fills, invalidations, in-flight fills, single-flight joins, and memory pressure events.
+
+**Parameters:** none
+
+### `admin_flush_object_data_cache`
+
+Flush the object data cache: everything, one bucket, or one object — the remediation for a poisoned cache entry short of a node restart.
+
+**Parameters:**
+
+- `bucket_name` (string, optional): Flush only this bucket
+- `object` (string, optional): Flush only this object key; requires `bucket_name`
+
+The answer names the scope (`all`/`bucket`/`object`), the outcome (`removed` or `noop`), and how many keys were dropped.
+
+### `admin_get_tls_debug`
+
+Read the TLS runtime debug status of the server node: certificate source path, generation, reload settings, root CA and mTLS identity presence, and the per-consumer views (gRPC channel, HTTP reader, transition client).
+
+**Parameters:** none
+
+### `admin_list_tls_certificates`
+
+Read the published TLS certificate state: target revision, certificate fingerprint, expiry, last issuance id, and whether the fingerprint observed on the live listener matches the published one. The RustFS listener must run native TLS; otherwise the server refuses with access-denied.
 
 **Parameters:** none
