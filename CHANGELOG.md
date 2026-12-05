@@ -4,9 +4,58 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## 0.9.3 - 2026-12-05
+
+This release adds 29 tools for a total of 108 across 21 domains. The RustFS admin API adds 28 tools behind `--enable-admin`, and `assume_role` creates temporary STS credentials. The release expands SSE-C support, multipart checksums, Object Lock at write time, conditional reads, and listing options. It also applies the bucket allowlist to tools that issue credentials or set user secrets.
+
+### Added
+
+- Admin API tools behind `--enable-admin` (#91, #92, #93; hidden and refused by default). They are served over the listener `--endpoint-url` names, `http://` or `https://`, SigV4-signed with the S3 credentials — a session token included — and need admin-grade credentials:
+  - Server and deployment: `admin_server_info`, `admin_storage_info`, `admin_cluster_usage`, `admin_runtime_capabilities`, `admin_account_info`
+  - IAM: `admin_list_users`, `admin_get_user`, `admin_add_user`, `admin_delete_user`, `admin_set_user_policy`, `admin_list_groups`, `admin_get_group`, `admin_list_policies`, `admin_get_policy`, `admin_add_policy`, `admin_delete_policy`, `admin_add_service_account`, `admin_list_service_accounts`, `admin_delete_service_account`
+  - Buckets, quota, tiers, and targets: `admin_bucket_usage`, `admin_get_bucket_quota`, `admin_set_bucket_quota`, `admin_delete_bucket_quota`, `admin_bucket_quota_stats`, `admin_list_tiers`, `admin_list_remote_targets`, `admin_list_notification_targets`, `admin_list_notification_arns`
+  - Nineteen of them read and nine change something; under `--read-only` only the reads are served. Every answer renders curated fields plus the raw JSON, cut at 64 KiB with a notice; bucket names follow S3's rules and are validated before a request leaves; quota figures the backend has not measured yet are reported as such rather than as zero
+- `assume_role` (#89): temporary STS credentials valid for 15 minutes to 12 hours, optionally narrowed by an inline session policy that RustFS enforces on every later call. The policy is validated before it is sent: RustFS takes `Version` `2012-10-17` only, a `Statement` array, and no other top-level key than `Id`, and it accepts a policy without any statement by minting credentials that can do nothing — refused locally (#98)
+- Write options on `upload_file` / `upload_content` (#87): `checksum_algorithm` (the tool computes the value), SSE-C (`sse_customer_algorithm` + `sse_customer_key`, the key's MD5 computed locally), Object Lock at write time (`object_lock_mode`, `object_lock_retain_until_date`, `object_lock_legal_hold_status`), `website_redirect_location`, and `expires`
+- Read options on `get_object`, in both modes (#87): the six `response_*` header overrides, `checksum_mode`, and SSE-C reads of objects written with a customer key
+- `copy_object` (#86): `server_side_encryption`, `kms_key_id`, `tagging`, `tagging_directive`, and the source date conditionals `copy_source_if_modified_since` / `copy_source_if_unmodified_since`; `head_object` (#86): `part_number` (reporting `parts_count`) and the four conditional reads, with `304` and `412` named
+- `list_objects` (#87): `encoding_type` and `fetch_owner`. When the response declares URL encoding, keys and prefixes are decoded for use with other tools (#97)
+- `initiate_multipart_upload` (#95) carries the object record: `checksum_algorithm`, the Object Lock trio, `website_redirect_location`, and `expires`; `upload_part` takes `checksum_algorithm`, so a multipart upload declared with a checksum algorithm completes (RustFS refuses a part of such an upload that carries no matching checksum)
+- SSE-C on `head_object`, `copy_object` — a source pair that decrypts what is read and a destination pair that encrypts what is stored — and `upload_part_copy` (#99)
+- SSE-C on `get_object_attributes` and `select_object_content`. Both validate the algorithm and customer key and compute the key MD5 locally. Attribute requests send the pair on every page (#102, #103)
+- The `--log-level` default now names this crate's target (`rustfs_mcp=info`): a server started without the option logs its own `info` lines again (the old default named a former crate name and matched nothing) (#98)
+
+### Changed
+
+- The admin tools use the SDK HTTP client with HTTPS and HTTP/2 (#94), share a 60-second transport deadline, bound their response previews, and sign with one request builder (#96). Set `SSL_CERT_FILE` to the PEM bundle for a private CA
+- `--allowed-buckets` hides and blocks `assume_role`, `admin_add_service_account`, and `admin_add_user`. Credentials issued by these tools, or set through an IAM user secret change, can be used outside the MCP server. Non-string bucket arguments are rejected, and `null` is treated as omitted (#98)
+- Multipart checksums are carried through upload, copy, listing, and completion (#100). The tools explain how to include each part's checksum for composite-checksum uploads (#104). Ranged part copies report the inclusive byte count and warn below 5 MiB (#97, #104)
+- Downloads are staged and replace the destination only after the stream completes, including checksum validation when enabled (#100)
+- `select_object_content` sends the CSV header setting explicitly (#84), refuses options of another format and a compressed Parquet object locally, and reports an answer that ends without its `End` event as an error instead of an empty or "truncated" result (#97)
+- `get_bucket_policy_status` decides "no policy" from the policy read (#84) and fails instead of reporting a private bucket when the answer carries no `IsPublic` (#97)
+- Invalid option values that used to reach the backend, or vanish, now fail locally with a message naming the field: the `server_side_encryption` value, the shape of `tagging`, conditional dates in either spelling (ISO 8601 or the HTTP date a listing reports), `range`, `part_number`, `encoding_type`, SSE-C pairs, and the copy's encryption pairs (#90, #95, #97, #99)
+- Read mode bounds `max_content_size` to 1 byte … 100 MB (#95)
+
+### Fixed
+
+- `initiate_multipart_upload` validated a copy of its options and then dropped the Object Lock / checksum / website-redirect / `expires` options (#95)
+- `get_bucket_policy_status` reported `Policy set: true` for every `200`, claiming a policy on RustFS and MinIO where none was set (#84)
+- `delete_bucket_notification` / `delete_bucket_logging` wrote an empty configuration unconditionally; they now read first, report "nothing to remove" when nothing is set, and refuse to clear an EventBridge configuration (#84)
+- `get_object` accepted an SSE-C pair that was half specified (#90)
+- `list_buckets` applies the requested name prefix even if the backend ignores it, and preserves pagination tokens for pages that have no matching buckets (#102)
+- `assume_role`'s policy check was dead code, its credentials printed their secret and token to `Debug`, and an STS answer without an expiration was reported as `1970-01-01` (#98)
+- A unit test called the real AWS STS through the default endpoint (#98)
+- The weekday of the date examples was wrong (#95)
+
+### Documentation
+
+- `README.md` and the eight localized READMEs (`docs/i18n/README.{zh-CN,fr,de,ja,ko,pt,es,ar}.md`): the 108-tool / 21-domain reference, `--enable-admin`, HTTPS admin endpoints, the new CLI options and tool parameters, the architecture tree, and the `0.9.3` Docker tag
+- `docs/tools.md` describes every new tool and parameter, and its backend notes were re-verified against current RustFS main (#88): ACLs, static website hosting, `put_bucket_encryption`, `storage_class` on writes, versioning suspension, notification without a target, and `restore_object`
+- Requester Pays guidance now points to bucket policy for restricting access on RustFS (#102)
+
 ### Dependencies
 
-- Refresh transitive dependencies: `cc` to `1.13.0`, `find-msvc-tools` to `0.1.17`, and `rustls` to `0.23.48`; every direct dependency is already on its latest version, so `Cargo.toml` is unchanged
+- `sha2` (dev) to `0.11.3` (#96) and `tempfile` to stage downloads until their checksum validates (#100); transitive refresh: `cc` to `1.13.0`, `find-msvc-tools` to `0.1.17`, and `rustls` to `0.23.48` (#85)
 
 ## 0.9.2 - 2026-12-03
 
