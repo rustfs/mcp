@@ -1,4 +1,4 @@
-# RustFS MCP Server — Complete Tools Reference (108 Tools)
+# RustFS MCP Server — Complete Tools Reference (109 Tools)
 
 <p>
   <a href="../README.md">← Back to README (English)</a> ·
@@ -12,7 +12,7 @@
   <a href="./i18n/README.ar.md">العربية</a>
 </p>
 
-This reference documents all **108 tools** (80 S3-compatible, 28 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
+This reference documents all **109 tools** (81 S3-compatible, 28 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
 
 ## MCP Tool Safety Annotations
 
@@ -21,7 +21,7 @@ Every tool carries MCP tool annotations that clients can use to decide which cal
 ## Categories
 
 - **[Bucket Management & Inspection](#bucket-management--inspection)** (5): [`list_buckets`](#list_buckets), [`create_bucket`](#create_bucket), [`delete_bucket`](#delete_bucket), [`head_bucket`](#head_bucket), [`get_bucket_location`](#get_bucket_location)
-- **[Object Operations & Inspection](#object-operations--inspection)** (12): [`list_objects`](#list_objects), [`get_object`](#get_object), [`upload_file`](#upload_file), [`upload_content`](#upload_content), [`copy_object`](#copy_object), [`head_object`](#head_object), [`get_object_attributes`](#get_object_attributes), [`restore_object`](#restore_object), [`select_object_content`](#select_object_content), [`presigned_url`](#presigned_url), [`delete_object`](#delete_object), [`delete_objects`](#delete_objects)
+- **[Object Operations & Inspection](#object-operations--inspection)** (13): [`list_objects`](#list_objects), [`get_object`](#get_object), [`upload_file`](#upload_file), [`upload_content`](#upload_content), [`copy_object`](#copy_object), [`head_object`](#head_object), [`get_object_attributes`](#get_object_attributes), [`restore_object`](#restore_object), [`select_object_content`](#select_object_content), [`presigned_url`](#presigned_url), [`presigned_post`](#presigned_post), [`delete_object`](#delete_object), [`delete_objects`](#delete_objects)
 - **[Multipart Uploads & Server-Side Assembly](#multipart-uploads--server-side-assembly)** (7): [`initiate_multipart_upload`](#initiate_multipart_upload), [`upload_part`](#upload_part), [`upload_part_copy`](#upload_part_copy), [`list_parts`](#list_parts), [`list_multipart_uploads`](#list_multipart_uploads), [`complete_multipart_upload`](#complete_multipart_upload), [`abort_multipart_upload`](#abort_multipart_upload)
 - **[Versioning](#versioning)** (4): [`get_bucket_versioning`](#get_bucket_versioning), [`put_bucket_versioning`](#put_bucket_versioning), [`list_object_versions`](#list_object_versions), [`delete_object_versions`](#delete_object_versions)
 - **[Object Lock (WORM Retention & Legal Hold)](#object-lock-worm-retention--legal-hold)** (6): [`get_bucket_lock_configuration`](#get_bucket_lock_configuration), [`put_bucket_lock_configuration`](#put_bucket_lock_configuration), [`get_object_retention`](#get_object_retention), [`put_object_retention`](#put_object_retention), [`get_object_legal_hold`](#get_object_legal_hold), [`put_object_legal_hold`](#put_object_legal_hold)
@@ -322,6 +322,25 @@ Generate a time-limited presigned URL for an S3 object, allowing download or upl
 - `response_content_disposition` (string, optional): `get` only: override the `Content-Disposition` header returned on download (e.g. `attachment; filename=report.pdf`)
 
 **WARNING: Anyone holding the URL can perform the granted operation until it expires — share it carefully!**
+
+### `presigned_post`
+
+Generate a presigned S3 POST policy for browser form uploads: the client posts a multipart form (the returned fields plus the file) to the returned action URL, uploading an object directly without embedding AWS credentials in the client. The policy and its SigV4 signature are computed locally from the configured credentials — no request is sent, so generation works offline. Like `presigned_url`, the tool grants access and is hidden under `--read-only`.
+
+Give exactly one destination: `key` pins the object the upload lands at, `key_prefix` allows any key under a prefix (the form's `key` field then carries `prefix${filename}`, which the browser expands to the uploaded file's name). When the server was started with `--session-token`, the token is bound into the policy and the form fields, so the policy is unusable without it. The policy expires at the ISO 8601 moment the answer reports; the form fields must be sent unchanged or the signature check fails.
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the S3 bucket
+- `key` (string, optional): Exact destination key the upload lands at; give `key` or `key_prefix`, not both
+- `key_prefix` (string, optional): Destination prefix: the upload may land at any key under it; give `key` or `key_prefix`, not both
+- `content_type` (string, optional): Content-Type the upload must send; the policy binds the form to exactly this type
+- `content_length_min` / `content_length_max` (integer, optional): Smallest / largest upload size in bytes the policy accepts; given together (S3 refuses the range request otherwise), with min not exceeding max
+- `expires_in_secs` (number, optional): Policy validity in seconds, 1-604800 (default: 3600)
+
+The answer carries the form action URL (addressed like every other request: buckets of custom endpoints ride on the path, the AWS default uses virtual-hosted style unless `--force-path-style` is set), the field table (`key`, `Content-Type` when bound, `policy`, `x-amz-algorithm`, `x-amz-credential`, `x-amz-date`, `x-amz-security-token` when configured, `x-amz-signature`), and a ready-to-paste `curl -F` example (the file field goes last).
+
+**WARNING: Anyone holding these form fields can upload under this policy until it expires — share it carefully!**
 
 ### `delete_object`
 
