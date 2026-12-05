@@ -80,7 +80,7 @@ impl RecordedRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Answer {
     status: u16,
-    body: String,
+    body: Vec<u8>,
     /// Extra headers of the answer, by name as the backends spell them.
     headers: Vec<(String, String)>,
     /// Whether to frame the body with `Transfer-Encoding: chunked` instead
@@ -91,9 +91,19 @@ pub(crate) struct Answer {
 impl Answer {
     /// `200` with the given XML body.
     pub(crate) fn ok(body: impl Into<String>) -> Self {
+        Self::with_body(200, body.into().into_bytes())
+    }
+
+    /// `200` with a body that is not text, such as the framed event
+    /// stream of a select answer.
+    pub(crate) fn binary(body: impl Into<Vec<u8>>) -> Self {
+        Self::with_body(200, body.into())
+    }
+
+    fn with_body(status: u16, body: Vec<u8>) -> Self {
         Self {
-            status: 200,
-            body: body.into(),
+            status,
+            body,
             headers: Vec::new(),
             chunked: false,
         }
@@ -103,25 +113,22 @@ impl Answer {
     /// reassemble it the way a streaming backend makes it do.
     pub(crate) fn chunked(status: u16, body: impl Into<String>) -> Self {
         Self {
-            status,
-            body: body.into(),
-            headers: Vec::new(),
             chunked: true,
+            ..Self::with_body(status, body.into().into_bytes())
         }
     }
 
     /// An S3 error document, the shape every backend gives its error codes.
     pub(crate) fn error(status: u16, code: &str, message: &str) -> Self {
-        Self {
+        Self::with_body(
             status,
-            body: format!(
+            format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
                  <Error><Code>{code}</Code><Message>{message}</Message>\
                  <RequestId>request-id</RequestId><HostId>host-id</HostId></Error>"
-            ),
-            headers: Vec::new(),
-            chunked: false,
-        }
+            )
+            .into_bytes(),
+        )
     }
 
     /// An answer with extra headers, for the metadata a HEAD carries.
@@ -131,13 +138,12 @@ impl Answer {
         headers: impl IntoIterator<Item = (&'static str, &'static str)>,
     ) -> Self {
         Self {
-            status,
-            body: body.into(),
             headers: headers
                 .into_iter()
                 .map(|(name, value)| (name.to_string(), value.to_string()))
                 .collect(),
             chunked: false,
+            ..Self::with_body(status, body.into().into_bytes())
         }
     }
 }
@@ -145,7 +151,7 @@ impl Answer {
 /// An empty `200`, what S3 answers to most writes and to a bucket HEAD.
 pub(crate) const OK: Answer = Answer {
     status: 200,
-    body: String::new(),
+    body: Vec::new(),
     headers: Vec::new(),
     chunked: false,
 };
@@ -272,10 +278,10 @@ fn serve(
 
     let response = answer(&request);
     // A HEAD carries headers only, whatever the answer's body says.
-    let body = if request.method == "HEAD" {
-        ""
+    let body: &[u8] = if request.method == "HEAD" {
+        &[]
     } else {
-        response.body.as_str()
+        &response.body
     };
     write!(
         stream,
@@ -301,7 +307,7 @@ fn serve(
             stream,
             "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
         )?;
-        for piece in body.as_bytes().chunks(7) {
+        for piece in body.chunks(7) {
             write!(stream, "{:x}\r\n", piece.len())?;
             stream.write_all(piece)?;
             stream.write_all(b"\r\n")?;
@@ -310,11 +316,10 @@ fn serve(
     } else {
         write!(
             stream,
-            "Content-Length: {}\r\n\
-             Connection: close\r\n\r\n{}",
-            body.len(),
-            body
+            "Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
         )?;
+        stream.write_all(body)?;
     }
     stream.flush()?;
 
@@ -425,12 +430,12 @@ mod tests {
     fn test_answer_error_is_an_s3_error_document() {
         let answer = Answer::error(404, "NoSuchKey", "The specified key does not exist.");
         assert_eq!(answer.status, 404);
-        assert!(answer.body.contains("<Code>NoSuchKey</Code>"));
-        assert!(
-            answer
-                .body
-                .contains("<Message>The specified key does not exist.</Message>")
-        );
+        let body = String::from_utf8_lossy(&answer.body).into_owned();
+        assert!(body.contains("<Code>NoSuchKey</Code>"));
+        assert!(body.contains("<Message>The specified key does not exist.</Message>"));
         assert_eq!(OK.status, 200);
+        // A binary body goes out byte for byte.
+        let binary = Answer::binary(vec![0, 159, 146, 150]);
+        assert_eq!(binary.body, [0, 159, 146, 150]);
     }
 }

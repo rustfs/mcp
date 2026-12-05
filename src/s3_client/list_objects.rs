@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use anyhow::{Context, Result};
+use aws_sdk_s3::types::EncodingType;
+use std::borrow::Cow;
 use tracing::debug;
 
 use super::S3Client;
@@ -52,11 +54,18 @@ impl S3Client {
             request = request.start_after(start_after);
         }
 
-        // `encoding-type=url` keeps keys with spaces or non-ASCII characters
-        // readable in XML answers; the keys arrive still encoded, like on
-        // AWS S3.
-        if let Some(encoding_type) = &options.encoding_type {
-            request = request.encoding_type(encoding_type.as_str().into());
+        // `encoding-type=url` makes the backend URL-encode the keys and
+        // prefixes of its XML answer - the only way keys with characters
+        // XML cannot carry can be listed at all.
+        let request_url_encoding = match options.encoding_type.as_deref().map(str::trim) {
+            None | Some("") => false,
+            Some(encoding) if encoding.eq_ignore_ascii_case("url") => true,
+            Some(other) => anyhow::bail!(
+                "Invalid encoding_type '{other}': it is \"url\" (the default is to omit it)"
+            ),
+        };
+        if request_url_encoding {
+            request = request.encoding_type(EncodingType::Url);
         }
 
         // Unlike AWS S3's default, naming the owner costs an extra query.
@@ -65,50 +74,59 @@ impl S3Client {
         let response = request
             .send()
             .await
-            .context(format!("Failed to list objects in bucket '{bucket_name}'"))?;
+            .with_context(|| format!("Failed to list objects in bucket '{bucket_name}'"))?;
 
+        // A backend may ignore the request option. The response marker
+        // determines whether a literal "%XX" is an escape or part of a key.
+        let key = |value: String| {
+            if response.encoding_type == Some(EncodingType::Url) {
+                decode_listed_name(value)
+            } else {
+                value
+            }
+        };
         let objects: Vec<ObjectInfo> = response
-            .contents()
-            .iter()
+            .contents
+            .unwrap_or_default()
+            .into_iter()
             .map(|obj| {
-                let key = obj.key().unwrap_or("unknown").to_string();
-                let size = obj.size();
-                let last_modified = obj.last_modified().map(|dt| {
+                let last_modified = obj.last_modified.and_then(|dt| {
                     dt.fmt(aws_sdk_s3::primitives::DateTimeFormat::DateTime)
-                        .unwrap()
+                        .ok()
                 });
-                let etag = obj.e_tag().map(|e| e.to_string());
-                let storage_class = obj.storage_class().map(|sc| sc.as_str().to_string());
-                let owner = obj.owner().map(|owner| match owner.display_name() {
-                    Some(name) => format!("{name} ({})", owner.id().unwrap_or_default()),
-                    None => owner.id().unwrap_or_default().to_string(),
-                });
+                let owner = obj
+                    .owner
+                    .and_then(|owner| match (owner.display_name, owner.id) {
+                        (Some(name), Some(id)) => Some(format!("{name} ({id})")),
+                        (name, id) => name.or(id),
+                    });
 
                 ObjectInfo {
-                    key,
-                    size,
+                    key: key(obj.key.unwrap_or_else(|| "unknown".to_string())),
+                    size: obj.size,
                     last_modified,
-                    etag,
-                    storage_class,
+                    etag: obj.e_tag,
+                    storage_class: obj.storage_class.map(|class| class.as_str().to_string()),
                     owner,
                 }
             })
             .collect();
 
         let common_prefixes: Vec<String> = response
-            .common_prefixes()
-            .iter()
-            .filter_map(|cp| cp.prefix())
-            .map(|p| p.to_string())
+            .common_prefixes
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|cp| cp.prefix)
+            .map(key)
             .collect();
 
         let result = ListObjectsResult {
             objects,
             common_prefixes,
-            is_truncated: response.is_truncated().unwrap_or(false),
-            next_continuation_token: response.next_continuation_token().map(|t| t.to_string()),
-            max_keys: response.max_keys(),
-            key_count: response.key_count().unwrap_or(0),
+            is_truncated: response.is_truncated.unwrap_or_default(),
+            next_continuation_token: response.next_continuation_token,
+            max_keys: response.max_keys,
+            key_count: response.key_count.unwrap_or_default(),
         };
 
         debug!(
@@ -119,6 +137,15 @@ impl S3Client {
         );
 
         Ok(result)
+    }
+}
+
+/// Decode a key or prefix marked as URL-encoded; a name that does
+/// not decode comes back as it is rather than failing the listing.
+fn decode_listed_name(value: String) -> String {
+    match urlencoding::decode(&value) {
+        Ok(Cow::Owned(decoded)) => decoded,
+        _ => value,
     }
 }
 
@@ -157,5 +184,120 @@ mod listing_option_tests {
         assert_eq!(request.query("encoding-type"), Some("url"));
         assert_eq!(request.query("fetch-owner"), Some("true"));
         assert_eq!(page.objects[0].owner.as_deref(), Some("rustfs (owner-1)"));
+    }
+
+    /// The response controls decoding, including whether a literal escape is a key.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_url_encoded_listings_answer_raw_keys() {
+        let endpoint = FakeS3::start(|request| {
+            // Model a backend that ignores the encoding request for one prefix.
+            let encoding = if request.query("prefix") == Some("legacy") {
+                ""
+            } else {
+                "<EncodingType>url</EncodingType>"
+            };
+            Answer::ok(format!(
+                "<ListBucketResult><IsTruncated>false</IsTruncated>{encoding}\
+                 <Contents><Key>dir%20a/my%20file%20%E6%96%87%E5%AD%97.txt</Key>\
+                 <Size>3</Size></Contents>\
+                 <Contents><Key>100%25%20real.txt</Key><Size>4</Size></Contents>\
+                 <Contents><Key>a%2Bb.txt</Key><Size>5</Size></Contents>\
+                 <Contents><Key>broken%2.txt</Key><Size>6</Size></Contents>\
+                 <CommonPrefixes><Prefix>dir%20a/</Prefix></CommonPrefixes>\
+                 <NextContinuationToken>abc%3D==</NextContinuationToken>\
+                 </ListBucketResult>"
+            ))
+        });
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        let page = client
+            .list_objects_v2(
+                "bucket",
+                ListObjectsOptions {
+                    encoding_type: Some("url".to_string()),
+                    ..ListObjectsOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let keys: Vec<&str> = page.objects.iter().map(|o| o.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "dir a/my file 文字.txt",
+                "100% real.txt",
+                "a+b.txt",
+                // A name that does not decode is passed on as it is.
+                "broken%2.txt",
+            ]
+        );
+        assert_eq!(page.common_prefixes, ["dir a/"]);
+        // The token is opaque: it goes back exactly as it came.
+        assert_eq!(page.next_continuation_token.as_deref(), Some("abc%3D=="));
+
+        // A backend that ignores the request may return a literal percent escape.
+        let page = client
+            .list_objects_v2(
+                "bucket",
+                ListObjectsOptions {
+                    prefix: Some("legacy".into()),
+                    encoding_type: Some("url".into()),
+                    ..ListObjectsOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            page.objects[0].key,
+            "dir%20a/my%20file%20%E6%96%87%E5%AD%97.txt"
+        );
+        assert_eq!(page.common_prefixes, ["dir%20a/"]);
+        assert_eq!(page.objects[2].key, "a%2Bb.txt");
+    }
+
+    /// Any spelling of `url` goes out as `url`; anything else is refused
+    /// before the listing, since no backend has another encoding type.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_encoding_type_takes_url_in_any_spelling_and_nothing_else() {
+        let endpoint = FakeS3::start(|_| {
+            Answer::ok("<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>")
+        });
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        client
+            .list_objects_v2(
+                "bucket",
+                ListObjectsOptions {
+                    encoding_type: Some(" URL ".to_string()),
+                    ..ListObjectsOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(endpoint.requests()[0].query("encoding-type"), Some("url"));
+
+        for other in ["base64", "xml", "json"] {
+            let error = client
+                .list_objects_v2(
+                    "bucket",
+                    ListObjectsOptions {
+                        encoding_type: Some(other.to_string()),
+                        ..ListObjectsOptions::default()
+                    },
+                )
+                .await
+                .expect_err("no backend has this encoding type")
+                .to_string();
+            assert!(
+                error.contains(&format!("Invalid encoding_type '{other}'")),
+                "{error}"
+            );
+        }
+        assert_eq!(
+            endpoint.requests().len(),
+            1,
+            "only the valid listing was sent"
+        );
     }
 }

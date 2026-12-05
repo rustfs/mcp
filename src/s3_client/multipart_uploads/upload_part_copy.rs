@@ -18,6 +18,7 @@ use aws_sdk_s3::primitives::{DateTime, DateTimeFormat};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
 
+use super::super::copy_source::copy_source_header;
 use super::super::upload_options::validate_sse_pair;
 use super::super::{Checksum, S3Client, ensure_part_number, upload_options::part_checksum};
 
@@ -35,7 +36,7 @@ pub struct CopyRange {
 pub struct CopiedPart {
     pub part_number: i32,
     pub etag: String,
-    /// Size in bytes; S3 does not report it for a copied part.
+    /// Byte count of a successful ranged copy. Whole-object copies report no size.
     pub size: Option<i64>,
     pub last_modified: Option<String>,
 }
@@ -71,6 +72,11 @@ impl CopyRange {
     pub fn to_header(self) -> String {
         format!("bytes={}-{}", self.start, self.end)
     }
+
+    fn byte_count(self) -> Option<i64> {
+        let count = self.end.checked_sub(self.start)?.checked_add(1)?;
+        i64::try_from(count).ok()
+    }
 }
 
 /// Explain that `input` is not a range of the form `"<start>-<end>"`.
@@ -95,41 +101,8 @@ fn parse_offset(offset: &str, name: &str, input: &str) -> Result<u64> {
         .map_err(|_| invalid_range(input, &format!("the {name} offset is too large")))
 }
 
-/// Percent-encode `value`, keeping unreserved characters
-/// (`A-Z a-z 0-9 - _ . ~`) and, when `keep_slash` is set, `/`.
-fn percent_encode(value: &str, keep_slash: bool) -> String {
-    let mut encoded = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        let unreserved =
-            matches!(byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~');
-        if unreserved || (keep_slash && byte == b'/') {
-            encoded.push(byte as char);
-        } else {
-            encoded.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    encoded
-}
-
-/// Build the `x-amz-copy-source` header value for an object or, when a
-/// version ID is given, for one specific version of it.
-fn copy_source_header(
-    source_bucket: &str,
-    source_key: &str,
-    source_version_id: Option<&str>,
-) -> String {
-    let source = format!("{source_bucket}/{}", percent_encode(source_key, true));
-    match source_version_id {
-        // The `?` follows the encoded key, so a `?` or `#` inside the key
-        // cannot be mistaken for the query. A version ID is an opaque token,
-        // so its `/` is encoded like any other reserved character.
-        Some(version_id) => format!("{source}?versionId={}", percent_encode(version_id, false)),
-        None => source,
-    }
-}
-
 fn format_timestamp(dt: &DateTime) -> String {
-    dt.fmt(DateTimeFormat::DateTime).unwrap()
+    dt.fmt(DateTimeFormat::DateTime).unwrap_or_default()
 }
 
 /// Extract the details of the copied part from an `UploadPartCopy` response.
@@ -268,7 +241,9 @@ impl S3Client {
             "Failed to copy part {part_number} for s3://{bucket_name}/{object_key} from s3://{source_bucket}/{source_key}"
         ))?;
 
-        let result = copied_part(part_number, &response)?;
+        let mut result = copied_part(part_number, &response)?;
+        // A successful inclusive-range copy has a known size without a HEAD request.
+        result.size = range.and_then(CopyRange::byte_count);
 
         info!(
             "Part {} uploaded by server-side copy from s3://{}/{} (ETag {})",

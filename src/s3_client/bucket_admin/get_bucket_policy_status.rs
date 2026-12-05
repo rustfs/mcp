@@ -104,9 +104,18 @@ impl S3Client {
             .policy
             .is_some();
 
+        // An answer that does not say whether the policy is public is not a
+        // private bucket: reading it as one would vouch for the bucket.
+        let is_public = policy_status.is_public().with_context(|| {
+            format!(
+                "Failed to get the policy status of bucket '{bucket_name}': the storage backend \
+                 answered without saying whether the policy is public"
+            )
+        })?;
+
         let status = BucketPolicyStatus {
             bucket: bucket_name.to_string(),
-            is_public: policy_status.is_public().unwrap_or(false),
+            is_public,
             policy_set,
         };
         debug!("Bucket '{}' policy status: {:?}", bucket_name, status);
@@ -281,6 +290,31 @@ mod backend_tests {
             "{error}"
         );
         assert!(error.contains("AccessDenied"), "{error}");
+    }
+
+    /// A status element without the public flag used to be reported as
+    /// `is_public: false`, which is a claim about the bucket nobody made.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_read_refuses_an_answer_without_the_public_flag() {
+        let endpoint =
+            FakeS3::start(
+                |request| match (request.method.as_str(), request.has("policy")) {
+                    ("GET", false) => Answer::ok("<PolicyStatus/>"),
+                    _ => Answer::error(
+                        404,
+                        "NoSuchBucketPolicy",
+                        "The bucket policy does not exist",
+                    ),
+                },
+            );
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        let error = shown(client.get_bucket_policy_status("mute").await.unwrap_err());
+        assert_eq!(
+            error,
+            "Failed to get the policy status of bucket 'mute': the storage backend answered \
+             without saying whether the policy is public"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

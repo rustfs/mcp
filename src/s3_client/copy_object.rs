@@ -13,13 +13,15 @@
 // limitations under the License.
 
 use anyhow::{Context, Result};
+use aws_sdk_s3::primitives::DateTime;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
 
 use super::HeadObjectOptions;
 use super::S3Client;
+use super::copy_source::copy_source_header;
 use super::head_object::HeadObjectResult;
-use super::upload_options::{SseCustomerKey, validate_sse_pair};
+use super::upload_options::{SseCustomerKey, parse_amz_date, validate_sse_pair};
 
 /// Options for server-side object copy.
 #[derive(Clone, Default)]
@@ -112,17 +114,31 @@ impl std::fmt::Debug for CopyObjectOptions {
     }
 }
 
-/// The SSE-C pairs of a copy, validated: the one the copy is stored with
-/// (its destination) and the one its source is encrypted with.
-struct CopyEncryption<'a> {
+/// Validated values the request builder uses directly.
+struct ValidatedCopy<'a> {
     destination: Option<SseCustomerKey<'a>>,
     source: Option<SseCustomerKey<'a>>,
+    modified_since: Option<DateTime>,
+    unmodified_since: Option<DateTime>,
 }
 
 /// Validate the copy options that S3 would otherwise refuse on the wire,
 /// before anything is sent.
-fn validate_copy_options(options: &CopyObjectOptions) -> Result<CopyEncryption<'_>> {
-    let encryption = copy_encryption(options)?;
+fn validate_copy_options(options: &CopyObjectOptions) -> Result<ValidatedCopy<'_>> {
+    let destination = validate_sse_pair(
+        "sse_customer",
+        options.sse_customer_algorithm.as_deref(),
+        options.sse_customer_key.as_deref(),
+    )?;
+    let source = validate_sse_pair(
+        "copy_source_sse_customer",
+        options.copy_source_sse_customer_algorithm.as_deref(),
+        options.copy_source_sse_customer_key.as_deref(),
+    )?;
+    if let Some(encryption) = &options.server_side_encryption {
+        super::upload_options::validate_server_side_encryption(encryption)?;
+    }
+
     if options.kms_key_id.is_some()
         && !matches!(
             options.server_side_encryption.as_deref(),
@@ -137,13 +153,17 @@ fn validate_copy_options(options: &CopyObjectOptions) -> Result<CopyEncryption<'
     // The copy is stored with one kind of encryption: RustFS answers a
     // request naming both with "a request may name a server-managed
     // encryption algorithm or a customer-provided key, not both".
-    if encryption.destination.is_some()
+    if destination.is_some()
         && (options.server_side_encryption.is_some() || options.kms_key_id.is_some())
     {
         anyhow::bail!(
             "sse_customer_algorithm and sse_customer_key go alone: a request names either \
              server_side_encryption (with kms_key_id) or a customer-provided key, not both"
         );
+    }
+
+    if let Some(tagging) = &options.tagging {
+        super::upload_options::validate_tagging(tagging)?;
     }
 
     if let Some(directive) = &options.tagging_directive
@@ -165,23 +185,21 @@ fn validate_copy_options(options: &CopyObjectOptions) -> Result<CopyEncryption<'
         );
     }
 
-    Ok(encryption)
-}
-
-/// Validate the two SSE-C pairs a copy can name. The messages name the
-/// parameters as the copy spells them.
-fn copy_encryption(options: &CopyObjectOptions) -> Result<CopyEncryption<'_>> {
-    Ok(CopyEncryption {
-        destination: validate_sse_pair(
-            "sse_customer",
-            options.sse_customer_algorithm.as_deref(),
-            options.sse_customer_key.as_deref(),
-        )?,
-        source: validate_sse_pair(
-            "copy_source_sse_customer",
-            options.copy_source_sse_customer_algorithm.as_deref(),
-            options.copy_source_sse_customer_key.as_deref(),
-        )?,
+    Ok(ValidatedCopy {
+        destination,
+        source,
+        modified_since: options
+            .copy_source_if_modified_since
+            .as_deref()
+            .map(parse_amz_date)
+            .transpose()
+            .context("Invalid copy_source_if_modified_since")?,
+        unmodified_since: options
+            .copy_source_if_unmodified_since
+            .as_deref()
+            .map(parse_amz_date)
+            .transpose()
+            .context("Invalid copy_source_if_unmodified_since")?,
     })
 }
 
@@ -249,72 +267,6 @@ fn effective_copy_metadata(
     }
 }
 
-/// Percent-encode an S3 object key for the `x-amz-copy-source` header,
-/// preserving `/` path separators. Unreserved characters
-/// (`A-Z a-z 0-9 - _ . ~`) are kept as-is; everything else becomes `%XX`.
-fn encode_copy_source_key(key: &str) -> String {
-    percent_encode(key, true)
-}
-
-/// Percent-encode a version ID for the `versionId` part of the
-/// `x-amz-copy-source` header. A version ID is an opaque token, so `/` is
-/// encoded like any other reserved character.
-fn encode_copy_source_version(version_id: &str) -> String {
-    percent_encode(version_id, false)
-}
-
-/// Build the `x-amz-copy-source` header value for an object or, when a
-/// version ID is given, for one specific version of it.
-fn copy_source_header(
-    source_bucket: &str,
-    source_key: &str,
-    source_version_id: Option<&str>,
-) -> String {
-    let source = format!("{source_bucket}/{}", encode_copy_source_key(source_key));
-    match source_version_id {
-        Some(version_id) => format!(
-            "{source}?versionId={}",
-            encode_copy_source_version(version_id)
-        ),
-        None => source,
-    }
-}
-
-/// Percent-encode `value`, keeping unreserved characters
-/// (`A-Z a-z 0-9 - _ . ~`) and, when `keep_slash` is set, `/`.
-fn percent_encode(value: &str, keep_slash: bool) -> String {
-    let mut encoded = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        let unreserved =
-            matches!(byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~');
-        if unreserved || (keep_slash && byte == b'/') {
-            encoded.push(byte as char);
-        } else {
-            encoded.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    encoded
-}
-
-/// Parse a source-conditional date: ISO 8601 as documented, with the RFC
-/// 7231 HTTP-date format (e.g. `Mon, 01 Jan 2001 00:00:00 GMT`) accepted
-/// as well, since that is how S3 itself spells these headers.
-fn parse_condition_date(value: &str) -> anyhow::Result<aws_sdk_s3::primitives::DateTime> {
-    let formats = [
-        aws_sdk_s3::primitives::DateTimeFormat::DateTime,
-        aws_sdk_s3::primitives::DateTimeFormat::HttpDate,
-    ];
-    formats
-        .iter()
-        .find_map(|format| aws_sdk_s3::primitives::DateTime::from_str(value, *format).ok())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "invalid date '{value}': expected an ISO 8601 timestamp (e.g. \
-                 2030-01-01T00:00:00Z) or an HTTP date (e.g. Mon, 01 Jan 2001 00:00:00 GMT)"
-            )
-        })
-}
-
 impl S3Client {
     /// Copy an object server-side within or across buckets.
     pub async fn copy_object(
@@ -330,30 +282,31 @@ impl S3Client {
             source_bucket, source_key, destination_bucket, destination_key
         );
 
+        let validated = validate_copy_options(&options)?;
         let copy_source = copy_source_header(
             source_bucket,
             source_key,
             options.source_version_id.as_deref(),
         );
 
-        let encryption = validate_copy_options(&options)?;
-
         let mut request = self
             .client
             .copy_object()
             .bucket(destination_bucket)
             .key(destination_key)
-            .copy_source(copy_source);
+            .copy_source(copy_source)
+            .set_copy_source_if_modified_since(validated.modified_since)
+            .set_copy_source_if_unmodified_since(validated.unmodified_since);
 
         // The source's key decrypts what is read; the destination's key
         // encrypts what is stored. Each travels with its MD5.
-        if let Some(pair) = &encryption.source {
+        if let Some(pair) = &validated.source {
             request = request
                 .copy_source_sse_customer_algorithm(pair.algorithm)
                 .copy_source_sse_customer_key(pair.key)
                 .copy_source_sse_customer_key_md5(pair.key_md5.as_str());
         }
-        if let Some(pair) = &encryption.destination {
+        if let Some(pair) = &validated.destination {
             request = request
                 .sse_customer_algorithm(pair.algorithm)
                 .sse_customer_key(pair.key)
@@ -366,18 +319,6 @@ impl S3Client {
         }
         if let Some(if_none_match) = &options.copy_source_if_none_match {
             request = request.copy_source_if_none_match(if_none_match);
-        }
-        if let Some(if_modified_since) = &options.copy_source_if_modified_since {
-            request = request.copy_source_if_modified_since(
-                parse_condition_date(if_modified_since)
-                    .context("Failed to parse copy_source_if_modified_since date")?,
-            );
-        }
-        if let Some(if_unmodified_since) = &options.copy_source_if_unmodified_since {
-            request = request.copy_source_if_unmodified_since(
-                parse_condition_date(if_unmodified_since)
-                    .context("Failed to parse copy_source_if_unmodified_since date")?,
-            );
         }
 
         // The copy's own encryption and tags, applied on the destination.
@@ -415,11 +356,11 @@ impl S3Client {
                     source_key,
                     HeadObjectOptions {
                         version_id: options.source_version_id.clone(),
-                        sse_customer_algorithm: encryption
+                        sse_customer_algorithm: validated
                             .source
                             .as_ref()
                             .map(|pair| pair.algorithm.to_string()),
-                        sse_customer_key: encryption
+                        sse_customer_key: validated
                             .source
                             .as_ref()
                             .map(|pair| pair.key.to_string()),
@@ -467,7 +408,7 @@ impl S3Client {
         ))?;
 
         let copy_result = response.copy_object_result();
-        let server_side_encryption = if encryption.destination.is_some() {
+        let server_side_encryption = if validated.destination.is_some() {
             Some("AES256 (SSE-C)".to_string())
         } else {
             response
@@ -481,9 +422,9 @@ impl S3Client {
             destination_bucket: destination_bucket.to_string(),
             destination_key: destination_key.to_string(),
             etag: copy_result.and_then(|r| r.e_tag()).map(|e| e.to_string()),
-            last_modified: copy_result.and_then(|r| r.last_modified()).map(|dt| {
+            last_modified: copy_result.and_then(|r| r.last_modified()).and_then(|dt| {
                 dt.fmt(aws_sdk_s3::primitives::DateTimeFormat::DateTime)
-                    .unwrap()
+                    .ok()
             }),
             version_id: response.version_id().map(|v| v.to_string()),
             // CopyObjectOutput does not echo these back; report what was applied.
@@ -512,46 +453,6 @@ mod tests {
         assert!(options.storage_class.is_none());
         assert!(options.cache_control.is_none());
         assert!(options.source_version_id.is_none());
-    }
-
-    #[test]
-    fn test_copy_source_header() {
-        assert_eq!(
-            copy_source_header("src", "plain.txt", None),
-            "src/plain.txt"
-        );
-        assert_eq!(
-            copy_source_header("src", "with spaces/文件.txt", None),
-            "src/with%20spaces/%E6%96%87%E4%BB%B6.txt"
-        );
-
-        // A version ID is opaque: `/` and other reserved characters are encoded.
-        assert_eq!(
-            copy_source_header(
-                "src",
-                "a.txt",
-                Some("3sL4kqtJlcpXroDTDmJ+rmSpXd3dIbrHY+MTRCxf3vjVBH40Nr8X8gdRQBpUMLUo")
-            ),
-            "src/a.txt?versionId=3sL4kqtJlcpXroDTDmJ%2BrmSpXd3dIbrHY%2BMTRCxf3vjVBH40Nr8X8gdRQBpUMLUo"
-        );
-        assert_eq!(encode_copy_source_version("a/b=c"), "a%2Fb%3Dc");
-    }
-
-    #[test]
-    fn test_encode_copy_source_key() {
-        assert_eq!(encode_copy_source_key("plain-key.txt"), "plain-key.txt");
-        assert_eq!(
-            encode_copy_source_key("path/with spaces/file name.json"),
-            "path/with%20spaces/file%20name.json"
-        );
-        assert_eq!(
-            encode_copy_source_key("unicode/文件.txt"),
-            "unicode/%E6%96%87%E4%BB%B6.txt"
-        );
-        assert_eq!(
-            encode_copy_source_key("special~chars_-.,()"),
-            "special~chars_-.%2C%28%29"
-        );
     }
 
     #[test]
@@ -839,6 +740,85 @@ mod tests {
             ..CopyObjectOptions::default()
         };
         assert!(validate_copy_options(&decrypt_only).is_ok());
+    }
+
+    /// An unknown encryption, a tag set that is no set of pairs, and a date
+    /// that is no date are refused by naming the field.
+    #[test]
+    fn test_validate_copy_options_names_the_refused_field() {
+        fn refusal(options: &CopyObjectOptions) -> String {
+            let error = validate_copy_options(options)
+                .err()
+                .expect("the options are refused");
+            format!("{error:#}")
+        }
+
+        let bad_encryption = CopyObjectOptions {
+            server_side_encryption: Some("aes256".to_string()),
+            ..CopyObjectOptions::default()
+        };
+        assert!(
+            refusal(&bad_encryption).contains("Invalid server_side_encryption 'aes256'"),
+            "{}",
+            refusal(&bad_encryption)
+        );
+
+        for tagging in ["tier", "=critical", "tier=critical&env", "a=b%2"] {
+            let bad_tags = CopyObjectOptions {
+                tagging: Some(tagging.to_string()),
+                tagging_directive: Some("REPLACE".to_string()),
+                ..CopyObjectOptions::default()
+            };
+            let error = refusal(&bad_tags);
+            assert!(
+                error.contains(&format!("Invalid tagging '{tagging}'")),
+                "{error}"
+            );
+        }
+
+        let bad_date = CopyObjectOptions {
+            copy_source_if_modified_since: Some("yesterday".to_string()),
+            ..CopyObjectOptions::default()
+        };
+        assert!(
+            refusal(&bad_date).contains("Invalid copy_source_if_modified_since"),
+            "{}",
+            refusal(&bad_date)
+        );
+        let bad_date = CopyObjectOptions {
+            copy_source_if_unmodified_since: Some("yesterday".to_string()),
+            ..CopyObjectOptions::default()
+        };
+        assert!(refusal(&bad_date).contains("Invalid copy_source_if_unmodified_since"));
+
+        // What the fields accept: the three algorithms, encoded pairs, and
+        // the two date spellings.
+        for encryption in ["AES256", "aws:kms", "aws:kms:dsse"] {
+            let options = CopyObjectOptions {
+                server_side_encryption: Some(encryption.to_string()),
+                ..CopyObjectOptions::default()
+            };
+            assert!(validate_copy_options(&options).is_ok(), "{encryption}");
+        }
+        for tagging in [
+            "tier=critical%20data&env=prod&note=",
+            // The value may carry a '=' and an encoded one.
+            "filter=a=b&where=x%3Dy",
+        ] {
+            let tagged = CopyObjectOptions {
+                tagging: Some(tagging.to_string()),
+                tagging_directive: Some("REPLACE".to_string()),
+                ..CopyObjectOptions::default()
+            };
+            assert!(validate_copy_options(&tagged).is_ok(), "{tagging}");
+        }
+        for date in ["2030-01-05T00:00:00Z", "Sat, 05 Jan 2030 00:00:00 GMT"] {
+            let options = CopyObjectOptions {
+                copy_source_if_modified_since: Some(date.to_string()),
+                ..CopyObjectOptions::default()
+            };
+            assert!(validate_copy_options(&options).is_ok(), "{date}");
+        }
     }
 
     /// The copy's encryption, tags, and source date conditionals travel as

@@ -108,7 +108,7 @@ List objects in an S3 bucket with optional prefix filtering, directory-style bro
 - `max_keys` (number, optional): Maximum keys per page, 1-1000 (default: 1000)
 - `continuation_token` (string, optional): Token from a truncated response to fetch the next page
 - `start_after` (string, optional): Key to start listing after (ignored when a continuation token is provided)
-- `encoding_type` (string, optional): `url` keeps keys with spaces or non-ASCII characters readable — the keys arrive URL-encoded, like on AWS S3
+- `encoding_type` (string, optional): `url` requests URL encoding for keys with characters XML cannot carry. Keys and common prefixes are decoded when the response declares URL encoding. Continuation tokens remain opaque.
 - `fetch_owner` (boolean, optional): Name each object's owner in the listing (default: false)
 
 ### `get_object`
@@ -155,7 +155,7 @@ Upload a local file to S3 with automatic MIME type detection.
 - `metadata` (object, optional): User metadata key-value pairs (`x-amz-meta-*`)
 - `server_side_encryption` (string, optional): Server-side encryption: `AES256`, `aws:kms`, or `aws:kms:dsse` (exact spelling, case-sensitive; anything else fails locally). Not together with the SSE-C pair: a request names either the server-managed encryption or a customer key
 - `kms_key_id` (string, optional): KMS key ID to encrypt the object with (requires `server_side_encryption` of `aws:kms` or `aws:kms:dsse`)
-- `tagging` (string, optional): URL-encoded tag set to store on the object (e.g. `tier=critical&env=prod`)
+- `tagging` (string, optional): URL-encoded `key=value` tag set to store on the object (e.g. `tier=critical&env=prod`; a set that is not made of such pairs fails locally)
 - `content_disposition` (string, optional): Content disposition header
 - `content_encoding` (string, optional): Content encoding header (e.g. gzip)
 - `content_language` (string, optional): Content language header (e.g. en-US)
@@ -185,7 +185,7 @@ Upload text content held in memory — notes, JSON, code — straight to S3 with
 - `metadata` (object, optional): User metadata key-value pairs (`x-amz-meta-*`)
 - `server_side_encryption` (string, optional): Server-side encryption: `AES256`, `aws:kms`, or `aws:kms:dsse` (exact spelling, case-sensitive; anything else fails locally). Not together with the SSE-C pair: a request names either the server-managed encryption or a customer key
 - `kms_key_id` (string, optional): KMS key ID to encrypt the object with (requires `server_side_encryption` of `aws:kms` or `aws:kms:dsse`)
-- `tagging` (string, optional): URL-encoded tag set to store on the object (e.g. `tier=critical&env=prod`)
+- `tagging` (string, optional): URL-encoded `key=value` tag set to store on the object (e.g. `tier=critical&env=prod`; a set that is not made of such pairs fails locally)
 - `content_disposition` (string, optional): Content disposition header
 - `content_encoding` (string, optional): Content encoding header (e.g. gzip)
 - `content_language` (string, optional): Content language header (e.g. en-US)
@@ -222,18 +222,18 @@ Copy an object server-side within the same bucket or across buckets, without dow
 - `content_language` (string, optional): Content language header override (e.g. `en-US`)
 - `copy_source_if_match` (string, optional): Copy only if the source object's ETag matches (`412 PreconditionFailed` otherwise)
 - `copy_source_if_none_match` (string, optional): Copy only if the source object's ETag differs (`412 PreconditionFailed` otherwise)
-- `copy_source_if_modified_since` (string, optional): Copy only if the source object was modified after this moment — an ISO 8601 timestamp or an HTTP date (`412 PreconditionFailed` otherwise)
-- `copy_source_if_unmodified_since` (string, optional): Copy only if the source object was not modified after this moment — an ISO 8601 timestamp or an HTTP date (`412 PreconditionFailed` otherwise)
-- `server_side_encryption` (string, optional): Server-side encryption of the copy (`AES256`, `aws:kms`, `aws:kms:dsse` — exact spelling, case-sensitive)
+- `copy_source_if_modified_since` (string, optional): Copy only if the source object was modified after this moment — an ISO 8601 timestamp (`2030-01-05T00:00:00Z`) or the HTTP date the listings report (`Sat, 05 Jan 2030 00:00:00 GMT`); `412 PreconditionFailed` otherwise, and a value that parses as neither fails locally
+- `copy_source_if_unmodified_since` (string, optional): Copy only if the source object was not modified after this moment — the same two spellings; `412 PreconditionFailed` otherwise, and a value that parses as neither fails locally
+- `server_side_encryption` (string, optional): Server-side encryption of the copy (`AES256`, `aws:kms`, `aws:kms:dsse` — exact spelling, case-sensitive; anything else fails locally)
 - `kms_key_id` (string, optional): KMS key ID to encrypt the copy with (requires `server_side_encryption` of `aws:kms` or `aws:kms:dsse`; RustFS additionally needs a configured and running KMS service)
-- `tagging` (string, optional): URL-encoded tag set to store on the copy (e.g. `tier=critical&env=prod`); requires `tagging_directive` of `REPLACE`
+- `tagging` (string, optional): URL-encoded `key=value` tag set to store on the copy (e.g. `tier=critical&env=prod`; a set that is not made of such pairs fails locally); requires `tagging_directive` of `REPLACE`
 - `tagging_directive` (string, optional): Whether the copy keeps the source tags (`COPY`, the S3 default) or replaces them (`REPLACE`); a tag set can only be stored with `REPLACE`
 - `sse_customer_algorithm` (string, optional): Store the copy with SSE-C: `AES256` (exact spelling); goes together with `sse_customer_key`, and neither goes together with `server_side_encryption` or `kms_key_id` (RustFS: "a request may name a server-managed encryption algorithm or a customer-provided key, not both"). The answer reports the copy as `AES256 (SSE-C)`
 - `sse_customer_key` (string, optional): The base64-encoded 32-byte customer key the copy is stored with; its MD5 is computed locally and a malformed key fails before the request
 - `copy_source_sse_customer_algorithm` (string, optional): Read an SSE-C-encrypted source object: `AES256` (exact spelling); goes together with `copy_source_sse_customer_key` — a source written with a customer key answers `400` without the pair. It can travel with `server_side_encryption`: it decrypts what is read and does not choose how the copy is stored
 - `copy_source_sse_customer_key` (string, optional): The base64-encoded 32-byte key the source object was written with. A copy that overrides metadata reads the source's metadata first, with this key
 
-The options are validated locally before anything is sent: a `kms_key_id` without KMS encryption, an unknown `tagging_directive`, a `tagging` set without `REPLACE`, an invalid SSE-C pair, or an SSE-C destination key combined with server-managed encryption are refused with a clear message.
+Copy validates encryption and SSE-C pairs, tag pairs and directives, and conditional timestamps before sending a request. Destination SSE-C requires a customer key by itself. Source SSE-C can be used with server-managed destination encryption.
 
 ### `head_object`
 
@@ -284,7 +284,7 @@ Request the restore of an archived object version: the storage backend retrieves
 
 Run a SQL query against an object on the storage backend, without downloading it: the query reads CSV, JSON, and Parquet objects (optionally gzip or bzip2 compressed) server-side and returns only the records the expression produced. RustFS and MinIO support S3 Select; AWS S3 has deprecated the service for new customers.
 
-The parameters are validated locally before anything is sent (non-empty SQL expression, valid formats, an output cap between 1024 and 5242880 bytes, and a complete `scan_range_start` + `scan_range_end` pair for uncompressed CSV only). Records that pass the cap are cut off on a valid UTF-8 boundary and reported as truncated, with the note suggesting a narrower expression, a higher `max_output_bytes`, or a scan range. The answer includes what the query touched (`bytes_scanned` / `bytes_processed` / `bytes_returned`).
+The parameters are validated locally before anything is sent (non-empty SQL expression, valid formats, an output cap between 1024 and 5242880 bytes, and a complete `scan_range_start` + `scan_range_end` pair for uncompressed CSV only). The options have to match the object's format as well: a compressed Parquet object (RustFS answers it with `InvalidRequestParameter`), `csv_field_delimiter` / `csv_file_header_info` on a JSON or Parquet object, and `json_type` on a CSV or Parquet object (which RustFS silently ignores) fail locally. Records that pass the cap are cut off on a valid UTF-8 boundary and reported as truncated, with the note suggesting a narrower expression, a higher `max_output_bytes`, or a scan range. An answer whose event stream ends without its `End` event — the storage backend cutting it short — is reported as an error rather than as a query that returned what it sent. The answer includes what the query touched (`bytes_scanned` / `bytes_processed` / `bytes_returned`).
 
 **Parameters:**
 
@@ -292,10 +292,10 @@ The parameters are validated locally before anything is sent (non-empty SQL expr
 - `object_key` (string): S3 object key to query
 - `expression` (string): SQL expression, e.g. `SELECT * FROM S3Object s WHERE s._1 > 100` (CSV columns are `s._1`, `s._2`, ... — with a header row, the column names)
 - `input_format` (string): Format the object is stored in: `"csv"`, `"json"`, or `"parquet"`
-- `input_compression` (string, optional): Compression the object is stored with: `"none"` (the default), `"gzip"`, or `"bzip2"`
-- `csv_field_delimiter` (string, optional): CSV only: character separating the fields of a row (default `,`)
-- `csv_file_header_info` (string, optional): CSV only: `"use"` names the columns (the default), `"none"` means no header row, `"ignore"` skips it (case-insensitive)
-- `json_type` (string, optional): JSON only: `"lines"` (one JSON value per line, the default) or `"document"`
+- `input_compression` (string, optional): Compression the object is stored with: `"none"` (the default), `"gzip"`, or `"bzip2"`; Parquet objects are never compressed, so anything but `"none"` fails locally for them
+- `csv_field_delimiter` (string, optional): CSV only (refused for the other formats): character separating the fields of a row (default `,`)
+- `csv_file_header_info` (string, optional): CSV only (refused for the other formats): `"use"` names the columns (the default), `"none"` means no header row, `"ignore"` skips it (case-insensitive)
+- `json_type` (string, optional): JSON only (refused for the other formats): `"lines"` (one JSON value per line, the default) or `"document"`
 - `output_format` (string, optional): `"csv"` or `"json"` (default: what the object is stored in, CSV for Parquet)
 - `scan_range_start` / `scan_range_end` (integer, optional): Uncompressed CSV only: first/last byte of the range the query scans (must be provided together)
 - `max_output_bytes` (integer, optional): Cap on the records the tool keeps, in bytes (1024-5242880, default 1048576)
@@ -360,7 +360,7 @@ Start a multipart upload for a large file and get an upload ID for the subsequen
 - `metadata` (object, optional): User metadata key-value pairs (x-amz-meta-*)
 - `server_side_encryption` (string, optional): Server-side encryption applied to every part and the final object: `AES256`, `aws:kms`, or `aws:kms:dsse` (exact spelling, case-sensitive)
 - `kms_key_id` (string, optional): KMS key to encrypt with when `server_side_encryption` is `aws:kms` or `aws:kms:dsse`
-- `tagging` (string, optional): URL-encoded tag set to store on the object once it is assembled, e.g. `tier=critical`
+- `tagging` (string, optional): URL-encoded `key=value` tag set to store on the object once it is assembled (e.g. `tier=critical&env=prod`; a set that is not made of such pairs fails locally)
 - `content_disposition` (string, optional): Content disposition header of the final object (e.g. `attachment; filename=x`)
 - `content_encoding` (string, optional): Content encoding header of the final object (e.g. `gzip`)
 - `content_language` (string, optional): Content language header of the final object (e.g. `en-US`)
@@ -386,7 +386,7 @@ Upload a local file as a single multipart part (part numbers 1-10000). Each part
 
 ### `upload_part_copy`
 
-Upload one part of a multipart upload by copying an existing object server-side, without downloading it. The part is either the whole source object or an inclusive byte range of it (`range` as `"<start>-<end>"`), which lets the agent assemble a large object from data already in S3. Record the returned ETag for `complete_multipart_upload`. Each part except the last must cover at least 5 MB; a copied part under that size is answered with a note saying so.
+Upload one part of a multipart upload by copying an existing object server-side. The part is either the whole source object or an inclusive byte range (`range` as `"<start>-<end>"`). Record the returned ETag and any checksum for `complete_multipart_upload`. Each part except the last must cover at least 5 MiB. A ranged copy reports its byte count and warns when it falls below that minimum.
 
 **Parameters:**
 
@@ -686,7 +686,7 @@ Remove the resource policy from a bucket. Access then falls back to the bucket's
 
 ### `get_bucket_policy_status`
 
-Get whether a bucket's policy grants public access. A bucket without a policy is reported as not public with `Policy set: false` instead of as a failure — AWS S3 answers `NoSuchBucketPolicy` for it, while RustFS and MinIO evaluate the bucket's policy access and answer `IsPublic: false`. The status only covers the policy: ACLs are a separate way to share a bucket, and the response note points at `get_bucket_acl` and the public access block tools.
+Get whether a bucket's policy grants public access. A bucket without a policy is reported as not public with `Policy set: false` instead of as a failure — AWS S3 answers `NoSuchBucketPolicy` for it, while RustFS and MinIO evaluate the bucket's policy access and answer `IsPublic: false`. Because RustFS and MinIO answer that `200` even for a bucket without any policy, the tool follows up with the `get_bucket_policy` read to tell "no policy" from "a policy that is not public"; a failed follow-up fails the whole call rather than guessing. The status only covers the policy: ACLs are a separate way to share a bucket, and the response note points at `get_bucket_acl` and the public access block tools. An answer that carries no `IsPublic` fails the call instead of being read as a private bucket.
 
 **Parameters:**
 

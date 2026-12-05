@@ -136,6 +136,64 @@ pub(super) fn part_checksum(
     })
 }
 
+/// Refuse an `x-amz-server-side-encryption` algorithm S3 does not define,
+/// by its exact spelling. An object takes it when it is written, when it is
+/// copied, and when its multipart upload starts.
+pub(super) fn validate_server_side_encryption(encryption: &str) -> Result<()> {
+    if !SERVER_SIDE_ENCRYPTION.contains(&encryption) {
+        anyhow::bail!(
+            "Invalid server_side_encryption '{encryption}': it is AES256, aws:kms, or \
+             aws:kms:dsse (exact spelling, case-sensitive)"
+        );
+    }
+    Ok(())
+}
+
+/// Refuse a tag set that is not what the `x-amz-tagging` header carries:
+/// URL-encoded `key=value` pairs joined by `&`, every key non-empty, every
+/// percent escape complete. Whether the values are encoded correctly is
+/// the backend's call; the shape is checked here because a set without it
+/// is stored as one odd tag (RustFS reads a bare `tier` as a tag with an
+/// empty value) or refused with an error that names no field. An empty
+/// pair between two `&` is skipped, as the backends do.
+pub(super) fn validate_tagging(tagging: &str) -> Result<()> {
+    let invalid = |reason: String| {
+        anyhow::anyhow!(
+            "Invalid tagging '{tagging}': {reason}; expected URL-encoded key=value pairs \
+             joined by '&', e.g. tier=critical&env=prod"
+        )
+    };
+    if tagging.is_empty() {
+        return Err(invalid("it is empty".to_string()));
+    }
+    let mut pairs = tagging
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .peekable();
+    if pairs.peek().is_none() {
+        return Err(invalid("it has no tag pairs".to_string()));
+    }
+    for pair in pairs {
+        let Some((key, _)) = pair.split_once('=') else {
+            return Err(invalid(format!("'{pair}' has no '='")));
+        };
+        if key.is_empty() {
+            return Err(invalid(format!("'{pair}' has an empty key")));
+        }
+        let bytes = pair.as_bytes();
+        for (index, byte) in bytes.iter().enumerate() {
+            if *byte == b'%'
+                && !bytes
+                    .get(index + 1..index + 3)
+                    .is_some_and(|escape| escape.iter().all(u8::is_ascii_hexdigit))
+            {
+                return Err(invalid("'%' is not followed by two hex digits".to_string()));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validate upload options locally before sending a request to S3.
 ///
 /// These are the combinations the backends answer with `InvalidArgument`,
@@ -144,13 +202,12 @@ pub(super) fn part_checksum(
 /// server-managed encryption or a customer-provided key (never both), the
 /// SSE-C and Object Lock pairs go together, and the dates have to parse.
 pub(super) fn validate_upload_options(options: &mut UploadFileOptions) -> Result<UploadDates> {
-    if let Some(encryption) = &options.server_side_encryption
-        && !SERVER_SIDE_ENCRYPTION.contains(&encryption.as_str())
-    {
-        anyhow::bail!(
-            "Invalid server_side_encryption '{encryption}': it is AES256, aws:kms, or \
-             aws:kms:dsse (exact spelling, case-sensitive)"
-        );
+    if let Some(encryption) = &options.server_side_encryption {
+        validate_server_side_encryption(encryption)?;
+    }
+
+    if let Some(tagging) = &options.tagging {
+        validate_tagging(tagging)?;
     }
 
     if options.ssekms_key_id.is_some()
@@ -562,6 +619,41 @@ mod data_path_tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// A tag set is refused by naming what is wrong with it, since the
+    /// backends answer an empty key or a broken escape without naming the
+    /// field, and store a bare key as a tag with an empty value.
+    #[test]
+    fn test_tagging_is_refused_by_naming_what_is_wrong_with_it() {
+        for (tagging, reason) in [
+            ("", "it is empty"),
+            ("&", "it has no tag pairs"),
+            ("&&&", "it has no tag pairs"),
+            ("tier", "'tier' has no '='"),
+            ("tier=critical&env", "'env' has no '='"),
+            ("=critical", "'=critical' has an empty key"),
+            ("a=b%2", "'%' is not followed by two hex digits"),
+            ("a=%ZZ=b", "'%' is not followed by two hex digits"),
+        ] {
+            let error = format!("{:#}", validate_tagging(tagging).unwrap_err());
+            assert!(
+                error.starts_with(&format!("Invalid tagging '{tagging}': {reason};")),
+                "{tagging:?}: {error}"
+            );
+        }
+
+        // What the backends store: encoded pairs, empty values, a value
+        // that carries '=' (RustFS reads `a` as `b=c`), and an empty pair
+        // between two '&' is skipped.
+        for tagging in [
+            "tier=critical",
+            "tier=critical%20data&env=prod&note=",
+            "filter=a=b&where=x%3Dy",
+            "a=b&&c=d&",
+        ] {
+            assert!(validate_tagging(tagging).is_ok(), "{tagging}");
+        }
     }
 
     #[test]
