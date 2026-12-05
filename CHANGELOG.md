@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Added
+
+- Nine RustFS configuration management admin tools behind `--enable-admin` (37 admin tools, 117 in total). They speak the server's config routes, which exchange plain-text config lines rather than JSON, and the admin API client gained the matching text helpers:
+  - `admin_get_config_kv` reads one subsystem (optionally one named target like `notify_webhook:primary`) and answers the config lines the server would accept back; `admin_set_config_kv` sets key/value pairs of one subsystem (built into the quoted, escaped directive line the server parses) and `admin_delete_config_kv` deletes named entries or, without keys, a whole target back to its defaults. The server masks sensitive values as `*redacted*` itself
+  - `admin_help_config_kv` shows the keys, types, and defaults a subsystem takes — or, with `env=true`, the `RUSTFS_...` environment variables they map to — and lists the subsystems when asked without one
+  - `admin_list_config_history` lists the undo snapshots the server records before every config change, `admin_clear_config_history` deletes one or (`restore_id: "all"`) every snapshot, and `admin_restore_config_history` rolls the whole configuration back to one — both destructive operations are annotated and worded as such
+  - `admin_get_config` exports the whole configuration as config lines; `admin_set_config` imports one and resets every subsystem the text does not name to its defaults, so it points at `admin_set_config_kv` for single-entry changes
+
 ### Dependencies
 
 - Widen the direct `http` requirement to `1.6`, the version the AWS SDK stack already resolves to; `cargo update` and `cargo upgrade` report every other dependency current, and the lockfile is unchanged
