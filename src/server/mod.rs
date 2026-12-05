@@ -5442,21 +5442,17 @@ impl RustfsMcpServer {
     /// Complete an upload called through the ETag-only Rust interface.
     pub async fn complete_multipart_upload(
         &self,
-        Parameters(req): Parameters<CompleteMultipartUploadRequest>,
+        Parameters(mut req): Parameters<CompleteMultipartUploadRequest>,
     ) -> String {
-        self.complete_multipart_upload_tool(Parameters(CompleteMultipartUploadRequest {
-            bucket_name: req.bucket_name,
-            object_key: req.object_key,
-            upload_id: req.upload_id,
-            parts: req
-                .parts
+        req.parts.sort_unstable_by_key(|part| part.part_number);
+        self.complete_multipart_response(
+            &req.bucket_name,
+            &req.object_key,
+            &req.upload_id,
+            req.parts
                 .into_iter()
-                .map(|part| CompletedPartWithChecksum {
-                    part,
-                    checksum: None,
-                })
-                .collect(),
-        }))
+                .map(|part| (part.part_number, part.etag, None)),
+        )
         .await
     }
 
@@ -5467,35 +5463,40 @@ impl RustfsMcpServer {
     )]
     pub async fn complete_multipart_upload_tool(
         &self,
-        Parameters(req): Parameters<CompleteMultipartUploadRequest<CompletedPartWithChecksum>>,
+        Parameters(mut req): Parameters<CompleteMultipartUploadRequest<CompletedPartWithChecksum>>,
     ) -> String {
+        req.parts.sort_unstable_by_key(|part| part.part.part_number);
+        self.complete_multipart_response(
+            &req.bucket_name,
+            &req.object_key,
+            &req.upload_id,
+            req.parts
+                .into_iter()
+                .map(|part| (part.part.part_number, part.part.etag, part.checksum)),
+        )
+        .await
+    }
+
+    async fn complete_multipart_response(
+        &self,
+        bucket_name: &str,
+        object_key: &str,
+        upload_id: &str,
+        parts: impl ExactSizeIterator<Item = (i32, String, Option<crate::s3_client::Checksum>)> + Send,
+    ) -> String {
+        let part_count = parts.len();
         info!(
-            "Executing complete_multipart_upload tool: {} part(s) for s3://{}/{}",
-            req.parts.len(),
-            req.bucket_name,
-            req.object_key
+            "Executing complete_multipart_upload tool: {part_count} part(s) for s3://{bucket_name}/{object_key}"
         );
 
-        if req.parts.is_empty() {
+        if part_count == 0 {
             return "❌ No parts provided. Collect part ETags with upload_part or list_parts first."
                 .to_string();
         }
 
-        let part_count = req.parts.len();
-        let parts = req
-            .parts
-            .into_iter()
-            .map(|part| (part.part.part_number, part.part.etag, part.checksum))
-            .collect();
-
         match self
             .s3_client
-            .complete_multipart_upload_with_checksums(
-                &req.bucket_name,
-                &req.object_key,
-                &req.upload_id,
-                parts,
-            )
+            .complete_sorted_multipart_parts(bucket_name, object_key, upload_id, parts)
             .await
         {
             Ok(result) => {
@@ -5522,7 +5523,7 @@ impl RustfsMcpServer {
             Err(e) => {
                 error!(
                     "Failed to complete multipart upload for s3://{}/{}: {:?}",
-                    req.bucket_name, req.object_key, e
+                    bucket_name, object_key, e
                 );
 
                 format!(
@@ -5537,7 +5538,7 @@ impl RustfsMcpServer {
                      1. Call list_parts to verify the uploaded parts and their ETags\n\
                      2. Ensure every part number/ETag pair matches an uploaded part\n\
                      3. Ensure all parts except the last are at least 5 MB",
-                    req.bucket_name, e
+                    bucket_name, e
                 )
             }
         }
@@ -8414,6 +8415,7 @@ mod tests {
                 "",
                 [
                     ("ETag", "\"small-part\""),
+                    ("x-amz-checksum-crc32", "AAAAAA=="),
                     (
                         "x-amz-checksum-sha256",
                         "kIii3oFiJEV7o0hhohVqCyoBVX8H2kw0Dy7MXj/AOMw=",

@@ -234,13 +234,16 @@ impl S3Client {
         );
 
         let checksum = response.copy_part_result.and_then(|part| {
-            part_checksum([
-                part.checksum_crc32,
-                part.checksum_crc32_c,
-                part.checksum_sha1,
-                part.checksum_sha256,
-                part.checksum_crc64_nvme,
-            ])
+            part_checksum(
+                None,
+                [
+                    part.checksum_crc32,
+                    part.checksum_crc32_c,
+                    part.checksum_sha1,
+                    part.checksum_sha256,
+                    part.checksum_crc64_nvme,
+                ],
+            )
         });
         Ok((result, checksum))
     }

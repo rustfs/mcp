@@ -13,7 +13,12 @@
 // limitations under the License.
 
 use anyhow::{Context, Result};
-use std::path::Path;
+use std::{
+    fs::Permissions,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
+use tempfile::NamedTempFile;
 use tokio::io::{AsyncWriteExt, BufWriter};
 use tracing::info;
 
@@ -21,7 +26,7 @@ use super::S3Client;
 use super::types::GetObjectOptions;
 
 impl S3Client {
-    /// Download an S3 object directly to a local file path.
+    /// Download an S3 object and publish the file after a successful transfer.
     pub async fn download_object_to_file(
         &self,
         bucket_name: &str,
@@ -38,18 +43,14 @@ impl S3Client {
             .send_get_object(bucket_name, object_key, options)
             .await?;
 
-        let local_file_path = Path::new(local_path);
-
-        if let Some(parent) = local_file_path.parent() {
-            tokio::fs::create_dir_all(parent).await.context(format!(
-                "Failed to create parent directories for {local_path}"
-            ))?;
-        }
-
-        let file = tokio::fs::File::create(local_file_path)
-            .await
-            .with_context(|| format!("Failed to create local file: {local_path}"))?;
-        let mut file = BufWriter::with_capacity(64 * 1024, file);
+        let destination = PathBuf::from(local_path);
+        let (staged, destination, permissions) =
+            tokio::task::spawn_blocking(move || stage_download(&destination))
+                .await
+                .context("Download staging task failed")?
+                .with_context(|| format!("Failed to prepare local file: {local_path}"))?;
+        let (file, staged_path) = staged.into_parts();
+        let mut file = BufWriter::with_capacity(64 * 1024, tokio::fs::File::from_std(file));
 
         let mut byte_stream = response.body;
         let mut total_bytes = 0u64;
@@ -66,12 +67,22 @@ impl S3Client {
         }
 
         file.flush().await.context("Failed to flush file to disk")?;
-
-        let absolute_path = tokio::fs::canonicalize(local_file_path)
-            .await
-            .unwrap_or_else(|_| local_file_path.to_path_buf())
-            .to_string_lossy()
-            .to_string();
+        let file = file.into_inner();
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)
+                .await
+                .context("Failed to preserve download file permissions")?;
+        }
+        drop(file);
+        let absolute_path = destination.to_string_lossy().into_owned();
+        tokio::task::spawn_blocking(move || {
+            staged_path
+                .persist(destination)
+                .map_err(|error| error.error)
+        })
+        .await
+        .context("Download publication task failed")?
+        .with_context(|| format!("Failed to publish completed download: {local_path}"))?;
 
         info!(
             "Object downloaded successfully: {} bytes from s3://{}/{} to {}",
@@ -82,10 +93,107 @@ impl S3Client {
     }
 }
 
+/// Stage next to the destination so publication can replace it atomically.
+/// Resolve existing symlinks to retain the normal file-write behavior.
+fn stage_download(path: &Path) -> Result<(NamedTempFile, PathBuf, Option<Permissions>)> {
+    let filename = path.file_name().context("Download path must name a file")?;
+    let requested_parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(requested_parent)?;
+
+    let (destination, permissions) = match std::fs::symlink_metadata(path) {
+        Ok(_) => {
+            let destination = std::fs::canonicalize(path)?;
+            let metadata = std::fs::metadata(&destination)?;
+            anyhow::ensure!(metadata.is_file(), "Download target must be a regular file");
+            // Check the existing write permissions without truncating the file.
+            std::fs::OpenOptions::new().write(true).open(&destination)?;
+            (destination, Some(metadata.permissions()))
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => (
+            std::fs::canonicalize(requested_parent)?.join(filename),
+            None,
+        ),
+        Err(error) => return Err(error.into()),
+    };
+    let directory = destination
+        .parent()
+        .context("Download target must have a parent directory")?;
+    Ok((NamedTempFile::new_in(directory)?, destination, permissions))
+}
+
 #[cfg(test)]
 mod backend_tests {
     use super::*;
     use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+    #[tokio::test]
+    async fn failed_checksum_preserves_destination_and_removes_staging_file() {
+        let backend = FakeS3::start(|_| {
+            Answer::with_headers(
+                200,
+                "different bytes",
+                [(
+                    "x-amz-checksum-sha256",
+                    "zqI91Lh+iwDRn7nMqu+T6XNTxzU+IHDzuvBa6zmV3/Q=",
+                )],
+            )
+        });
+        let client = S3Client::for_endpoint(backend.endpoint());
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("object.txt");
+        tokio::fs::write(&destination, b"old object").await.unwrap();
+
+        let error = client
+            .download_object_to_file(
+                "bucket",
+                "object.txt",
+                destination.to_str().unwrap(),
+                GetObjectOptions {
+                    checksum_mode: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}")
+                .to_ascii_lowercase()
+                .contains("checksum"),
+            "{error:#}"
+        );
+        assert_eq!(tokio::fs::read(destination).await.unwrap(), b"old object");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn successful_download_replaces_existing_content() {
+        let backend = FakeS3::start(|_| Answer::ok("new"));
+        let client = S3Client::for_endpoint(backend.endpoint());
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("object.txt");
+        tokio::fs::write(&destination, b"longer old object")
+            .await
+            .unwrap();
+        let (bytes, published) = client
+            .download_object_to_file(
+                "bucket",
+                "object.txt",
+                destination.to_str().unwrap(),
+                GetObjectOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bytes, 3);
+        assert_eq!(
+            PathBuf::from(published),
+            destination.canonicalize().unwrap()
+        );
+        assert_eq!(tokio::fs::read(destination).await.unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_download_sends_etag_preconditions_and_get_options() {

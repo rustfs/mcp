@@ -87,17 +87,30 @@ pub(super) fn validate_checksum_algorithm(algorithm: &str) -> Result<()> {
     Ok(())
 }
 
-/// One checksum is negotiated for a multipart upload. Use the value S3 returned.
-pub(super) fn part_checksum(values: [Option<String>; 5]) -> Option<super::Checksum> {
-    CHECKSUM_ALGORITHMS
+/// Prefer the negotiated checksum. Without it, only an unambiguous response
+/// identifies which digest belongs in multipart completion.
+pub(super) fn part_checksum(
+    algorithm: Option<&str>,
+    values: [Option<String>; 5],
+) -> Option<super::Checksum> {
+    let mut returned = CHECKSUM_ALGORITHMS
         .into_iter()
         .zip(values)
-        .find_map(|(algorithm, value)| {
-            value.map(|value| super::Checksum {
-                algorithm: algorithm.into(),
-                value,
-            })
-        })
+        .filter_map(|(name, value)| value.map(|value| (name, value)));
+    let (name, value) = match algorithm {
+        Some(expected) => returned.find(|(name, _)| *name == expected)?,
+        None => {
+            let first = returned.next()?;
+            if returned.next().is_some() {
+                return None;
+            }
+            first
+        }
+    };
+    Some(super::Checksum {
+        algorithm: name.into(),
+        value,
+    })
 }
 
 /// Validate upload options locally before sending a request to S3.

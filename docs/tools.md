@@ -115,6 +115,8 @@ List objects in an S3 bucket with optional prefix filtering, directory-style bro
 
 Retrieve an object from S3 with two operation modes: read content directly or download to a file. Supports byte-range partial reads and conditional reads.
 
+Download mode streams to a temporary file next to the destination and replaces the destination after the body is fully read and any SDK-supported checksum is verified. The destination directory must be writable.
+
 **Parameters:**
 
 - `bucket_name` (string): Source S3 bucket

@@ -38,19 +38,16 @@ impl S3Client {
         bucket_name: &str,
         object_key: &str,
         upload_id: &str,
-        parts: Vec<(i32, String)>,
+        mut parts: Vec<(i32, String)>,
     ) -> Result<CompletedMultipartResult> {
-        let parts = parts
-            .into_iter()
-            .map(|(number, etag)| {
-                CompletedPart::builder()
-                    .part_number(number)
-                    .e_tag(etag)
-                    .build()
-            })
-            .collect();
-        self.send_complete_multipart(bucket_name, object_key, upload_id, parts)
-            .await
+        parts.sort_unstable_by_key(|(number, _)| *number);
+        self.complete_sorted_multipart_parts(
+            bucket_name,
+            object_key,
+            upload_id,
+            parts.into_iter().map(|(number, etag)| (number, etag, None)),
+        )
+        .await
     }
 
     /// Complete an upload using the checksums returned when its parts were uploaded.
@@ -59,36 +56,20 @@ impl S3Client {
         bucket_name: &str,
         object_key: &str,
         upload_id: &str,
-        parts: Vec<(i32, String, Option<Checksum>)>,
+        mut parts: Vec<(i32, String, Option<Checksum>)>,
     ) -> Result<CompletedMultipartResult> {
-        let parts = parts.into_iter().map(|(number, etag, checksum)| {
-            let part = CompletedPart::builder().part_number(number).e_tag(etag);
-            let part = match checksum {
-                None => part,
-                Some(Checksum { algorithm, value }) => {
-                    anyhow::ensure!(!value.is_empty(), "Part {number} checksum is empty");
-                    match algorithm.as_str() {
-                        "CRC32" => part.checksum_crc32(value),
-                        "CRC32C" => part.checksum_crc32_c(value),
-                        "CRC64NVME" => part.checksum_crc64_nvme(value),
-                        "SHA1" => part.checksum_sha1(value),
-                        "SHA256" => part.checksum_sha256(value),
-                        _ => anyhow::bail!("Unsupported multipart checksum algorithm '{algorithm}' for part {number}"),
-                    }
-                }
-            };
-            Ok(part.build())
-        }).collect::<Result<Vec<_>>>()?;
-        self.send_complete_multipart(bucket_name, object_key, upload_id, parts)
+        parts.sort_unstable_by_key(|(number, _, _)| *number);
+        self.complete_sorted_multipart_parts(bucket_name, object_key, upload_id, parts.into_iter())
             .await
     }
 
-    async fn send_complete_multipart(
+    /// Consume a part-number-ordered iterator and build the SDK input once.
+    pub(crate) async fn complete_sorted_multipart_parts(
         &self,
         bucket_name: &str,
         object_key: &str,
         upload_id: &str,
-        mut parts: Vec<CompletedPart>,
+        parts: impl ExactSizeIterator<Item = (i32, String, Option<Checksum>)> + Send,
     ) -> Result<CompletedMultipartResult> {
         info!(
             "Completing multipart upload '{}' with {} part(s): s3://{}/{}",
@@ -98,20 +79,7 @@ impl S3Client {
             object_key
         );
 
-        if parts.is_empty() {
-            anyhow::bail!("No parts provided; at least one uploaded part is required");
-        }
-
-        for part in &parts {
-            ensure_part_number(part.part_number().unwrap_or_default())?;
-        }
-        parts.sort_unstable_by_key(CompletedPart::part_number);
-        anyhow::ensure!(
-            parts
-                .windows(2)
-                .all(|pair| pair[0].part_number() != pair[1].part_number()),
-            "Multipart completion contains a duplicate part number"
-        );
+        let parts = build_sorted_parts(parts)?;
         let completed_upload = CompletedMultipartUpload::builder()
             .set_parts(Some(parts))
             .build();
@@ -134,11 +102,46 @@ impl S3Client {
         Ok(CompletedMultipartResult {
             bucket: bucket_name.to_string(),
             key: object_key.to_string(),
-            location: response.location().map(|l| l.to_string()),
-            etag: response.e_tag().map(|e| e.to_string()),
-            version_id: response.version_id().map(|v| v.to_string()),
+            location: response.location,
+            etag: response.e_tag,
+            version_id: response.version_id,
         })
     }
+}
+
+fn build_sorted_parts(
+    parts: impl ExactSizeIterator<Item = (i32, String, Option<Checksum>)>,
+) -> Result<Vec<CompletedPart>> {
+    anyhow::ensure!(
+        parts.len() != 0,
+        "No parts provided; at least one uploaded part is required"
+    );
+    let mut previous = 0;
+    let mut completed = Vec::with_capacity(parts.len());
+    for (number, etag, checksum) in parts {
+        if number <= previous {
+            ensure_part_number(number)?;
+            anyhow::bail!("Multipart completion contains a duplicate or out-of-order part number");
+        }
+        previous = number;
+        let mut part = CompletedPart::builder().part_number(number).e_tag(etag);
+        if let Some(Checksum { algorithm, value }) = checksum {
+            anyhow::ensure!(!value.is_empty(), "Part {number} checksum is empty");
+            part = match algorithm.as_str() {
+                "CRC32" => part.checksum_crc32(value),
+                "CRC32C" => part.checksum_crc32_c(value),
+                "CRC64NVME" => part.checksum_crc64_nvme(value),
+                "SHA1" => part.checksum_sha1(value),
+                "SHA256" => part.checksum_sha256(value),
+                _ => anyhow::bail!(
+                    "Unsupported multipart checksum algorithm '{algorithm}' for part {number}"
+                ),
+            };
+        }
+        completed.push(part.build());
+    }
+    ensure_part_number(previous)?;
+    Ok(completed)
 }
 
 #[cfg(test)]

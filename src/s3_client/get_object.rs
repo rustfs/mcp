@@ -20,6 +20,18 @@ use tracing::{debug, info};
 use super::S3Client;
 use super::types::{DetectedFileType, GetObjectOptions, GetObjectResult};
 
+pub(crate) enum InlineObjectContent {
+    Text(String),
+    InvalidUtf8,
+    NonText(String),
+}
+
+pub(crate) struct InlineObject {
+    pub content: InlineObjectContent,
+    pub content_type: String,
+    pub size: usize,
+}
+
 impl S3Client {
     /// Fetch object content and metadata from S3.
     pub async fn get_object(
@@ -28,23 +40,72 @@ impl S3Client {
         object_key: &str,
         options: GetObjectOptions,
     ) -> Result<GetObjectResult> {
-        self.read_object_content(bucket_name, object_key, options, true)
-            .await
+        let (response, content) = self
+            .read_bounded_object(bucket_name, object_key, options)
+            .await?;
+        let content_type = response
+            .content_type
+            .unwrap_or_else(|| "application/octet-stream".to_string());
+        let detected_type = Self::detect_file_type(Some(&content_type), &content);
+        let text_content = if matches!(detected_type, DetectedFileType::Text) {
+            std::str::from_utf8(&content).ok().map(str::to_owned)
+        } else {
+            None
+        };
+        Ok(GetObjectResult {
+            bucket: bucket_name.to_string(),
+            key: object_key.to_string(),
+            content_type,
+            content_length: content.len() as u64,
+            last_modified: response.last_modified.and_then(|date| {
+                date.fmt(aws_sdk_s3::primitives::DateTimeFormat::DateTime)
+                    .ok()
+            }),
+            etag: response.e_tag,
+            version_id: response.version_id,
+            detected_type,
+            content: Some(content),
+            text_content,
+        })
     }
 
-    /// The MCP read path needs text and type information, so it can reuse
-    /// the received buffer. Public library callers also receive the raw bytes.
-    pub(crate) async fn read_object_content(
+    /// Project a bounded GET into the content and metadata used by MCP read mode.
+    pub(crate) async fn read_inline_object(
         &self,
         bucket_name: &str,
         object_key: &str,
         options: GetObjectOptions,
-        retain_raw: bool,
-    ) -> Result<GetObjectResult> {
+    ) -> Result<InlineObject> {
+        let (response, content) = self
+            .read_bounded_object(bucket_name, object_key, options)
+            .await?;
+        let size = content.len();
+        let content_type = response
+            .content_type
+            .unwrap_or_else(|| "application/octet-stream".to_string());
+        let content = match Self::detect_file_type(Some(&content_type), &content) {
+            DetectedFileType::Text => String::from_utf8(content)
+                .map(InlineObjectContent::Text)
+                .unwrap_or(InlineObjectContent::InvalidUtf8),
+            DetectedFileType::NonText(mime) => InlineObjectContent::NonText(mime),
+        };
+        Ok(InlineObject {
+            content,
+            content_type,
+            size,
+        })
+    }
+
+    async fn read_bounded_object(
+        &self,
+        bucket_name: &str,
+        object_key: &str,
+        options: GetObjectOptions,
+    ) -> Result<(GetObjectOutput, Vec<u8>)> {
         info!("Getting object: s3://{}/{}", bucket_name, object_key);
 
         let max_size = options.max_content_size.unwrap_or(10 * 1024 * 1024);
-        let response = self
+        let mut response = self
             .send_get_object(bucket_name, object_key, options)
             .await?;
         let declared_size = response
@@ -58,9 +119,8 @@ impl S3Client {
         // lengths grow as data arrives.
         let initial_capacity = declared_size.unwrap_or_default().min(1024 * 1024) as usize;
         let mut content = Vec::with_capacity(initial_capacity);
-        let mut byte_stream = response.body;
-
-        while let Some(chunk) = byte_stream
+        while let Some(chunk) = response
+            .body
             .try_next()
             .await
             .context("Failed to read object content")?
@@ -71,49 +131,13 @@ impl S3Client {
             content.extend_from_slice(&chunk);
         }
 
-        let content_length = content.len() as u64;
-        let content_type = response
-            .content_type
-            .unwrap_or_else(|| "application/octet-stream".to_string());
-        let detected_type = Self::detect_file_type(Some(&content_type), &content);
-        debug!("Detected file type: {detected_type:?}");
-
-        let is_text = matches!(detected_type, DetectedFileType::Text);
-        let (content, text_content) = if retain_raw {
-            let text = if is_text {
-                std::str::from_utf8(&content).ok().map(str::to_owned)
-            } else {
-                None
-            };
-            (Some(content), text)
-        } else if is_text {
-            (None, String::from_utf8(content).ok())
-        } else {
-            (None, None)
-        };
-
-        let result = GetObjectResult {
-            bucket: bucket_name.to_string(),
-            key: object_key.to_string(),
-            content_type,
-            content_length,
-            last_modified: response.last_modified.and_then(|date| {
-                date.fmt(aws_sdk_s3::primitives::DateTimeFormat::DateTime)
-                    .ok()
-            }),
-            etag: response.e_tag,
-            version_id: response.version_id,
-            detected_type,
-            content,
-            text_content,
-        };
-
-        info!(
+        debug!(
             "Object retrieved successfully: {} bytes from s3://{}/{}",
-            result.content_length, bucket_name, object_key
+            content.len(),
+            bucket_name,
+            object_key
         );
-
-        Ok(result)
+        Ok((response, content))
     }
 
     /// Build the same validated GET for memory reads and file downloads.
@@ -299,11 +323,11 @@ mod body_tests {
         assert_eq!(public.text_content.as_deref(), Some("hello"));
         assert_eq!(public.content_length, 5);
         let mcp = client
-            .read_object_content("bucket", "chunked", options, false)
+            .read_inline_object("bucket", "chunked", options)
             .await
             .unwrap();
-        assert!(mcp.content.is_none());
-        assert_eq!(mcp.text_content, public.text_content);
+        assert_eq!(mcp.size, 5);
+        assert!(matches!(mcp.content, InlineObjectContent::Text(text) if text == "hello"));
     }
 }
 

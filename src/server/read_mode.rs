@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::s3_client::DetectedFileType;
+use crate::s3_client::InlineObjectContent;
 use std::fmt::Write as _;
 use tracing::{debug, error};
 
@@ -42,56 +42,51 @@ impl RustfsMcpServer {
         let options = req.take_s3_options();
         match self
             .s3_client
-            .read_object_content(&req.bucket_name, &req.object_key, options, false)
+            .read_inline_object(&req.bucket_name, &req.object_key, options)
             .await
         {
             Ok(result) => {
                 debug!(
                     "Successfully retrieved object s3://{}/{} ({} bytes)",
-                    req.bucket_name, req.object_key, result.content_length
+                    req.bucket_name, req.object_key, result.size
                 );
 
-                match result.detected_type {
-                    DetectedFileType::Text => {
-                        if let Some(ref text_content) = result.text_content {
-                            let mut result_text = format!(
-                                "✅ **Text file content retrieved!**\n\n\
+                match result.content {
+                    InlineObjectContent::Text(text_content) => {
+                        let mut result_text = format!(
+                            "✅ **Text file content retrieved!**\n\n\
                                  **S3 Location:** s3://{}/{}\n",
-                                result.bucket, result.key
-                            );
-                            if let Some(ref range) = req.range {
-                                result_text
-                                    .push_str(&format!("**Range:** {range} (partial read)\n"));
-                            }
-                            write!(
-                                result_text,
-                                "**File Size:** {} bytes\n\
+                            req.bucket_name, req.object_key
+                        );
+                        if let Some(ref range) = req.range {
+                            result_text.push_str(&format!("**Range:** {range} (partial read)\n"));
+                        }
+                        write!(
+                            result_text,
+                            "**File Size:** {} bytes\n\
                                  **Content Type:** {}\n\n\
                                  **Content:**\n```\n",
-                                result.content_length, result.content_type
-                            )
-                            .expect("writing to a String cannot fail");
-                            let closing_fence = "\n```";
-                            result_text.reserve(text_content.len() + closing_fence.len());
-                            result_text.push_str(text_content);
-                            result_text.push_str(closing_fence);
-                            result_text
-                        } else {
-                            format!(
-                                "⚠️ **Text file detected but content could not be decoded!**\n\n\
+                            result.size, result.content_type
+                        )
+                        .expect("writing to a String cannot fail");
+                        let closing_fence = "\n```";
+                        result_text.reserve(text_content.len() + closing_fence.len());
+                        result_text.push_str(&text_content);
+                        result_text.push_str(closing_fence);
+                        result_text
+                    }
+                    InlineObjectContent::InvalidUtf8 => {
+                        format!(
+                            "⚠️ **Text file detected but content could not be decoded!**\n\n\
                                  **S3 Location:** s3://{}/{}\n\
                                  **File Size:** {} bytes\n\
                                  **Content Type:** {}\n\n\
                                  **Note:** Could not decode file as UTF-8 text. \
                                  Try using download mode instead.",
-                                result.bucket,
-                                result.key,
-                                result.content_length,
-                                result.content_type
-                            )
-                        }
+                            req.bucket_name, req.object_key, result.size, result.content_type
+                        )
                     }
-                    DetectedFileType::NonText(ref mime_type) => {
+                    InlineObjectContent::NonText(mime_type) => {
                         let file_category = if mime_type.starts_with("image/") {
                             "Image"
                         } else if mime_type.starts_with("audio/") {
@@ -110,12 +105,12 @@ impl RustfsMcpServer {
                              **Note:** This file type cannot be displayed as text.\n\
                              Please use download mode to save it to a local file:\n\n\
                              ```json\n{{\n  \"mode\": \"download\",\n  \"local_path\": \"/path/to/save/file\"\n}}\n```",
-                            result.bucket,
-                            result.key,
+                            req.bucket_name,
+                            req.object_key,
                             file_category,
                             mime_type,
-                            result.content_length,
-                            result.content_length as f64 / 1_048_576.0
+                            result.size,
+                            result.size as f64 / 1_048_576.0
                         )
                     }
                 }

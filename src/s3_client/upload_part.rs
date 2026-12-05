@@ -128,13 +128,16 @@ impl S3Client {
         let etag = response
             .e_tag
             .context("S3 did not return an ETag for the uploaded part")?;
-        let checksum = super::upload_options::part_checksum([
-            response.checksum_crc32,
-            response.checksum_crc32_c,
-            response.checksum_sha1,
-            response.checksum_sha256,
-            response.checksum_crc64_nvme,
-        ]);
+        let checksum = super::upload_options::part_checksum(
+            options.checksum_algorithm.as_deref(),
+            [
+                response.checksum_crc32,
+                response.checksum_crc32_c,
+                response.checksum_sha1,
+                response.checksum_sha256,
+                response.checksum_crc64_nvme,
+            ],
+        );
 
         info!(
             "Part {} uploaded successfully ({} bytes, ETag {})",
