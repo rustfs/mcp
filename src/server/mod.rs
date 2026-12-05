@@ -4561,7 +4561,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Mint temporary STS credentials (AssumeRole) valid for 15 minutes to 12 hours. The credentials inherit the caller's permissions, optionally narrowed by an inline session policy; RustFS derives the role from the calling user and ignores the role ARN. Not available in read-only mode",
+        description = "Mint temporary STS credentials (AssumeRole) valid for 15 minutes to 12 hours. The credentials inherit the caller's permissions, optionally narrowed by an inline session policy; RustFS derives the role from the calling user and ignores the role ARN. Not available in read-only mode or on a server started with --allowed-buckets",
         annotations(destructive_hint = false)
     )]
     pub async fn assume_role(&self, Parameters(req): Parameters<AssumeRoleRequest>) -> String {
@@ -4590,25 +4590,31 @@ impl RustfsMcpServer {
             .role_session_name
             .clone()
             .unwrap_or_else(|| crate::s3_client::DEFAULT_SESSION_NAME.to_string());
-        let policy_json = req
-            .policy
-            .as_ref()
-            .map(|policy| serde_json::to_string(policy).expect("a map serializes"));
-        if let Some(policy) = &policy_json
-            && serde_json::from_str::<serde_json::Value>(policy).is_err()
-        {
-            return "❌ **Invalid policy**\n\n\
-                 The inline session policy must be a JSON policy document \
-                 (an object with Version and Statement)."
-                .to_string();
-        }
+        // The policy is checked before anything is sent: a backend that
+        // refuses it names no field, and RustFS accepts one without a
+        // statement by minting credentials that can do nothing.
+        let policy = match &req.policy {
+            Some(policy) => match crate::s3_client::session_policy_document(policy) {
+                Ok(document) => Some(document),
+                Err(error) => {
+                    return format!(
+                        "❌ **Invalid session policy**\n\n\
+                             **Error:** {error:#}\n\n\
+                             Pass a JSON policy document with `Version` (\"2012-10-17\") and a \
+                             `Statement` array, at most {} characters as sent.",
+                        crate::s3_client::MAX_SESSION_POLICY_CHARS
+                    );
+                }
+            },
+            None => None,
+        };
 
         match crate::s3_client::assume_role(
             self.config(),
             duration_seconds,
             &role_arn,
             &role_session_name,
-            policy_json.as_deref(),
+            policy.as_deref(),
         )
         .await
         {
@@ -4636,14 +4642,32 @@ impl RustfsMcpServer {
             }
             Err(e) => {
                 error!("Failed to assume role: {:?}", e);
+                let config = self.config();
+                let mut causes = String::from(
+                    "• The storage backend does not serve the STS query API on its endpoint\n\
+                     • The caller's policy does not allow sts:AssumeRole\n\
+                     • The backend refused the session policy: RustFS takes Version \
+                     \"2012-10-17\" only and needs Effect and Resource in every statement\n",
+                );
+                if config.normalized_session_token().is_some() {
+                    causes.push_str(
+                        "• This server was started with --session-token: RustFS answers an \
+                         AssumeRole made with temporary credentials with AccessDenied, so \
+                         temporary credentials cannot mint credentials of their own\n",
+                    );
+                }
+                if config.endpoint_url.is_none() {
+                    causes.push_str(&format!(
+                        "• No --endpoint-url is configured, so the request went to AWS STS \
+                         (sts.{}.amazonaws.com), not to a storage backend\n",
+                        config.region
+                    ));
+                }
+                causes.push_str("• AWS credentials lack permission or the endpoint is unreachable");
                 format!(
                     "❌ **Failed to mint temporary credentials**\n\n\
                      **Error:** {:#}\n\n\
-                     **Possible causes:**\n\
-                     • The storage backend does not serve the STS query API on its endpoint\n\
-                     • The caller's policy does not allow sts:AssumeRole\n\
-                     • An inline session policy is malformed or refused\n\
-                     • AWS credentials lack permission or the endpoint is unreachable",
+                     **Possible causes:**\n{causes}",
                     e
                 )
             }
@@ -6640,7 +6664,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: create an IAM user (or update one) with a secret key and enabled/disabled status. The secret travels in the tool call - share it carefully. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: create an IAM user (or update one) with a secret key and enabled/disabled status. The secret travels in the tool call - share it carefully. Needs --enable-admin and admin-grade credentials. Unavailable with --allowed-buckets",
         annotations(destructive_hint = true, idempotent_hint = true)
     )]
     pub async fn admin_add_user(&self, Parameters(req): Parameters<AdminAddUserRequest>) -> String {

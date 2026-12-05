@@ -25,6 +25,8 @@ use anyhow::{Context, Result};
 use aws_sdk_sts::config::{BehaviorVersion, Credentials, Region};
 use aws_smithy_http_client::Builder as SmithyHttpClientBuilder;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
 use tracing::{debug, info};
 
 use crate::config::Config;
@@ -32,6 +34,11 @@ use crate::config::Config;
 /// The window of durations the STS backends accept (RustFS clamps into it).
 pub const MIN_DURATION_SECONDS: i32 = 900;
 pub const MAX_DURATION_SECONDS: i32 = 43200;
+
+/// The longest session policy a backend takes, in characters of the JSON
+/// document: AWS STS caps its `Policy` parameter at 2048, and RustFS
+/// answers a longer one with "policy too large".
+pub const MAX_SESSION_POLICY_CHARS: usize = 2048;
 
 /// The role ARN sent when the caller does not name one: the S3 default
 /// shape. RustFS derives the role from the calling user and ignores it.
@@ -41,24 +48,100 @@ pub const DEFAULT_ROLE_ARN: &str = "arn:aws:iam::123456789012:role/rustfs-mcp";
 pub const DEFAULT_SESSION_NAME: &str = "rustfs-mcp";
 
 /// The temporary credentials an STS `AssumeRole` minted.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct StsCredentials {
     pub access_key_id: String,
     pub secret_access_key: String,
     pub session_token: String,
     /// ISO 8601 moment the credentials expire at.
     pub expiration: Option<String>,
-    /// The duration the backend actually granted, which can differ from
-    /// the requested one (RustFS clamps into 900..=43200 seconds).
-    pub duration_seconds: Option<i32>,
+}
+
+/// The access key names the credentials; the secret and the token are
+/// what makes them credentials, so a log line showing them shows nothing
+/// that could be used.
+impl std::fmt::Debug for StsCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StsCredentials")
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &"[redacted]")
+            .field("session_token", &"[redacted]")
+            .field("expiration", &self.expiration)
+            .finish()
+    }
+}
+
+/// Validate an inline session policy and render the JSON document the
+/// request carries.
+///
+/// The check covers what every backend requires — a `Version`, a
+/// `Statement`, and nothing else at the top level — because the backends
+/// that refuse a broken policy often name no field ("invalid policy"), and
+/// because RustFS *accepts* a policy without any statement: it mints
+/// credentials that can do nothing. A single statement written as an
+/// object is sent as a one-element array; AWS STS reads both spellings,
+/// RustFS only the array.
+pub fn session_policy_document(policy: &BTreeMap<String, Value>) -> Result<String> {
+    let unknown: Vec<&str> = policy
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !matches!(*key, "Version" | "Id" | "ID" | "Statement"))
+        .collect();
+    if !unknown.is_empty() {
+        anyhow::bail!(
+            "Invalid policy: unknown top-level key '{}' (a session policy carries Version, \
+             Statement, and optionally Id)",
+            unknown.join("', '")
+        );
+    }
+
+    let version = policy
+        .get("Version")
+        .and_then(Value::as_str)
+        .filter(|version| !version.is_empty());
+    if version.is_none() {
+        anyhow::bail!("Invalid policy: 'Version' must be a non-empty string, e.g. \"2012-10-17\"");
+    }
+
+    let statements = match policy.get("Statement") {
+        Some(Value::Array(statements)) if !statements.is_empty() => statements.clone(),
+        Some(statement @ Value::Object(_)) => vec![statement.clone()],
+        Some(Value::Array(_)) | None => anyhow::bail!(
+            "Invalid policy: it carries no statement, which RustFS accepts by minting \
+             credentials that can do nothing"
+        ),
+        Some(_) => {
+            anyhow::bail!("Invalid policy: 'Statement' must be an object or an array of objects")
+        }
+    };
+    if let Some(statement) = statements.iter().find(|statement| !statement.is_object()) {
+        anyhow::bail!(
+            "Invalid policy: every element of 'Statement' must be an object, not {statement}"
+        );
+    }
+
+    let mut document = policy.clone();
+    document.insert("Statement".to_string(), Value::Array(statements));
+    let document =
+        serde_json::to_string(&document).context("Failed to render the session policy")?;
+    if document.chars().count() > MAX_SESSION_POLICY_CHARS {
+        anyhow::bail!(
+            "Invalid policy: it is {} characters long as sent, and the limit is \
+             {MAX_SESSION_POLICY_CHARS}",
+            document.chars().count()
+        );
+    }
+    Ok(document)
 }
 
 /// Mint temporary credentials with STS `AssumeRole`.
 ///
 /// `duration_seconds` is clamped locally into the window every backend
-/// accepts; `policy` is an inline session policy document (a JSON object
-/// with `Version` and `Statement`) that narrows the credentials below the
-/// caller's own permissions.
+/// accepts; `policy` is an inline session policy document as
+/// [`session_policy_document`] renders it, narrowing the credentials
+/// below the caller's own permissions. Without an endpoint in `config`
+/// the request goes to AWS STS; a backend that serves the STS query API
+/// on its own endpoint, as RustFS does, is addressed through it.
 pub async fn assume_role(
     config: &Config,
     duration_seconds: i32,
@@ -106,37 +189,35 @@ pub async fn assume_role(
     }
 
     debug!("Executing the STS AssumeRole request");
-    let output = request
-        .send()
-        .await
-        .context("Failed to assume the role: the storage backend refused the STS request")?;
+    let output = request.send().await.context("Failed to assume the role")?;
 
     let credentials = output
         .credentials()
         .context("The STS answer carried no credentials")?;
 
-    // The granted expiration implies the granted duration; the tool
-    // reports the moment itself and lets the caller compute the rest.
-    let granted = Some(
-        credentials
-            .expiration()
-            .fmt(aws_sdk_sts::primitives::DateTimeFormat::DateTime)
-            .unwrap_or_default(),
-    );
-
     let sts = StsCredentials {
         access_key_id: credentials.access_key_id().to_string(),
         secret_access_key: credentials.secret_access_key().to_string(),
         session_token: credentials.session_token().to_string(),
-        expiration: granted,
-        duration_seconds: None,
+        expiration: reported_expiration(credentials),
     };
 
-    info!(
-        "Temporary credentials minted (valid for {}s)",
-        sts.duration_seconds.unwrap_or(duration_seconds)
-    );
+    info!("Temporary credentials minted (valid for {duration_seconds}s)");
     Ok(sts)
+}
+
+/// The expiration the backend reported, as text. The SDK takes the
+/// expiration for always present and fills in the epoch when the answer
+/// carries none: that is "not reported", not a moment in 1970.
+fn reported_expiration(credentials: &aws_sdk_sts::types::Credentials) -> Option<String> {
+    let expiration = credentials.expiration();
+    (expiration.secs() > 0 || expiration.subsec_nanos() > 0)
+        .then(|| {
+            expiration
+                .fmt(aws_sdk_sts::primitives::DateTimeFormat::DateTime)
+                .ok()
+        })
+        .flatten()
 }
 
 #[cfg(test)]
@@ -188,31 +269,218 @@ mod backend_tests {
         assert!(body.contains("RoleSessionName=rustfs-mcp"), "{body}");
     }
 
+    /// The clamping happens before the request, so a caller asking for
+    /// 60 seconds gets the backend's minimum instead of an error. The
+    /// request goes to the in-process endpoint: this test used to call
+    /// the real AWS STS with the default endpoint.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_duration_clamps_into_the_accepted_window() {
+        for (requested, sent) in [(60, 900), (43201, 43200), (3600, 3600)] {
+            let endpoint = FakeS3::start(|_| {
+                Answer::ok(
+                    "<AssumeRoleResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\">\
+                     <AssumeRoleResult><Credentials>\
+                     <AccessKeyId>ASIAEXAMPLE</AccessKeyId>\
+                     <SecretAccessKey>secret</SecretAccessKey>\
+                     <SessionToken>token</SessionToken>\
+                     </Credentials></AssumeRoleResult></AssumeRoleResponse>",
+                )
+            });
+            let config = Config {
+                access_key_id: Some("key".to_string()),
+                secret_access_key: Some("secret".to_string()),
+                endpoint_url: Some(endpoint.endpoint().to_string()),
+                force_path_style: true,
+                ..Config::default()
+            };
+
+            let credentials = assume_role(
+                &config,
+                requested,
+                DEFAULT_ROLE_ARN,
+                DEFAULT_SESSION_NAME,
+                None,
+            )
+            .await
+            .unwrap();
+            // No expiration in the answer is no expiration, not an empty one.
+            assert_eq!(credentials.expiration, None);
+
+            let body = endpoint.requests()[0].body_text();
+            assert!(body.contains(&format!("DurationSeconds={sent}")), "{body}");
+        }
+    }
+
+    /// The credentials do not show their secret or their token to a log.
     #[test]
-    fn test_duration_clamps_into_the_accepted_window() {
-        // The clamping happens before the request, so a caller asking for
-        // 60 seconds gets the backend's minimum instead of an error.
+    fn test_credentials_are_redacted_in_debug_output() {
+        let credentials = StsCredentials {
+            access_key_id: "ASIAEXAMPLE".to_string(),
+            secret_access_key: "the-secret-key".to_string(),
+            session_token: "the-session-token".to_string(),
+            expiration: Some("2030-01-01T00:00:00Z".to_string()),
+        };
+
+        let shown = format!("{credentials:?} {credentials:#?}");
+        assert!(shown.contains("ASIAEXAMPLE"), "{shown}");
+        assert!(shown.contains("2030-01-01T00:00:00Z"), "{shown}");
+        assert!(shown.contains("[redacted]"), "{shown}");
+        assert!(!shown.contains("the-secret-key"), "{shown}");
+        assert!(!shown.contains("the-session-token"), "{shown}");
+    }
+
+    fn policy(json: serde_json::Value) -> BTreeMap<String, Value> {
+        serde_json::from_value(json).expect("a policy object")
+    }
+
+    /// A session policy is rendered as the document every backend takes,
+    /// and one that would not narrow anything is refused.
+    #[test]
+    fn test_session_policy_is_rendered_and_its_gaps_are_refused() {
+        let statement = serde_json::json!({
+            "Effect": "Allow",
+            "Action": "s3:ListBucket",
+            "Resource": "arn:aws:s3:::reports"
+        });
+
+        // An array of statements goes out as it came, compact.
+        let document = session_policy_document(&policy(serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [statement]
+        })))
+        .unwrap();
+        assert_eq!(
+            document,
+            "{\"Statement\":[{\"Action\":\"s3:ListBucket\",\"Effect\":\"Allow\",\
+             \"Resource\":\"arn:aws:s3:::reports\"}],\"Version\":\"2012-10-17\"}"
+        );
+
+        // A single statement written as an object is sent as an array: AWS
+        // STS reads both spellings, RustFS only the array.
+        let document = session_policy_document(&policy(serde_json::json!({
+            "Version": "2012-10-17",
+            "Id": "narrow-to-listing",
+            "Statement": statement
+        })))
+        .unwrap();
+        assert!(
+            document.starts_with("{\"Id\":\"narrow-to-listing\",\"Statement\":[{"),
+            "{document}"
+        );
+
+        for (json, reason) in [
+            (
+                serde_json::json!({"Version": "2012-10-17"}),
+                "it carries no statement",
+            ),
+            (
+                serde_json::json!({"Version": "2012-10-17", "Statement": []}),
+                "it carries no statement",
+            ),
+            (
+                serde_json::json!({"Statement": [statement]}),
+                "'Version' must be a non-empty string",
+            ),
+            (
+                serde_json::json!({"Version": "", "Statement": [statement]}),
+                "'Version' must be a non-empty string",
+            ),
+            (
+                serde_json::json!({"Version": 2012, "Statement": [statement]}),
+                "'Version' must be a non-empty string",
+            ),
+            (
+                serde_json::json!({"Version": "2012-10-17", "Statement": "allow"}),
+                "'Statement' must be an object or an array of objects",
+            ),
+            (
+                serde_json::json!({"Version": "2012-10-17", "Statement": [statement, "allow"]}),
+                "every element of 'Statement' must be an object, not \"allow\"",
+            ),
+            (
+                serde_json::json!({"Version": "2012-10-17", "Statement": [statement], "Effect": "Allow"}),
+                "unknown top-level key 'Effect'",
+            ),
+        ] {
+            let error = format!(
+                "{:#}",
+                session_policy_document(&policy(json)).expect_err("the policy is refused")
+            );
+            assert!(
+                error.contains(&format!("Invalid policy: {reason}")),
+                "{error}"
+            );
+        }
+
+        // The limit counts the characters of the document as it is sent.
+        let long = serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [statement, {"Effect": "Allow", "Action": "s3:GetObject",
+                                      "Resource": "x".repeat(MAX_SESSION_POLICY_CHARS)}]
+        });
+        let error = format!(
+            "{:#}",
+            session_policy_document(&policy(long)).expect_err("the policy is refused")
+        );
+        assert!(
+            error.contains(&format!("the limit is {MAX_SESSION_POLICY_CHARS}")),
+            "{error}"
+        );
+        let fits = serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [statement, {"Effect": "Allow", "Action": "s3:GetObject",
+                                      "Resource": "x".repeat(MAX_SESSION_POLICY_CHARS - 200)}]
+        });
+        assert!(session_policy_document(&policy(fits)).is_ok());
+    }
+
+    /// The session policy travels with the request, as the document the
+    /// validation rendered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_session_policy_travels_with_the_request() {
+        let endpoint = FakeS3::start(|_| {
+            Answer::ok(
+                "<AssumeRoleResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\">\
+                 <AssumeRoleResult><Credentials>\
+                 <AccessKeyId>ASIAEXAMPLE</AccessKeyId>\
+                 <SecretAccessKey>secret</SecretAccessKey>\
+                 <SessionToken>token</SessionToken>\
+                 </Credentials></AssumeRoleResult></AssumeRoleResponse>",
+            )
+        });
         let config = Config {
             access_key_id: Some("key".to_string()),
             secret_access_key: Some("secret".to_string()),
+            endpoint_url: Some(endpoint.endpoint().to_string()),
+            force_path_style: true,
             ..Config::default()
         };
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let outcome = runtime.block_on(assume_role(
+        let document = session_policy_document(&policy(
+            serde_json::json!({"Version": "2012-10-17", "Statement": statement()}),
+        ))
+        .unwrap();
+
+        assume_role(
             &config,
-            60,
+            3600,
             DEFAULT_ROLE_ARN,
             DEFAULT_SESSION_NAME,
-            None,
-        ));
-        let error = match outcome {
-            Ok(credentials) => panic!("the default endpoint minted {credentials:?}"),
-            Err(error) => error,
-        };
-        // The failure is the network call, not a duration rejection.
+            Some(&document),
+        )
+        .await
+        .unwrap();
+
+        let body = endpoint.requests()[0].body_text();
         assert!(
-            error.to_string().contains("Failed to assume the role"),
-            "{error}"
+            body.contains(&format!(
+                "Policy={}",
+                urlencoding::encode("{\"Statement\":[{\"Action\":\"s3:ListBucket\"")
+            )),
+            "{body}"
         );
+    }
+
+    fn statement() -> serde_json::Value {
+        serde_json::json!({"Effect": "Allow", "Action": "s3:ListBucket", "Resource": "*"})
     }
 }

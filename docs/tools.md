@@ -1077,21 +1077,23 @@ Remove the ownership controls from a bucket, so it falls back to the ownership b
 
 ### `assume_role`
 
-Mint temporary STS credentials with `AssumeRole`: the credentials carry the calling user's permissions — optionally narrowed by an inline session policy — until they expire. Pass them to another `rustfs-mcp` instance with `--session-token`, or to any S3 client, without embedding the long-lived credentials. RustFS serves the STS query API on its S3 endpoint and derives the role from the calling user, so the role ARN is only required by the AWS STS shape and ignored there; MinIO and AWS S3 need a policy allowing `sts:AssumeRole` and, on AWS, a real role ARN.
+Mint temporary STS credentials with `AssumeRole`: the credentials carry the calling user's permissions — narrowed by an inline session policy when one is given, which RustFS enforces on every later call made with them — until they expire. Pass them to another `rustfs-mcp` instance with `--session-token`, or to any S3 client, without embedding the long-lived credentials. RustFS serves the STS query API on its S3 endpoint and derives the role from the calling user, so the role ARN is sent for the AWS shape and ignored. The tool is not served in read-only mode, and is refused on a server started with `--allowed-buckets`: the credentials it mints carry the server's own permissions, not the allowlist.
+
+The session policy is checked before anything is sent. RustFS takes `Version` `2012-10-17` only, a `Statement` array, and no other top-level key than `Id` — and it *accepts* a policy without any statement by minting credentials that can do nothing. A single statement written as an object is sent as a one-element array (AWS STS reads both spellings, RustFS only the array); a policy without a statement, with an empty `Version`, with an unknown top-level key, or longer than 2048 characters as sent is refused locally. A failed call names what applies to this server: RustFS answers an `AssumeRole` made with temporary credentials (`--session-token`) with `AccessDenied`, and without `--endpoint-url` the request goes to AWS STS rather than to a storage backend.
 
 **Parameters:**
 
-- `duration_seconds` (number, optional): Validity of the credentials in seconds, 900-43200 (default: 3600); RustFS clamps into this window
+- `duration_seconds` (number, optional): Validity of the credentials in seconds, 900-43200 (default: 3600); a value outside this window is refused
 - `role_arn` (string, optional): Role ARN to assume, e.g. `arn:aws:iam::123456789012:role/probe` (ignored by RustFS; required to be real on AWS S3)
 - `role_session_name` (string, optional): Session name attached to the credentials (default: `rustfs-mcp`)
-- `policy` (object, optional): Inline session policy as a JSON policy document (`Version` + `Statement`) that narrows the credentials below the caller's own permissions
+- `policy` (object, optional): Inline session policy as a JSON policy document that narrows the credentials below the caller's own permissions: `Version` `2012-10-17` and a `Statement` array (a single statement object is accepted), at most 2048 characters as sent
 
 **WARNING: Anyone holding the credentials can use the bucket as this caller until they expire — share them carefully!**
 ---
 
 ## Admin (RustFS, behind --enable-admin)
 
-Six read-only tools talk to the RustFS admin API, a RustFS-only JSON surface served on the same listener as S3 under `/rustfs/admin/...`. The tools require `--enable-admin` and admin-grade credentials. Requests use SigV4 with the S3 credentials, including the session token when present, and RustFS authorizes them with admin IAM actions.
+The admin tools talk to the RustFS admin API, a RustFS-only JSON surface served on the same listener as S3 under `/rustfs/admin/...`. The tools require `--enable-admin` and admin-grade credentials. Requests use SigV4 with the S3 credentials, including the session token when present, and RustFS authorizes them with admin IAM actions. The twenty-eight tools split into nineteen that read — server, cluster, and storage identity, IAM listings and lookups, service-account listings, bucket usage and quota reads, and the tier, remote-target, and notification listings — and nine that change something: users and their policies, policies, service accounts, and bucket quotas. Under `--read-only` only the nineteen reads are served.
 
 Set `--endpoint-url` to the HTTP or HTTPS listener. When it includes a path prefix, the client signs the complete path it sends. Use the listener root for a proxy that strips prefixes before RustFS verifies the signature. For HTTPS, use the system trust store or set `SSL_CERT_FILE` to the PEM bundle for your private CA. The request and response body share a 60-second transport deadline. Each answer includes curated fields and up to 64 KiB of raw JSON, with a notice when the JSON is truncated.
 
@@ -1155,6 +1157,8 @@ Show one IAM user's status, attached policy, groups, and update time.
 - `access_key` (string): Access key of the user
 
 ### `admin_add_user`
+
+This tool is unavailable with `--allowed-buckets` because it can set a user secret that works outside the MCP server.
 
 Create an IAM user, or update an existing one, with a secret key and enabled/disabled status. The secret travels in this call and is not shown again.
 

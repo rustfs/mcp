@@ -84,8 +84,8 @@ pub struct Config {
     #[arg(
         long = "log-level",
         env = "RUST_LOG",
-        default_value = "rustfs_mcp_server=info",
-        help = "Log level configuration"
+        default_value = "rustfs_mcp=info",
+        help = "Tracing filter for the logs (this server's target is rustfs_mcp, e.g. rustfs_mcp=debug; the logs go to stderr)"
     )]
     pub log_level: String,
 
@@ -125,7 +125,7 @@ pub struct Config {
         long = "allowed-buckets",
         env = "RUSTFS_MCP_ALLOWED_BUCKETS",
         value_delimiter = ',',
-        help = "Comma-separated bucket names the tools may touch (e.g. prod-data,dr-assets); every tool call naming another bucket is refused"
+        help = "Comma-separated bucket names the tools may touch (e.g. prod-data,dr-assets); every tool call naming another bucket is refused, and credential management tools (assume_role, admin_add_service_account, admin_add_user) are disabled"
     )]
     pub allowed_buckets: Vec<String>,
 }
@@ -249,7 +249,7 @@ impl Default for Config {
             secret_access_key: None,
             region: "us-east-1".to_string(),
             endpoint_url: None,
-            log_level: "rustfs_mcp_server=info".to_string(),
+            log_level: "rustfs_mcp=info".to_string(),
             force_path_style: false,
             session_token: None,
             read_only: false,
@@ -311,7 +311,7 @@ mod tests {
     fn test_config_default() {
         let config = Config::default();
         assert_eq!(config.region, "us-east-1");
-        assert_eq!(config.log_level, "rustfs_mcp_server=info");
+        assert_eq!(config.log_level, "rustfs_mcp=info");
         assert!(!config.force_path_style);
         assert!(config.access_key_id.is_none());
         assert!(config.secret_access_key.is_none());
@@ -351,5 +351,24 @@ mod tests {
         };
         assert_eq!(blank_token.normalized_session_token(), None);
         assert!(blank_token.normalized_allowed_buckets().is_empty());
+    }
+
+    /// The default log filter names this crate's target. It used to name
+    /// `rustfs_mcp_server`, a former crate name that matches nothing, so a
+    /// server started without `--log-level` logged none of its own lines.
+    #[test]
+    fn test_default_log_filter_names_this_crate() {
+        assert_eq!(Config::default().log_level, "rustfs_mcp=info");
+        assert!(
+            Config::default()
+                .log_level
+                .starts_with(concat!(env!("CARGO_CRATE_NAME"), "="))
+        );
+
+        // The command line agrees with the default unless RUST_LOG says otherwise.
+        if std::env::var_os("RUST_LOG").is_none() {
+            let config = Config::try_parse_from(["rustfs-mcp"]).unwrap();
+            assert_eq!(config.log_level, Config::default().log_level);
+        }
     }
 }
