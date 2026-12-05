@@ -1,4 +1,4 @@
-# RustFS MCP Server — Complete Tools Reference (120 Tools)
+# RustFS MCP Server — Complete Tools Reference (132 Tools)
 
 <p>
   <a href="../README.md">← Back to README (English)</a> ·
@@ -12,16 +12,18 @@
   <a href="./i18n/README.ar.md">العربية</a>
 </p>
 
-This reference documents all **120 tools** (80 S3-compatible, 40 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
+This reference documents all **132 tools** (84 S3-compatible, 48 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
 
 ## MCP Tool Safety Annotations
 
-Every tool carries MCP tool annotations that clients can use to decide which calls need confirmation. Tools that only read (`list_*`, `head_*`, `get_*`) set `readOnlyHint`. Tools that overwrite or delete data set `destructiveHint`, and tools that can be repeated safely set `idempotentHint`. Upload, copy, and delete tools do not claim idempotency: with bucket versioning enabled, a repeated call adds another object version or delete marker. `get_object` is deliberately not marked read-only because its `download` mode writes to the local file system.
+Every tool carries MCP tool annotations that clients can use to decide which calls need confirmation. Tools that only read (`list_*`, `head_*`, `get_*`) set `readOnlyHint`. Tools that overwrite or delete data set `destructiveHint`, and tools that can be repeated safely set `idempotentHint`. Upload, copy, and delete tools do not claim idempotency: with bucket versioning enabled, a repeated call adds another object version or delete marker. `get_object` is deliberately not marked read-only because its `download` mode writes to the local file system. `get_object_torrent` is not marked read-only for the same reason: it writes a caller-chosen local file and can replace an existing one, so a server started with `--read-only` refuses it.
+
+On top of the annotations, the server enforces its own guardrails at every call: `--read-only` hides and refuses everything that changes the storage, `--allowed-buckets` hides the credential tools and holds every bucket argument to its list, and `--denied-tools` hides and refuses the named tools individually (for turning single tools, such as the admin writes, off in a read-write server). A tool that any of these hides disappears from `tools/list` and `tools/get`, and a call to one fails with an error naming the tool and the option to drop.
 
 ## Categories
 
 - **[Bucket Management & Inspection](#bucket-management--inspection)** (5): [`list_buckets`](#list_buckets), [`create_bucket`](#create_bucket), [`delete_bucket`](#delete_bucket), [`head_bucket`](#head_bucket), [`get_bucket_location`](#get_bucket_location)
-- **[Object Operations & Inspection](#object-operations--inspection)** (12): [`list_objects`](#list_objects), [`get_object`](#get_object), [`upload_file`](#upload_file), [`upload_content`](#upload_content), [`copy_object`](#copy_object), [`head_object`](#head_object), [`get_object_attributes`](#get_object_attributes), [`restore_object`](#restore_object), [`select_object_content`](#select_object_content), [`presigned_url`](#presigned_url), [`delete_object`](#delete_object), [`delete_objects`](#delete_objects)
+- **[Object Operations & Inspection](#object-operations--inspection)** (15): [`list_objects`](#list_objects), [`list_objects_v1`](#list_objects_v1), [`get_object`](#get_object), [`get_object_torrent`](#get_object_torrent), [`upload_file`](#upload_file), [`upload_content`](#upload_content), [`copy_object`](#copy_object), [`head_object`](#head_object), [`get_object_attributes`](#get_object_attributes), [`restore_object`](#restore_object), [`select_object_content`](#select_object_content), [`presigned_url`](#presigned_url), [`presigned_post`](#presigned_post), [`delete_object`](#delete_object), [`delete_objects`](#delete_objects)
 - **[Multipart Uploads & Server-Side Assembly](#multipart-uploads--server-side-assembly)** (7): [`initiate_multipart_upload`](#initiate_multipart_upload), [`upload_part`](#upload_part), [`upload_part_copy`](#upload_part_copy), [`list_parts`](#list_parts), [`list_multipart_uploads`](#list_multipart_uploads), [`complete_multipart_upload`](#complete_multipart_upload), [`abort_multipart_upload`](#abort_multipart_upload)
 - **[Versioning](#versioning)** (4): [`get_bucket_versioning`](#get_bucket_versioning), [`put_bucket_versioning`](#put_bucket_versioning), [`list_object_versions`](#list_object_versions), [`delete_object_versions`](#delete_object_versions)
 - **[Object Lock (WORM Retention & Legal Hold)](#object-lock-worm-retention--legal-hold)** (6): [`get_bucket_lock_configuration`](#get_bucket_lock_configuration), [`put_bucket_lock_configuration`](#put_bucket_lock_configuration), [`get_object_retention`](#get_object_retention), [`put_object_retention`](#put_object_retention), [`get_object_legal_hold`](#get_object_legal_hold), [`put_object_legal_hold`](#put_object_legal_hold)
@@ -37,10 +39,11 @@ Every tool carries MCP tool annotations that clients can use to decide which cal
 - **[Request Payment](#request-payment)** (2): [`get_bucket_request_payment`](#get_bucket_request_payment), [`put_bucket_request_payment`](#put_bucket_request_payment)
 - **[Transfer Acceleration](#transfer-acceleration)** (2): [`get_bucket_accelerate_configuration`](#get_bucket_accelerate_configuration), [`put_bucket_accelerate_configuration`](#put_bucket_accelerate_configuration)
 - **[Bucket Ownership Controls](#bucket-ownership-controls)** (3): [`get_bucket_ownership_controls`](#get_bucket_ownership_controls), [`put_bucket_ownership_controls`](#put_bucket_ownership_controls), [`delete_bucket_ownership_controls`](#delete_bucket_ownership_controls)
-- **[Temporary Credentials (STS)](#temporary-credentials-sts)** (1): [`assume_role`](#assume_role)
+- **[Temporary Credentials (STS)](#temporary-credentials-sts)** (2): [`assume_role`](#assume_role), [`assume_role_with_web_identity`](#assume_role_with_web_identity)
 - **[Admin (RustFS, behind --enable-admin)](#admin-rustfs-behind---enable-admin)** (6): [`admin_server_info`](#admin_server_info), [`admin_storage_info`](#admin_storage_info), [`admin_cluster_usage`](#admin_cluster_usage), [`admin_runtime_capabilities`](#admin_runtime_capabilities), [`admin_bucket_usage`](#admin_bucket_usage), [`admin_account_info`](#admin_account_info)
 - **[Admin IAM (RustFS, behind --enable-admin)](#admin-iam-rustfs-behind---enable-admin)** (26): [`admin_list_users`](#admin_list_users), [`admin_get_user`](#admin_get_user), [`admin_add_user`](#admin_add_user), [`admin_delete_user`](#admin_delete_user), [`admin_set_user_status`](#admin_set_user_status), [`admin_set_user_secret_key`](#admin_set_user_secret_key), [`admin_set_user_policy`](#admin_set_user_policy), [`admin_list_groups`](#admin_list_groups), [`admin_get_group`](#admin_get_group), [`admin_update_group_members`](#admin_update_group_members), [`admin_set_group_status`](#admin_set_group_status), [`admin_remove_group`](#admin_remove_group), [`admin_list_policies`](#admin_list_policies), [`admin_get_policy`](#admin_get_policy), [`admin_add_policy`](#admin_add_policy), [`admin_delete_policy`](#admin_delete_policy), [`admin_add_service_account`](#admin_add_service_account), [`admin_update_service_account`](#admin_update_service_account), [`admin_list_service_accounts`](#admin_list_service_accounts), [`admin_get_service_account`](#admin_get_service_account), [`admin_delete_service_account`](#admin_delete_service_account), [`admin_temporary_account_info`](#admin_temporary_account_info), [`admin_get_access_key`](#admin_get_access_key), [`admin_list_access_keys_bulk`](#admin_list_access_keys_bulk), [`admin_export_iam`](#admin_export_iam), [`admin_import_iam`](#admin_import_iam)
 - **[Admin Bucket Management (RustFS, behind --enable-admin)](#admin-bucket-management-rustfs-behind---enable-admin)** (8): [`admin_get_bucket_quota`](#admin_get_bucket_quota), [`admin_set_bucket_quota`](#admin_set_bucket_quota), [`admin_delete_bucket_quota`](#admin_delete_bucket_quota), [`admin_bucket_quota_stats`](#admin_bucket_quota_stats), [`admin_list_remote_targets`](#admin_list_remote_targets), [`admin_list_notification_targets`](#admin_list_notification_targets), [`admin_list_notification_arns`](#admin_list_notification_arns), [`admin_list_tiers`](#admin_list_tiers)
+- **[Admin Config (RustFS, behind --enable-admin)](#admin-config-rustfs-behind---enable-admin)** (8): [`admin_get_config_kv`](#admin_get_config_kv), [`admin_set_config_kv`](#admin_set_config_kv), [`admin_delete_config_kv`](#admin_delete_config_kv), [`admin_help_config_kv`](#admin_help_config_kv), [`admin_list_config_history`](#admin_list_config_history), [`admin_clear_config_history`](#admin_clear_config_history), [`admin_restore_config_history`](#admin_restore_config_history), [`admin_set_config`](#admin_set_config)
 
 ---
 
@@ -113,6 +116,20 @@ List objects in an S3 bucket with optional prefix filtering, directory-style bro
 - `encoding_type` (string, optional): `url` requests URL encoding for keys with characters XML cannot carry. Keys and common prefixes are decoded when the response declares URL encoding. Continuation tokens remain opaque.
 - `fetch_owner` (boolean, optional): Name each object's owner in the listing (default: false)
 
+### `list_objects_v1`
+
+List objects in an S3 bucket with the legacy ListObjects V1 API: optional prefix filtering, directory-style browsing, and marker pagination. Prefer `list_objects` unless a client or a backend integration requires the V1 wire format.
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the S3 bucket
+- `prefix` (string, optional): Prefix to filter objects
+- `delimiter` (string, optional): Character to group keys by (e.g. `/` for directory browsing; matching prefixes are returned as Directories)
+- `max_keys` (number, optional): Maximum keys per page, 1-1000 (default: 1000)
+- `marker` (string, optional): Key to start listing after — the marker of the previous page (default: the start of the listing)
+
+The V1 listing pages on a key `marker` instead of the V2 continuation token. A truncated page reports the next marker: the backend's `NextMarker` when it sends one (it only does with a `delimiter`), or the last returned key or prefix otherwise. The V1 answer names every object's owner, which is reported in the listing.
+
 ### `get_object`
 
 Retrieve an object from S3 with two operation modes: read content directly or download to a file. Supports byte-range partial reads and conditional reads.
@@ -124,7 +141,8 @@ Download mode streams to a temporary file next to the destination and replaces t
 - `bucket_name` (string): Source S3 bucket
 - `object_key` (string): S3 object key
 - `version_id` (string, optional): Version ID for versioned objects
-- `range` (string, optional): One byte range to read — `bytes=0-1023`, `bytes=1024-` (to the end), or `bytes=-1024` (the last 1024 bytes); partial read in both modes. Anything else (no `bytes=`, several ranges, a last byte before the first) fails locally
+- `part_number` (number, optional): Part number (1-10000; anything else fails locally) to read one part of a multipart object instead of the whole object (both modes). Mutually exclusive with `range`: a part read cannot also carry a byte range, and the combination is refused locally before anything is sent
+- `range` (string, optional): One byte range to read — `bytes=0-1023`, `bytes=1024-` (to the end), or `bytes=-1024` (the last 1024 bytes); partial read in both modes; mutually exclusive with `part_number`. Anything else (no `bytes=`, several ranges, a last byte before the first) fails locally
 - `if_match` (string, optional): ETag or wildcard; succeeds only if the object's ETag matches (both modes)
 - `if_none_match` (string, optional): ETag or wildcard; succeeds only if the object's ETag differs (both modes)
 - `if_modified_since` (string, optional): Timestamp — ISO 8601 (`2030-01-05T00:00:00Z`) or the HTTP date the listings report as `Last Modified` (`Sat, 05 Jan 2030 00:00:00 GMT`), so a listed timestamp can be echoed back as it is; succeeds only if the object was modified after this time (both modes). A failed condition is reported as "not modified" rather than as a bare error
@@ -141,6 +159,19 @@ Download mode streams to a temporary file next to the destination and replaces t
 - `checksum_mode` (boolean, optional): Request the stored checksum so the SDK can verify the response when supported (both modes, default false)
 - `sse_customer_algorithm` (string, optional): `AES256` (exact spelling); goes together with `sse_customer_key` (both modes; half-specified pairs and non-`AES256` algorithms fail locally)
 - `sse_customer_key` (string, optional): The base64-encoded 32-byte key an SSE-C-encrypted object was written with; the key's MD5 is computed locally and a bad key fails before the request (both modes)
+
+### `get_object_torrent`
+
+Fetch the BitTorrent file of an S3 object (GetObjectTorrent) and write it to a local path. The torrent file carries the metadata a BitTorrent client needs to fetch the object's data from the storage backend's seeders and peers; it contains no object data itself. Like download mode, the file is staged next to the destination and only published once the body has been read completely. The tool replaces an existing file at `local_path` and is therefore not read-only: a server started with `--read-only` refuses it, and the annotations warn that it overwrites.
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the S3 bucket
+- `object_key` (string): S3 object key
+- `version_id` (string, optional): Version ID to fetch the torrent of a specific version (default: the current version); travels as the `versionId` subresource of the request
+- `local_path` (string): Local file path the torrent file is written to
+
+RustFS serves the operation (`s3:GetObjectTorrent`); a backend that does not serve it, or credentials without the permission, answer an error that the tool reports. The local directory must be writable. Verified against RustFS main (commit `0c6e4fd47`): the gateway registers the operation but answers a torrent request for an existing object with `404 NoSuchKey`, so on that build the tool reports the backend's error for every key — the request itself travels as the S3 spec defines it, which the SDK wire tests pin down.
 
 ### `upload_file`
 
@@ -247,6 +278,7 @@ Retrieve metadata (size, ETag, content type, storage class, server-side encrypti
 - `object_key` (string): S3 object key
 - `version_id` (string, optional): Version ID for versioned objects
 - `part_number` (number, optional): Part number (1-10000; anything else fails locally) to read the metadata of one part of a multipart object; the answer reports the part and `parts_count` when the storage backend provides them (AWS S3 does, RustFS does not)
+- `checksum_mode` (boolean, optional): Ask the storage backend to report the checksums the version was stored with (`x-amz-checksum-mode: ENABLED`, default false); the answer lists every reported checksum (CRC32, CRC32C, CRC64NVME, SHA1, SHA256, SHA512 — the Base64 values of the `x-amz-checksum-*` headers) and the `checksum_type` (how part-level checksums combine into the object-level one) when the backend provides them
 - `if_match` (string, optional): ETag; succeeds only if the object's ETag matches (`412 PreconditionFailed` otherwise)
 - `if_none_match` (string, optional): ETag or wildcard; succeeds only if the object's ETag differs (`304 Not Modified` on a match)
 - `if_modified_since` (string, optional): Timestamp in ISO 8601 (`2030-01-05T00:00:00Z`) or as the HTTP date the listings report (`Sat, 05 Jan 2030 00:00:00 GMT`); succeeds only if the object was modified after this time (`304` otherwise)
@@ -322,6 +354,25 @@ Generate a time-limited presigned URL for an S3 object, allowing download or upl
 - `response_content_disposition` (string, optional): `get` only: override the `Content-Disposition` header returned on download (e.g. `attachment; filename=report.pdf`)
 
 **WARNING: Anyone holding the URL can perform the granted operation until it expires — share it carefully!**
+
+### `presigned_post`
+
+Generate a presigned S3 POST policy for browser form uploads: the client posts a multipart form (the returned fields plus the file) to the returned action URL, uploading an object directly without embedding AWS credentials in the client. The policy and its SigV4 signature are computed locally from the configured credentials — no request is sent, so generation works offline. Like `presigned_url`, the tool grants access and is hidden under `--read-only`.
+
+Give exactly one destination: `key` pins the object the upload lands at, `key_prefix` allows any key under a prefix (the form's `key` field then carries `prefix${filename}`, which the browser expands to the uploaded file's name). When the server was started with `--session-token`, the token is bound into the policy and the form fields, so the policy is unusable without it. The policy expires at the ISO 8601 moment the answer reports; the form fields must be sent unchanged or the signature check fails.
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the S3 bucket
+- `key` (string, optional): Exact destination key the upload lands at; give `key` or `key_prefix`, not both
+- `key_prefix` (string, optional): Destination prefix: the upload may land at any key under it; give `key` or `key_prefix`, not both
+- `content_type` (string, optional): Content-Type the upload must send; the policy binds the form to exactly this type
+- `content_length_min` / `content_length_max` (integer, optional): Smallest / largest upload size in bytes the policy accepts; given together (S3 refuses the range request otherwise), with min not exceeding max
+- `expires_in_secs` (number, optional): Policy validity in seconds, 1-604800 (default: 3600)
+
+The answer carries the form action URL (addressed like every other request: buckets of custom endpoints ride on the path, the AWS default uses virtual-hosted style unless `--force-path-style` is set), the field table (`key`, `Content-Type` when bound, `policy`, `x-amz-algorithm`, `x-amz-credential`, `x-amz-date`, `x-amz-security-token` when configured, `x-amz-signature`), and a ready-to-paste `curl -F` example (the file field goes last).
+
+**WARNING: Anyone holding these form fields can upload under this policy until it expires — share it carefully!**
 
 ### `delete_object`
 
@@ -1117,6 +1168,22 @@ The session policy is checked before anything is sent. RustFS takes `Version` `2
 - `policy` (object, optional): Inline session policy as a JSON policy document that narrows the credentials below the caller's own permissions: `Version` `2012-10-17` and a `Statement` array (a single statement object is accepted), at most 2048 characters as sent
 
 **WARNING: Anyone holding the credentials can use the bucket as this caller until they expire — share them carefully!**
+
+### `assume_role_with_web_identity`
+
+Mint temporary STS credentials with `AssumeRoleWithWebIdentity`: an OIDC web identity token (a JWT) is the authentication, and the credentials carry the identity it proves — narrowed by an inline session policy when one is given, which RustFS enforces on every later call made with them — until they expire. Pass them to another `rustfs-mcp` instance with `--session-token`, or to any S3 client, without embedding the long-lived credentials or the token. Like `assume_role`, this talks to the STS query API on the storage backend's S3 endpoint; RustFS verifies the token against its configured OIDC provider and answers the pinned AWS XML. The token travels as the request body, so the tool refuses a plain-HTTP endpoint that is not a loopback address — an observer on such a hop could capture and replay the token to mint credentials — the same transport rule the SSE-C requests live by. The tool is not served in read-only mode, and is refused on a server started with `--allowed-buckets`: the credentials it mints carry the token identity's permissions, not the allowlist.
+
+The session policy follows the same rules as for `assume_role` and is checked before anything is sent: `Version` `2012-10-17` only, a `Statement` array, no other top-level key than `Id`, at most 2048 characters as sent — a policy without a statement, with an empty `Version`, or with an unknown top-level key is refused locally. The role ARN and session name are sent for the AWS STS shape; RustFS derives the identity from the token and ignores them (AWS STS requires a real role ARN and reads the session name).
+
+**Parameters:**
+
+- `web_identity_token` (string): OIDC web identity token (a JWT) whose identity the credentials carry; RustFS verifies it against its configured OIDC provider
+- `duration_seconds` (number, optional): Validity of the credentials in seconds, 900-43200 (default: 3600); a value outside this window is refused
+- `role_arn` (string, optional): Role ARN to assume, e.g. `arn:aws:iam::123456789012:role/probe` (sent for the AWS STS shape; RustFS derives the identity from the token)
+- `role_session_name` (string, optional): Session name attached to the credentials (default: `rustfs-mcp`)
+- `policy` (object, optional): Inline session policy as a JSON policy document that narrows the credentials below the identity's own permissions: `Version` `2012-10-17` and a `Statement` array (a single statement object is accepted), at most 2048 characters as sent
+
+**WARNING: Anyone holding the credentials can use the bucket as the identity the token proves until they expire — share them carefully!**
 ---
 
 ## Admin (RustFS, behind --enable-admin)
@@ -1168,7 +1235,7 @@ Who the configured credentials belong to: access key, identity type, admin statu
 
 ## Admin IAM (RustFS, behind --enable-admin)
 
-Twenty-six tools manage the IAM surface through the RustFS admin API (users, groups, canned policies, service accounts, access keys, and the whole-state export/import). Like the observability tools they are hidden and refused without `--enable-admin`, need admin-grade credentials and the `--endpoint-url` of the RustFS listener, and render the raw JSON alongside the curated fields. A user without an attached policy can do nothing: create with `admin_add_user`, then attach with `admin_set_user_policy`. Four tools reach beyond a bucket allowlist — `admin_add_user`, `admin_set_user_secret_key`, `admin_add_service_account`, and `admin_update_service_account` set credentials that work outside the MCP server — and are hidden and refused while `--allowed-buckets` is configured.
+Twenty-six tools manage the IAM surface through the RustFS admin API (users, groups, canned policies, service accounts, access keys, and the whole-state export/import). Like the observability tools they are hidden and refused without `--enable-admin`, need admin-grade credentials and the `--endpoint-url` of the RustFS listener, and render the raw JSON alongside the curated fields. A user without an attached policy can do nothing: create with `admin_add_user`, then attach with `admin_set_user_policy`. When `--allowed-buckets` is configured, the server hides and refuses `admin_add_user`, `admin_set_user_secret_key`, `admin_add_service_account`, `admin_update_service_account`, `admin_export_iam`, and `admin_import_iam` because they issue, change, or expose credentials usable outside the MCP bucket allowlist.
 
 ### `admin_list_users`
 
@@ -1390,7 +1457,7 @@ Enable or disable a group. A disabled group's members lose what the group's poli
 
 ### `admin_export_iam`
 
-Export the whole IAM state as a ZIP archive saved to a local file: policies, users with their secret keys, groups, service accounts, and the policy mappings. Nothing is truncated - the archive reaches the file exactly as the server produced it, however large. Although the tool only reads from the storage, a server started with `--read-only` refuses it: the export writes to the local filesystem, like `get_object` in download mode.
+Export the whole IAM state as a ZIP archive saved to a local file: policies, users with their secret keys, groups, service accounts, and the policy mappings. The archive streams to a temporary file and replaces the destination atomically after a successful transfer. On Unix the new file has owner-only permissions (`0600`, subject to a more restrictive umask), including when replacing a file with broader permissions. The tool writes to the local filesystem, so `--read-only` hides and refuses it. A configured `--allowed-buckets` also hides and refuses it.
 
 **WARNING: The archive carries every user's and service account's secret key. Store it where only admins can read it.**
 
@@ -1400,7 +1467,7 @@ Export the whole IAM state as a ZIP archive saved to a local file: policies, use
 
 ### `admin_import_iam`
 
-Import IAM entities from a local `iam-assets.zip` archive (as `admin_export_iam` saves it). An empty policy document in the archive deletes that policy; existing identities are replaced. The server accepts at most 10 MiB of compressed archive, and the answer's raw JSON (cut at 64 KiB in the preview) names every added, skipped, removed, and failed entity.
+Import IAM entities from a local `iam-assets.zip` archive (as `admin_export_iam` saves it). An empty policy document in the archive deletes that policy; existing identities are replaced. The client checks the 10 MiB compressed size limit against the bytes it reads before uploading. A configured `--allowed-buckets` hides and refuses the tool. The answer's raw JSON (cut at 64 KiB in the preview) names every added, skipped, removed, and failed entity.
 
 **WARNING: This replaces the affected identities on the server. Read the failed/skipped part of the report before trusting the result.**
 
@@ -1469,3 +1536,81 @@ List the ARNs of the notification targets, for use in `put_bucket_notification` 
 List the remote storage tiers configured on the server that lifecycle `Transition` rules move cold objects to (S3, MinIO, GCS, Azure, ...).
 
 **Parameters:** none
+
+---
+
+## Admin Config (RustFS, behind --enable-admin)
+
+Nine tools manage the server configuration through the RustFS admin API: reading and changing settings per subsystem, the help the server publishes for them, and the config history the server records before every change. Like the other admin tools they are hidden and refused without `--enable-admin`, need admin-grade credentials and the `--endpoint-url` of the RustFS listener, and render the raw answer (JSON or config lines) alongside the curated fields, cut at 64 KiB with a notice.
+
+The server stores its configuration as config lines — one subsystem per line, `subsystem key="value" ...`, with an optional `subsystem:target` scope for multi-target subsystems such as `notify_webhook:primary`. A subsystem is *dynamic* when the server applies changes to it at once (notifications, scanner, storage class, audit sinks); every other subsystem takes its new configuration at the next restart. Before each change the server records the previous configuration as a history snapshot, so every change can be rolled back with `admin_restore_config_history`. Sensitive values (secrets, passwords, tokens, private keys) are masked as `*redacted*` by the server itself; no secret ever leaves it unmasked.
+
+### `admin_get_config_kv`
+
+Read the current config entries of one subsystem, optionally of one named target. The server answers with the config lines it would accept back, sensitive values masked as `*redacted*`; lines beginning with `#` are environment variable overrides that take precedence over the stored values.
+
+**Parameters:**
+
+- `key` (string): Subsystem to read, optionally with a target: `notify_webhook` or `notify_webhook:primary` (the default target when no `:target` is given)
+
+### `admin_set_config_kv`
+
+Set one or more entries of a server config subsystem (and optionally one named target). The change is one directive line on the wire — `subsystem[:target] key="value" ...` — and dynamic subsystems apply at once; the previous configuration is kept as a history entry `admin_restore_config_history` can roll back to. The subsystem, target, and keys are single words: whitespace, quotes, backslashes, `=`, and control characters are refused locally, because any of them could turn one entry into another directive line; a value carries no control characters either (its quotes and backslashes are escaped the way the server's own renderer escapes them).
+
+**Parameters:**
+
+- `subsystem` (string): Subsystem to change, e.g. `notify_webhook` or `scanner`
+- `target` (string, optional): Named target of a multi-target subsystem, e.g. `primary` to change `notify_webhook:primary` (default: the subsystem's default target)
+- `settings` (object): Entries to set as key/value pairs, e.g. `{"enable": "on", "endpoint": "http://host:8080/rustfs"}`; keys are single words without whitespace or `=`
+
+### `admin_delete_config_kv`
+
+Delete entries of a subsystem target; the deleted entries fall back to their defaults. Without `keys` the whole target's configuration is deleted — the subsystem target runs on its defaults again.
+
+**Parameters:**
+
+- `subsystem` (string): Subsystem to change, e.g. `notify_webhook`
+- `target` (string, optional): Named target of a multi-target subsystem (default: the subsystem's default target)
+- `keys` (array of strings, optional): Keys to delete from the target; omit or send an empty list to delete the whole target, every entry it has included
+
+### `admin_help_config_kv`
+
+Show the config help the server publishes: the keys, types, and defaults one subsystem takes, or — without `sub_system` — the list of subsystems this server takes. With `env=true` the `RUSTFS_...` environment variables the entries map to are named instead of the config keys. Only subsystems the server has help metadata for are described; asking for another is an error.
+
+**Parameters:**
+
+- `sub_system` (string, optional): Subsystem to describe, e.g. `notify_webhook` (default: list the subsystems)
+- `key` (string, optional): Single key of the subsystem to describe (needs `sub_system`)
+- `env` (boolean, optional): Set true to name the environment variables instead of the config keys (default: false)
+
+### `admin_list_config_history`
+
+List the config history — the snapshots the server records before every config change, most recent last. Each entry names its `RestoreID` and creation time; its `Data` field carries the configuration the snapshot restores, with sensitive values shown as `*redacted*`.
+
+**Parameters:**
+
+- `count` (integer, optional): How many of the most recent entries to return (default: 10)
+
+### `admin_clear_config_history`
+
+Delete config history snapshots — the undo records of earlier config changes. After they are gone the configurations they recorded can no longer be restored. `restore_id` `all` deletes every snapshot at once.
+
+**Parameters:**
+
+- `restore_id` (string): `RestoreID` of one history entry (from `admin_list_config_history`), or `all` for every entry
+
+### `admin_restore_config_history`
+
+Restore the server configuration from one history snapshot: the ENTIRE current configuration is replaced by the one recorded under the `RestoreID`, and every setting changed since the snapshot is lost. The configuration the restore replaced is itself recorded as a new history entry, so a restore can be undone by restoring that entry. A restore takes exactly one snapshot — `all` is refused.
+
+**Parameters:**
+
+- `restore_id` (string): `RestoreID` of the history entry to restore (from `admin_list_config_history`)
+
+### `admin_set_config`
+
+Replace the ENTIRE server configuration with the given config lines (one subsystem per line, e.g. `notify_webhook enable=off`): every subsystem the text does not name is reset to its defaults. Prefer `admin_set_config_kv` to change single entries. The configuration as it was is kept as a history entry, so the import can be rolled back with `admin_restore_config_history`.
+
+**Parameters:**
+
+- `config` (string): The complete server configuration as config lines, e.g. `notify_webhook enable=off\nscanner speed=default`

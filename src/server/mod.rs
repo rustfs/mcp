@@ -33,7 +33,7 @@ mod shell_quote;
 // stay stable across the split.
 pub use requests::*;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -47,8 +47,8 @@ use tracing::{debug, error, info};
 
 use crate::config::Config;
 use crate::s3_client::{
-    CopyObjectOptions, HeadObjectOptions, ListBucketsOptions, ListObjectsOptions, PresignMethod,
-    S3Client, UploadFileOptions, UploadPartOptions,
+    CopyObjectOptions, HeadObjectOptions, ListBucketsOptions, ListObjectsOptions,
+    ListObjectsV1Options, PresignMethod, S3Client, UploadFileOptions, UploadPartOptions,
 };
 use shell_quote::shell_single_quote;
 
@@ -61,7 +61,8 @@ pub struct RustfsMcpServer {
     guard: guard::ToolGuard,
 }
 
-/// How much of the backend's raw JSON one admin answer appends.
+/// How much of the backend's raw answer (JSON or the config routes'
+/// plain text) one admin answer appends.
 const MAX_ADMIN_RAW_JSON_BYTES: usize = 64 * 1024;
 
 /// Present enough of each string for the preview without scanning a large
@@ -132,6 +133,7 @@ impl RustfsMcpServer {
         info!("Creating RustFS MCP Server");
 
         let allowed_buckets = config.normalized_allowed_buckets();
+        let denied_tools = config.normalized_denied_tools();
         if config.read_only {
             info!("Server runs in read-only mode");
         }
@@ -140,6 +142,9 @@ impl RustfsMcpServer {
                 "Server is restricted to buckets: {}",
                 allowed_buckets.join(", ")
             );
+        }
+        if !denied_tools.is_empty() {
+            info!("Server denies tools: {}", denied_tools.join(", "));
         }
 
         let s3_client = S3Client::new(&config).await?;
@@ -150,7 +155,12 @@ impl RustfsMcpServer {
             None
         };
 
-        let guard = guard::ToolGuard::new(config.read_only, config.enable_admin, allowed_buckets);
+        let guard = guard::ToolGuard::new(
+            config.read_only,
+            config.enable_admin,
+            allowed_buckets,
+            denied_tools,
+        );
 
         Ok(Self {
             s3_client,
@@ -2150,6 +2160,165 @@ impl RustfsMcpServer {
     }
 
     #[tool(
+        description = "List objects in a specific S3 bucket with the legacy ListObjects V1 API: optional prefix filtering, directory-style browsing (delimiter), and marker pagination (max_keys + marker). Prefer list_objects unless a client or a backend integration requires the V1 wire format",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn list_objects_v1(
+        &self,
+        Parameters(req): Parameters<ListObjectsV1Request>,
+    ) -> String {
+        info!(
+            "Executing list_objects_v1 tool for bucket: {}",
+            req.bucket_name
+        );
+
+        // The legacy listing pages at most 1000 keys per request, the way
+        // its V2 successor does.
+        let max_keys = req.max_keys.map(|keys| keys.clamp(1, 1000));
+
+        let options = ListObjectsV1Options {
+            prefix: req.prefix.clone(),
+            delimiter: req.delimiter.clone(),
+            max_keys,
+            marker: req.marker.clone(),
+        };
+
+        match self
+            .s3_client
+            .list_objects_v1(&req.bucket_name, options)
+            .await
+        {
+            Ok(result) => {
+                debug!(
+                    "Successfully retrieved {} objects and {} common prefixes from bucket '{}' (V1)",
+                    result.objects.len(),
+                    result.common_prefixes.len(),
+                    req.bucket_name
+                );
+
+                if result.objects.is_empty() && result.common_prefixes.is_empty() {
+                    let prefix_msg = req
+                        .prefix
+                        .as_ref()
+                        .map(|p| format!(" with prefix '{p}'"))
+                        .unwrap_or_default();
+                    return format!(
+                        "No objects found in bucket '{}'{prefix_msg}. The bucket may be empty or the prefix may not match any objects.",
+                        req.bucket_name
+                    );
+                }
+
+                let mut result_text = format!(
+                    "Found {} object(s) in bucket **{}**",
+                    result.objects.len(),
+                    req.bucket_name
+                );
+
+                if let Some(ref p) = req.prefix {
+                    result_text.push_str(&format!(" with prefix '{p}'"));
+                }
+                result_text.push_str(" (ListObjects V1):\n\n");
+
+                if !result.common_prefixes.is_empty() {
+                    result_text.push_str("**Directories:**\n");
+                    for (index, prefix) in result.common_prefixes.iter().enumerate() {
+                        result_text.push_str(&format!("{}. 📁 {prefix}\n", index + 1));
+                    }
+                    result_text.push('\n');
+                }
+
+                for (index, obj) in result.objects.iter().enumerate() {
+                    result_text.push_str(&format!("{}. **{}**\n", index + 1, obj.key));
+
+                    if let Some(size) = obj.size {
+                        result_text.push_str(&format!("   - Size: {size} bytes\n"));
+                    }
+
+                    if let Some(ref last_modified) = obj.last_modified {
+                        result_text.push_str(&format!("   - Last Modified: {last_modified}\n"));
+                    }
+
+                    if let Some(ref etag) = obj.etag {
+                        result_text.push_str(&format!("   - ETag: {etag}\n"));
+                    }
+
+                    if let Some(ref storage_class) = obj.storage_class {
+                        result_text.push_str(&format!("   - Storage Class: {storage_class}\n"));
+                    }
+
+                    if let Some(ref owner) = obj.owner {
+                        result_text.push_str(&format!("   - Owner: {owner}\n"));
+                    }
+
+                    result_text.push('\n');
+                }
+
+                if result.is_truncated {
+                    // A V1 page continues from a marker, not a token: the
+                    // backend's NextMarker, or — when it sends none, which
+                    // it only does with a delimiter — the lexicographically
+                    // greatest returned key or prefix. The greatest one is
+                    // the only entry a marker can resume after: a mixed
+                    // page of `a.txt` and `b/` repeats `b/` if the fallback
+                    // settled for `a.txt`.
+                    let last_key = result.objects.last().map(|obj| obj.key.as_str());
+                    let last_prefix = result.common_prefixes.last().map(String::as_str);
+                    let fallback = [last_key, last_prefix]
+                        .into_iter()
+                        .flatten()
+                        .max()
+                        .map(str::to_string);
+                    let next_marker = result.next_marker.clone().or(fallback);
+                    result_text.push_str("**Note:** Results are truncated. ");
+                    match next_marker {
+                        Some(marker) => result_text.push_str(&format!(
+                            "Call this tool again with marker=\"{marker}\" to fetch the next page.\n"
+                        )),
+                        None => result_text.push_str(
+                            "Call this tool again with a later marker to fetch the next page.\n",
+                        ),
+                    }
+                    result_text.push('\n');
+                }
+
+                result_text.push_str("---\n");
+                result_text.push_str(&format!(
+                    "Total: {} object(s), {} directory/ies",
+                    result.objects.len(),
+                    result.common_prefixes.len()
+                ));
+
+                if let Some(max_keys) = result.max_keys {
+                    result_text.push_str(&format!(", Max keys: {max_keys}"));
+                }
+
+                info!(
+                    "list_objects_v1 tool executed successfully for bucket '{}'",
+                    req.bucket_name
+                );
+                result_text
+            }
+            Err(e) => {
+                error!(
+                    "Failed to list objects (V1) in bucket '{}': {:?}",
+                    req.bucket_name, e
+                );
+
+                format!(
+                    "Failed to list objects in S3 bucket '{}' (ListObjects V1): {}\n\nPossible causes:\n\
+                     • Bucket does not exist or is not accessible\n\
+                     • AWS credentials lack permissions to list objects in this bucket\n\
+                     • Network connectivity issues\n\
+                     • Custom endpoint is misconfigured\n\
+                     • Bucket name contains invalid characters\n\n\
+                     Please verify the bucket name, your AWS configuration, and permissions.",
+                    req.bucket_name, e
+                )
+            }
+        }
+    }
+
+    #[tool(
         description = "Get the versioning configuration of an S3 bucket: enabled, suspended, or never enabled",
         annotations(read_only_hint = true)
     )]
@@ -3051,6 +3220,85 @@ impl RustfsMcpServer {
     }
 
     #[tool(
+        description = "Fetch the BitTorrent file of an S3 object (GetObjectTorrent) and write it to a local path. The torrent file lets a BitTorrent client fetch the object's data from the storage backend's seeders and peers; it contains no object data itself. Not read-only: the tool writes a local file and replaces an existing one, so a server started with --read-only refuses it",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn get_object_torrent(
+        &self,
+        Parameters(req): Parameters<GetObjectTorrentRequest>,
+    ) -> String {
+        info!(
+            "Executing get_object_torrent tool: s3://{}/{} -> {}",
+            req.bucket_name, req.object_key, req.local_path
+        );
+
+        match self
+            .s3_client
+            .get_object_torrent(
+                &req.bucket_name,
+                &req.object_key,
+                req.version_id.as_deref(),
+                &req.local_path,
+            )
+            .await
+        {
+            Ok((bytes, absolute_path)) => {
+                info!(
+                    "get_object_torrent tool executed successfully: {} bytes saved to {}",
+                    bytes, absolute_path
+                );
+
+                let mut result_text = format!(
+                    "✅ **Torrent file fetched successfully!**\n\n\
+                     **S3 Location:** s3://{}/{}\n\
+                     **Local Path (requested):** {}\n\
+                     **Absolute Path:** {}\n\
+                     **File Size:** {} bytes\n\n\
+                     **✨ Torrent saved successfully!** A BitTorrent client can now use it to fetch \
+                     the object's data:\n\
+                     `{}`",
+                    req.bucket_name,
+                    req.object_key,
+                    req.local_path,
+                    absolute_path,
+                    bytes,
+                    absolute_path
+                );
+                if let Some(ref version_id) = req.version_id {
+                    result_text.push_str(&format!(
+                        "\n\n**Version:** the torrent of version `{version_id}`"
+                    ));
+                }
+                result_text
+            }
+            Err(e) => {
+                error!(
+                    "Failed to fetch the torrent of s3://{}/{}: {:?}",
+                    req.bucket_name, req.object_key, e
+                );
+
+                format!(
+                    "❌ **Failed to fetch the torrent file from S3**\n\n\
+                     **S3 Location:** s3://{}/{}\n\
+                     **Local Path:** {}\n\
+                     **Error:** {:#}\n\n\
+                     **Possible causes:**\n\
+                     • Object does not exist in the specified bucket\n\
+                     • AWS credentials lack the s3:GetObjectTorrent permission\n\
+                     • The storage backend does not serve GetObjectTorrent\n\
+                     • Cannot write to the specified local path\n\
+                     • Network connectivity issues\n\n\
+                     **Troubleshooting steps:**\n\
+                     1. Verify the object exists using list_objects or head_object\n\
+                     2. Check your AWS credentials and permissions\n\
+                     3. Ensure the local directory exists and is writable",
+                    req.bucket_name, req.object_key, req.local_path, e
+                )
+            }
+        }
+    }
+
+    #[tool(
         description = "Upload a local file to an S3 bucket",
         annotations(destructive_hint = true)
     )]
@@ -3803,6 +4051,7 @@ impl RustfsMcpServer {
                 HeadObjectOptions {
                     version_id: req.version_id.clone(),
                     part_number: req.part_number,
+                    checksum_mode: req.checksum_mode,
                     if_match: req.if_match.clone(),
                     if_none_match: req.if_none_match.clone(),
                     if_modified_since: req.if_modified_since.clone(),
@@ -3866,6 +4115,32 @@ impl RustfsMcpServer {
                 if let Some(parts_count) = result.parts_count {
                     result_text.push_str(&format!("**Parts Count:** {parts_count}\n"));
                 }
+
+                // The checksums only travel with a read that asked for them
+                // (checksum_mode); every algorithm the version was stored
+                // with is reported, with how part-level checksums combine.
+                let checksums = [
+                    ("CRC32", &result.checksum_crc32),
+                    ("CRC32C", &result.checksum_crc32_c),
+                    ("CRC64NVME", &result.checksum_crc64_nvme),
+                    ("SHA1", &result.checksum_sha1),
+                    ("SHA256", &result.checksum_sha256),
+                    ("SHA512", &result.checksum_sha512),
+                ];
+                if checksums.iter().any(|(_, value)| value.is_some()) {
+                    result_text.push_str("\n**Checksums:**\n");
+                    for (algorithm, value) in checksums.iter().filter(|(_, value)| value.is_some())
+                    {
+                        result_text.push_str(&format!(
+                            "• {algorithm}: `{}`\n",
+                            value.as_deref().unwrap_or_default()
+                        ));
+                    }
+                    if let Some(ref checksum_type) = result.checksum_type {
+                        result_text.push_str(&format!("• Type: {checksum_type}\n"));
+                    }
+                }
+
                 if let Some(ref version_id) = result.version_id {
                     result_text.push_str(&format!("**Version ID:** {version_id}\n"));
                 }
@@ -4702,6 +4977,118 @@ impl RustfsMcpServer {
     }
 
     #[tool(
+        description = "Mint temporary STS credentials (AssumeRoleWithWebIdentity) from an OIDC web identity token, valid for 15 minutes to 12 hours. The token is the authentication: the credentials carry the identity it proves, optionally narrowed by an inline session policy. The token travels as the request body, so the endpoint must speak HTTPS — plain HTTP is only accepted on a loopback address for a local setup. Not available in read-only mode or on a server started with --allowed-buckets",
+        annotations(destructive_hint = false)
+    )]
+    pub async fn assume_role_with_web_identity(
+        &self,
+        Parameters(req): Parameters<AssumeRoleWithWebIdentityRequest>,
+    ) -> String {
+        info!(
+            "Executing assume_role_with_web_identity tool for {} second(s)",
+            req.duration_seconds
+        );
+
+        let duration_seconds = req.duration_seconds;
+        if !(crate::s3_client::MIN_DURATION_SECONDS..=crate::s3_client::MAX_DURATION_SECONDS)
+            .contains(&duration_seconds)
+        {
+            return format!(
+                "❌ **Invalid duration_seconds {}**\n\n\
+                 The credentials stay valid for 900-43200 seconds (15 minutes to 12 hours) \
+                 — adjust duration_seconds and try again.",
+                duration_seconds
+            );
+        }
+
+        let role_arn = req
+            .role_arn
+            .clone()
+            .unwrap_or_else(|| crate::s3_client::DEFAULT_ROLE_ARN.to_string());
+        let role_session_name = req
+            .role_session_name
+            .clone()
+            .unwrap_or_else(|| crate::s3_client::DEFAULT_SESSION_NAME.to_string());
+        // The policy is checked before anything is sent: a backend that
+        // refuses it names no field, and RustFS accepts one without a
+        // statement by minting credentials that can do nothing.
+        let policy = match &req.policy {
+            Some(policy) => match crate::s3_client::session_policy_document(policy) {
+                Ok(document) => Some(document),
+                Err(error) => {
+                    return format!(
+                        "❌ **Invalid session policy**\n\n\
+                             **Error:** {error:#}\n\n\
+                             Pass a JSON policy document with `Version` (\"2012-10-17\") and a \
+                             `Statement` array, at most {} characters as sent.",
+                        crate::s3_client::MAX_SESSION_POLICY_CHARS
+                    );
+                }
+            },
+            None => None,
+        };
+
+        match crate::s3_client::assume_role_with_web_identity(
+            self.config(),
+            &req.web_identity_token,
+            duration_seconds,
+            &role_arn,
+            &role_session_name,
+            policy.as_deref(),
+        )
+        .await
+        {
+            Ok(credentials) => {
+                info!("assume_role_with_web_identity tool executed successfully");
+                let mut result_text = format!(
+                    "✅ **Temporary credentials minted!**\n\n\
+                     **Access Key ID:** {}\n\
+                     **Secret Access Key:** {}\n\
+                     **Session Token:** {}\n",
+                    credentials.access_key_id,
+                    credentials.secret_access_key,
+                    credentials.session_token
+                );
+                if let Some(ref expiration) = credentials.expiration {
+                    result_text.push_str(&format!("**Valid Until:** {expiration}\n"));
+                }
+                result_text.push_str(
+                    "\nℹ️ **Note:** The credentials carry the identity the web identity token \
+                     proves (narrowed by the session policy when one was given) until they \
+                     expire — share them carefully. Pass them to another rustfs-mcp instance \
+                     with `--session-token` or the `AWS_SESSION_TOKEN` environment variable.",
+                );
+                result_text
+            }
+            Err(e) => {
+                error!("Failed to assume role with web identity: {:?}", e);
+                let config = self.config();
+                let mut causes = String::from(
+                    "• The storage backend does not serve the STS query API on its endpoint\n\
+                     • The backend has no OIDC provider configured, or the web identity token \
+                     is expired, malformed, or not issued by it\n\
+                     • The backend refused the session policy: RustFS takes Version \
+                     \"2012-10-17\" only and needs Effect and Resource in every statement\n",
+                );
+                if config.endpoint_url.is_none() {
+                    causes.push_str(&format!(
+                        "• No --endpoint-url is configured, so the request went to AWS STS \
+                         (sts.{}.amazonaws.com), not to a storage backend\n",
+                        config.region
+                    ));
+                }
+                causes.push_str("• The endpoint is unreachable");
+                format!(
+                    "❌ **Failed to mint temporary credentials from the web identity token**\n\n\
+                     **Error:** {:#}\n\n\
+                     **Possible causes:**\n{causes}",
+                    e
+                )
+            }
+        }
+    }
+
+    #[tool(
         description = "Generate a presigned URL for an S3 object: 'get' URLs grant temporary download access, 'put' URLs grant temporary upload access, without embedding AWS credentials in the client",
         annotations(destructive_hint = false, idempotent_hint = true)
     )]
@@ -4806,6 +5193,128 @@ impl RustfsMcpServer {
                      2. Ensure the region and endpoint configuration are correct\n\
                      3. Use an expires_in_secs value between 1 and 604800",
                     req.bucket_name, req.object_key, e
+                )
+            }
+        }
+    }
+
+    #[tool(
+        description = "Generate a presigned S3 POST policy for browser form uploads: the form action URL and its signed fields (key, policy, x-amz-signature, ...) let a client upload an object directly, without embedding AWS credentials in the client",
+        annotations(destructive_hint = false, idempotent_hint = true)
+    )]
+    pub async fn presigned_post(
+        &self,
+        Parameters(req): Parameters<PresignedPostRequest>,
+    ) -> String {
+        // Clamp to the SigV4 limits as documented in the schema
+        // (1-604800 seconds, 7-day maximum).
+        let expires_in_secs = req.expires_in_secs.clamp(1, 604800);
+
+        info!(
+            "Executing presigned_post tool: s3://{} (expires in {}s)",
+            req.bucket_name, expires_in_secs
+        );
+
+        match crate::s3_client::presigned_post(
+            self.config(),
+            &req.bucket_name,
+            req.key.as_deref(),
+            req.key_prefix.as_deref(),
+            req.content_type.as_deref(),
+            req.content_length_min,
+            req.content_length_max,
+            expires_in_secs,
+        ) {
+            Ok(result) => {
+                let expiry_hint = if result.expires_in_secs % 3600 == 0 {
+                    format!("{} hour(s)", result.expires_in_secs / 3600)
+                } else {
+                    format!("{} minute(s)", result.expires_in_secs / 60)
+                };
+
+                let location = match &result.key_prefix {
+                    Some(prefix) => {
+                        format!(
+                            "s3://{}/{}* (any key under the prefix)",
+                            result.bucket, prefix
+                        )
+                    }
+                    None => format!("s3://{}/{}", result.bucket, result.key),
+                };
+
+                let mut result_text = format!(
+                    "✅ **Presigned POST policy generated!**\n\n\
+                     **S3 Location:** {location}\n\
+                     **Valid Until:** {} ({} seconds, ~{})\n\n\
+                     **Form action:**\n```\n{}\n```\n",
+                    result.expiration, result.expires_in_secs, expiry_hint, result.url
+                );
+
+                // Markdown table cells do not carry a raw pipe, so the
+                // values (base64 aside, caller-chosen keys) are escaped.
+                result_text.push_str("\n**Form fields:**\n\n| Field | Value |\n| --- | --- |\n");
+                for (name, value) in &result.fields {
+                    result_text
+                        .push_str(&format!("| `{name}` | `{}` |\n", value.replace('|', "\\|")));
+                }
+
+                if result.key_prefix.is_some() {
+                    result_text.push_str(&format!(
+                        "\n💡 **Note:** the form's `key` field carries `{}`: the browser expands \
+                         `${{filename}}` to the selected file's name, so every upload lands under \
+                         the prefix.",
+                        result.key
+                    ));
+                }
+
+                // The multipart form posts every field and then the file,
+                // so a ready-to-paste example can name them in order.
+                let mut curl = String::from("curl ");
+                for (name, value) in &result.fields {
+                    curl.push_str(&format!(
+                        "-F {} ",
+                        shell_single_quote(&format!("{name}={value}"))
+                    ));
+                }
+                curl.push_str(&format!(
+                    "-F {} {}",
+                    shell_single_quote("file=@<local-file>"),
+                    shell_single_quote(&result.url)
+                ));
+                result_text.push_str(&format!("\n**Upload example:**\n```\n{curl}\n```"));
+
+                if req.expires_in_secs != expires_in_secs {
+                    result_text.push_str(&format!(
+                        "\n\n💡 **Note:** the requested expiry of {} seconds was clamped to the allowed range of 1-604800 seconds.",
+                        req.expires_in_secs
+                    ));
+                }
+
+                result_text.push_str(
+                    "\n\n⚠️ **Note:** Anyone holding these form fields can upload under this policy until it expires — share it carefully.",
+                );
+
+                info!("presigned_post tool executed successfully");
+                result_text
+            }
+            Err(e) => {
+                error!(
+                    "Failed to generate presigned POST policy for s3://{}: {:?}",
+                    req.bucket_name, e
+                );
+
+                format!(
+                    "❌ **Failed to generate presigned POST policy for S3 bucket '{}'**\n\n\
+                     **Error:** {:#}\n\n\
+                     **Possible causes:**\n\
+                     • key and key_prefix are mutually exclusive: give one exact destination (key) or one destination prefix (key_prefix), and neither may be empty\n\
+                     • expires_in_secs is outside the 1-604800 seconds range\n\
+                     • content_length_min and content_length_max must be provided together, non-negative, with min not exceeding max\n\n\
+                     **Troubleshooting steps:**\n\
+                     1. Provide either key or key_prefix\n\
+                     2. Use an expires_in_secs value between 1 and 604800\n\
+                     3. Provide content_length_min and content_length_max together, with min ≤ max",
+                    req.bucket_name, e
                 )
             }
         }
@@ -6382,6 +6891,31 @@ impl RustfsMcpServer {
         format!("❌ **{label}**\n\n**Error:** {:#}\n", e)
     }
 
+    /// Render one admin read whose answer is plain text (the config
+    /// routes): the curated fields, then the directive lines the backend
+    /// answered, cut at [`MAX_ADMIN_RAW_JSON_BYTES`] with a notice — the
+    /// text counterpart of [`Self::admin_json_answer`].
+    fn admin_text_answer(label: &str, fields: Vec<(&'static str, String)>, text: &str) -> String {
+        let mut result_text = format!("✅ **{label}**\n\n");
+        for (name, rendered) in fields {
+            writeln!(result_text, "**{name}:** {rendered}")
+                .expect("writing to a String cannot fail");
+        }
+        result_text.push_str("\n**Config:**\n```text\n");
+        if text.len() <= MAX_ADMIN_RAW_JSON_BYTES {
+            result_text.push_str(text);
+            result_text.push_str("\n```");
+            return result_text;
+        }
+        let cut = text.floor_char_boundary(MAX_ADMIN_RAW_JSON_BYTES);
+        result_text.push_str(&text[..cut]);
+        result_text.push_str(
+            "\n```\n\nℹ️ The config text is truncated. Read single subsystems with \
+             admin_get_config_kv to see the rest.",
+        );
+        result_text
+    }
+
     /// A number the backend reports, or what to say when it does not: the
     /// admin API answers `null` while a value is not set or, for usage
     /// figures, not measured yet.
@@ -6433,13 +6967,6 @@ impl RustfsMcpServer {
         }
         // Encoding keeps the name one path segment whatever it carries.
         Ok(urlencoding::encode(trimmed).into_owned())
-    }
-
-    /// GET an admin path and answer the raw body: the IAM export speaks ZIP,
-    /// which the JSON-answering admin_get cannot read.
-    async fn admin_get_bytes(&self, path: &str) -> anyhow::Result<Vec<u8>> {
-        let admin = self.admin()?;
-        admin.get_bytes(path).await
     }
 
     #[tool(
@@ -7365,7 +7892,7 @@ impl RustfsMcpServer {
             "/rustfs/admin/v3/set-user-secret-key?accessKey={}",
             urlencoding::encode(&req.access_key)
         );
-        let body = serde_json::json!({ "secretKey": req.secret_key });
+        let body = serde_json::json!({ "secret_key": req.secret_key });
         let admin = match self.admin() {
             Ok(admin) => admin,
             Err(e) => return Self::admin_error("The admin API is not available", e),
@@ -7717,6 +8244,11 @@ impl RustfsMcpServer {
         let mut total = 0usize;
         if let Some(per_user) = value.as_object() {
             for (user, keys) in per_user {
+                if list_type == "users-only" {
+                    total += 1;
+                    lines.push_str(&format!("• {user}: IAM user\n"));
+                    continue;
+                }
                 for (kind, name) in [
                     ("serviceAccounts", "service account"),
                     ("stsKeys", "STS credential"),
@@ -7887,40 +8419,50 @@ impl RustfsMcpServer {
 
     #[tool(
         description = "Admin: export the whole IAM state (policies, users with secret keys, groups, service accounts, policy mappings) as a ZIP archive saved to a local file. The archive holds every secret key - store it carefully. Needs --enable-admin and admin-grade credentials",
-        annotations(read_only_hint = true)
+        annotations(destructive_hint = true, idempotent_hint = true)
     )]
     pub async fn admin_export_iam(
         &self,
         Parameters(req): Parameters<AdminExportIamRequest>,
     ) -> String {
-        let archive = match self.admin_get_bytes("/rustfs/admin/v3/export-iam").await {
-            Ok(archive) => archive,
-            Err(e) => return Self::admin_error("Failed to export the IAM state", e),
+        let saved: anyhow::Result<_> = async {
+            let admin = self.admin()?;
+            let destination = std::path::PathBuf::from(&req.file_path);
+            let (staged, destination, _) =
+                tokio::task::spawn_blocking(move || crate::s3_client::stage_download(&destination))
+                    .await
+                    .context("IAM export staging task failed")??;
+
+            // The tempfile starts owner-only on Unix. Keep its permissions
+            // even when replacing a destination that other users could read.
+            let (file, staged_path) = staged.into_parts();
+            let mut file = tokio::fs::File::from_std(file);
+            let size = admin.stream_iam_export(&mut file).await?;
+            drop(file);
+            let absolute = destination.to_string_lossy().into_owned();
+            tokio::task::spawn_blocking(move || {
+                staged_path
+                    .persist(destination)
+                    .map_err(|error| error.error)
+            })
+            .await
+            .context("IAM export publication task failed")?
+            .context("Failed to publish the IAM archive")?;
+            Ok((absolute, size))
+        }
+        .await;
+        let (absolute, size) = match saved {
+            Ok(saved) => saved,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to export the IAM state to '{}'", req.file_path),
+                    e,
+                );
+            }
         };
-        let destination = std::path::PathBuf::from(&req.file_path);
-        if let Some(parent) = destination
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            && let Err(e) = tokio::fs::create_dir_all(parent).await
-        {
-            return Self::admin_error(
-                &format!("Failed to create the directory '{}'", parent.display()),
-                anyhow::Error::new(e),
-            );
-        }
-        if let Err(e) = tokio::fs::write(&destination, &archive).await {
-            return Self::admin_error(
-                &format!("Failed to write the archive to '{}'", destination.display()),
-                anyhow::Error::new(e),
-            );
-        }
-        let absolute = destination
-            .canonicalize()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|_| destination.display().to_string());
         let fields = vec![
             ("Saved To", absolute.clone()),
-            ("Size (bytes)", archive.len().to_string()),
+            ("Size (bytes)", size.to_string()),
             (
                 "Contents",
                 "policies, users, groups, service accounts, policy mappings".to_string(),
@@ -7944,8 +8486,7 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminImportIamRequest>,
     ) -> String {
-        // The server refuses imports above 10 MiB of compressed archive;
-        // checking here names the limit before anything is read twice.
+        // The server refuses imports above 10 MiB of compressed archive.
         const MAX_IMPORT_BYTES: u64 = 10 * 1024 * 1024;
         let archive = match tokio::fs::File::open(&req.file_path).await {
             Ok(file) => file,
@@ -7975,13 +8516,24 @@ impl RustfsMcpServer {
                 MAX_IMPORT_BYTES
             );
         }
-        let mut archive = archive;
+        if !metadata.is_file() {
+            return format!("❌ **'{}' is not a regular archive file**", req.file_path);
+        }
         use tokio::io::AsyncReadExt as _;
+        // The file can grow after the metadata lookup. Read at most one
+        // extra byte to distinguish an exact-limit archive from an oversized one.
+        let mut archive = archive.take(MAX_IMPORT_BYTES + 1);
         let mut payload = Vec::new();
         if let Err(e) = archive.read_to_end(&mut payload).await {
             return Self::admin_error(
                 &format!("Failed to read the archive '{}'", req.file_path),
                 anyhow::Error::new(e),
+            );
+        }
+        if payload.len() as u64 > MAX_IMPORT_BYTES {
+            return format!(
+                "❌ **Archive '{}' is too large**\n\nThe server accepts at most {} bytes of compressed archive.",
+                req.file_path, MAX_IMPORT_BYTES
             );
         }
         // A ZIP archive starts with the local file header 'PK\x03\x04' or,
@@ -7998,10 +8550,7 @@ impl RustfsMcpServer {
             Ok(admin) => admin,
             Err(e) => return Self::admin_error("The admin API is not available", e),
         };
-        let value = match admin
-            .put_bytes("/rustfs/admin/v3/import-iam", payload)
-            .await
-        {
+        let value = match admin.import_iam(payload).await {
             Ok(v) => v,
             Err(e) => {
                 return Self::admin_error("Failed to import the IAM state", e);
@@ -8391,6 +8940,507 @@ impl RustfsMcpServer {
         }
         text
     }
+
+    #[tool(
+        description = "Admin: read the current server config entries of one subsystem, optionally of one named target (key like notify_webhook or notify_webhook:primary). The server shows sensitive values as *redacted*. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_get_config_kv(
+        &self,
+        Parameters(req): Parameters<AdminGetConfigKvRequest>,
+    ) -> String {
+        let key = req.key.trim();
+        if !valid_config_component(key) {
+            return "❌ **Invalid config key**\n\n\
+                    Give the subsystem to read, optionally with a target such as \
+                    notify_webhook:primary - a single word with no whitespace, quotes, \
+                    backslashes, or '='. admin_help_config_kv lists the subsystems."
+                .to_string();
+        }
+        let path = format!(
+            "/rustfs/admin/v3/get-config-kv?key={}",
+            urlencoding::encode(key)
+        );
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let text = match admin.get_text(&path).await {
+            Ok(text) => text,
+            Err(e) => {
+                return Self::admin_error(&format!("Failed to read the config of '{key}'"), e);
+            }
+        };
+        let mut fields = vec![("Subsystem", key.to_string())];
+        if text.contains("*redacted*") {
+            fields.push((
+                "Redaction",
+                "The server masks sensitive values; this answer carries them only masked"
+                    .to_string(),
+            ));
+        }
+        Self::admin_text_answer("Config retrieved!", fields, &text)
+    }
+
+    #[tool(
+        description = "Admin: set one or more entries of a server config subsystem (subsystem + optional target + key/value settings). Dynamic subsystems apply at once; the previous configuration is kept as a history entry admin_restore_config_history can roll back to. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_set_config_kv(
+        &self,
+        Parameters(req): Parameters<AdminSetConfigKvRequest>,
+    ) -> String {
+        let subsystem = req.subsystem.trim();
+        if !valid_config_component(subsystem) {
+            return "❌ **Invalid config subsystem**\n\n\
+                    Give the subsystem to change as a single word with no whitespace, \
+                    quotes, backslashes, or '=' (e.g. notify_webhook) - \
+                    admin_help_config_kv lists the subsystems and their keys."
+                .to_string();
+        }
+        if let Some(target) = req.target.as_deref().map(str::trim).filter(|target| {
+            !target.is_empty()
+                && *target != "default"
+                && *target != "_"
+                && !valid_config_component(target)
+        }) {
+            return format!(
+                "❌ **Invalid config target '{target}'**\n\n\
+                 A target is a single word with no whitespace, quotes, backslashes, \
+                 or '=' - a crafted one could reach other targets' settings."
+            );
+        }
+        if req.settings.is_empty() {
+            return "❌ **No settings to apply**\n\n\
+                    Give at least one key/value pair in settings, e.g. \
+                    {\"enable\": \"on\"}. Removing entries is admin_delete_config_kv's job."
+                .to_string();
+        }
+        if let Some((bad_key, _bad_value)) = req.settings.iter().find(|(key, value)| {
+            !valid_config_component(key) || value.chars().any(char::is_control)
+        }) {
+            return format!(
+                "❌ **Invalid config key '{}'**\n\n\
+                 Keys are single words without whitespace, quotes, backslashes, or '=' \
+                 (the content belongs into the value), and a value carries no control \
+                 characters such as line breaks: one of the two would turn this entry \
+                 into another directive.",
+                bad_key.escape_debug()
+            );
+        }
+        let scope = config_scope(subsystem, req.target.as_deref());
+        let pairs = req
+            .settings
+            .iter()
+            .map(|(key, value)| format_kv_pair(key, value))
+            .collect::<Vec<_>>();
+        let directives = format!("{scope} {}", pairs.join(" "));
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin
+            .put_text("/rustfs/admin/v3/set-config-kv", &directives)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(&format!("Failed to set the config of '{scope}'"), e);
+            }
+        };
+        let fields = vec![
+            ("Subsystem", scope.clone()),
+            (
+                "Set",
+                req.settings.keys().cloned().collect::<Vec<_>>().join(", "),
+            ),
+        ];
+        let mut text = Self::admin_json_answer("Config updated!", fields, &value);
+        text.push_str(
+            "\nℹ️ **Note:** Dynamic subsystems (notifications, scanner, storage class, ...) \
+             apply at once; the rest takes effect after a restart. The configuration as it \
+             was is kept as a config history entry - roll back with \
+             admin_restore_config_history.",
+        );
+        text
+    }
+
+    #[tool(
+        description = "Admin: delete entries of a server config subsystem target; without keys the whole target's entries are deleted, reverting it to its defaults. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_delete_config_kv(
+        &self,
+        Parameters(req): Parameters<AdminDeleteConfigKvRequest>,
+    ) -> String {
+        let subsystem = req.subsystem.trim();
+        if !valid_config_component(subsystem) {
+            return "❌ **Invalid config subsystem**\n\n\
+                    Give the subsystem to change as a single word with no whitespace, \
+                    quotes, backslashes, or '=' (e.g. notify_webhook)."
+                .to_string();
+        }
+        if let Some(target) = req.target.as_deref().map(str::trim).filter(|target| {
+            !target.is_empty()
+                && *target != "default"
+                && *target != "_"
+                && !valid_config_component(target)
+        }) {
+            return format!(
+                "❌ **Invalid config target '{target}'**\n\n\
+                 A target is a single word with no whitespace, quotes, backslashes, \
+                 or '=' - a crafted one could reach other targets' settings."
+            );
+        }
+        let keys = req.keys.unwrap_or_default();
+        for key in &keys {
+            if !valid_config_component(key) {
+                return format!(
+                    "❌ **Invalid config key '{key}'**\n\n\
+                     Keys are single words without whitespace, quotes, backslashes, or '='. \
+                     Omit keys entirely to delete the whole subsystem target."
+                );
+            }
+        }
+        let scope = config_scope(subsystem, req.target.as_deref());
+        let directives = if keys.is_empty() {
+            scope.clone()
+        } else {
+            format!("{scope} {}", keys.join(" "))
+        };
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin
+            .delete_with_text_body("/rustfs/admin/v3/del-config-kv", &directives)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(&format!("Failed to delete the config of '{scope}'"), e);
+            }
+        };
+        let fields = vec![
+            ("Subsystem", scope),
+            (
+                "Deleted",
+                if keys.is_empty() {
+                    "the whole target: every entry is back at its default".to_string()
+                } else {
+                    format!("{} (back at their defaults)", keys.join(", "))
+                },
+            ),
+        ];
+        let mut text = Self::admin_json_answer("Config entries deleted!", fields, &value);
+        if keys.is_empty() {
+            text.push_str(
+                "\nℹ️ **Note:** The whole target's configuration was deleted - the subsystem \
+                 target runs on its defaults again. Set the entries again with \
+                 admin_set_config_kv, or roll the change back with admin_restore_config_history.",
+            );
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: show the server config help - the keys, types, and defaults one subsystem takes (sub_system + optional key), or the list of subsystems this server takes when sub_system is omitted. With env=true the RUSTFS_... environment variables are named instead. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_help_config_kv(
+        &self,
+        Parameters(req): Parameters<AdminHelpConfigKvRequest>,
+    ) -> String {
+        let mut query = Vec::new();
+        if let Some(sub_system) = req
+            .sub_system
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            query.push(format!("subSys={}", urlencoding::encode(sub_system)));
+        }
+        if let Some(key) = req.key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            query.push(format!("key={}", urlencoding::encode(key)));
+        }
+        if req.env {
+            query.push("env=true".to_string());
+        }
+        let path = if query.is_empty() {
+            "/rustfs/admin/v3/help-config-kv".to_string()
+        } else {
+            format!("/rustfs/admin/v3/help-config-kv?{}", query.join("&"))
+        };
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to read the config help", e),
+        };
+        let fields = vec![
+            (
+                "Sub-system",
+                value
+                    .get("subSys")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("all this server takes")
+                    .to_string(),
+            ),
+            (
+                "Description",
+                value
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Multiple targets",
+                value
+                    .get("multipleTargets")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+        ];
+        let mut entries = String::new();
+        if let Some(keys_help) = value.get("keysHelp").and_then(|v| v.as_array()) {
+            for entry in keys_help {
+                let key = entry.get("key").and_then(|v| v.as_str()).unwrap_or("?");
+                let type_name = entry.get("type").and_then(|v| v.as_str()).unwrap_or("?");
+                let optional = entry
+                    .get("optional")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let description = entry
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                // The top-level help lists subsystems, which carry no type.
+                let shape = if type_name.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({type_name}{})", if optional { ", optional" } else { "" })
+                };
+                entries.push_str(&format!("• {key}{shape}: {description}\n"));
+            }
+        }
+        let mut text = Self::admin_json_answer("Config help retrieved!", fields, &value);
+        if !entries.is_empty() {
+            text.push_str(&format!("\n**Keys:**\n{entries}"));
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: list the server config history - the snapshots the server records before every config change, from which admin_restore_config_history rolls back. Each entry names its RestoreID and creation time. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_list_config_history(
+        &self,
+        Parameters(req): Parameters<AdminListConfigHistoryRequest>,
+    ) -> String {
+        let path = format!(
+            "/rustfs/admin/v3/list-config-history-kv?count={}",
+            req.count
+        );
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to list the config history", e),
+        };
+        let mut entries = String::new();
+        if let Some(list) = value.as_array() {
+            for entry in list {
+                let restore_id = entry
+                    .get("RestoreID")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                let create_time = entry
+                    .get("CreateTime")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                entries.push_str(&format!("• {restore_id} (recorded {create_time})\n"));
+            }
+        }
+        let fields = vec![(
+            "Entries",
+            value
+                .as_array()
+                .map(|a| a.len().to_string())
+                .unwrap_or_else(|| "?".into()),
+        )];
+        let mut text = Self::admin_json_answer("Config history listed!", fields, &value);
+        if !entries.is_empty() {
+            text.push_str(&format!("\n**History:**\n{entries}"));
+        }
+        text.push_str(
+            "\nℹ️ **Note:** Each entry's Data field carries the configuration it restores, \
+             with sensitive values shown as *redacted*. Roll back to one with \
+             admin_restore_config_history; clear snapshots with admin_clear_config_history.",
+        );
+        text
+    }
+
+    #[tool(
+        description = "Admin: delete server config history snapshots (the undo records of earlier config changes). restore_id \"all\" deletes every snapshot - earlier configurations can then no longer be restored. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_clear_config_history(
+        &self,
+        Parameters(req): Parameters<AdminConfigHistoryIdRequest>,
+    ) -> String {
+        let restore_id = req.restore_id.trim();
+        if restore_id.is_empty() {
+            return "❌ **Missing restore ID**\n\n\
+                    Give the RestoreID of one history entry (admin_list_config_history lists \
+                    them) or \"all\" to delete every entry."
+                .to_string();
+        }
+        let path = format!(
+            "/rustfs/admin/v3/clear-config-history-kv?restoreId={}",
+            urlencoding::encode(restore_id)
+        );
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.delete_json(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to delete the config history entry '{restore_id}'"),
+                    e,
+                );
+            }
+        };
+        let fields = vec![(
+            "Deleted",
+            if restore_id == "all" {
+                "every config history snapshot".to_string()
+            } else {
+                format!("config history snapshot {restore_id}")
+            },
+        )];
+        let mut text = Self::admin_json_answer("Config history cleared!", fields, &value);
+        if restore_id == "all" {
+            text.push_str(
+                "\n⚠️ **Warning:** Every history snapshot is gone. The configurations they \
+                 recorded can no longer be restored, and future rollbacks have nothing to \
+                 fall back to beyond the snapshots later changes create.",
+            );
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: restore the server configuration from a config history snapshot - the ENTIRE current configuration is replaced by the one recorded under the RestoreID (admin_list_config_history lists them). Every setting changed since the snapshot is lost. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_restore_config_history(
+        &self,
+        Parameters(req): Parameters<AdminConfigHistoryIdRequest>,
+    ) -> String {
+        let restore_id = req.restore_id.trim();
+        if restore_id.is_empty() || restore_id == "all" {
+            return "❌ **Invalid restore ID**\n\n\
+                    Give the RestoreID of one history entry - a restore takes exactly one \
+                    snapshot, and \"all\" only clears history (admin_clear_config_history)."
+                .to_string();
+        }
+        let path = format!(
+            "/rustfs/admin/v3/restore-config-history-kv?restoreId={}",
+            urlencoding::encode(restore_id)
+        );
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.put_empty(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to restore the config history entry '{restore_id}'"),
+                    e,
+                );
+            }
+        };
+        let fields = vec![("Restored", format!("snapshot {restore_id}"))];
+        let mut text = Self::admin_json_answer("Config restored!", fields, &value);
+        text.push_str(
+            "\n⚠️ **Note:** The whole server configuration is now the one recorded under \
+             this RestoreID - settings changed since the snapshot are gone. The configuration \
+             the restore replaced was itself recorded as a new history entry, so the change \
+             can be undone by restoring that entry. Verify a single subsystem with admin_get_config_kv.",
+        );
+        text
+    }
+
+    #[tool(
+        description = "Admin: replace the ENTIRE server configuration with the given config lines (one subsystem per line, e.g. notify_webhook enable=off) - every subsystem the text does not name is reset to its defaults. Prefer admin_set_config_kv to change single entries. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_set_config(
+        &self,
+        Parameters(req): Parameters<AdminSetConfigRequest>,
+    ) -> String {
+        let config = req.config.trim();
+        if config.is_empty() {
+            return "❌ **Empty configuration**\n\n\
+                    This import replaces the whole server config: give at least one config \
+                    line, e.g. notify_webhook enable=off. To change single entries use \
+                    admin_set_config_kv instead."
+                .to_string();
+        }
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.put_text("/rustfs/admin/v3/config", config).await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to import the server config", e),
+        };
+        let lines = config.lines().count();
+        let fields = vec![("Config lines", lines.to_string())];
+        let mut text = Self::admin_json_answer("Server config replaced!", fields, &value);
+        text.push_str(
+            "\n⚠️ **Note:** The server configuration is now exactly the text of this call - \
+             subsystems it did not name are back at their defaults. The configuration as it \
+             was is kept as a config history entry: verify a subsystem with admin_get_config_kv and roll \
+             back with admin_restore_config_history if needed.",
+        );
+        text
+    }
+}
+
+/// Whether one config component — a subsystem, a target, or a key — is
+/// safe to serialize into a directive line: a single word with no
+/// whitespace, quotes, backslashes, `=`, or control characters, any of
+/// which would let it break out of its token or start another directive.
+/// A key of only quotes, for example, vanishes in the backend's
+/// tokenization and turns a key deletion into a whole-target deletion.
+fn valid_config_component(value: &str) -> bool {
+    !value.is_empty()
+        && !value
+            .chars()
+            .any(|c| c.is_whitespace() || c == '"' || c == '\\' || c == '=' || c.is_control())
+}
+
+/// The `subsystem` or `subsystem:target` scope a config directive line
+/// names. An empty target, `default`, or the server's `_` delimiter all
+/// name the default target and are dropped, mirroring the backend's own
+/// normalization. Callers validate both components first.
+fn config_scope(subsystem: &str, target: Option<&str>) -> String {
+    match target.map(str::trim) {
+        Some(target) if !target.is_empty() && target != "default" && target != "_" => {
+            format!("{subsystem}:{target}")
+        }
+        _ => subsystem.to_string(),
+    }
+}
+
+/// One `key="value"` token of a config directive line, quoted and escaped
+/// the way the backend's own renderer quotes and escapes them.
+fn format_kv_pair(key: &str, value: &str) -> String {
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    format!(r#"{key}="{escaped}""#)
 }
 
 /// The number of entries a list answer carries, for the summary line.
@@ -8561,9 +9611,9 @@ impl ServerHandler for RustfsMcpServer {
             .cloned()
     }
 
-    /// The guard runs before any tool: in read-only mode only the listing
-    /// and reading tools are served, and every bucket a call names must be
-    /// on the allowlist.
+    /// The guard runs before any tool: a denied tool is refused, in
+    /// read-only mode only the listing and reading tools are served, and
+    /// every bucket a call names must be on the allowlist.
     async fn call_tool(
         &self,
         request: rmcp::model::CallToolRequestParams,
@@ -8624,11 +9674,26 @@ mod tests {
 
     #[test]
     fn test_tools_that_only_read_are_annotated_read_only() {
-        for name in ["list_buckets", "list_objects", "head_object", "list_parts"] {
+        for name in [
+            "list_buckets",
+            "list_objects",
+            "list_objects_v1",
+            "head_object",
+            "list_parts",
+        ] {
             // Read-only tools carry no destructive or idempotent hint: those
             // are only meaningful for tools that modify their environment.
             assert_eq!(hints(name), (Some(true), None, None), "{name}");
         }
+    }
+
+    #[test]
+    fn test_get_object_torrent_writes_a_local_file_so_it_is_not_read_only() {
+        // The torrent always lands in a caller-chosen local file and can
+        // replace one, like get_object's download mode: the annotations say
+        // so (no read-only hint, destructive+idempotent like get_object),
+        // and the read-only guard refuses the tool instead of a mode.
+        assert_eq!(hints("get_object_torrent"), (None, Some(true), Some(true)));
     }
 
     #[test]
@@ -8818,11 +9883,15 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 120);
+        assert_eq!(router.list_all().len(), 132);
 
-        // The credential-minting tool is not read-only and not idempotent:
+        // The credential-minting tools are not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
         assert_eq!(hints("assume_role"), (None, Some(false), None));
+        assert_eq!(
+            hints("assume_role_with_web_identity"),
+            (None, Some(false), None)
+        );
 
         // The admin reads are annotated read-only; they are additionally
         // gated by --enable-admin (see the guard tests).
@@ -8844,13 +9913,15 @@ mod tests {
             "admin_temporary_account_info",
             "admin_get_access_key",
             "admin_list_access_keys_bulk",
-            "admin_export_iam",
             "admin_get_bucket_quota",
             "admin_bucket_quota_stats",
             "admin_list_remote_targets",
             "admin_list_notification_targets",
             "admin_list_notification_arns",
             "admin_list_tiers",
+            "admin_get_config_kv",
+            "admin_help_config_kv",
+            "admin_list_config_history",
         ] {
             assert_eq!(hints(name), (Some(true), None, None), "{name}");
         }
@@ -8871,6 +9942,12 @@ mod tests {
             "put_bucket_accelerate_configuration",
             "put_bucket_ownership_controls",
             "delete_bucket_ownership_controls",
+            "admin_export_iam",
+            "admin_set_config_kv",
+            "admin_delete_config_kv",
+            "admin_clear_config_history",
+            "admin_restore_config_history",
+            "admin_set_config",
         ] {
             assert_eq!(hints(name), (None, Some(true), Some(true)), "{name}");
         }
@@ -8967,6 +10044,117 @@ mod tests {
         // The tool changes nothing on S3, but it mints a credential-bearing
         // URL, so it must not be auto-approved like a read-only tool.
         assert_eq!(hints("presigned_url"), (None, Some(false), Some(true)));
+    }
+
+    #[test]
+    fn test_presigned_post_is_not_annotated_read_only() {
+        // Same reasoning as presigned_url: the tool changes nothing on S3,
+        // but its policy grants upload access until it expires.
+        assert_eq!(hints("presigned_post"), (None, Some(false), Some(true)));
+    }
+
+    /// The presigned POST tool computes everything locally, so the answer
+    /// can be exercised end to end against a loopback endpoint that is
+    /// never contacted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_presigned_post_tool_renders_fields_and_refuses_bad_requests() {
+        let config = Config {
+            access_key_id: Some("test_key".to_string()),
+            secret_access_key: Some("test_secret".to_string()),
+            endpoint_url: Some("http://127.0.0.1:9000".to_string()),
+            force_path_style: true,
+            ..Config::default()
+        };
+        let server = RustfsMcpServer::new(config).await.unwrap();
+
+        let ok = server
+            .presigned_post(Parameters(PresignedPostRequest {
+                bucket_name: "uploads".to_string(),
+                key: Some("docs/report.pdf".to_string()),
+                key_prefix: None,
+                content_type: Some("application/pdf".to_string()),
+                content_length_min: Some(1),
+                content_length_max: Some(100),
+                expires_in_secs: 3600,
+            }))
+            .await;
+        assert!(
+            ok.contains("✅ **Presigned POST policy generated!**"),
+            "{ok}"
+        );
+        assert!(
+            ok.contains("**S3 Location:** s3://uploads/docs/report.pdf"),
+            "{ok}"
+        );
+        assert!(
+            ok.contains("**Form action:**\n```\nhttp://127.0.0.1:9000/uploads\n```"),
+            "{ok}"
+        );
+        assert!(ok.contains("| `policy` | `"), "{ok}");
+        assert!(ok.contains("| `x-amz-signature` | `"), "{ok}");
+        assert!(
+            ok.contains("| `Content-Type` | `application/pdf` |"),
+            "{ok}"
+        );
+        assert!(
+            ok.contains("-F 'Content-Type=application/pdf' -F 'policy="),
+            "{ok}"
+        );
+        assert!(ok.contains("-F 'file=@<local-file>'"), "{ok}");
+        assert!(ok.contains("share it carefully"), "{ok}");
+        assert!(!ok.contains("key_prefix"), "{ok}");
+
+        // Prefix mode explains the ${filename} substitution.
+        let prefix = server
+            .presigned_post(Parameters(PresignedPostRequest {
+                bucket_name: "uploads".to_string(),
+                key: None,
+                key_prefix: Some("incoming/".to_string()),
+                content_type: None,
+                content_length_min: None,
+                content_length_max: None,
+                expires_in_secs: 3600,
+            }))
+            .await;
+        assert!(
+            prefix.contains("**S3 Location:** s3://uploads/incoming/*"),
+            "{prefix}"
+        );
+        assert!(prefix.contains("`incoming/${filename}`"), "{prefix}");
+
+        // The local validations surface as the tool's failure text.
+        let both = server
+            .presigned_post(Parameters(PresignedPostRequest {
+                bucket_name: "uploads".to_string(),
+                key: Some("a".to_string()),
+                key_prefix: Some("b/".to_string()),
+                content_type: None,
+                content_length_min: None,
+                content_length_max: None,
+                expires_in_secs: 3600,
+            }))
+            .await;
+        assert!(
+            both.contains("❌ **Failed to generate presigned POST policy"),
+            "{both}"
+        );
+        assert!(both.contains("mutually exclusive"), "{both}");
+
+        let clamped = server
+            .presigned_post(Parameters(PresignedPostRequest {
+                bucket_name: "uploads".to_string(),
+                key: Some("a".to_string()),
+                key_prefix: None,
+                content_type: None,
+                content_length_min: None,
+                content_length_max: None,
+                expires_in_secs: 999_999_999,
+            }))
+            .await;
+        assert!(
+            clamped.contains("was clamped to the allowed range of 1-604800 seconds"),
+            "{clamped}"
+        );
     }
 
     #[test]
@@ -9080,6 +10268,35 @@ mod tests {
         assert!(server.get_tool("upload_file").is_none());
         assert!(server.get_tool("delete_bucket").is_none());
         assert!(server.get_tool("presigned_url").is_none());
+        assert!(server.get_tool("presigned_post").is_none());
+    }
+
+    /// `--denied-tools` hides exactly the named tools from `get_tool` (the
+    /// same guard filters `tools/list`) and leaves the rest of the surface
+    /// untouched, including the mutating tools read-write mode serves.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_denied_tools_server_hides_the_named_tools_in_get_tool() {
+        let config = Config {
+            access_key_id: Some("test_key".to_string()),
+            secret_access_key: Some("test_secret".to_string()),
+            endpoint_url: Some("http://127.0.0.1:9000".to_string()),
+            force_path_style: true,
+            enable_admin: true,
+            denied_tools: vec![
+                " delete_bucket ".to_string(),
+                "admin_delete_user".to_string(),
+            ],
+            ..Config::default()
+        };
+
+        let server = RustfsMcpServer::new(config).await.unwrap();
+        assert!(server.get_tool("delete_bucket").is_none());
+        assert!(server.get_tool("admin_delete_user").is_none());
+        // Every other tool stays, whichever gate would or would not apply.
+        assert!(server.get_tool("list_buckets").is_some());
+        assert!(server.get_tool("delete_object").is_some());
+        assert!(server.get_tool("admin_server_info").is_some());
+        assert!(server.get_tool("admin_bucket_usage").is_some());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -9465,7 +10682,7 @@ mod tests {
         );
         assert_eq!(
             request.body_text(),
-            r#"{"secretKey":"correct-horse-battery"}"#
+            r#"{"secret_key":"correct-horse-battery"}"#
         );
     }
 
@@ -9621,6 +10838,7 @@ mod tests {
             let (service_accounts, sts_keys) = match request.query("listType") {
                 Some("svcacc-only") => (svc, serde_json::json!([])),
                 Some("sts-only") => (serde_json::json!([]), sts),
+                Some("users-only") => (serde_json::json!([]), serde_json::json!([])),
                 _ => (svc, sts),
             };
             Answer::ok(
@@ -9692,6 +10910,17 @@ mod tests {
         assert_eq!(
             endpoint.requests()[2].target,
             "/rustfs/admin/v3/list-access-keys-bulk?all=true&listType=sts-only"
+        );
+
+        let output = server
+            .admin_list_access_keys_bulk(make(None, Some(true), Some("users-only")))
+            .await;
+        assert!(output.contains("**Access Keys:** 2"), "{output}");
+        assert!(output.contains("• alice: IAM user"), "{output}");
+        assert!(output.contains("• bob: IAM user"), "{output}");
+        assert_eq!(
+            endpoint.requests()[3].target,
+            "/rustfs/admin/v3/list-access-keys-bulk?all=true&listType=users-only"
         );
     }
 
@@ -9799,12 +11028,10 @@ mod tests {
     async fn test_admin_iam_export_and_import_move_the_local_archive() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        // A ZIP stream starts with the local file header magic; the export
-        // answers exactly these bytes whatever they contain.
-        let archive: Vec<u8> = [b'P', b'K', 3, 4]
-            .into_iter()
-            .chain(b"iam-assets".iter().copied())
-            .collect();
+        // Exercise an export larger than the buffered admin response cap
+        // and an import at the exact compressed size limit.
+        let mut archive = vec![0; 10 * 1024 * 1024];
+        archive[..4].copy_from_slice(b"PK\x03\x04");
         let endpoint = FakeS3::start({
             let archive = archive.clone();
             move |request| match request.method.as_str() {
@@ -9820,7 +11047,15 @@ mod tests {
         let server = admin_server(&endpoint).await;
         let dir = tempfile::tempdir().unwrap();
 
-        let path = dir.path().join("saved").join("iam-assets.zip");
+        let path = dir.path().join("iam-assets.zip");
+        tokio::fs::write(&path, b"previous archive").await.unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+                .await
+                .unwrap();
+        }
         let output = server
             .admin_export_iam(Parameters(AdminExportIamRequest {
                 file_path: path.display().to_string(),
@@ -9829,7 +11064,17 @@ mod tests {
         assert!(output.contains("IAM state exported!"), "{output}");
         assert!(output.contains("secret key"), "{output}");
         let saved = tokio::fs::read(&path).await.unwrap();
-        assert_eq!(saved, archive, "the archive reaches the file untouched");
+        assert!(saved == archive, "the archive reaches the file untouched");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = tokio::fs::metadata(&path)
+                .await
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
 
         // The import refuses anything that is not a ZIP archive, and an
         // archive larger than the server accepts, before sending.
@@ -9867,11 +11112,585 @@ mod tests {
         assert!(output.contains("**Removed:** 1"), "{output}");
         assert_eq!(endpoint.requests()[1].method, "PUT");
         assert_eq!(endpoint.requests()[1].target, "/rustfs/admin/v3/import-iam");
-        assert_eq!(
-            endpoint.requests()[1].body,
-            archive,
+        assert!(
+            endpoint.requests()[1].body == archive,
             "the bytes travel as they are"
         );
+    }
+
+    #[tokio::test]
+    async fn test_admin_iam_export_keeps_the_previous_archive_on_interruption() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let backend = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\nPK\x03\x04",
+                )
+                .await
+                .unwrap();
+        });
+        let server = RustfsMcpServer::new(Config {
+            endpoint_url: Some(endpoint),
+            access_key_id: Some("test_key".into()),
+            secret_access_key: Some("test_secret".into()),
+            enable_admin: true,
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("iam-assets.zip");
+        tokio::fs::write(&path, b"previous archive").await.unwrap();
+
+        let output = server
+            .admin_export_iam(Parameters(AdminExportIamRequest {
+                file_path: path.display().to_string(),
+            }))
+            .await;
+
+        backend.await.unwrap();
+        assert!(
+            output.contains("Failed to read the IAM archive"),
+            "{output}"
+        );
+        assert_eq!(tokio::fs::read(path).await.unwrap(), b"previous archive");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_config_kv_tools_speak_the_directive_routes() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3, OK};
+
+        let endpoint = FakeS3::start(|request| {
+            match (
+                request.method.as_str(),
+                request.query("key").unwrap_or_default(),
+            ) {
+                ("GET", "notify_webhook:primary") => Answer::with_headers(
+                    200,
+                    "notify_webhook:primary endpoint=\"http://events.local\" enable=on",
+                    [("Content-Type", "text/plain; charset=utf-8")],
+                ),
+                ("PUT", "") | ("DELETE", "") => OK,
+                _ => unreachable!("unexpected config request {request:?}"),
+            }
+        });
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".to_string()),
+            secret_access_key: Some("secret".to_string()),
+            endpoint_url: Some(endpoint.endpoint().to_string()),
+            enable_admin: true,
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+
+        // The read sends the selector as the query parameter the handler
+        // parses and renders the answer's directive lines verbatim.
+        let output = server
+            .admin_get_config_kv(Parameters(AdminGetConfigKvRequest {
+                key: "notify_webhook:primary".to_string(),
+            }))
+            .await;
+        assert!(output.contains("Config retrieved!"), "{output}");
+        assert!(
+            output.contains("notify_webhook:primary endpoint=\"http://events.local\" enable=on"),
+            "{output}"
+        );
+        assert_eq!(
+            endpoint.requests()[0].target,
+            "/rustfs/admin/v3/get-config-kv?key=notify_webhook%3Aprimary"
+        );
+
+        // The write turns subsystem, target, and settings into the single
+        // directive line the handler tokenizes, with values quoted and
+        // escaped the way its renderer quotes them.
+        let output = server
+            .admin_set_config_kv(Parameters(AdminSetConfigKvRequest {
+                subsystem: "notify_webhook".to_string(),
+                target: Some("primary".to_string()),
+                settings: [
+                    ("enable".to_string(), "on".to_string()),
+                    (
+                        "endpoint".to_string(),
+                        "http://events.local/set\"up".to_string(),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            }))
+            .await;
+        assert!(output.contains("Config updated!"), "{output}");
+        assert!(output.contains("config history entry"), "{output}");
+        let put = &endpoint.requests()[1];
+        assert_eq!(put.method, "PUT");
+        assert_eq!(put.target, "/rustfs/admin/v3/set-config-kv");
+        assert_eq!(
+            put.body_text(),
+            "notify_webhook:primary enable=\"on\" endpoint=\"http://events.local/set\\\"up\""
+        );
+        assert_eq!(
+            put.header("content-type"),
+            Some("text/plain; charset=utf-8")
+        );
+
+        // Deleting named entries sends bare keys; deleting without keys
+        // sends the scope alone, which reverts the whole target.
+        let output = server
+            .admin_delete_config_kv(Parameters(AdminDeleteConfigKvRequest {
+                subsystem: "notify_webhook".to_string(),
+                target: Some("primary".to_string()),
+                keys: Some(vec!["endpoint".to_string(), "enable".to_string()]),
+            }))
+            .await;
+        assert!(output.contains("Config entries deleted!"), "{output}");
+        assert_eq!(endpoint.requests()[2].method, "DELETE");
+        assert_eq!(
+            endpoint.requests()[2].body_text(),
+            "notify_webhook:primary endpoint enable"
+        );
+
+        let output = server
+            .admin_delete_config_kv(Parameters(AdminDeleteConfigKvRequest {
+                subsystem: "scanner".to_string(),
+                target: None,
+                keys: None,
+            }))
+            .await;
+        assert!(
+            output.contains("every entry is back at its default"),
+            "{output}"
+        );
+        assert_eq!(
+            endpoint.requests()[3].target,
+            "/rustfs/admin/v3/del-config-kv"
+        );
+        assert_eq!(endpoint.requests()[3].body_text(), "scanner");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_config_kv_tools_refuse_bad_input_before_signing() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|_| Answer::ok("null"));
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".to_string()),
+            secret_access_key: Some("secret".to_string()),
+            endpoint_url: Some(endpoint.endpoint().to_string()),
+            enable_admin: true,
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+
+        let refused = server
+            .admin_get_config_kv(Parameters(AdminGetConfigKvRequest {
+                key: "   ".to_string(),
+            }))
+            .await;
+        assert!(refused.contains("Invalid config key"), "{refused}");
+
+        let refused = server
+            .admin_set_config_kv(Parameters(AdminSetConfigKvRequest {
+                subsystem: "notify_webhook".to_string(),
+                target: None,
+                settings: std::collections::BTreeMap::new(),
+            }))
+            .await;
+        assert!(refused.contains("No settings to apply"), "{refused}");
+
+        for key in ["", "two words", "key=value"] {
+            let refused = server
+                .admin_set_config_kv(Parameters(AdminSetConfigKvRequest {
+                    subsystem: "notify_webhook".to_string(),
+                    target: None,
+                    settings: [(key.to_string(), "v".to_string())].into_iter().collect(),
+                }))
+                .await;
+            assert!(
+                refused.contains(&format!("Invalid config key '{key}'")),
+                "{refused}"
+            );
+            let refused = server
+                .admin_delete_config_kv(Parameters(AdminDeleteConfigKvRequest {
+                    subsystem: "notify_webhook".to_string(),
+                    target: None,
+                    keys: Some(vec![key.to_string()]),
+                }))
+                .await;
+            assert!(
+                refused.contains(&format!("Invalid config key '{key}'")),
+                "{refused}"
+            );
+        }
+
+        // Nothing reached the server: every refusal is local.
+        assert!(endpoint.requests().is_empty(), "nothing was sent");
+    }
+
+    /// The reviewed injection shapes stay local: a crafted target, a
+    /// quote-only or backslashed key, and a value with a line break are
+    /// refused before anything is signed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_config_kv_tools_refuse_injection_shapes_before_sending() {
+        use crate::s3_client::fake_s3::{FakeS3, OK};
+
+        let endpoint = FakeS3::start(|_| OK);
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".to_string()),
+            secret_access_key: Some("secret".to_string()),
+            endpoint_url: Some(endpoint.endpoint().to_string()),
+            enable_admin: true,
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+
+        // A target that smuggles a second scope after a line break.
+        let refused = server
+            .admin_set_config_kv(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "subsystem": "notify_webhook",
+                    "target": "primary\nnotify_webhook:backup",
+                    "settings": {"enable": "on"}
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(refused.contains("Invalid config target"), "{refused}");
+
+        // The same smuggled scope on the delete path, where it would widen
+        // a single-target deletion.
+        let refused = server
+            .admin_delete_config_kv(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "subsystem": "notify_webhook",
+                    "target": "primary\nnotify_webhook:backup",
+                    "keys": ["enable"]
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(refused.contains("Invalid config target"), "{refused}");
+
+        // A subsystem with '=' or whitespace cannot open its own directive.
+        for subsystem in ["notify_webhook enable=off", "notify_webhook enable"] {
+            let refused = server
+                .admin_set_config_kv(Parameters(
+                    serde_json::from_value(serde_json::json!({
+                        "subsystem": subsystem,
+                        "settings": {"enable": "on"}
+                    }))
+                    .unwrap(),
+                ))
+                .await;
+            assert!(
+                refused.contains("Invalid config subsystem"),
+                "{subsystem}: {refused}"
+            );
+        }
+
+        // A key of only quotes vanishes in the backend's tokenization and
+        // would widen a key deletion to the whole target; a backslash
+        // changes the key the backend reads.
+        for key in ["\"\"", "en\\able", "enable on", "enable=on", ""] {
+            let refused = server
+                .admin_set_config_kv(Parameters(
+                    serde_json::from_value(serde_json::json!({
+                        "subsystem": "notify_webhook",
+                        "settings": {key: "on"}
+                    }))
+                    .unwrap(),
+                ))
+                .await;
+            assert!(refused.contains("Invalid config key"), "{key:?}: {refused}");
+
+            let refused = server
+                .admin_delete_config_kv(Parameters(
+                    serde_json::from_value(serde_json::json!({
+                        "subsystem": "notify_webhook",
+                        "keys": [key]
+                    }))
+                    .unwrap(),
+                ))
+                .await;
+            assert!(refused.contains("Invalid config key"), "{key:?}: {refused}");
+        }
+
+        // A value with a line break would start its own directive line.
+        let refused = server
+            .admin_set_config_kv(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "subsystem": "notify_webhook",
+                    "settings": {"url": "http://one\nnotify_webhook enable=off"}
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(refused.contains("Invalid config key"), "{refused}");
+
+        assert!(
+            endpoint.requests().is_empty(),
+            "no injection shape may reach the backend"
+        );
+    }
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_config_help_builds_the_query_and_lists_the_keys() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            let answer = if request.target == "/rustfs/admin/v3/help-config-kv" {
+                serde_json::json!({
+                    "subSys": "",
+                    "description": "",
+                    "multipleTargets": false,
+                    "keysHelp": [
+                        {"key": "notify_webhook", "type": "", "description": "publish bucket notifications to webhook endpoints", "optional": false, "multipleTargets": true},
+                        {"key": "scanner", "type": "", "description": "configure background data scanner scheduling", "optional": false, "multipleTargets": false},
+                    ],
+                })
+            } else {
+                assert_eq!(request.query("subSys"), Some("notify_webhook"));
+                assert_eq!(request.query("env"), Some("true"));
+                serde_json::json!({
+                    "subSys": "notify_webhook",
+                    "description": "publish bucket notifications to webhook endpoints",
+                    "multipleTargets": true,
+                    "keysHelp": [
+                        {"key": "enable", "type": "on|off", "description": "enable notify_webhook target, default is 'off'", "optional": false, "multipleTargets": false},
+                        {"key": "queue_dir", "type": "path", "description": "staging dir for undelivered messages", "optional": true, "multipleTargets": false},
+                    ],
+                })
+            };
+            Answer::ok(answer.to_string())
+        });
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".to_string()),
+            secret_access_key: Some("secret".to_string()),
+            endpoint_url: Some(endpoint.endpoint().to_string()),
+            enable_admin: true,
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+
+        // Without a subsystem the top-level help lists the subsystems.
+        let output = server
+            .admin_help_config_kv(Parameters(AdminHelpConfigKvRequest {
+                sub_system: None,
+                key: None,
+                env: false,
+            }))
+            .await;
+        assert!(output.contains("Config help retrieved!"), "{output}");
+        assert!(
+            output.contains("• notify_webhook: publish bucket notifications to webhook endpoints"),
+            "{output}"
+        );
+        assert_eq!(
+            endpoint.requests()[0].target,
+            "/rustfs/admin/v3/help-config-kv"
+        );
+
+        // A subsystem with env=true asks for the environment variable names.
+        let output = server
+            .admin_help_config_kv(Parameters(AdminHelpConfigKvRequest {
+                sub_system: Some("notify_webhook".to_string()),
+                key: None,
+                env: true,
+            }))
+            .await;
+        assert!(output.contains("Config help retrieved!"), "{output}");
+        assert!(output.contains("• enable (on|off):"), "{output}");
+        assert!(output.contains("• queue_dir (path, optional):"), "{output}");
+        assert_eq!(
+            endpoint.requests()[1].target,
+            "/rustfs/admin/v3/help-config-kv?subSys=notify_webhook&env=true"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_config_history_list_clear_and_restore() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3, OK};
+
+        let endpoint = FakeS3::start(|request| {
+            let path = request.target.split('?').next().unwrap_or_default();
+            match path {
+                "/rustfs/admin/v3/list-config-history-kv" => {
+                    assert_eq!(request.query("count"), Some("2"));
+                    Answer::ok(
+                        serde_json::json!([
+                            {"RestoreID": "id-older", "CreateTime": "2026-12-04T10:00:00Z", "Data": "notify_webhook enable=off", "DataRedacted": true},
+                            {"RestoreID": "id-newer", "CreateTime": "2026-12-04T11:00:00Z", "Data": "notify_webhook enable=on", "DataRedacted": true},
+                        ])
+                        .to_string(),
+                    )
+                }
+                "/rustfs/admin/v3/clear-config-history-kv" => OK,
+                "/rustfs/admin/v3/restore-config-history-kv" => OK,
+                _ => unreachable!("unexpected history request {request:?}"),
+            }
+        });
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".to_string()),
+            secret_access_key: Some("secret".to_string()),
+            endpoint_url: Some(endpoint.endpoint().to_string()),
+            enable_admin: true,
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+
+        let output = server
+            .admin_list_config_history(Parameters(AdminListConfigHistoryRequest { count: 2 }))
+            .await;
+        assert!(output.contains("Config history listed!"), "{output}");
+        assert!(output.contains("**Entries:** 2"), "{output}");
+        assert!(
+            output.contains("• id-older (recorded 2026-12-04T10:00:00Z)"),
+            "{output}"
+        );
+        assert!(output.contains("admin_restore_config_history"), "{output}");
+
+        let output = server
+            .admin_clear_config_history(Parameters(AdminConfigHistoryIdRequest {
+                restore_id: "id-older".to_string(),
+            }))
+            .await;
+        assert!(output.contains("Config history cleared!"), "{output}");
+        assert_eq!(
+            endpoint.requests()[1].target,
+            "/rustfs/admin/v3/clear-config-history-kv?restoreId=id-older"
+        );
+
+        // Clearing everything is named as the point of no return it is.
+        let output = server
+            .admin_clear_config_history(Parameters(AdminConfigHistoryIdRequest {
+                restore_id: "all".to_string(),
+            }))
+            .await;
+        assert!(
+            output.contains("Every history snapshot is gone"),
+            "{output}"
+        );
+
+        // A restore PUTs the RestoreID as the query parameter, with no body.
+        let output = server
+            .admin_restore_config_history(Parameters(AdminConfigHistoryIdRequest {
+                restore_id: "id-newer".to_string(),
+            }))
+            .await;
+        assert!(output.contains("Config restored!"), "{output}");
+        let put = &endpoint.requests()[3];
+        assert_eq!(put.method, "PUT");
+        assert_eq!(
+            put.target,
+            "/rustfs/admin/v3/restore-config-history-kv?restoreId=id-newer"
+        );
+        assert!(put.body.is_empty());
+
+        // A restore takes exactly one snapshot: "all" is refused locally.
+        let refused = server
+            .admin_restore_config_history(Parameters(AdminConfigHistoryIdRequest {
+                restore_id: "all".to_string(),
+            }))
+            .await;
+        assert!(refused.contains("Invalid restore ID"), "{refused}");
+        assert_eq!(endpoint.requests().len(), 4);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_full_config_import_refuses_an_empty_text() {
+        use crate::s3_client::fake_s3::{FakeS3, OK};
+
+        let endpoint = FakeS3::start(|request| match request.method.as_str() {
+            "PUT" => OK,
+            _ => unreachable!("unexpected config request {request:?}"),
+        });
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".to_string()),
+            secret_access_key: Some("secret".to_string()),
+            endpoint_url: Some(endpoint.endpoint().to_string()),
+            enable_admin: true,
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+
+        // The import sends the config lines as the text body, trimmed.
+        let output = server
+            .admin_set_config(Parameters(AdminSetConfigRequest {
+                config: "notify_webhook enable=off\nscanner speed=default\n".to_string(),
+            }))
+            .await;
+        assert!(output.contains("Server config replaced!"), "{output}");
+        assert!(output.contains("**Config lines:** 2"), "{output}");
+        let put = &endpoint.requests()[0];
+        assert_eq!(put.method, "PUT");
+        assert_eq!(put.target, "/rustfs/admin/v3/config");
+        assert_eq!(
+            put.body_text(),
+            "notify_webhook enable=off\nscanner speed=default"
+        );
+
+        // An empty text would wipe the config to defaults: refused locally.
+        let refused = server
+            .admin_set_config(Parameters(AdminSetConfigRequest {
+                config: "   ".to_string(),
+            }))
+            .await;
+        assert!(refused.contains("Empty configuration"), "{refused}");
+        assert_eq!(endpoint.requests().len(), 1);
+    }
+
+    #[test]
+    fn test_admin_text_answer_cuts_huge_payloads() {
+        let exact = RustfsMcpServer::admin_text_answer(
+            "Config!",
+            Vec::new(),
+            &"x".repeat(MAX_ADMIN_RAW_JSON_BYTES),
+        );
+        assert!(exact.ends_with("```"), "{exact}");
+        assert!(!exact.contains("truncated"), "{exact}");
+
+        let truncated = RustfsMcpServer::admin_text_answer(
+            "Config!",
+            Vec::new(),
+            &"y".repeat(MAX_ADMIN_RAW_JSON_BYTES + 1),
+        );
+        assert!(
+            truncated.contains("The config text is truncated"),
+            "{truncated}"
+        );
+        assert!(truncated.contains("admin_get_config_kv"), "{truncated}");
+
+        // The cut lands inside a multibyte character here and rounds down.
+        let padding = "文".repeat(MAX_ADMIN_RAW_JSON_BYTES / 3 + 10);
+        let truncated = RustfsMcpServer::admin_text_answer("Config!", Vec::new(), &padding);
+        assert!(
+            truncated.contains("The config text is truncated"),
+            "{truncated}"
+        );
+        let (block, _) = truncated
+            .split_once("```text\n")
+            .and_then(|(_, block)| block.split_once("\n```"))
+            .expect("the config block is present");
+        assert!(padding.starts_with(block));
+        assert!(block.len() < MAX_ADMIN_RAW_JSON_BYTES);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -10349,5 +12168,311 @@ mod tests {
                 "{part}"
             );
         }
+    }
+
+    /// The legacy listing tool pages on a marker: a truncated page names
+    /// the marker for the next call, and the call sends it on the wire.
+    #[tokio::test]
+    async fn test_list_objects_v1_tool_lists_and_pages_by_marker() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            if request.query("marker") == Some("reports/a.txt") {
+                Answer::ok(
+                    "<ListBucketResult><MaxKeys>2</MaxKeys>\
+                     <IsTruncated>false</IsTruncated>\
+                     <Contents><Key>reports/b.txt</Key><Size>3</Size></Contents>\
+                     </ListBucketResult>",
+                )
+            } else {
+                Answer::ok(
+                    "<ListBucketResult><MaxKeys>2</MaxKeys>\
+                     <IsTruncated>true</IsTruncated><NextMarker>reports/a.txt</NextMarker>\
+                     <Contents><Key>reports/a.txt</Key><Size>2</Size></Contents>\
+                     <CommonPrefixes><Prefix>reports/2026/</Prefix></CommonPrefixes>\
+                     </ListBucketResult>",
+                )
+            }
+        });
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".into()),
+            secret_access_key: Some("secret".into()),
+            endpoint_url: Some(endpoint.endpoint().into()),
+            force_path_style: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let output = server
+            .list_objects_v1(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "bucket_name": "bucket",
+                    "prefix": "reports/",
+                    "delimiter": "/",
+                    "max_keys": 2
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(
+            output.contains("Found 1 object(s) in bucket **bucket**"),
+            "{output}"
+        );
+        assert!(output.contains("(ListObjects V1)"), "{output}");
+        assert!(output.contains("**reports/a.txt**"), "{output}");
+        assert!(output.contains("reports/2026/"), "{output}");
+        assert!(output.contains("marker=\"reports/a.txt\""), "{output}");
+
+        let output = server
+            .list_objects_v1(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "bucket_name": "bucket",
+                    "marker": "reports/a.txt"
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(output.contains("**reports/b.txt**"), "{output}");
+        assert!(!output.contains("marker=\""), "{output}");
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].query("prefix"), Some("reports/"));
+        assert_eq!(requests[0].query("delimiter"), Some("/"));
+        assert_eq!(requests[0].query("max-keys"), Some("2"));
+        assert_eq!(requests[0].query("marker"), None);
+        assert_eq!(requests[1].query("marker"), Some("reports/a.txt"));
+    }
+
+    /// A truncated mixed page without `NextMarker` falls back to the
+    /// lexicographically greatest returned key or prefix — a page of
+    /// `a.txt` and `b/` must resume from `b/`, or the next page repeats
+    /// the whole `b/` subtree.
+    #[tokio::test]
+    async fn test_list_objects_v1_mixed_page_without_next_marker_falls_back_to_the_greatest_entry()
+    {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            if request.query("marker") == Some("b/") {
+                Answer::ok(
+                    "<ListBucketResult><MaxKeys>2</MaxKeys>\
+                     <IsTruncated>false</IsTruncated>\
+                     <Contents><Key>c.txt</Key><Size>3</Size></Contents>\
+                     </ListBucketResult>",
+                )
+            } else {
+                // No NextMarker: the client must derive the marker itself.
+                Answer::ok(
+                    "<ListBucketResult><MaxKeys>2</MaxKeys>\
+                     <IsTruncated>true</IsTruncated>\
+                     <Contents><Key>a.txt</Key><Size>2</Size></Contents>\
+                     <CommonPrefixes><Prefix>b/</Prefix></CommonPrefixes>\
+                     </ListBucketResult>",
+                )
+            }
+        });
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".into()),
+            secret_access_key: Some("secret".into()),
+            endpoint_url: Some(endpoint.endpoint().into()),
+            force_path_style: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let output = server
+            .list_objects_v1(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "bucket_name": "bucket",
+                    "delimiter": "/",
+                    "max_keys": 2
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(output.contains("**a.txt**"), "{output}");
+        assert!(output.contains("📁 b/"), "{output}");
+        // The prefix sorts after the key, so the fallback marker is `b/`.
+        assert!(output.contains("marker=\"b/\""), "{output}");
+
+        // The next call with the derived marker resumes after the `b/`
+        // subtree instead of repeating it.
+        let output = server
+            .list_objects_v1(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "bucket_name": "bucket",
+                    "delimiter": "/",
+                    "marker": "b/"
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(output.contains("**c.txt**"), "{output}");
+        assert!(!output.contains("marker=\""), "{output}");
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].query("marker"), None);
+        assert_eq!(requests[1].query("marker"), Some("b/"));
+    }
+
+    /// The torrent tool writes the torrent file where the caller asked,
+    /// and names a requested version on the wire.
+    #[tokio::test]
+    async fn test_get_object_torrent_tool_writes_the_local_file() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        const TORRENT_BODY: &str = "d4:infod4:name6:doc.txtee";
+        let endpoint = FakeS3::start(|request| {
+            if request.key == "absent.txt" {
+                Answer::error(404, "NoSuchKey", "The specified key does not exist.")
+            } else {
+                Answer::ok(TORRENT_BODY)
+            }
+        });
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".into()),
+            secret_access_key: Some("secret".into()),
+            endpoint_url: Some(endpoint.endpoint().into()),
+            force_path_style: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("doc.txt.torrent");
+        let output = server
+            .get_object_torrent(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "bucket_name": "bucket",
+                    "object_key": "doc.txt",
+                    "local_path": destination.to_string_lossy()
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(
+            output.contains("**Torrent file fetched successfully!**"),
+            "{output}"
+        );
+        assert!(output.contains("s3://bucket/doc.txt"), "{output}");
+        assert_eq!(
+            std::fs::read(&destination).unwrap(),
+            TORRENT_BODY.as_bytes()
+        );
+
+        let versioned = dir.path().join("versioned.torrent");
+        let output = server
+            .get_object_torrent(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "bucket_name": "bucket",
+                    "object_key": "doc.txt",
+                    "version_id": "version 1",
+                    "local_path": versioned.to_string_lossy()
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(
+            output.contains("the torrent of version `version 1`"),
+            "{output}"
+        );
+        assert_eq!(endpoint.requests()[1].query("versionId"), Some("version 1"));
+
+        let output = server
+            .get_object_torrent(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "bucket_name": "bucket",
+                    "object_key": "absent.txt",
+                    "local_path": dir.path().join("absent.torrent").to_string_lossy()
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(
+            output.contains("**Failed to fetch the torrent file from S3**"),
+            "{output}"
+        );
+        assert!(output.contains("NoSuchKey"), "{output}");
+    }
+
+    /// `head_object` reports the checksums of a version when the read asks
+    /// for them (`checksum_mode`), and asks with the mode header.
+    #[tokio::test]
+    async fn test_head_object_tool_reports_checksums_when_asked() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            if request.header("x-amz-checksum-mode") == Some("ENABLED") {
+                Answer::with_headers(
+                    200,
+                    "",
+                    vec![
+                        ("etag", "\"checksummed\""),
+                        ("x-amz-checksum-crc32", "zzZZ1w=="),
+                        (
+                            "x-amz-checksum-sha256",
+                            "zqI91Lh+iwDRn7nMqu+T6XNTxzU+IHDzuvBa6zmV3/Q=",
+                        ),
+                        ("x-amz-checksum-type", "COMPOSITE"),
+                    ],
+                )
+            } else {
+                Answer::with_headers(200, "", vec![("etag", "\"plain\"")])
+            }
+        });
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".into()),
+            secret_access_key: Some("secret".into()),
+            endpoint_url: Some(endpoint.endpoint().into()),
+            force_path_style: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let output = server
+            .head_object(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "bucket_name": "bucket",
+                    "object_key": "doc.txt",
+                    "checksum_mode": true
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(output.contains("**Checksums:**"), "{output}");
+        assert!(output.contains("• CRC32: `zzZZ1w==`"), "{output}");
+        assert!(
+            output.contains("• SHA256: `zqI91Lh+iwDRn7nMqu+T6XNTxzU+IHDzuvBa6zmV3/Q=`"),
+            "{output}"
+        );
+        assert!(output.contains("• Type: COMPOSITE"), "{output}");
+
+        let output = server
+            .head_object(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "bucket_name": "bucket",
+                    "object_key": "doc.txt"
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(!output.contains("Checksums:"), "{output}");
+
+        assert_eq!(endpoint.requests().len(), 2);
+        assert_eq!(
+            endpoint.requests()[0].header("x-amz-checksum-mode"),
+            Some("ENABLED")
+        );
+        assert!(
+            endpoint.requests()[1]
+                .header("x-amz-checksum-mode")
+                .is_none()
+        );
     }
 }
