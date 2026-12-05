@@ -319,16 +319,17 @@ impl AdminClient {
         self.request("GET", path_and_query, Vec::new()).await
     }
 
-    /// Stream a successful IAM export into a staged file.
-    pub(crate) async fn stream_iam_export(
+    /// Stream a successful archive export into a staged file.
+    pub(crate) async fn stream_archive(
         &self,
+        path_and_query: &str,
         writer: &mut (impl AsyncWrite + Unpin),
     ) -> Result<u64> {
         let deadline = Instant::now() + REQUEST_TIMEOUT;
         let (parts, body) = self
             .send_signed_response(
                 "GET",
-                "/rustfs/admin/v3/export-iam",
+                path_and_query,
                 "application/json",
                 Vec::new(),
                 deadline,
@@ -343,32 +344,27 @@ impl AdminClient {
             let mut stream = ByteStream::new(body);
             let mut bytes_written = 0;
             while let Some(chunk) = stream.next().await {
-                let chunk = chunk.context("Failed to read the IAM archive")?;
+                let chunk = chunk.context("Failed to read the admin archive")?;
                 writer
                     .write_all(&chunk)
                     .await
-                    .context("Failed to write the IAM archive")?;
+                    .context("Failed to write the admin archive")?;
                 bytes_written += chunk.len() as u64;
             }
             writer
                 .flush()
                 .await
-                .context("Failed to flush the IAM archive")?;
+                .context("Failed to flush the admin archive")?;
             Ok(bytes_written)
         })
         .await
-        .context("Timed out streaming the IAM archive")?
+        .context("Timed out streaming the admin archive")?
     }
 
-    /// Upload IAM archive bytes and parse the JSON import report.
-    pub(crate) async fn import_iam(&self, archive: Vec<u8>) -> Result<Value> {
-        self.request_with_content_type(
-            "PUT",
-            "/rustfs/admin/v3/import-iam",
-            "application/zip",
-            archive,
-        )
-        .await
+    /// Upload archive bytes and parse the JSON import response.
+    pub(crate) async fn put_archive(&self, path: &str, archive: Vec<u8>) -> Result<Value> {
+        self.request_with_content_type("PUT", path, "application/zip", archive)
+            .await
     }
 
     /// POST a JSON body to an admin path and parse the JSON answer.
@@ -532,6 +528,25 @@ pub fn is_valid_bucket_name(bucket: &str) -> bool {
     }) && !bucket.contains("..")
         && !bucket.contains(".-")
         && !bucket.contains("-.")
+}
+
+/// Whether `value` is the textual form of a UUID (8-4-4-4-12 hex digits)
+/// and not the nil UUID: the admin routes that take a UUID — a job id or
+/// an expected bucket incarnation — refuse everything else, so a caller
+/// hears the real complaint before a request is signed.
+pub fn is_uuid_string(value: &str) -> bool {
+    let groups = value.split('-').collect::<Vec<_>>();
+    if groups.len() != 5
+        || !(groups[0].len() == 8
+            && groups[1].len() == 4
+            && groups[2].len() == 4
+            && groups[3].len() == 4
+            && groups[4].len() == 12)
+    {
+        return false;
+    }
+    let hex = groups.concat();
+    hex.chars().all(|c| c.is_ascii_hexdigit()) && hex.chars().any(|c| c != '0')
 }
 
 #[cfg(test)]
@@ -842,7 +857,7 @@ mod tests {
         let archive: Vec<u8> = [b'P', b'K', 5, 6].into_iter().collect();
 
         let value = client
-            .import_iam(archive.clone())
+            .put_archive("/rustfs/admin/v3/import-iam", archive.clone())
             .await
             .expect("the import report parses");
 
@@ -945,6 +960,28 @@ mod tests {
             request.header("content-type"),
             Some("text/plain; charset=utf-8")
         );
+    }
+
+    #[test]
+    fn test_uuid_strings_the_admin_routes_accept() {
+        for value in [
+            "7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c",
+            "00000000-0000-0000-0000-000000000001",
+            "7B2E1C5A-9F3D-4A8B-B6C1-2E9F0A7D8E4C",
+        ] {
+            assert!(is_uuid_string(value), "{value}");
+        }
+        for value in [
+            "",
+            "not-a-uuid",
+            "7b2e1c5a9f3d4a8bb6c12e9f0a7d8e4c",
+            "7b2e1c5a-9f3d-4a8b-b6c1",
+            "7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c0",
+            "7b2e1c5a_9f3d-4a8b-b6c1-2e9f0a7d8e4c",
+            "00000000-0000-0000-0000-000000000000",
+        ] {
+            assert!(!is_uuid_string(value), "{value}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
