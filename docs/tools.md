@@ -1,4 +1,4 @@
-# RustFS MCP Server — Complete Tools Reference (108 Tools)
+# RustFS MCP Server — Complete Tools Reference (120 Tools)
 
 <p>
   <a href="../README.md">← Back to README (English)</a> ·
@@ -12,7 +12,7 @@
   <a href="./i18n/README.ar.md">العربية</a>
 </p>
 
-This reference documents all **108 tools** (80 S3-compatible, 28 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
+This reference documents all **120 tools** (80 S3-compatible, 40 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
 
 ## MCP Tool Safety Annotations
 
@@ -39,7 +39,7 @@ Every tool carries MCP tool annotations that clients can use to decide which cal
 - **[Bucket Ownership Controls](#bucket-ownership-controls)** (3): [`get_bucket_ownership_controls`](#get_bucket_ownership_controls), [`put_bucket_ownership_controls`](#put_bucket_ownership_controls), [`delete_bucket_ownership_controls`](#delete_bucket_ownership_controls)
 - **[Temporary Credentials (STS)](#temporary-credentials-sts)** (1): [`assume_role`](#assume_role)
 - **[Admin (RustFS, behind --enable-admin)](#admin-rustfs-behind---enable-admin)** (6): [`admin_server_info`](#admin_server_info), [`admin_storage_info`](#admin_storage_info), [`admin_cluster_usage`](#admin_cluster_usage), [`admin_runtime_capabilities`](#admin_runtime_capabilities), [`admin_bucket_usage`](#admin_bucket_usage), [`admin_account_info`](#admin_account_info)
-- **[Admin IAM (RustFS, behind --enable-admin)](#admin-iam-rustfs-behind---enable-admin)** (14): [`admin_list_users`](#admin_list_users), [`admin_get_user`](#admin_get_user), [`admin_add_user`](#admin_add_user), [`admin_delete_user`](#admin_delete_user), [`admin_set_user_policy`](#admin_set_user_policy), [`admin_list_groups`](#admin_list_groups), [`admin_get_group`](#admin_get_group), [`admin_list_policies`](#admin_list_policies), [`admin_get_policy`](#admin_get_policy), [`admin_add_policy`](#admin_add_policy), [`admin_delete_policy`](#admin_delete_policy), [`admin_add_service_account`](#admin_add_service_account), [`admin_list_service_accounts`](#admin_list_service_accounts), [`admin_delete_service_account`](#admin_delete_service_account)
+- **[Admin IAM (RustFS, behind --enable-admin)](#admin-iam-rustfs-behind---enable-admin)** (26): [`admin_list_users`](#admin_list_users), [`admin_get_user`](#admin_get_user), [`admin_add_user`](#admin_add_user), [`admin_delete_user`](#admin_delete_user), [`admin_set_user_status`](#admin_set_user_status), [`admin_set_user_secret_key`](#admin_set_user_secret_key), [`admin_set_user_policy`](#admin_set_user_policy), [`admin_list_groups`](#admin_list_groups), [`admin_get_group`](#admin_get_group), [`admin_update_group_members`](#admin_update_group_members), [`admin_set_group_status`](#admin_set_group_status), [`admin_remove_group`](#admin_remove_group), [`admin_list_policies`](#admin_list_policies), [`admin_get_policy`](#admin_get_policy), [`admin_add_policy`](#admin_add_policy), [`admin_delete_policy`](#admin_delete_policy), [`admin_add_service_account`](#admin_add_service_account), [`admin_update_service_account`](#admin_update_service_account), [`admin_list_service_accounts`](#admin_list_service_accounts), [`admin_get_service_account`](#admin_get_service_account), [`admin_delete_service_account`](#admin_delete_service_account), [`admin_temporary_account_info`](#admin_temporary_account_info), [`admin_get_access_key`](#admin_get_access_key), [`admin_list_access_keys_bulk`](#admin_list_access_keys_bulk), [`admin_export_iam`](#admin_export_iam), [`admin_import_iam`](#admin_import_iam)
 - **[Admin Bucket Management (RustFS, behind --enable-admin)](#admin-bucket-management-rustfs-behind---enable-admin)** (8): [`admin_get_bucket_quota`](#admin_get_bucket_quota), [`admin_set_bucket_quota`](#admin_set_bucket_quota), [`admin_delete_bucket_quota`](#admin_delete_bucket_quota), [`admin_bucket_quota_stats`](#admin_bucket_quota_stats), [`admin_list_remote_targets`](#admin_list_remote_targets), [`admin_list_notification_targets`](#admin_list_notification_targets), [`admin_list_notification_arns`](#admin_list_notification_arns), [`admin_list_tiers`](#admin_list_tiers)
 
 ---
@@ -1168,7 +1168,7 @@ Who the configured credentials belong to: access key, identity type, admin statu
 
 ## Admin IAM (RustFS, behind --enable-admin)
 
-Fourteen tools manage the IAM surface through the RustFS admin API (users, groups, canned policies, service accounts). Like the observability tools they are hidden and refused without `--enable-admin`, need admin-grade credentials and the `--endpoint-url` of the RustFS listener, and render the raw JSON alongside the curated fields. A user without an attached policy can do nothing: create with `admin_add_user`, then attach with `admin_set_user_policy`.
+Twenty-six tools manage the IAM surface through the RustFS admin API (users, groups, canned policies, service accounts, access keys, and the whole-state export/import). Like the observability tools they are hidden and refused without `--enable-admin`, need admin-grade credentials and the `--endpoint-url` of the RustFS listener, and render the raw JSON alongside the curated fields. A user without an attached policy can do nothing: create with `admin_add_user`, then attach with `admin_set_user_policy`. Four tools reach beyond a bucket allowlist — `admin_add_user`, `admin_set_user_secret_key`, `admin_add_service_account`, and `admin_update_service_account` set credentials that work outside the MCP server — and are hidden and refused while `--allowed-buckets` is configured.
 
 ### `admin_list_users`
 
@@ -1289,6 +1289,124 @@ Delete a service account: the key stops working; what it could reach stays untou
 **Parameters:**
 
 - `access_key` (string): Access key of the service account
+
+### `admin_set_user_status`
+
+Enable or disable a user without touching its credentials, policies, or groups. The calling admin cannot change its own status.
+
+**Parameters:**
+
+- `access_key` (string): Access key of the user
+- `status` (string): `enabled` or `disabled`
+
+### `admin_set_user_secret_key`
+
+Replace a user's secret key (rotate the credential). The server revokes the user's existing sessions; credentials made with the old key stop working. Service accounts are rotated with `admin_update_service_account` instead.
+
+This tool is unavailable with `--allowed-buckets` because it sets a secret that works outside the MCP server.
+
+**WARNING: The new secret travels in this call and is not shown again - share it carefully!**
+
+**Parameters:**
+
+- `access_key` (string): Access key of the user
+- `secret_key` (string): New secret key (at least 8 characters)
+
+### `admin_update_service_account`
+
+Update a service account: rotate its secret key, enable or disable it, change its display name or description, or replace its inline session policy. Only the given fields change; at least one is required.
+
+This tool is unavailable with `--allowed-buckets` because it can set a secret that works outside the MCP server.
+
+**Parameters:**
+
+- `access_key` (string): Access key of the service account
+- `new_secret_key` (string, optional): New secret key (at least 8 characters)
+- `new_status` (string, optional): `enabled` or `disabled`
+- `new_name` (string, optional): New display name
+- `new_description` (string, optional): New description
+- `new_policy` (object, optional): New inline session policy (`Version` + `Statement`) that replaces the previous one
+
+### `admin_get_service_account`
+
+Show one service account: parent user, status, effective policy, name, description, expiration.
+
+**Parameters:**
+
+- `access_key` (string): Access key of the service account
+
+### `admin_temporary_account_info`
+
+Show one temporary (STS) account: parent user, status, effective policy, expiration.
+
+**Parameters:**
+
+- `access_key` (string): Access key of the temporary credential
+
+### `admin_get_access_key`
+
+Show what kind of identity an access key belongs to (IAM user, service account, or temporary STS credential) with its parent, status, and effective policy.
+
+**Parameters:**
+
+- `access_key` (string): Access key to describe
+
+### `admin_list_access_keys_bulk`
+
+List the access keys of several users at once - IAM users, temporary STS credentials, and service accounts, selectable by type. Without arguments it lists the calling identity's keys.
+
+**Parameters:**
+
+- `users` (array of string, optional): Users whose keys are listed (default: the calling identity only)
+- `all` (boolean, optional): List the keys of every user; cannot be combined with `users`
+- `list_type` (string, optional): `all` (default), `users-only`, `sts-only`, or `svcacc-only`
+
+### `admin_remove_group`
+
+Delete an empty group. Remove its members first with `admin_update_group_members` (the server refuses to delete a group that still has members).
+
+**Parameters:**
+
+- `group` (string): Name of the group
+
+### `admin_update_group_members`
+
+Add users to, or remove them from, a group (the group is created by the first member add). Members keep their own policies and gain everything the group's policy grants.
+
+**Parameters:**
+
+- `group` (string): Name of the group
+- `members` (array of string): Users to add or remove (at least one)
+- `remove` (boolean, optional): `true` removes the members (default: `false`, add them)
+
+### `admin_set_group_status`
+
+Enable or disable a group. A disabled group's members lose what the group's policy grants; users and their own policies are untouched.
+
+**Parameters:**
+
+- `group` (string): Name of the group
+- `status` (string): `enabled` or `disabled`
+
+### `admin_export_iam`
+
+Export the whole IAM state as a ZIP archive saved to a local file: policies, users with their secret keys, groups, service accounts, and the policy mappings. Nothing is truncated - the archive reaches the file exactly as the server produced it, however large.
+
+**WARNING: The archive carries every user's and service account's secret key. Store it where only admins can read it.**
+
+**Parameters:**
+
+- `file_path` (string): Local path the `iam-assets.zip` archive is written to
+
+### `admin_import_iam`
+
+Import IAM entities from a local `iam-assets.zip` archive (as `admin_export_iam` saves it). An empty policy document in the archive deletes that policy; existing identities are replaced. The server accepts at most 10 MiB of compressed archive, and the answer's raw JSON (cut at 64 KiB in the preview) names every added, skipped, removed, and failed entity.
+
+**WARNING: This replaces the affected identities on the server. Read the failed/skipped part of the report before trusting the result.**
+
+**Parameters:**
+
+- `file_path` (string): Local path of the archive to import
 ---
 
 ## Admin Bucket Management (RustFS, behind --enable-admin)

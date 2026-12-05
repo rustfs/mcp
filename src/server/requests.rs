@@ -2802,6 +2802,105 @@ pub struct AdminListServiceAccountsRequest {
     pub user: Option<String>,
 }
 
+/// Request payload for enabling or disabling an IAM user.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminSetUserStatusRequest {
+    #[schemars(description = "Access key of the IAM user whose status is set")]
+    pub access_key: String,
+    #[schemars(description = "New status: enabled or disabled")]
+    pub status: String,
+}
+
+/// Request payload for replacing an IAM user's secret key.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminSetUserSecretKeyRequest {
+    #[schemars(description = "Access key of the IAM user whose secret key is replaced")]
+    pub access_key: String,
+    #[schemars(description = "New secret key (at least 8 characters); shown in this call only")]
+    pub secret_key: String,
+}
+
+/// Request payload for updating a service account.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminUpdateServiceAccountRequest {
+    #[schemars(description = "Access key of the service account to update")]
+    pub access_key: String,
+    #[serde(default)]
+    #[schemars(description = "New secret key (at least 8 characters); shown in this call only")]
+    pub new_secret_key: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "New status: enabled or disabled")]
+    pub new_status: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "New display name of the service account")]
+    pub new_name: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "New description of the service account")]
+    pub new_description: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "New inline session policy as a JSON object (Version + Statement) that replaces the previous one"
+    )]
+    pub new_policy: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+}
+
+/// Request payload for the bulk access key listing.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminListAccessKeysBulkRequest {
+    #[serde(default)]
+    #[schemars(
+        description = "Users whose access keys are listed (default: the calling identity only)"
+    )]
+    pub users: Option<Vec<String>>,
+    #[serde(default)]
+    #[schemars(description = "List the access keys of every user; cannot be combined with users")]
+    pub all: Option<bool>,
+    #[serde(default)]
+    #[schemars(
+        description = "Which keys to include: all (default), users-only (IAM users), sts-only (temporary credentials), or svcacc-only (service accounts)"
+    )]
+    pub list_type: Option<String>,
+}
+
+/// Request payload for adding or removing IAM group members.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminUpdateGroupMembersRequest {
+    #[schemars(description = "Name of the IAM group (it is created by the first member add)")]
+    pub group: String,
+    #[schemars(description = "Users to add to, or remove from, the group")]
+    pub members: Vec<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Set true to remove the members from the group (default: false, add them)"
+    )]
+    pub remove: bool,
+}
+
+/// Request payload for enabling or disabling an IAM group.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminSetGroupStatusRequest {
+    #[schemars(description = "Name of the IAM group")]
+    pub group: String,
+    #[schemars(description = "New group status: enabled or disabled")]
+    pub status: String,
+}
+
+/// Request payload naming the local file an IAM export archive is saved to.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminExportIamRequest {
+    #[schemars(description = "Local path the iam-assets.zip archive is written to")]
+    pub file_path: String,
+}
+
+/// Request payload naming the local IAM archive to import.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminImportIamRequest {
+    #[schemars(
+        description = "Local path of the iam-assets.zip archive to import (as admin_export_iam saves it)"
+    )]
+    pub file_path: String,
+}
+
 /// Request payload naming one bucket for an admin read or write.
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct AdminBucketRequest {

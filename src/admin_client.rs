@@ -131,11 +131,18 @@ impl AdminClient {
         })
     }
 
-    /// Issue one signed admin request and parse the JSON answer.
+    /// Issue one signed admin request and answer its raw body.
     ///
     /// `path_and_query` is the already-encoded path with optional query,
-    /// e.g. `/rustfs/admin/v3/info`.
-    async fn request(&self, method: &str, path_and_query: &str, payload: Vec<u8>) -> Result<Value> {
+    /// e.g. `/rustfs/admin/v3/info`. A failed answer is an error quoting a
+    /// bounded excerpt of its body; a successful one is returned whole, be
+    /// it JSON, a ZIP archive, or nothing.
+    async fn request_raw(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        payload: Vec<u8>,
+    ) -> Result<(http::response::Parts, Vec<u8>)> {
         debug!("Admin request: {} {}", method, path_and_query);
         anyhow::ensure!(
             path_and_query.starts_with('/'),
@@ -217,21 +224,16 @@ impl AdminClient {
             return Err(anyhow::Error::msg(message));
         }
 
-        // Several admin writes answer `200` with an empty body; a
-        // successful call with nothing to say comes back as JSON null.
-        if body.is_empty() {
-            return Ok(Value::Null);
-        }
-        serde_json::from_slice(&body).with_context(|| {
-            let content_type = parts
-                .headers
-                .get(CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or("none");
-            format!(
-                "The admin answer is not valid JSON (status {status}, content type {content_type})"
-            )
-        })
+        Ok((parts, body))
+    }
+
+    /// Issue one signed admin request and parse the JSON answer.
+    ///
+    /// `path_and_query` is the already-encoded path with optional query,
+    /// e.g. `/rustfs/admin/v3/info`.
+    async fn request(&self, method: &str, path_and_query: &str, payload: Vec<u8>) -> Result<Value> {
+        let (parts, body) = self.request_raw(method, path_and_query, payload).await?;
+        Self::parse_json_answer(&parts, &body)
     }
 
     /// Send and consume the HTTP response under the caller's single transport deadline.
@@ -267,6 +269,14 @@ impl AdminClient {
         self.request("GET", path_and_query, Vec::new()).await
     }
 
+    /// GET an admin path and answer the raw body, whatever format the
+    /// route speaks: the IAM export, for one, answers a ZIP archive that
+    /// no JSON parser can read.
+    pub async fn get_bytes(&self, path_and_query: &str) -> Result<Vec<u8>> {
+        let (_parts, body) = self.request_raw("GET", path_and_query, Vec::new()).await?;
+        Ok(body)
+    }
+
     /// POST a JSON body to an admin path and parse the JSON answer.
     pub async fn post_json(&self, path: &str, body: &Value) -> Result<Value> {
         let payload =
@@ -281,6 +291,13 @@ impl AdminClient {
         self.request("PUT", path_and_query, payload).await
     }
 
+    /// PUT raw bytes to an admin path and parse the JSON answer: the IAM
+    /// import uploads a ZIP archive and is answered with the import report.
+    pub async fn put_bytes(&self, path_and_query: &str, payload: Vec<u8>) -> Result<Value> {
+        let (parts, body) = self.request_raw("PUT", path_and_query, payload).await?;
+        Self::parse_json_answer(&parts, &body)
+    }
+
     /// PUT to an admin path without a body and parse the JSON answer.
     pub async fn put_empty(&self, path_and_query: &str) -> Result<Value> {
         self.request("PUT", path_and_query, Vec::new()).await
@@ -289,6 +306,26 @@ impl AdminClient {
     /// DELETE an admin path and parse the JSON answer.
     pub async fn delete_json(&self, path_and_query: &str) -> Result<Value> {
         self.request("DELETE", path_and_query, Vec::new()).await
+    }
+
+    /// Parse one successful answer as JSON. Several admin writes answer
+    /// `200` with an empty body; a successful call with nothing to say
+    /// comes back as JSON null.
+    fn parse_json_answer(parts: &http::response::Parts, body: &[u8]) -> Result<Value> {
+        let status = parts.status;
+        if body.is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_slice(body).with_context(|| {
+            let content_type = parts
+                .headers
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("none");
+            format!(
+                "The admin answer is not valid JSON (status {status}, content type {content_type})"
+            )
+        })
     }
 }
 
@@ -603,6 +640,43 @@ mod tests {
         assert_eq!(requests[0].method, "POST");
         assert_eq!(requests[0].target, "/rustfs/admin/v3/example");
         assert_eq!(requests[0].body_text(), body.to_string());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_get_bytes_answers_the_raw_body_without_parsing() {
+        // The IAM export answers a ZIP archive, not JSON.
+        let archive: Vec<u8> = [b'P', b'K', 3, 4, 0, 1, 2, 3].into_iter().collect();
+        let endpoint = FakeS3::start({
+            let archive = archive.clone();
+            move |_| Answer::binary(archive.clone())
+        });
+        let client = client(endpoint.endpoint(), None);
+
+        let answered = client
+            .get_bytes("/rustfs/admin/v3/export-iam")
+            .await
+            .expect("the raw answer is returned");
+
+        assert_eq!(answered, archive);
+        assert_eq!(endpoint.requests()[0].target, "/rustfs/admin/v3/export-iam");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_put_bytes_sends_raw_bytes_and_parses_the_answer() {
+        let endpoint = FakeS3::start(|_| Answer::ok(r#"{"added":{"policies":["p1"]}}"#));
+        let client = client(endpoint.endpoint(), None);
+        let archive: Vec<u8> = [b'P', b'K', 5, 6].into_iter().collect();
+
+        let value = client
+            .put_bytes("/rustfs/admin/v3/import-iam", archive.clone())
+            .await
+            .expect("the import report parses");
+
+        assert_eq!(value["added"]["policies"][0], "p1");
+        let request = &endpoint.requests()[0];
+        assert_eq!(request.method, "PUT");
+        assert_eq!(request.target, "/rustfs/admin/v3/import-iam");
+        assert_eq!(request.body, archive);
     }
 
     #[tokio::test(flavor = "multi_thread")]
