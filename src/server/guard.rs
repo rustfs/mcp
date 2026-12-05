@@ -31,8 +31,9 @@ pub(super) const BUCKET_ARGUMENT_FIELDS: [&str; 4] = [
 ];
 
 /// Admin tools that only read but whose names carry no read verb prefix:
-/// observability, quota, temporary account, and KMS status tools.
-const NAMED_ADMIN_READ_TOOLS: [&str; 19] = [
+/// observability, quota, temporary account, KMS, site replication, and
+/// heal / rebalance / pool status tools.
+const NAMED_ADMIN_READ_TOOLS: [&str; 27] = [
     "admin_server_info",
     "admin_storage_info",
     "admin_cluster_usage",
@@ -52,6 +53,14 @@ const NAMED_ADMIN_READ_TOOLS: [&str; 19] = [
     "admin_site_replication_metainfo",
     "admin_site_replication_repair_status",
     "admin_temporary_account_info",
+    "admin_background_heal_status",
+    "admin_heal_mrf",
+    "admin_heal_mrf_responsibilities",
+    "admin_heal_replacement_recovery_status",
+    "admin_rebalance_status",
+    "admin_pools_list",
+    "admin_pools_status",
+    "admin_pools_maintenance_status",
 ];
 
 /// Whether a tool only reads from the storage. The listing, reading, and
@@ -535,7 +544,7 @@ mod tests {
     /// `admin_` prefix counts as a read for `--read-only`, so a tool that
     /// changes something has to be named here — or start with `add_`,
     /// `delete_`, or `set_`, which the guard reads as a change too.
-    const CHANGING_ADMIN_TOOLS: [&str; 42] = [
+    const CHANGING_ADMIN_TOOLS: [&str; 49] = [
         "admin_add_user",
         "admin_delete_user",
         "admin_set_user_policy",
@@ -578,6 +587,13 @@ mod tests {
         "admin_clear_config_history",
         "admin_restore_config_history",
         "admin_set_config",
+        "admin_heal",
+        "admin_rebalance_start",
+        "admin_rebalance_stop",
+        "admin_pools_maintenance_enter",
+        "admin_pools_maintenance_exit",
+        "admin_pools_preflight",
+        "admin_pools_config_check",
     ];
 
     /// Every admin tool is either a read or a change, and the guard, the
@@ -620,8 +636,8 @@ mod tests {
             );
         }
         // Reads and changes together: the admin surface of this release.
-        assert_eq!(admin_tools.len(), 82);
-        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 42);
+        assert_eq!(admin_tools.len(), 97);
+        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 49);
     }
 
     /// `--denied-tools` hides and refuses exactly the tools it names, in an
