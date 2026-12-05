@@ -57,6 +57,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 /// The biggest admin answer buffered in memory (JSON, text, and error bodies).
 const MAX_BODY: usize = 8 * 1024 * 1024;
+
+/// The inspect archive the admin routes answer is a bounded binary
+/// stream (the server caps it well below this).
+const MAX_ARCHIVE_BODY: u64 = 17 * 1024 * 1024;
 /// Bound the reservation made from a response length before reading any bytes.
 const MAX_INITIAL_BODY_CAPACITY: usize = 64 * 1024;
 /// How much of a failed answer's body the error quotes.
@@ -288,15 +292,24 @@ impl AdminClient {
     pub(crate) async fn stream_archive(
         &self,
         path_and_query: &str,
+        request: Option<&Value>,
         writer: &mut (impl AsyncWrite + Unpin),
     ) -> Result<u64> {
+        let (method, payload, max_bytes) = match request {
+            Some(body) => (
+                "POST",
+                serde_json::to_vec(body).context("Failed to encode the admin request body")?,
+                MAX_ARCHIVE_BODY,
+            ),
+            None => ("GET", Vec::new(), u64::MAX),
+        };
         let deadline = Instant::now() + REQUEST_TIMEOUT;
         let (parts, body) = self
             .send_signed_response(
-                "GET",
+                method,
                 path_and_query,
                 "application/json",
-                Vec::new(),
+                payload,
                 deadline,
             )
             .await?;
@@ -305,11 +318,19 @@ impl AdminClient {
             return Err(Self::status_error(&parts, &body));
         }
 
+        anyhow::ensure!(
+            body.content_length().unwrap_or_default() <= max_bytes,
+            "The admin archive exceeds {max_bytes} bytes"
+        );
         timeout_at(deadline, async {
             let mut stream = ByteStream::new(body);
             let mut bytes_written = 0;
             while let Some(chunk) = stream.next().await {
                 let chunk = chunk.context("Failed to read the admin archive")?;
+                anyhow::ensure!(
+                    chunk.len() as u64 <= max_bytes - bytes_written,
+                    "The admin archive exceeds {max_bytes} bytes"
+                );
                 writer
                     .write_all(&chunk)
                     .await
@@ -354,6 +375,24 @@ impl AdminClient {
     /// DELETE an admin path and parse the JSON answer.
     pub async fn delete_json(&self, path_and_query: &str) -> Result<Value> {
         self.request("DELETE", path_and_query, Vec::new()).await
+    }
+
+    /// POST an admin path with no body and parse the JSON answer.
+    pub async fn post_empty(&self, path_and_query: &str) -> Result<Value> {
+        self.request("POST", path_and_query, Vec::new()).await
+    }
+
+    /// POST a plain-text body to an admin path and parse the JSON answer:
+    /// the batch-job route reads the definition as raw text, not as a JSON
+    /// value, so a multi-line YAML definition has to travel byte for byte.
+    pub async fn post_text(&self, path_and_query: &str, body: &str) -> Result<Value> {
+        self.request_with_content_type(
+            "POST",
+            path_and_query,
+            "text/plain; charset=utf-8",
+            body.as_bytes().to_vec(),
+        )
+        .await
     }
 
     /// DELETE an admin path with a JSON body and parse the JSON answer.

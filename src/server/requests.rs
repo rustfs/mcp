@@ -3169,6 +3169,155 @@ pub struct AdminSetBucketQuotaRequest {
     pub quota: i64,
 }
 
+/// Request payload for submitting a batch job definition.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminStartBatchJobRequest {
+    #[schemars(
+        description = "Original batch job definition as raw YAML whose top-level key names the job type: replicate, keyrotate, or expire"
+    )]
+    pub job_definition: String,
+}
+
+/// Request payload naming one batch job by its id.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminBatchJobIdRequest {
+    #[schemars(description = "Id of the batch job")]
+    pub job_id: String,
+}
+
+/// Request payload listing batch jobs.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminListBatchJobsRequest {
+    #[serde(default)]
+    #[schemars(description = "Filter by job type: replicate, keyrotate, or expire")]
+    pub job_type: Option<String>,
+}
+
+/// Request payload for setting the module switches.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminSetModuleSwitchesRequest {
+    #[schemars(description = "Whether the event notification module is enabled")]
+    pub notify_enabled: bool,
+    #[schemars(description = "Whether the audit module is enabled")]
+    pub audit_enabled: bool,
+}
+
+/// One configuration key-value pair of a plugin instance.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminPluginKeyValue {
+    #[schemars(description = "Configuration key, e.g. endpoint or enable")]
+    pub key: String,
+    #[schemars(
+        description = "Configuration value; the redacted placeholder ***redacted*** restores the stored secret unchanged"
+    )]
+    pub value: String,
+}
+
+/// Request payload for writing the configuration of one plugin instance.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminAddPluginInstanceRequest {
+    #[schemars(
+        description = "Id of the plugin instance, shaped plugin-id:domain:name, e.g. builtin:webhook:notify:primary (domain is notify or audit)"
+    )]
+    pub instance_id: String,
+    #[schemars(
+        description = "Configuration keys to set on the instance, e.g. [{\"key\":\"endpoint\",\"value\":\"https://example.com/hook\"},{\"key\":\"enable\",\"value\":\"on\"}]; replaces the instance's persisted config keys"
+    )]
+    pub key_values: Vec<AdminPluginKeyValue>,
+}
+
+/// Request payload naming one plugin instance.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminPluginInstanceIdRequest {
+    #[schemars(
+        description = "Id of the plugin instance, shaped plugin-id:domain:name, e.g. builtin:webhook:notify:primary (domain is notify or audit)"
+    )]
+    pub instance_id: String,
+}
+
+/// Request payload listing plugin instances.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminListPluginInstancesRequest {
+    #[serde(default)]
+    #[schemars(description = "Filter by domain: notify or audit")]
+    pub domain: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Filter by service, e.g. webhook, kafka, amqp, redis")]
+    pub service: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Filter by status: online or offline")]
+    pub status: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Filter by configuration source: config, env, mixed, or runtime")]
+    pub source: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Filter by diagnostic code: module_disabled, instance_disabled, environment_managed, mixed_source, not_loaded_in_runtime, or runtime_offline"
+    )]
+    pub diagnostic_code: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Filter by enabled state: true or false")]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    #[schemars(
+        description = "Substring to match against instance id, plugin id, subsystem, account, or service"
+    )]
+    pub q: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Maximum number of instances to return")]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    #[schemars(
+        description = "Instance id to start listing after (the next_marker of the previous page)"
+    )]
+    pub marker: Option<String>,
+}
+
+/// Request payload reading the gateway key inventory.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminGatewayKeyInventoryRequest {
+    #[serde(default)]
+    #[schemars(
+        description = "Bucket to scan. Required under --allowed-buckets; otherwise omission scans every bucket"
+    )]
+    pub bucket_name: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Maximum number of findings to list, 1-10000 (default 1000); the counts stay complete when findings are cut"
+    )]
+    pub max_findings: Option<u32>,
+}
+
+/// Request payload fetching an encrypted drive-metadata inspect archive.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminInspectArchiveRequest {
+    #[schemars(description = "Name of the S3 bucket the object lives in")]
+    pub bucket_name: String,
+    #[schemars(description = "Key of the object to inspect")]
+    pub object_key: String,
+    #[schemars(
+        description = "PKCS#8 RSA public key in PEM format (2048-8192 bits); the archive is encrypted to it, so only the holder of the private key can read it"
+    )]
+    pub public_key_pem: String,
+    #[schemars(
+        description = "Local file path to save the encrypted archive to, e.g. /tmp/rustfs-inspect.rfsa"
+    )]
+    pub file_path: String,
+}
+
+/// Request payload flushing the object data cache.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminFlushObjectDataCacheRequest {
+    #[serde(default)]
+    #[schemars(
+        description = "Bucket to flush. Required under --allowed-buckets; otherwise omission flushes the whole cache"
+    )]
+    pub bucket_name: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Exact non-empty object key to flush; requires bucket_name")]
+    pub object: Option<String>,
+}
+
 /// The scan depth of an admin heal.
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdminHealScanMode {

@@ -3,7 +3,7 @@
 # RustFS MCP Server
 
 <p align="center">
-  <strong>Full-surface S3 administration and object storage for AI assistants — 197 MCP tools in a single Rust binary</strong>
+  <strong>Full-surface S3 administration and object storage for AI assistants — 217 MCP tools in a single Rust binary</strong>
 </p>
 
 <p align="center">
@@ -18,7 +18,7 @@
 
 <p align="center">
   <a href="https://docs.rustfs.com/">📖 Documentation</a> ·
-  <a href="./docs/tools.md">🛠️ 197-Tool Reference</a> ·
+  <a href="./docs/tools.md">🛠️ 217-Tool Reference</a> ·
   <a href="https://github.com/rustfs/mcp/issues">🐛 Bug Reports</a> ·
   <a href="https://github.com/rustfs/rustfs/discussions">💬 Discussions</a>
 </p>
@@ -99,11 +99,11 @@ Then ask your assistant: **"list my buckets"**.
 
 ## 🎯 Why RustFS MCP?
 
-Most S3 MCP servers stop at basic `list` / `get` / `put` / `delete` wrappers. **RustFS MCP Server** gives AI agents real production S3 administration and data operations — **197 tools across 27 domains** — in a single memory-safe Rust binary tested against **RustFS**, **AWS S3**, and **MinIO**.
+Most S3 MCP servers stop at basic `list` / `get` / `put` / `delete` wrappers. **RustFS MCP Server** gives AI agents real production S3 administration and data operations — **217 tools across 28 domains** — in a single memory-safe Rust binary tested against **RustFS**, **AWS S3**, and **MinIO**.
 
 | Capability | Typical S3 MCP Servers | RustFS MCP Server |
 | --- | --- | --- |
-| **S3 Operation Surface** | 5–10 basic CRUD tools (`list`, `get`, `put`, `delete`) | **197 tools**: Public Access Block & Policy Status, Bucket Ownership Controls, Transfer Acceleration, Glacier Restore & S3 Select, Lifecycle, Replication, Object Lock (WORM & Legal Hold), Multipart Upload & Server-Side `upload_part_copy`, Versioning, Encryption (SSE-S3/KMS/DSSE), Bucket Policies & Verified ACLs, CORS, Event Notifications, Access Logging, Static Websites, Tagging, Request Payment, Presigned URLs & POST Policies, Conditional Writes & Range Reads, STS `assume_role` Temporary Credentials, RustFS Admin API Tools (behind `--enable-admin`), Admin KMS Key Management (behind `--enable-admin`) |
+| **S3 Operation Surface** | 5–10 basic CRUD tools (`list`, `get`, `put`, `delete`) | **217 tools**: Public Access Block & Policy Status, Bucket Ownership Controls, Transfer Acceleration, Glacier Restore & S3 Select, Lifecycle, Replication, Object Lock (WORM & Legal Hold), Multipart Upload & Server-Side `upload_part_copy`, Versioning, Encryption (SSE-S3/KMS/DSSE), Bucket Policies & Verified ACLs, CORS, Event Notifications, Access Logging, Static Websites, Tagging, Request Payment, Presigned URLs & POST Policies, Conditional Writes & Range Reads, STS `assume_role` Temporary Credentials, RustFS Admin API Tools (behind `--enable-admin`), Admin KMS Key Management (behind `--enable-admin`) |
 | **AI Safety & Guardrails** | Minimal or no client hints | Full **MCP tool annotations** (`readOnlyHint`, `destructiveHint`, `idempotentHint`), server-side `--read-only` mode, `--allowed-buckets` allowlist, and `--denied-tools` blocklist, temporary STS `--session-token` support, local validation before mutation, read-back verification for ACLs and replication deletes, and full SDK error cause chains (`{:#}`) |
 | **Multi-Backend Parity** | Often AWS-only or brittle error parsing | Normalized across **RustFS**, **AWS S3**, and **MinIO** — cleanly handles backend-specific semantics (Object Lock / Public Access Block / Ownership Controls unset states, RustFS site replication survival, non-enforcing ACL detection, empty-PUT clearing) |
 | **Deployment & Runtime** | Python/Node runtime + dependency tree | Single native **Rust** binary + prebuilt release archives (`cargo-binstall`) + published multi-arch Docker image (`linux/amd64`, `linux/arm64`), optional Linux `io_uring`, **Apache-2.0** licensed |
@@ -297,7 +297,7 @@ Command-line arguments take precedence over environment variables. Run `rustfs-m
 | `--endpoint-url` | `AWS_ENDPOINT_URL` | No | AWS S3 default | Custom S3 endpoint URL (RustFS, MinIO, LocalStack, etc.) |
 | `--force-path-style` | — | No | `false` (auto-enabled for custom endpoints) | Force path-style S3 addressing |
 | `--read-only` | `RUSTFS_MCP_READ_ONLY` | No | `false` | Hide and block all mutating tools (including `get_object` `download` mode and archive exports); only read/list/S3 Select calls are served |
-| `--allowed-buckets` | `RUSTFS_MCP_ALLOWED_BUCKETS` | No | All buckets | Comma-separated bucket allowlist enforced across tool arguments, replication destinations, and `list_buckets` output. A configured allowlist hides and blocks `assume_role`, `assume_role_with_web_identity`, `admin_add_service_account`, `admin_add_user`, `admin_set_user_secret_key`, `admin_update_service_account`, `admin_export_iam`, `admin_import_iam`, `admin_site_replication_resync`, `admin_site_replication_repair`, and `admin_import_bucket_metadata`. Bucket metadata export requires an explicit allowed bucket. |
+| `--allowed-buckets` | `RUSTFS_MCP_ALLOWED_BUCKETS` | No | All buckets | Comma-separated bucket allowlist enforced across tool arguments, replication destinations, and `list_buckets` output. A configured allowlist hides and blocks `assume_role`, `assume_role_with_web_identity`, `admin_add_service_account`, `admin_add_user`, `admin_set_user_secret_key`, `admin_update_service_account`, `admin_export_iam`, `admin_import_iam`, `admin_site_replication_resync`, `admin_site_replication_repair`, and `admin_import_bucket_metadata`. Bucket metadata export, gateway key inventory, and cache flush require an explicit allowed bucket. |
 | `--denied-tools` | `RUSTFS_MCP_DENIED_TOOLS` | No | — | Comma-separated tool names to hide from the tool list and refuse on call (e.g. `admin_add_user,presigned_url`), useful for turning individual tools off in read-write mode. Entries are trimmed and deduplicated and keep their case (tool names are snake_case); names that match no registered tool are ignored, and the list applies on top of `--read-only` (either one that hits hides and refuses a tool). |
 | `--enable-admin` | `RUSTFS_MCP_ENABLE_ADMIN` | No | `false` | Serve the RustFS admin API tools (`admin_*`) over the endpoint `--endpoint-url` names; they need admin-grade credentials and are hidden by default |
 | `--log-level` | `RUST_LOG` | No | `rustfs_mcp=info` | Tracing filter (logs write to `stderr` so `stdout` stays clean for MCP stdio) |
@@ -320,9 +320,9 @@ Command-line arguments take precedence over environment variables. Run `rustfs-m
 
 ---
 
-## 🛠️ Supported S3 Tools (197 Tools)
+## 🛠️ Supported S3 Tools (217 Tools)
 
-Every tool includes MCP tool annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`) so MCP clients can automatically decide when to prompt for confirmation. See **[`docs/tools.md`](./docs/tools.md)** for complete parameters, warnings, and RustFS / AWS S3 / MinIO behavior notes for all 197 tools.
+Every tool includes MCP tool annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`) so MCP clients can automatically decide when to prompt for confirmation. See **[`docs/tools.md`](./docs/tools.md)** for complete parameters, warnings, and RustFS / AWS S3 / MinIO behavior notes for all 217 tools.
 
 | Domain | Count | Tools |
 | --- | :---: | --- |
@@ -353,6 +353,7 @@ Every tool includes MCP tool annotations (`readOnlyHint`, `destructiveHint`, `id
 | **[Admin Site Replication (RustFS, behind --enable-admin)](./docs/tools.md#admin-site-replication-rustfs-behind---enable-admin)** | 6 | `admin_site_replication_info`, `admin_site_replication_status`, `admin_site_replication_metainfo`, `admin_site_replication_repair_status`, `admin_site_replication_resync`, `admin_site_replication_repair` |
 | **[Admin Config (RustFS, behind --enable-admin)](./docs/tools.md#admin-config-rustfs-behind---enable-admin)** | 8 | `admin_get_config_kv`, `admin_set_config_kv`, `admin_delete_config_kv`, `admin_help_config_kv`, `admin_list_config_history`, `admin_clear_config_history`, `admin_restore_config_history`, `admin_set_config` |
 | **[Admin KMS (RustFS, behind --enable-admin)](./docs/tools.md#admin-kms-rustfs-behind---enable-admin)** | 15 | `admin_kms_status`, `admin_kms_describe_key`, `admin_kms_key_status`, `admin_list_kms_keys`, `admin_get_kms_key`, `admin_kms_create_key`, `admin_kms_generate_data_key`, `admin_kms_delete_key`, `admin_kms_cancel_key_deletion`, `admin_kms_enable_key`, `admin_kms_disable_key`, `admin_kms_rotate_key`, `admin_kms_tag_key`, `admin_kms_untag_key`, `admin_kms_update_key_description` |
+| **[Admin Diagnostics, Plugins & Batch Jobs (RustFS, behind --enable-admin)](./docs/tools.md#admin-diagnostics-plugins--batch-jobs-rustfs-behind---enable-admin)** | 20 | `admin_get_cluster_snapshot`, `admin_start_batch_job`, `admin_list_batch_jobs`, `admin_get_batch_job_status`, `admin_get_batch_job_definition`, `admin_cancel_batch_job`, `admin_get_module_switches`, `admin_set_module_switches`, `admin_get_extensions_catalog`, `admin_get_plugins_catalog`, `admin_list_plugin_instances`, `admin_add_plugin_instance`, `admin_remove_plugin_instance`, `admin_get_gateway_key_inventory`, `admin_inspect_archive`, `admin_get_health_info`, `admin_get_object_data_cache`, `admin_flush_object_data_cache`, `admin_get_tls_debug`, `admin_list_tls_certificates` |
 
 ---
 
@@ -366,7 +367,7 @@ rustfs-mcp/
 │   ├── config.rs                  # Configuration management, STS token, and guardrail CLI/env options
 │   ├── admin_client.rs             # RustFS admin API client (HTTPS-capable transport, SigV4-signed)
 │   ├── server/                    # MCP protocol layer
-│   │   ├── mod.rs                 # Tool registration (rmcp tool_router) and 197 tool handlers
+│   │   ├── mod.rs                 # Tool registration (rmcp tool_router) and 217 tool handlers
 │   │   ├── guard.rs               # Runtime --read-only and --allowed-buckets enforcement
 │   │   ├── requests.rs            # Tool request payload types (JSON schemas)
 │   │   ├── read_mode.rs           # get_object read-mode handling
@@ -406,7 +407,7 @@ rustfs-mcp/
 │       ├── website/               # Static website configuration
 │       └── …                      # Per-operation files (get_object, restore_object, select_object_content, …)
 ├── docs/
-│   ├── tools.md                   # Complete parameter reference for all 197 tools
+│   ├── tools.md                   # Complete parameter reference for all 217 tools
 │   └── i18n/                      # Localized README & usage guides (8 languages)
 ├── Dockerfile                     # Multi-stage root Dockerfile (with optional io-uring)
 └── Cargo.toml                     # Crate metadata, features, and cargo-binstall config

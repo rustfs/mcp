@@ -197,6 +197,17 @@ impl ToolGuard {
         }
     }
 
+    pub(super) fn unscoped_bucket_refusal(
+        &self,
+        name: &str,
+        bucket_provided: bool,
+    ) -> Option<String> {
+        (!bucket_provided
+            && self.allowed_buckets.is_some()
+            && matches!(name, "admin_export_bucket_metadata" | "admin_get_gateway_key_inventory" | "admin_flush_object_data_cache"))
+            .then(|| format!("The 'bucket_name' argument is required for '{name}' while --allowed-buckets is set."))
+    }
+
     /// Whether a registered tool should be advertised to MCP clients. A
     /// denied tool is never advertised, whichever other options are set: the
     /// denial applies on top of the admin gate, the bucket allowlist, and
@@ -288,18 +299,13 @@ impl ToolGuard {
             ));
         }
 
-        if self.allowed_buckets.is_some()
-            && request.name == "admin_export_bucket_metadata"
-            && request
-                .arguments
-                .as_ref()
-                .and_then(|arguments| arguments.get("bucket_name"))
-                .is_none_or(Value::is_null)
-        {
-            return Err(ErrorData::invalid_params(
-                "The 'bucket_name' argument is required for bucket metadata export while --allowed-buckets is set.",
-                None,
-            ));
+        let bucket_provided = request
+            .arguments
+            .as_ref()
+            .and_then(|arguments| arguments.get("bucket_name"))
+            .is_some_and(|bucket| !bucket.is_null());
+        if let Some(reason) = self.unscoped_bucket_refusal(&request.name, bucket_provided) {
+            return Err(ErrorData::invalid_params(reason, None));
         }
 
         if let (Some(allowed), Some(arguments)) =
@@ -563,7 +569,7 @@ mod tests {
     /// `admin_` prefix counts as a read for `--read-only`, so a tool that
     /// changes something has to be named here — or start with `add_`,
     /// `delete_`, or `set_`, which the guard reads as a change too.
-    const CHANGING_ADMIN_TOOLS: [&str; 58] = [
+    const CHANGING_ADMIN_TOOLS: [&str; 65] = [
         "admin_add_user",
         "admin_delete_user",
         "admin_set_user_policy",
@@ -622,6 +628,13 @@ mod tests {
         "admin_pools_maintenance_exit",
         "admin_pools_preflight",
         "admin_pools_config_check",
+        "admin_start_batch_job",
+        "admin_cancel_batch_job",
+        "admin_set_module_switches",
+        "admin_add_plugin_instance",
+        "admin_remove_plugin_instance",
+        "admin_flush_object_data_cache",
+        "admin_inspect_archive",
     ];
 
     /// Every admin tool is either a read or a change, and the guard, the
@@ -664,8 +677,8 @@ mod tests {
             );
         }
         // Reads and changes together: the admin surface of this release.
-        assert_eq!(admin_tools.len(), 113);
-        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 58);
+        assert_eq!(admin_tools.len(), 133);
+        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 65);
     }
 
     /// `--denied-tools` hides and refuses exactly the tools it names, in an
@@ -811,6 +824,46 @@ mod tests {
             .unwrap_err()
             .message;
         assert!(error.contains("--allowed-buckets"), "{error}");
+    }
+
+    #[test]
+    fn test_bucket_allowlist_requires_scope_for_inventory_and_cache_flush() {
+        let unrestricted = ToolGuard::new(false, true, Vec::new(), Vec::new());
+        let restricted = ToolGuard::new(false, true, vec!["media".into()], Vec::new());
+        for name in [
+            "admin_get_gateway_key_inventory",
+            "admin_flush_object_data_cache",
+        ] {
+            assert!(
+                unrestricted.check_request(&request(name, None)).is_ok(),
+                "{name}"
+            );
+            let null = serde_json::from_value(json!({"bucket_name":null})).unwrap();
+            for args in [None, Some(null)] {
+                let error = restricted
+                    .check_request(&request(name, args))
+                    .unwrap_err()
+                    .message;
+                assert!(
+                    error.contains("bucket_name") && error.contains("--allowed-buckets"),
+                    "{error}"
+                );
+            }
+            for bucket in ["", "disallowed"] {
+                assert!(
+                    restricted
+                        .check_request(&request(name, Some(arguments(&[("bucket_name", bucket)]))))
+                        .is_err(),
+                    "{name}: {bucket}"
+                );
+            }
+            assert!(
+                restricted
+                    .check_request(&request(name, Some(arguments(&[("bucket_name", "media")]))))
+                    .is_ok(),
+                "{name}"
+            );
+        }
     }
 
     #[test]

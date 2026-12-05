@@ -6870,6 +6870,7 @@ impl RustfsMcpServer {
         &self,
         path: &str,
         file_path: &str,
+        request: Option<&serde_json::Value>,
     ) -> anyhow::Result<(String, u64)> {
         let admin = self.admin()?;
         let destination = std::path::PathBuf::from(file_path);
@@ -6882,7 +6883,7 @@ impl RustfsMcpServer {
         // when replacing a destination that other users could read.
         let (file, staged_path) = staged.into_parts();
         let mut file = tokio::fs::File::from_std(file);
-        let size = admin.stream_archive(path, &mut file).await?;
+        let size = admin.stream_archive(path, request, &mut file).await?;
         drop(file);
         let absolute = destination.to_string_lossy().into_owned();
         tokio::task::spawn_blocking(move || {
@@ -8552,7 +8553,7 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminExportIamRequest>,
     ) -> String {
         let (absolute, size) = match self
-            .save_admin_archive("/rustfs/admin/v3/export-iam", &req.file_path)
+            .save_admin_archive("/rustfs/admin/v3/export-iam", &req.file_path, None)
             .await
         {
             Ok(saved) => saved,
@@ -9005,6 +9006,866 @@ impl RustfsMcpServer {
             text.push_str(&format!("\n**Tiers:**\n{lines}"));
         }
         text
+    }
+
+    #[tool(
+        description = "Admin: read the cluster health snapshot (runtime readiness, topology, membership, peer health, RPC planes, workload admission, usage freshness, pool meta write gate). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_get_cluster_snapshot(&self) -> String {
+        let value = match self.admin_get("/rustfs/admin/v4/cluster/snapshot").await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to read the cluster snapshot", e),
+        };
+        let state = |pointer: &str| -> String {
+            value
+                .pointer(pointer)
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "?".into())
+        };
+        let fields = vec![
+            (
+                "Actionable Pressure",
+                state("/snapshot/actionable_pressure"),
+            ),
+            ("Runtime", state("/snapshot/summary/runtime/state")),
+            ("Topology", state("/snapshot/summary/topology/state")),
+            ("Storage", state("/snapshot/components/storage/condition")),
+            (
+                "Peer Health",
+                state("/snapshot/components/peer_health/condition"),
+            ),
+            (
+                "Usage Freshness",
+                state("/snapshot/components/usage/condition"),
+            ),
+            (
+                "Pool Meta Write Gate",
+                state("/snapshot/pool_meta_write_gate/state"),
+            ),
+        ];
+        Self::admin_json_answer("Cluster snapshot retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: submit a batch job definition (MinIO-compatible POST /v3/start-job). RustFS currently ships no batch-job execution backend: a well-formed definition is answered with a deliberate not-implemented error, an unknown job type with invalid-request. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = false)
+    )]
+    pub async fn admin_start_batch_job(
+        &self,
+        Parameters(req): Parameters<AdminStartBatchJobRequest>,
+    ) -> String {
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        // The endpoint reads the raw body and looks for the top-level job
+        // type, so the definition travels as its original text: wrapping it
+        // in a JSON string would turn a multi-line YAML definition into one
+        // escaped line the line-based parser cannot read.
+        let value = match admin
+            .post_text("/rustfs/admin/v3/start-job", &req.job_definition)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                let mut text = Self::admin_error("Failed to start the batch job", e);
+                text.push_str(
+                    "\nℹ️ **Note:** RustFS has no batch-job execution backend yet: the server \
+                     deliberately refuses every definition (a recognized job type with \
+                     not-implemented, anything else with invalid-request). Point log shipping \
+                     or replication at the S3 API until a batch engine lands.\n",
+                );
+                return text;
+            }
+        };
+        Self::admin_json_answer("Batch job started!", Vec::new(), &value)
+    }
+
+    #[tool(
+        description = "Admin: list the batch jobs on the server (MinIO-compatible GET /v3/list-jobs). RustFS currently ships no batch-job execution backend, so the list is always empty. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_list_batch_jobs(
+        &self,
+        Parameters(req): Parameters<AdminListBatchJobsRequest>,
+    ) -> String {
+        let mut path = "/rustfs/admin/v3/list-jobs".to_string();
+        if let Some(job_type) = &req.job_type {
+            path.push_str(&format!("?jobType={}", urlencoding::encode(job_type)));
+        }
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to list the batch jobs", e),
+        };
+        let count = value
+            .get("jobs")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len().to_string())
+            .unwrap_or_else(|| "?".into());
+        let fields = vec![("Jobs", count)];
+        let mut text = Self::admin_json_answer("Batch jobs listed!", fields, &value);
+        text.push_str(
+            "\nℹ️ **Note:** RustFS has no batch-job execution backend yet, so no job can be \
+             running: the list is empty by design.\n",
+        );
+        text
+    }
+
+    #[tool(
+        description = "Admin: read the status of one batch job by id (MinIO-compatible GET /v3/status-job). RustFS currently ships no batch-job execution backend, so a well-formed id is answered with a no-such-job error. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_get_batch_job_status(
+        &self,
+        Parameters(req): Parameters<AdminBatchJobIdRequest>,
+    ) -> String {
+        let path = format!(
+            "/rustfs/admin/v3/status-job?jobId={}",
+            urlencoding::encode(&req.job_id)
+        );
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to read the status of batch job '{}'", req.job_id),
+                    e,
+                );
+            }
+        };
+        Self::admin_json_answer("Batch job status retrieved!", Vec::new(), &value)
+    }
+
+    #[tool(
+        description = "Admin: read the definition of one batch job by id (MinIO-compatible GET /v3/describe-job). RustFS currently ships no batch-job execution backend, so a well-formed id is answered with a no-such-job error. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_get_batch_job_definition(
+        &self,
+        Parameters(req): Parameters<AdminBatchJobIdRequest>,
+    ) -> String {
+        let path = format!(
+            "/rustfs/admin/v3/describe-job?jobId={}",
+            urlencoding::encode(&req.job_id)
+        );
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to describe batch job '{}'", req.job_id),
+                    e,
+                );
+            }
+        };
+        Self::admin_json_answer("Batch job definition retrieved!", Vec::new(), &value)
+    }
+
+    #[tool(
+        description = "Admin: cancel one batch job by id (MinIO-compatible DELETE /v3/cancel-job). RustFS currently ships no batch-job execution backend, so a well-formed id is answered with a no-such-job error. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_cancel_batch_job(
+        &self,
+        Parameters(req): Parameters<AdminBatchJobIdRequest>,
+    ) -> String {
+        let path = format!(
+            "/rustfs/admin/v3/cancel-job?jobId={}",
+            urlencoding::encode(&req.job_id)
+        );
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.delete_json(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to cancel batch job '{}'", req.job_id),
+                    e,
+                );
+            }
+        };
+        let fields = vec![("Cancelled", format!("batch job {}", req.job_id))];
+        Self::admin_json_answer("Batch job cancelled!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: show the module switches (whether the event notification and audit modules are enabled, where the setting comes from, and what is persisted). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_get_module_switches(&self) -> String {
+        let value = match self.admin_get("/rustfs/admin/v3/module-switches").await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to read the module switches", e),
+        };
+        let boolean = |name: &str| -> String {
+            value
+                .get(name)
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "?".into())
+        };
+        let fields = vec![
+            ("Notify Enabled", boolean("notify_enabled")),
+            ("Audit Enabled", boolean("audit_enabled")),
+            ("Persisted Notify", boolean("persisted_notify_enabled")),
+            ("Persisted Audit", boolean("persisted_audit_enabled")),
+            ("Notify Source", boolean("notify_source")),
+            ("Audit Source", boolean("audit_source")),
+        ];
+        Self::admin_json_answer("Module switches retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: enable or disable the event notification and audit modules cluster-wide (persists the switches and reloads the runtimes). A setting overridden by an environment variable is refused. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_set_module_switches(
+        &self,
+        Parameters(req): Parameters<AdminSetModuleSwitchesRequest>,
+    ) -> String {
+        let body = serde_json::json!({
+            "notify_enabled": req.notify_enabled,
+            "audit_enabled": req.audit_enabled,
+        });
+        let value = match self
+            .admin_put("/rustfs/admin/v3/module-switches", &body)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to set the module switches", e),
+        };
+        let boolean = |name: &str| -> String {
+            value
+                .get(name)
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "?".into())
+        };
+        let fields = vec![
+            ("Notify Enabled", boolean("notify_enabled")),
+            ("Audit Enabled", boolean("audit_enabled")),
+            ("Persisted Notify", boolean("persisted_notify_enabled")),
+            ("Persisted Audit", boolean("persisted_audit_enabled")),
+        ];
+        Self::admin_json_answer("Module switches set!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: read the extension catalog (built-in extension schemas, the ops diagnostics and profiler runtime contracts, the cluster snapshot discovery, and the external plugin flow gate). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_get_extensions_catalog(&self) -> String {
+        let value = match self.admin_get("/rustfs/admin/v4/extensions/catalog").await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to read the extension catalog", e),
+        };
+        let fields = vec![
+            (
+                "Extensions",
+                value
+                    .get("extensions")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len().to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "External Plugin Flow Enabled",
+                value
+                    .pointer("/external_plugin_flow/enabled")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+        ];
+        Self::admin_json_answer("Extension catalog retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: read the plugin catalog (the built-in target plugins with their packaging, runtime contracts, supported notify/audit domains, and secret field names). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_get_plugins_catalog(&self) -> String {
+        let value = match self.admin_get("/rustfs/admin/v4/plugins/catalog").await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to read the plugin catalog", e),
+        };
+        let mut lines = String::new();
+        if let Some(plugins) = value.get("plugins").and_then(|v| v.as_array()) {
+            for plugin in plugins {
+                let plugin_id = plugin
+                    .get("plugin_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                let target_type = plugin
+                    .get("target_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                let provider = plugin
+                    .get("provider")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                let version = plugin
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                lines.push_str(&format!(
+                    "• {plugin_id} ({target_type}, {provider} v{version})\n"
+                ));
+            }
+        }
+        let fields = vec![(
+            "Plugins",
+            value
+                .get("plugins")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len().to_string())
+                .unwrap_or_else(|| "?".into()),
+        )];
+        let mut text = Self::admin_json_answer("Plugin catalog retrieved!", fields, &value);
+        if !lines.is_empty() {
+            text.push_str(&format!("\n**Plugins:**\n{lines}"));
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: list the plugin instances (the configured and running notification and audit targets) with status, health, configuration source, and diagnostics. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_list_plugin_instances(
+        &self,
+        Parameters(req): Parameters<AdminListPluginInstancesRequest>,
+    ) -> String {
+        let mut query = Vec::new();
+        if let Some(domain) = &req.domain {
+            query.push(format!("domain={}", urlencoding::encode(domain)));
+        }
+        if let Some(service) = &req.service {
+            query.push(format!("service={}", urlencoding::encode(service)));
+        }
+        if let Some(status) = &req.status {
+            query.push(format!("status={}", urlencoding::encode(status)));
+        }
+        if let Some(source) = &req.source {
+            query.push(format!("source={}", urlencoding::encode(source)));
+        }
+        if let Some(code) = &req.diagnostic_code {
+            query.push(format!("diagnostic_code={}", urlencoding::encode(code)));
+        }
+        if let Some(enabled) = req.enabled {
+            query.push(format!("enabled={enabled}"));
+        }
+        if let Some(q) = &req.q {
+            query.push(format!("q={}", urlencoding::encode(q)));
+        }
+        if let Some(limit) = req.limit {
+            query.push(format!("limit={limit}"));
+        }
+        if let Some(marker) = &req.marker {
+            query.push(format!("marker={}", urlencoding::encode(marker)));
+        }
+        let path = if query.is_empty() {
+            "/rustfs/admin/v4/plugins/instances".to_string()
+        } else {
+            format!("/rustfs/admin/v4/plugins/instances?{}", query.join("&"))
+        };
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to list the plugin instances", e),
+        };
+        let mut lines = String::new();
+        if let Some(instances) = value.get("instances").and_then(|v| v.as_array()) {
+            for instance in instances {
+                let id = instance.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+                let status = instance
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                let enabled = instance.get("enabled").and_then(|v| v.as_bool());
+                let source = instance
+                    .get("source")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                lines.push_str(&format!(
+                    "• {id}: {status}, {} (source {source})\n",
+                    match enabled {
+                        Some(true) => "enabled",
+                        Some(false) => "disabled",
+                        None => "?",
+                    }
+                ));
+            }
+        }
+        let fields = vec![
+            (
+                "Instances",
+                value
+                    .get("instances")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len().to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Truncated",
+                value
+                    .get("truncated")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+        ];
+        let mut text = Self::admin_json_answer("Plugin instances listed!", fields, &value);
+        if !lines.is_empty() {
+            text.push_str(&format!("\n**Instances:**\n{lines}"));
+        }
+        if let Some(next) = value.get("next_marker").and_then(|v| v.as_str()) {
+            text.push_str(&format!(
+                "\nPass `marker: \"{next}\"` to list the next page.\n"
+            ));
+        }
+        text
+    }
+
+    fn admin_plugin_instance_path(instance_id: &str) -> Result<String, String> {
+        // Split from the right like RustFS. Built-in plugin IDs contain a
+        // colon themselves, and the router passes the raw segment to the parser.
+        let mut parts = instance_id.rsplitn(3, ':');
+        let safe_component = |part: &str| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-._~".contains(&byte))
+        };
+        if let (Some(name), Some(domain), Some(plugin)) = (parts.next(), parts.next(), parts.next())
+            && safe_component(name)
+            && (domain.eq_ignore_ascii_case("notify") || domain.eq_ignore_ascii_case("audit"))
+            && plugin.split(':').all(safe_component)
+        {
+            return Ok(format!("/rustfs/admin/v4/plugins/instances/{instance_id}"));
+        }
+        Err("❌ **Invalid plugin instance ID**. Use plugin-id:domain:name with a notify or audit domain and a single URL-safe path segment."
+            .to_string())
+    }
+
+    #[tool(
+        description = "Admin: create or replace the configuration of one plugin instance (a notification or audit target), e.g. set the endpoint and enable a webhook. The response redacts secret fields; sending the ***redacted*** placeholder back keeps the stored secret. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_add_plugin_instance(
+        &self,
+        Parameters(req): Parameters<AdminAddPluginInstanceRequest>,
+    ) -> String {
+        let body = serde_json::json!({
+            "key_values": req.key_values.iter().map(|kv| {
+                serde_json::json!({ "key": kv.key, "value": kv.value })
+            }).collect::<Vec<_>>(),
+        });
+        let path = match Self::admin_plugin_instance_path(&req.instance_id) {
+            Ok(path) => path,
+            Err(refusal) => return refusal,
+        };
+        let value = match self.admin_put(&path, &body).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to write the configuration of plugin instance '{}'",
+                        req.instance_id
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Instance", req.instance_id.clone()),
+            ("Keys Set", req.key_values.len().to_string()),
+        ];
+        Self::admin_json_answer("Plugin instance configured!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: remove the configuration of one plugin instance, so the notification or audit target stops and disappears from the persisted config (environment-managed instances cannot be removed). Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_remove_plugin_instance(
+        &self,
+        Parameters(req): Parameters<AdminPluginInstanceIdRequest>,
+    ) -> String {
+        let path = match Self::admin_plugin_instance_path(&req.instance_id) {
+            Ok(path) => path,
+            Err(refusal) => return refusal,
+        };
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.delete_json(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to remove plugin instance '{}'", req.instance_id),
+                    e,
+                );
+            }
+        };
+        let fields = vec![("Removed", req.instance_id.clone())];
+        Self::admin_json_answer("Plugin instance removed!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: scan stored object keys for names the S3 gateway would refuse after a migration (encoded separators, control characters, traversal segments, ...) and list them per bucket so they can be copied to safe keys first. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_get_gateway_key_inventory(
+        &self,
+        Parameters(req): Parameters<AdminGatewayKeyInventoryRequest>,
+    ) -> String {
+        if let Some(reason) = self
+            .guard
+            .unscoped_bucket_refusal("admin_get_gateway_key_inventory", req.bucket_name.is_some())
+        {
+            return format!("❌ {reason}");
+        }
+        let mut query = Vec::new();
+        if let Some(bucket) = &req.bucket_name {
+            let bucket = match Self::admin_bucket_segment(bucket) {
+                Ok(bucket) => bucket,
+                Err(refusal) => return refusal,
+            };
+            query.push(format!("bucket={bucket}"));
+        }
+        if let Some(max_findings) = req.max_findings {
+            query.push(format!("max-findings={max_findings}"));
+        }
+        let path = if query.is_empty() {
+            "/rustfs/admin/v3/gateway-key-inventory".to_string()
+        } else {
+            format!("/rustfs/admin/v3/gateway-key-inventory?{}", query.join("&"))
+        };
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to read the gateway key inventory", e),
+        };
+        let mut lines = String::new();
+        if let Some(findings) = value.get("findings").and_then(|v| v.as_array()) {
+            for finding in findings {
+                let bucket = finding
+                    .get("bucket")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                let key = finding.get("key").and_then(|v| v.as_str()).unwrap_or("?");
+                let rule = finding.get("rule").and_then(|v| v.as_str()).unwrap_or("?");
+                lines.push_str(&format!("• {bucket}/{key} ({rule})\n"));
+            }
+        }
+        let number = |name: &str| -> String {
+            value
+                .get(name)
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "?".into())
+        };
+        let fields = vec![
+            ("Buckets Scanned", number("buckets_scanned")),
+            ("Keys Scanned", number("keys_scanned")),
+            ("Refused Keys", number("refused_keys")),
+            ("Findings Truncated", number("findings_truncated")),
+        ];
+        let mut text = Self::admin_json_answer("Gateway key inventory retrieved!", fields, &value);
+        if !lines.is_empty() {
+            text.push_str(&format!("\n**Findings:**\n{lines}"));
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: fetch the encrypted drive-metadata inspect archive for one object (a RFSINSP1 stream, RSA-OAEP + AES-256-GCM framed, sanitized: no raw object data, no raw xl.meta, no endpoints) and save it to a local file. Decrypt it with the private key of the given public key. Writes the local file, so --read-only servers do not serve it. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_inspect_archive(
+        &self,
+        Parameters(req): Parameters<AdminInspectArchiveRequest>,
+    ) -> String {
+        if let Err(refusal) = Self::admin_bucket_segment(&req.bucket_name) {
+            return refusal;
+        }
+        let key = &req.object_key;
+        if key.is_empty()
+            || key.len() > 1024
+            || key.starts_with('/')
+            || key.contains("//")
+            || key.contains('\0')
+            || key
+                .split(['/', '\\'])
+                .any(|part| matches!(part.trim(), "." | ".."))
+        {
+            return "❌ **Invalid inspect archive object key**. Supply a non-empty object key of up to 1024 bytes without a leading slash, empty path components, NUL, or traversal segments."
+                .to_string();
+        }
+        let body = serde_json::json!({
+            "bucket": req.bucket_name,
+            "object": req.object_key,
+            "public_key_pem": req.public_key_pem,
+        });
+        let (destination, size) = match self
+            .save_admin_archive(
+                "/rustfs/admin/v4/inspect/archive",
+                &req.file_path,
+                Some(&body),
+            )
+            .await
+        {
+            Ok(saved) => saved,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to save the inspect archive of {}/{} to '{}'",
+                        req.bucket_name, req.object_key, req.file_path
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            (
+                "Target",
+                format!("s3://{}/{}", req.bucket_name, req.object_key),
+            ),
+            ("Saved To", destination),
+            ("Archive (bytes)", size.to_string()),
+            (
+                "Format",
+                "RFSINSP1 (RSA-OAEP-SHA256 + AES-256-GCM, tar of sanitized drive metadata)"
+                    .to_string(),
+            ),
+        ];
+        let mut text =
+            Self::admin_json_answer("Inspect archive saved!", fields, &serde_json::Value::Null);
+        text.push_str(
+            "\nℹ️ **Note:** The archive is encrypted to the given public key: decrypt it with \
+             the matching private key, then untar it. It carries per-drive summaries of the \
+             object's metadata only - never object contents, raw xl.meta, drive paths, \
+             endpoints, or encryption keys.\n",
+        );
+        text
+    }
+
+    #[tool(
+        description = "Admin: read the host and storage telemetry of the server node (CPU, memory, process, OS, and per-drive throughput and latency). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_get_health_info(&self) -> String {
+        let value = match self.admin_get("/rustfs/admin/v3/healthinfo").await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to read the health info", e),
+        };
+        let text_at = |pointer: &str| -> String {
+            value
+                .pointer(pointer)
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "?".into())
+        };
+        let fields = vec![
+            ("Version", text_at("/version")),
+            ("Hostname", text_at("/os/hostname")),
+            (
+                "OS",
+                format!("{} ({})", text_at("/os/os"), text_at("/os/arch")),
+            ),
+            ("CPU Usage (%)", text_at("/cpu/usage_percent")),
+            (
+                "Memory (bytes)",
+                format!(
+                    "{} used of {}",
+                    text_at("/memory/used_bytes"),
+                    text_at("/memory/total_bytes")
+                ),
+            ),
+            ("Process Memory (bytes)", text_at("/process/memory_bytes")),
+            (
+                "Drives",
+                value
+                    .get("drives")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len().to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+        ];
+        Self::admin_json_answer("Health info retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: read the object data cache statistics (mode, entries against the cap, lookups, hits, fills, invalidations, memory pressure events). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_get_object_data_cache(&self) -> String {
+        let value = match self
+            .admin_get("/rustfs/admin/v3/object-data-cache/stats")
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to read the object data cache stats", e),
+        };
+        let number = |name: &str| -> String {
+            value
+                .get(name)
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "?".into())
+        };
+        let fields = vec![
+            ("Mode", number("mode")),
+            ("Disabled", number("disabled")),
+            (
+                "Entries",
+                format!("{} of {}", number("entries"), number("max_entries")),
+            ),
+            ("Lookups", number("lookups")),
+            ("Hits", number("hits")),
+            ("Fills", number("fills")),
+            ("Invalidations", number("invalidations")),
+            ("Memory Pressure Events", number("memory_pressure_events")),
+        ];
+        Self::admin_json_answer("Object data cache stats retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: flush the object data cache - everything by default, one bucket with bucket_name, or one object with bucket_name plus object; the remediation for a poisoned cache entry. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_flush_object_data_cache(
+        &self,
+        Parameters(req): Parameters<AdminFlushObjectDataCacheRequest>,
+    ) -> String {
+        if req.object.is_some() && req.bucket_name.is_none() {
+            return "❌ **Object flush needs a bucket**\n\n\
+                    Flushing one object requires `bucket_name` next to `object`; flush a whole \
+                    bucket with `bucket_name` alone, or everything with no arguments."
+                .to_string();
+        }
+        if let Some(reason) = self
+            .guard
+            .unscoped_bucket_refusal("admin_flush_object_data_cache", req.bucket_name.is_some())
+        {
+            return format!("❌ {reason}");
+        }
+        let mut query = Vec::new();
+        if let Some(bucket) = &req.bucket_name {
+            let bucket = match Self::admin_bucket_segment(bucket) {
+                Ok(bucket) => bucket,
+                Err(refusal) => return refusal,
+            };
+            query.push(format!("bucket={bucket}"));
+        }
+        if let Some(object) = &req.object {
+            if object.is_empty() {
+                return "❌ **Object key cannot be empty**. Omit object to flush a bucket."
+                    .to_string();
+            }
+            query.push(format!("object={}", urlencoding::encode(object)));
+        }
+        let path = if query.is_empty() {
+            "/rustfs/admin/v3/object-data-cache/flush".to_string()
+        } else {
+            format!(
+                "/rustfs/admin/v3/object-data-cache/flush?{}",
+                query.join("&")
+            )
+        };
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.post_empty(&path).await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to flush the object data cache", e),
+        };
+        let text_at = |name: &str| -> String {
+            value
+                .get(name)
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "?".into())
+        };
+        let fields = vec![
+            ("Scope", text_at("scope")),
+            ("Outcome", text_at("outcome")),
+            ("Removed Keys", text_at("removed_keys")),
+        ];
+        Self::admin_json_answer("Object data cache flushed!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: read the TLS runtime debug status of the server node (certificate source path, reload settings, root CA and mTLS identity presence, and per-consumer views). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_get_tls_debug(&self) -> String {
+        let value = match self.admin_get("/rustfs/admin/debug/tls/status").await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to read the TLS debug status", e),
+        };
+        let number = |pointer: &str| -> String {
+            value
+                .pointer(pointer)
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "?".into())
+        };
+        let fields = vec![
+            ("Source Path", number("/foundation/runtime/source_path")),
+            ("Generation", number("/foundation/runtime/generation")),
+            (
+                "Reload Enabled",
+                number("/foundation/runtime/reload_enabled"),
+            ),
+            ("Has Root CA", number("/foundation/outbound/has_roots")),
+            (
+                "Has mTLS Identity",
+                number("/foundation/outbound/has_mtls_identity"),
+            ),
+            (
+                "Consumers",
+                value
+                    .get("consumers")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len().to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+        ];
+        Self::admin_json_answer("TLS debug status retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: read the published TLS certificate state of the server (target revision, certificate fingerprint, expiry, last issuance). The listener must run native TLS. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_list_tls_certificates(&self) -> String {
+        let value = match self
+            .admin_get("/rustfs/admin/v3/tls/certificate-state")
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to read the TLS certificate state", e),
+        };
+        let text_at = |name: &str| -> String {
+            value
+                .get(name)
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "?".into())
+        };
+        let fields = vec![
+            ("Target Revision", text_at("target_revision")),
+            (
+                "Certificate Fingerprint",
+                text_at("certificate_fingerprint"),
+            ),
+            ("Not After (unix)", text_at("not_after_unix")),
+            ("Last Issuance", text_at("last_issuance_id")),
+            (
+                "Observed Fingerprint Matches",
+                match (
+                    value.get("certificate_fingerprint"),
+                    value.get("observed_certificate_fingerprint"),
+                ) {
+                    (Some(expected), Some(observed)) => (expected == observed).to_string(),
+                    _ => "?".into(),
+                },
+            ),
+        ];
+        Self::admin_json_answer("TLS certificate state retrieved!", fields, &value)
     }
 
     /// The heal route for a target: `/v3/heal/{bucket}[/{prefix}]` for a
@@ -9950,7 +10811,7 @@ impl RustfsMcpServer {
             path.push('?');
             path.push_str(&query.join("&"));
         }
-        let (absolute, size) = match self.save_admin_archive(&path, &req.file_path).await {
+        let (absolute, size) = match self.save_admin_archive(&path, &req.file_path, None).await {
             Ok(saved) => saved,
             Err(e) => {
                 return Self::admin_error(
@@ -14059,7 +14920,7 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 197);
+        assert_eq!(router.list_all().len(), 217);
 
         // The credential-minting tools are not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
@@ -17094,6 +17955,265 @@ mod tests {
             endpoint.requests()[0].target,
             "/rustfs/admin/v4/buckets/cache.bucket-1/lifecycle/hourly"
         );
+    }
+
+    #[tokio::test]
+    async fn test_admin_batch_job_sends_original_yaml() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint =
+            FakeS3::start(|_| Answer::error(501, "NotImplemented", "batch engine unavailable"));
+        let server = admin_server(&endpoint).await;
+        let yaml =
+            "\n# Preserve the comment and indentation\nreplicate:\n  source:\n    bucket: media\n";
+        let output = server
+            .admin_start_batch_job(Parameters(AdminStartBatchJobRequest {
+                job_definition: yaml.to_string(),
+            }))
+            .await;
+        assert!(output.contains("501 Not Implemented"), "{output}");
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].target, "/rustfs/admin/v3/start-job");
+        assert_eq!(
+            requests[0].header("content-type"),
+            Some("text/plain; charset=utf-8")
+        );
+        assert_eq!(requests[0].body, yaml.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn test_admin_plugin_writes_preserve_literal_instance_separators() {
+        use crate::s3_client::fake_s3::{FakeS3, OK};
+
+        let endpoint = FakeS3::start(|_| OK);
+        let server = admin_server(&endpoint).await;
+        let instance = "builtin:webhook:notify:primary";
+        let written = server
+            .admin_add_plugin_instance(Parameters(AdminAddPluginInstanceRequest {
+                instance_id: instance.to_string(),
+                key_values: vec![AdminPluginKeyValue {
+                    key: "enable".into(),
+                    value: "on".into(),
+                }],
+            }))
+            .await;
+        assert!(written.contains("Plugin instance configured!"), "{written}");
+        let removed = server
+            .admin_remove_plugin_instance(Parameters(AdminPluginInstanceIdRequest {
+                instance_id: instance.to_string(),
+            }))
+            .await;
+        assert!(removed.contains("Plugin instance removed!"), "{removed}");
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 2);
+        for (request, method) in requests.iter().zip(["PUT", "DELETE"]) {
+            assert_eq!(request.method, method);
+            assert_eq!(
+                request.target,
+                "/rustfs/admin/v4/plugins/instances/builtin:webhook:notify:primary"
+            );
+        }
+
+        for invalid in [
+            "builtin:webhook",
+            "builtin:webhook:invalid:primary",
+            "builtin:webhook:notify:",
+            "builtin:webhook:notify:two/parts",
+            "builtin:webhook:notify:two%20parts",
+        ] {
+            let removed = server
+                .admin_remove_plugin_instance(Parameters(AdminPluginInstanceIdRequest {
+                    instance_id: invalid.to_string(),
+                }))
+                .await;
+            assert!(removed.contains("Invalid plugin instance ID"), "{removed}");
+        }
+        let written = server
+            .admin_add_plugin_instance(Parameters(AdminAddPluginInstanceRequest {
+                instance_id: String::new(),
+                key_values: Vec::new(),
+            }))
+            .await;
+        assert!(written.contains("Invalid plugin instance ID"), "{written}");
+        assert_eq!(endpoint.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_admin_diagnostics_refuse_invalid_bucket_and_object_scopes() {
+        use crate::s3_client::fake_s3::{FakeS3, OK};
+
+        let endpoint = FakeS3::start(|_| OK);
+        let server = admin_server(&endpoint).await;
+        for bucket in ["", "bad/bucket"] {
+            let inventory = server
+                .admin_get_gateway_key_inventory(Parameters(AdminGatewayKeyInventoryRequest {
+                    bucket_name: Some(bucket.to_string()),
+                    max_findings: None,
+                }))
+                .await;
+            assert!(inventory.contains("Invalid bucket name"), "{inventory}");
+            let flush = server
+                .admin_flush_object_data_cache(Parameters(AdminFlushObjectDataCacheRequest {
+                    bucket_name: Some(bucket.to_string()),
+                    object: None,
+                }))
+                .await;
+            assert!(flush.contains("Invalid bucket name"), "{flush}");
+        }
+        for (bucket, key, expected) in [
+            ("bad/bucket", "photo.jpg", "Invalid bucket name"),
+            ("media", "", "Invalid inspect archive object key"),
+            (
+                "media",
+                "folder/../photo.jpg",
+                "Invalid inspect archive object key",
+            ),
+        ] {
+            let inspect = server
+                .admin_inspect_archive(Parameters(AdminInspectArchiveRequest {
+                    bucket_name: bucket.to_string(),
+                    object_key: key.to_string(),
+                    public_key_pem: "test public key".into(),
+                    file_path: String::new(),
+                }))
+                .await;
+            assert!(inspect.contains(expected), "{inspect}");
+        }
+        let flush = server
+            .admin_flush_object_data_cache(Parameters(AdminFlushObjectDataCacheRequest {
+                bucket_name: Some("media".into()),
+                object: Some(String::new()),
+            }))
+            .await;
+        assert!(flush.contains("Object key cannot be empty"), "{flush}");
+        assert!(
+            endpoint.requests().is_empty(),
+            "invalid arguments send nothing"
+        );
+
+        let inventory = server
+            .admin_get_gateway_key_inventory(Parameters(AdminGatewayKeyInventoryRequest {
+                bucket_name: Some("media".into()),
+                max_findings: Some(15),
+            }))
+            .await;
+        assert!(
+            inventory.contains("Gateway key inventory retrieved!"),
+            "{inventory}"
+        );
+        let flush = server
+            .admin_flush_object_data_cache(Parameters(AdminFlushObjectDataCacheRequest {
+                bucket_name: Some("media".into()),
+                object: Some("folder/photo + draft.jpg".into()),
+            }))
+            .await;
+        assert!(flush.contains("Object data cache flushed!"), "{flush}");
+        let requests = endpoint.requests();
+        assert_eq!(requests[0].query("bucket"), Some("media"));
+        assert_eq!(requests[0].query("max-findings"), Some("15"));
+        assert_eq!(requests[1].query("bucket"), Some("media"));
+        assert_eq!(
+            requests[1].query("object"),
+            Some("folder/photo + draft.jpg")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_admin_diagnostics_refuse_unscoped_handler_calls_with_an_allowlist() {
+        use crate::s3_client::fake_s3::{FakeS3, OK};
+
+        let endpoint = FakeS3::start(|_| OK);
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".into()),
+            secret_access_key: Some("secret".into()),
+            endpoint_url: Some(endpoint.endpoint().to_string()),
+            enable_admin: true,
+            allowed_buckets: vec!["media".into()],
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+        let inventory = server
+            .admin_get_gateway_key_inventory(Parameters(AdminGatewayKeyInventoryRequest {
+                bucket_name: None,
+                max_findings: None,
+            }))
+            .await;
+        let flush = server
+            .admin_flush_object_data_cache(Parameters(AdminFlushObjectDataCacheRequest {
+                bucket_name: None,
+                object: None,
+            }))
+            .await;
+        for output in [inventory, flush] {
+            assert!(
+                output.contains("bucket_name") && output.contains("--allowed-buckets"),
+                "{output}"
+            );
+        }
+        assert!(endpoint.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_admin_inspect_archive_preserves_existing_file_on_incomplete_response() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let backend = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "POST /rustfs/admin/v4/inspect/archive HTTP/1.1\r\n");
+            let mut size = None;
+            loop {
+                line.clear();
+                assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    size = Some(value.trim().parse().unwrap());
+                }
+            }
+            let mut request = vec![0; size.unwrap()];
+            stream.read_exact(&mut request).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&request).unwrap();
+            assert_eq!(json["bucket"], "media");
+            assert_eq!(json["object"], "folder/photo.jpg");
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\nRFSINSP1",
+                )
+                .await
+                .unwrap();
+        });
+        let server = test_admin_server(&endpoint, true).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("existing.rfsa");
+        tokio::fs::write(&path, b"previous archive").await.unwrap();
+
+        let output = server
+            .admin_inspect_archive(Parameters(AdminInspectArchiveRequest {
+                bucket_name: "media".into(),
+                object_key: "folder/photo.jpg".into(),
+                public_key_pem: "test public key".into(),
+                file_path: path.display().to_string(),
+            }))
+            .await;
+        backend.await.unwrap();
+        assert!(
+            output.contains("Failed to read the admin archive"),
+            "{output}"
+        );
+        assert_eq!(tokio::fs::read(path).await.unwrap(), b"previous archive");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
