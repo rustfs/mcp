@@ -138,6 +138,7 @@ mod tests {
             bucket_name: bucket.to_string(),
             object_key: key.to_string(),
             version_id: None,
+            part_number: None,
             range: None,
             if_match: None,
             if_none_match: None,
