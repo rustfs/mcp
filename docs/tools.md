@@ -354,7 +354,7 @@ Permanently delete multiple objects (up to 1,000 per request) from an S3 bucket 
 
 ### `initiate_multipart_upload`
 
-Start a multipart upload for a large file and get an upload ID for the subsequent part tools. What belongs to the object as a whole — its headers, its server-side encryption, its tags, its checksum algorithm, its Object Lock record — is set here, when the object is created, and applies once the upload is completed. SSE-C is not available for multipart uploads through these tools (`upload_part` and `complete_multipart_upload` would need the customer key on every request): `upload_file` and `upload_content` serve SSE-C objects.
+Start a multipart upload for a large file and get an upload ID for the subsequent part tools. What belongs to the object as a whole — its headers, its server-side encryption, its tags, its checksum algorithm, its Object Lock record — is set here, when the object is created, and applies once the upload is completed. For SSE-C, provide the same destination key and algorithm when starting, uploading or copying parts, and completing. Provide them to `list_parts` if the backend requires them. Use an HTTPS endpoint for SSE-C.
 
 **Parameters:**
 
@@ -376,6 +376,8 @@ Start a multipart upload for a large file and get an upload ID for the subsequen
 - `object_lock_legal_hold_status` (string, optional): Legal hold stored with the completed version, `ON` or `OFF`
 - `website_redirect_location` (string, optional): Redirect served from the object when it is requested through the bucket's website endpoint (e.g. `/another-key`)
 - `expires` (string, optional): `Expires` header served with the object, as an ISO 8601 timestamp or an HTTP date
+- `sse_customer_algorithm` (string, optional): `AES256` for the SSE-C destination; provide together with `sse_customer_key`
+- `sse_customer_key` (string, optional): The destination's base64-encoded 32-byte customer key; its MD5 is computed locally
 
 ### `upload_part`
 
@@ -389,6 +391,8 @@ Upload a local file as a single multipart part (part numbers 1-10000). Each part
 - `upload_id` (string): Upload ID from initiate_multipart_upload
 - `part_number` (number): Part number, 1-10000
 - `checksum_algorithm` (string, optional): Checksum algorithm of this part, the tool computing the value while it streams the file: `CRC32`, `CRC32C`, `SHA1`, `SHA256`, or `CRC64NVME` (exact spelling, case-sensitive). Set it to the algorithm `initiate_multipart_upload` named: a multipart upload created with a checksum algorithm only accepts parts carrying one of that algorithm, and RustFS answers a part without it with an `InternalError`. Leave it out for an upload that named none
+- `sse_customer_algorithm` (string, optional): `AES256` for the SSE-C destination; provide together with `sse_customer_key`
+- `sse_customer_key` (string, optional): The destination's base64-encoded 32-byte customer key; its MD5 is computed locally
 
 ### `upload_part_copy`
 
@@ -406,6 +410,8 @@ Upload one part of a multipart upload by copying an existing object server-side.
 - `range` (string, optional): Byte range of the source object to copy as `"<start>-<end>"` (zero-based, inclusive byte offsets, e.g. `0-5242879` for the first 5 MB); omit it to copy the whole source object
 - `copy_source_sse_customer_algorithm` (string, optional): Read an SSE-C-encrypted source object: `AES256` (exact spelling); goes together with `copy_source_sse_customer_key`
 - `copy_source_sse_customer_key` (string, optional): The base64-encoded 32-byte key the source object was written with; a source under a customer key answers `400` without the pair, and a half-specified pair fails locally
+- `sse_customer_algorithm` (string, optional): `AES256` for the SSE-C destination; provide together with `sse_customer_key`
+- `sse_customer_key` (string, optional): The destination's base64-encoded 32-byte customer key; its MD5 is computed locally
 
 ### `list_parts`
 
@@ -416,6 +422,8 @@ List the parts uploaded so far, including each part's ETag and checksum when the
 - `bucket_name` (string): Target S3 bucket
 - `object_key` (string): S3 object key of the final object
 - `upload_id` (string): Upload ID from initiate_multipart_upload
+- `sse_customer_algorithm` (string, optional): `AES256` for the SSE-C destination; provide together with `sse_customer_key`
+- `sse_customer_key` (string, optional): The destination's base64-encoded 32-byte customer key; its MD5 is computed locally
 
 ### `list_multipart_uploads`
 
@@ -440,6 +448,8 @@ Assemble the uploaded parts into the final object. Parts are sorted by part numb
 - `object_key` (string): S3 object key of the final object
 - `upload_id` (string): Upload ID from initiate_multipart_upload
 - `parts` (array): Objects with `part_number` and `etag`, plus an optional `checksum` object containing `algorithm` and the Base64 `value` returned by `upload_part`, `upload_part_copy`, or `list_parts`. Include the checksum of each part for an Amazon S3 composite-checksum upload.
+- `sse_customer_algorithm` (string, optional): `AES256` for the SSE-C destination; provide together with `sse_customer_key`
+- `sse_customer_key` (string, optional): The destination's base64-encoded 32-byte customer key; its MD5 is computed locally
 
 ### `abort_multipart_upload`
 

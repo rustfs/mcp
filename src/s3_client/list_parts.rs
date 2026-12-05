@@ -36,9 +36,13 @@ impl S3Client {
         object_key: &str,
         upload_id: &str,
     ) -> Result<Vec<PartInfo>> {
-        self.list_parts_as(bucket_name, object_key, upload_id, |part, _| {
-            PartInfo::from(part)
-        })
+        self.list_parts_as(
+            bucket_name,
+            object_key,
+            upload_id,
+            (None, None),
+            |part, _| PartInfo::from(part),
+        )
         .await
     }
 
@@ -49,19 +53,36 @@ impl S3Client {
         object_key: &str,
         upload_id: &str,
     ) -> Result<Vec<(PartInfo, Option<Checksum>)>> {
-        self.list_parts_as(bucket_name, object_key, upload_id, |mut part, algorithm| {
-            let checksum = part_checksum(
-                algorithm,
-                [
-                    part.checksum_crc32.take(),
-                    part.checksum_crc32_c.take(),
-                    part.checksum_sha1.take(),
-                    part.checksum_sha256.take(),
-                    part.checksum_crc64_nvme.take(),
-                ],
-            );
-            (PartInfo::from(part), checksum)
-        })
+        self.list_parts_with_sse(bucket_name, object_key, upload_id, (None, None))
+            .await
+    }
+
+    pub(crate) async fn list_parts_with_sse(
+        &self,
+        bucket_name: &str,
+        object_key: &str,
+        upload_id: &str,
+        sse: (Option<&str>, Option<&str>),
+    ) -> Result<Vec<(PartInfo, Option<Checksum>)>> {
+        self.list_parts_as(
+            bucket_name,
+            object_key,
+            upload_id,
+            sse,
+            |mut part, algorithm| {
+                let checksum = part_checksum(
+                    algorithm,
+                    [
+                        part.checksum_crc32.take(),
+                        part.checksum_crc32_c.take(),
+                        part.checksum_sha1.take(),
+                        part.checksum_sha256.take(),
+                        part.checksum_crc64_nvme.take(),
+                    ],
+                );
+                (PartInfo::from(part), checksum)
+            },
+        )
         .await
     }
 
@@ -70,8 +91,10 @@ impl S3Client {
         bucket_name: &str,
         object_key: &str,
         upload_id: &str,
+        sse: (Option<&str>, Option<&str>),
         mut project: impl FnMut(Part, Option<&str>) -> T,
     ) -> Result<Vec<T>> {
+        let sse = super::validate_sse_pair("sse_customer", sse.0, sse.1)?;
         debug!(
             "Listing parts for multipart upload '{}': s3://{}/{}",
             upload_id, bucket_name, object_key
@@ -86,18 +109,22 @@ impl S3Client {
         // marker while the response is truncated so the caller always sees
         // the complete inventory.
         loop {
-            let mut response = self
+            let mut request = self
                 .client
                 .list_parts()
                 .bucket(bucket_name)
                 .key(object_key)
                 .upload_id(upload_id)
-                .set_part_number_marker(marker.take())
-                .send()
-                .await
-                .with_context(|| {
-                    format!("Failed to list parts for s3://{bucket_name}/{object_key}")
-                })?;
+                .set_part_number_marker(marker.take());
+            if let Some(sse) = &sse {
+                request = request
+                    .sse_customer_algorithm(sse.algorithm)
+                    .sse_customer_key(sse.key)
+                    .sse_customer_key_md5(sse.key_md5.as_str());
+            }
+            let mut response = request.send().await.with_context(|| {
+                format!("Failed to list parts for s3://{bucket_name}/{object_key}")
+            })?;
 
             if let Some(algorithm) = response.checksum_algorithm.take() {
                 anyhow::ensure!(

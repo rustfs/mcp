@@ -95,6 +95,30 @@ impl S3Client {
         part_number: i32,
         options: UploadPartOptions,
     ) -> Result<(UploadedPart, Option<Checksum>)> {
+        self.upload_part_with_sse(
+            local_path,
+            bucket_name,
+            object_key,
+            upload_id,
+            part_number,
+            options,
+            (None, None),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn upload_part_with_sse(
+        &self,
+        local_path: &str,
+        bucket_name: &str,
+        object_key: &str,
+        upload_id: &str,
+        part_number: i32,
+        options: UploadPartOptions,
+        sse: (Option<&str>, Option<&str>),
+    ) -> Result<(UploadedPart, Option<Checksum>)> {
+        let sse = super::validate_sse_pair("sse_customer", sse.0, sse.1)?;
         info!(
             "Uploading part {} for multipart upload '{}': '{}' -> s3://{}/{}",
             part_number, upload_id, local_path, bucket_name, object_key
@@ -119,6 +143,13 @@ impl S3Client {
         // The SDK computes the checksum of the streamed part while it sends.
         if let Some(algorithm) = &options.checksum_algorithm {
             request = request.checksum_algorithm(algorithm.as_str().into());
+        }
+
+        if let Some(sse) = sse {
+            request = request
+                .sse_customer_algorithm(sse.algorithm)
+                .sse_customer_key(sse.key)
+                .sse_customer_key_md5(sse.key_md5.as_str());
         }
 
         let response = request.send().await.context(format!(

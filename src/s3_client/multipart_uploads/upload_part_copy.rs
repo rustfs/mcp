@@ -201,6 +201,37 @@ impl S3Client {
         copy_source_sse_customer_algorithm: Option<&str>,
         copy_source_sse_customer_key: Option<&str>,
     ) -> Result<(CopiedPart, Option<Checksum>)> {
+        self.upload_part_copy_with_encryption(
+            bucket_name,
+            object_key,
+            upload_id,
+            part_number,
+            source_bucket,
+            source_key,
+            source_version_id,
+            range,
+            copy_source_sse_customer_algorithm,
+            copy_source_sse_customer_key,
+            (None, None),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn upload_part_copy_with_encryption(
+        &self,
+        bucket_name: &str,
+        object_key: &str,
+        upload_id: &str,
+        part_number: i32,
+        source_bucket: &str,
+        source_key: &str,
+        source_version_id: Option<&str>,
+        range: Option<CopyRange>,
+        copy_source_sse_customer_algorithm: Option<&str>,
+        copy_source_sse_customer_key: Option<&str>,
+        destination_sse: (Option<&str>, Option<&str>),
+    ) -> Result<(CopiedPart, Option<Checksum>)> {
         info!(
             "Copying part {} for multipart upload '{}': s3://{}/{} -> s3://{}/{}",
             part_number, upload_id, source_bucket, source_key, bucket_name, object_key
@@ -213,6 +244,8 @@ impl S3Client {
             copy_source_sse_customer_key,
         )?;
 
+        let destination_sse =
+            validate_sse_pair("sse_customer", destination_sse.0, destination_sse.1)?;
         let mut request = self
             .client
             .upload_part_copy()
@@ -231,6 +264,12 @@ impl S3Client {
                 .copy_source_sse_customer_algorithm(pair.algorithm)
                 .copy_source_sse_customer_key(pair.key)
                 .copy_source_sse_customer_key_md5(pair.key_md5.as_str());
+        }
+        if let Some(sse) = destination_sse {
+            request = request
+                .sse_customer_algorithm(sse.algorithm)
+                .sse_customer_key(sse.key)
+                .sse_customer_key_md5(sse.key_md5.as_str());
         }
         if let Some(range) = range {
             request = request.copy_source_range(range.to_header());
