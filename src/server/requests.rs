@@ -1246,6 +1246,14 @@ pub struct SelectObjectContentRequest {
         description = "Cap on the records the tool keeps, in bytes (1024-5242880, default 1048576). A query returning more is cut off and reported as truncated"
     )]
     pub max_output_bytes: Option<i64>,
+    #[serde(default)]
+    #[schemars(description = "For an SSE-C object, use AES256 together with sse_customer_key")]
+    pub sse_customer_algorithm: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Base64-encoded 32-byte SSE-C key, used with sse_customer_algorithm; its MD5 is computed locally"
+    )]
+    pub sse_customer_key: Option<String>,
 }
 
 /// Request payload for reading an object's tags.

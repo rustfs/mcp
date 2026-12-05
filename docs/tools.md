@@ -303,6 +303,8 @@ The parameters are validated locally before anything is sent (non-empty SQL expr
 - `output_format` (string, optional): `"csv"` or `"json"` (default: what the object is stored in, CSV for Parquet)
 - `scan_range_start` / `scan_range_end` (integer, optional): Uncompressed CSV only: first/last byte of the range the query scans (must be provided together)
 - `max_output_bytes` (integer, optional): Cap on the records the tool keeps, in bytes (1024-5242880, default 1048576)
+- `sse_customer_algorithm` (string, optional): `AES256` for an SSE-C object; provide together with `sse_customer_key`
+- `sse_customer_key` (string, optional): The object's base64-encoded 32-byte customer key. The tool computes its MD5 locally. Use an HTTPS endpoint for SSE-C.
 
 ### `presigned_url`
 

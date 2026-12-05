@@ -4044,7 +4044,7 @@ impl RustfsMcpServer {
 
         match self
             .s3_client
-            .select_object_content(
+            .select_object_content_with_sse_customer_key(
                 &req.bucket_name,
                 &req.object_key,
                 &req.expression,
@@ -4056,6 +4056,8 @@ impl RustfsMcpServer {
                 req.output_format,
                 scan_range,
                 req.max_output_bytes,
+                req.sse_customer_algorithm.as_deref(),
+                req.sse_customer_key.as_deref(),
             )
             .await
         {
@@ -4098,6 +4100,7 @@ impl RustfsMcpServer {
                      **Possible causes:**\n\
                      • Object does not exist in the specified bucket\n\
                      • The expression is not valid SQL for the object's format, or the object is not in the input_format the request named\n\
+                     • The object uses SSE-C and requires its customer key\n\
                      • The storage backend does not support S3 Select or the requested format/compression\n\
                      • AWS credentials lack permission to read this object\n\
                      • Network connectivity issues\n\n\
