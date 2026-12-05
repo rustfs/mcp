@@ -12,14 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Temporary credentials through STS `AssumeRole`.
+//! Temporary credentials through STS `AssumeRole` and
+//! `AssumeRoleWithWebIdentity`.
 //!
 //! RustFS serves the STS query API as a form POST on the root of its S3
-//! endpoint and answers the pinned AWS `AssumeRoleResponse` XML, so the
-//! AWS STS client talks to it with `endpoint_url` pointed at the same
-//! endpoint the S3 client uses. The role identity is derived from the
-//! calling user; the role ARN and session name travel for AWS
-//! compatibility but RustFS ignores them.
+//! endpoint and answers the pinned AWS `AssumeRoleResponse` and
+//! `AssumeRoleWithWebIdentityResponse` XML, so the AWS STS client talks to
+//! it with `endpoint_url` pointed at the same endpoint the S3 client uses.
+//! For `AssumeRole` the role identity is derived from the calling user;
+//! the role ARN and session name travel for AWS compatibility but RustFS
+//! ignores them. For `AssumeRoleWithWebIdentity` the web identity token is
+//! the authentication and the identity it proves.
 
 use anyhow::{Context, Result};
 use aws_sdk_sts::config::{BehaviorVersion, Credentials, Region};
@@ -134,27 +137,11 @@ pub fn session_policy_document(policy: &BTreeMap<String, Value>) -> Result<Strin
     Ok(document)
 }
 
-/// Mint temporary credentials with STS `AssumeRole`.
-///
-/// `duration_seconds` is clamped locally into the window every backend
-/// accepts; `policy` is an inline session policy document as
-/// [`session_policy_document`] renders it, narrowing the credentials
-/// below the caller's own permissions. Without an endpoint in `config`
-/// the request goes to AWS STS; a backend that serves the STS query API
-/// on its own endpoint, as RustFS does, is addressed through it.
-pub async fn assume_role(
-    config: &Config,
-    duration_seconds: i32,
-    role_arn: &str,
-    role_session_name: &str,
-    policy: Option<&str>,
-) -> Result<StsCredentials> {
-    let duration_seconds = duration_seconds.clamp(MIN_DURATION_SECONDS, MAX_DURATION_SECONDS);
-    info!(
-        "Assuming an STS role for {} second(s) as '{}'",
-        duration_seconds, role_session_name
-    );
-
+/// The STS client, pointed at the endpoint the S3 client talks to when one
+/// is configured. Without an endpoint the requests go to AWS STS; a
+/// backend that serves the STS query API on its own endpoint, as RustFS
+/// does, is addressed through it.
+fn sts_client(config: &Config) -> aws_sdk_sts::Client {
     let mut builder = aws_sdk_sts::Config::builder()
         .credentials_provider(Credentials::new(
             config.access_key_id(),
@@ -177,9 +164,41 @@ pub async fn assume_role(
         builder = builder.endpoint_url(endpoint);
     }
 
-    let client = aws_sdk_sts::Client::from_conf(builder.build());
+    aws_sdk_sts::Client::from_conf(builder.build())
+}
 
-    let mut request = client
+/// The credentials an STS answer carried, with the expiration the backend
+/// reported. Shared by the `AssumeRole` and `AssumeRoleWithWebIdentity`
+/// answers, whose credential shape is the same.
+fn reported_credentials(credentials: &aws_sdk_sts::types::Credentials) -> StsCredentials {
+    StsCredentials {
+        access_key_id: credentials.access_key_id().to_string(),
+        secret_access_key: credentials.secret_access_key().to_string(),
+        session_token: credentials.session_token().to_string(),
+        expiration: reported_expiration(credentials),
+    }
+}
+
+/// Mint temporary credentials with STS `AssumeRole`.
+///
+/// `duration_seconds` is clamped locally into the window every backend
+/// accepts; `policy` is an inline session policy document as
+/// [`session_policy_document`] renders it, narrowing the credentials
+/// below the caller's own permissions.
+pub async fn assume_role(
+    config: &Config,
+    duration_seconds: i32,
+    role_arn: &str,
+    role_session_name: &str,
+    policy: Option<&str>,
+) -> Result<StsCredentials> {
+    let duration_seconds = duration_seconds.clamp(MIN_DURATION_SECONDS, MAX_DURATION_SECONDS);
+    info!(
+        "Assuming an STS role for {} second(s) as '{}'",
+        duration_seconds, role_session_name
+    );
+
+    let mut request = sts_client(config)
         .assume_role()
         .role_arn(role_arn)
         .role_session_name(role_session_name)
@@ -195,12 +214,69 @@ pub async fn assume_role(
         .credentials()
         .context("The STS answer carried no credentials")?;
 
-    let sts = StsCredentials {
-        access_key_id: credentials.access_key_id().to_string(),
-        secret_access_key: credentials.secret_access_key().to_string(),
-        session_token: credentials.session_token().to_string(),
-        expiration: reported_expiration(credentials),
-    };
+    let sts = reported_credentials(credentials);
+
+    info!("Temporary credentials minted (valid for {duration_seconds}s)");
+    Ok(sts)
+}
+
+/// Mint temporary credentials with STS `AssumeRoleWithWebIdentity`.
+///
+/// The web identity token (an OIDC JWT) is the authentication: it proves
+/// the identity the credentials carry, and a backend verifies it against
+/// its configured OIDC provider. `duration_seconds` is clamped locally
+/// into the window every backend accepts; `policy` is an inline session
+/// policy document as [`session_policy_document`] renders it, narrowing
+/// the credentials below the identity's own permissions. The role ARN and
+/// session name travel for the AWS shape; RustFS derives the identity from
+/// the token and ignores them.
+pub async fn assume_role_with_web_identity(
+    config: &Config,
+    web_identity_token: &str,
+    duration_seconds: i32,
+    role_arn: &str,
+    role_session_name: &str,
+    policy: Option<&str>,
+) -> Result<StsCredentials> {
+    // The token is a bearer credential that travels as the request body:
+    // over plain HTTP to a non-loopback endpoint a network observer could
+    // capture and replay it to mint credentials, so the transport has to
+    // be HTTPS, or loopback HTTP for a local setup. The same rule the
+    // SSE-C requests live by.
+    anyhow::ensure!(
+        super::https_or_loopback_endpoint_allowed(config.endpoint_url.as_deref()),
+        "assume_role_with_web_identity sends the web identity token as the request body, \
+         so it requires an HTTPS endpoint or a loopback address for local HTTP: over plain \
+         HTTP to a non-loopback endpoint the token could be captured and replayed"
+    );
+
+    let duration_seconds = duration_seconds.clamp(MIN_DURATION_SECONDS, MAX_DURATION_SECONDS);
+    info!(
+        "Assuming a role with a web identity token for {} second(s) as '{}'",
+        duration_seconds, role_session_name
+    );
+
+    let mut request = sts_client(config)
+        .assume_role_with_web_identity()
+        .web_identity_token(web_identity_token)
+        .role_arn(role_arn)
+        .role_session_name(role_session_name)
+        .duration_seconds(duration_seconds);
+    if let Some(policy) = policy {
+        request = request.policy(policy);
+    }
+
+    debug!("Executing the STS AssumeRoleWithWebIdentity request");
+    let output = request
+        .send()
+        .await
+        .context("Failed to assume the role with the web identity token")?;
+
+    let credentials = output
+        .credentials()
+        .context("The STS answer carried no credentials")?;
+
+    let sts = reported_credentials(credentials);
 
     info!("Temporary credentials minted (valid for {duration_seconds}s)");
     Ok(sts)
@@ -327,6 +403,37 @@ mod backend_tests {
         assert!(shown.contains("[redacted]"), "{shown}");
         assert!(!shown.contains("the-secret-key"), "{shown}");
         assert!(!shown.contains("the-session-token"), "{shown}");
+    }
+
+    /// A web identity token travels as a request body, so a non-loopback
+    /// plain-HTTP endpoint is refused before anything is sent; the loopback
+    /// endpoint the other tests use, and an HTTPS one, go through.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_web_identity_token_refuses_plain_http_to_a_non_loopback_endpoint() {
+        let config = Config {
+            access_key_id: Some("key".to_string()),
+            secret_access_key: Some("secret".to_string()),
+            endpoint_url: Some("http://203.0.113.10:9000".to_string()),
+            force_path_style: true,
+            ..Config::default()
+        };
+
+        let error = assume_role_with_web_identity(
+            &config,
+            "not-a-real-token",
+            3600,
+            DEFAULT_ROLE_ARN,
+            DEFAULT_SESSION_NAME,
+            None,
+        )
+        .await
+        .expect_err("plain HTTP to a non-loopback endpoint must not carry the token")
+        .to_string();
+        assert!(
+            error.contains("requires an HTTPS endpoint or a loopback address"),
+            "{error}"
+        );
+        assert!(error.contains("captured and replayed"), "{error}");
     }
 
     fn policy(json: serde_json::Value) -> BTreeMap<String, Value> {
@@ -482,5 +589,115 @@ mod backend_tests {
 
     fn statement() -> serde_json::Value {
         serde_json::json!({"Effect": "Allow", "Action": "s3:ListBucket", "Resource": "*"})
+    }
+
+    /// The pinned answer shape RustFS sends for a web identity assumption,
+    /// exercised through the real STS client against the in-process
+    /// endpoint. The token travels, and so do the AWS-shape fields.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_assume_role_with_web_identity_parses_the_pinned_answer() {
+        let endpoint = FakeS3::start(|request| {
+            assert_eq!(request.method, "POST");
+            assert_eq!(request.key, "");
+            Answer::ok(
+                "<AssumeRoleWithWebIdentityResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\">\
+                 <AssumeRoleWithWebIdentityResult>\
+                 <Credentials>\
+                 <AccessKeyId>ASIAWEBIDENTITY</AccessKeyId>\
+                 <SecretAccessKey>secret</SecretAccessKey>\
+                 <SessionToken>token</SessionToken>\
+                 <Expiration>2030-01-01T00:00:00Z</Expiration>\
+                 </Credentials>\
+                 <SubjectFromWebIdentityToken>user@example.com</SubjectFromWebIdentityToken>\
+                 </AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>",
+            )
+        });
+
+        let config = Config {
+            access_key_id: Some("key".to_string()),
+            secret_access_key: Some("secret".to_string()),
+            endpoint_url: Some(endpoint.endpoint().to_string()),
+            force_path_style: true,
+            ..Config::default()
+        };
+
+        let credentials = assume_role_with_web_identity(
+            &config,
+            "eyJhbGciOiJSUzI1NiJ9.payload",
+            3600,
+            DEFAULT_ROLE_ARN,
+            DEFAULT_SESSION_NAME,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(credentials.access_key_id, "ASIAWEBIDENTITY");
+        assert_eq!(credentials.secret_access_key, "secret");
+        assert_eq!(credentials.session_token, "token");
+        assert_eq!(
+            credentials.expiration.as_deref(),
+            Some("2030-01-01T00:00:00Z")
+        );
+
+        let body = endpoint.requests()[0].body_text();
+        assert!(body.contains("Action=AssumeRoleWithWebIdentity"), "{body}");
+        // The query protocol pins the API version, which the backend reads.
+        assert!(body.contains("Version=2011-06-15"), "{body}");
+        assert!(
+            body.contains(&format!(
+                "WebIdentityToken={}",
+                urlencoding::encode("eyJhbGciOiJSUzI1NiJ9.payload")
+            )),
+            "{body}"
+        );
+        assert!(body.contains("RoleSessionName=rustfs-mcp"), "{body}");
+    }
+
+    /// The session policy travels with a web identity request, as the
+    /// document the validation rendered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_web_identity_session_policy_travels_with_the_request() {
+        let endpoint = FakeS3::start(|_| {
+            Answer::ok(
+                "<AssumeRoleWithWebIdentityResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\">\
+                 <AssumeRoleWithWebIdentityResult><Credentials>\
+                 <AccessKeyId>ASIAWEBIDENTITY</AccessKeyId>\
+                 <SecretAccessKey>secret</SecretAccessKey>\
+                 <SessionToken>token</SessionToken>\
+                 </Credentials></AssumeRoleWithWebIdentityResult>\
+                 </AssumeRoleWithWebIdentityResponse>",
+            )
+        });
+        let config = Config {
+            access_key_id: Some("key".to_string()),
+            secret_access_key: Some("secret".to_string()),
+            endpoint_url: Some(endpoint.endpoint().to_string()),
+            force_path_style: true,
+            ..Config::default()
+        };
+        let document = session_policy_document(&policy(
+            serde_json::json!({"Version": "2012-10-17", "Statement": statement()}),
+        ))
+        .unwrap();
+
+        assume_role_with_web_identity(
+            &config,
+            "the-token",
+            3600,
+            DEFAULT_ROLE_ARN,
+            DEFAULT_SESSION_NAME,
+            Some(&document),
+        )
+        .await
+        .unwrap();
+
+        let body = endpoint.requests()[0].body_text();
+        assert!(
+            body.contains(&format!(
+                "Policy={}",
+                urlencoding::encode("{\"Statement\":[{\"Action\":\"s3:ListBucket\"")
+            )),
+            "{body}"
+        );
     }
 }

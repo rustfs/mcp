@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use anyhow::{Context, Result};
+use aws_sdk_s3::types::ChecksumMode;
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
@@ -60,6 +61,25 @@ pub struct HeadObjectResult {
     /// storage backend reports it (`x-amz-mp-parts-count`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parts_count: Option<i32>,
+    /// The checksums the version was stored with, reported when the read
+    /// asked for them (`checksum_mode`): the Base64 values of the response
+    /// headers (`x-amz-checksum-*`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum_crc32: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum_crc32_c: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum_crc64_nvme: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum_sha1: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum_sha512: Option<String>,
+    /// How part-level checksums combine into the object-level one
+    /// (`COMPOSITE` or `FULL_OBJECT`), when the backend reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum_type: Option<String>,
 }
 
 /// The options of a metadata read: which version, which part of a
@@ -71,6 +91,9 @@ pub struct HeadObjectOptions {
     /// Read the metadata of one part of a multipart object (1-10000); the
     /// answer carries the part's size and the total parts count.
     pub part_number: Option<i32>,
+    /// Ask the storage backend to report the checksums the version was
+    /// stored with (`x-amz-checksum-mode: ENABLED`).
+    pub checksum_mode: bool,
     pub if_match: Option<String>,
     pub if_none_match: Option<String>,
     /// ISO 8601 timestamps for the date conditionals.
@@ -88,6 +111,7 @@ impl std::fmt::Debug for HeadObjectOptions {
         f.debug_struct("HeadObjectOptions")
             .field("version_id", &self.version_id)
             .field("part_number", &self.part_number)
+            .field("checksum_mode", &self.checksum_mode)
             .field("if_match", &self.if_match)
             .field("if_none_match", &self.if_none_match)
             .field("if_modified_since", &self.if_modified_since)
@@ -190,6 +214,9 @@ impl S3Client {
             super::ensure_part_number(part_number)?;
             request = request.part_number(part_number);
         }
+        if options.checksum_mode {
+            request = request.checksum_mode(ChecksumMode::Enabled);
+        }
         if let Some(if_match) = &options.if_match {
             request = request.if_match(if_match);
         }
@@ -290,6 +317,18 @@ impl S3Client {
             // object; backends that do not report it leave it out (RustFS
             // does), so it stays optional.
             parts_count: response.parts_count(),
+            // The checksums only travel with a read that asked for them
+            // (checksum_mode); the same answer reports how part-level
+            // checksums combine, when the backend knows.
+            checksum_crc32: response.checksum_crc32().map(str::to_string),
+            checksum_crc32_c: response.checksum_crc32_c().map(str::to_string),
+            checksum_crc64_nvme: response.checksum_crc64_nvme().map(str::to_string),
+            checksum_sha1: response.checksum_sha1().map(str::to_string),
+            checksum_sha256: response.checksum_sha256().map(str::to_string),
+            checksum_sha512: response.checksum_sha512().map(str::to_string),
+            checksum_type: response
+                .checksum_type()
+                .map(|checksum_type| checksum_type.as_str().to_string()),
         };
 
         debug!(
@@ -333,6 +372,13 @@ mod tests {
             restore_in_progress: Some(false),
             restore_expiry: Some("Fri, 23 Dec 2026 00:00:00 GMT".to_string()),
             parts_count: Some(4),
+            checksum_crc32: Some("zzZZ1w==".to_string()),
+            checksum_crc32_c: None,
+            checksum_crc64_nvme: None,
+            checksum_sha1: None,
+            checksum_sha256: Some("zqI91Lh+iwDRn7nMqu+T6XNTxzU+IHDzuvBa6zmV3/Q=".to_string()),
+            checksum_sha512: None,
+            checksum_type: Some("FULL_OBJECT".to_string()),
         };
 
         let json = serde_json::to_string(&result).unwrap();
@@ -362,6 +408,9 @@ mod tests {
             deserialized.restore_expiry.as_deref(),
             Some("Fri, 23 Dec 2026 00:00:00 GMT")
         );
+        assert_eq!(deserialized.checksum_crc32.as_deref(), Some("zzZZ1w=="));
+        assert_eq!(deserialized.checksum_type.as_deref(), Some("FULL_OBJECT"));
+        assert!(deserialized.checksum_crc32_c.is_none());
     }
 
     #[test]
@@ -650,6 +699,67 @@ mod tests {
             );
         }
         assert_eq!(endpoint.requests().len(), 1, "only the valid read was sent");
+    }
+
+    /// `checksum_mode` asks the backend to report the checksums the version
+    /// was stored with: the request carries `x-amz-checksum-mode`, and the
+    /// checksums of the answer are part of the result.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_head_checksum_mode_is_sent_and_the_checksums_are_reported() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            if request.header("x-amz-checksum-mode") == Some("ENABLED") {
+                Answer::with_headers(
+                    200,
+                    "",
+                    vec![
+                        ("etag", "\"checksummed\""),
+                        ("x-amz-checksum-crc32", "zzZZ1w=="),
+                        ("x-amz-checksum-crc32c", "PjAgZsU="),
+                        (
+                            "x-amz-checksum-sha256",
+                            "zqI91Lh+iwDRn7nMqu+T6XNTxzU+IHDzuvBa6zmV3/Q=",
+                        ),
+                        ("x-amz-checksum-type", "FULL_OBJECT"),
+                    ],
+                )
+            } else {
+                Answer::with_headers(200, "", vec![("etag", "\"plain\"")])
+            }
+        });
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        let head = client
+            .head_object_detailed(
+                "bucket",
+                "doc.txt",
+                HeadObjectOptions {
+                    checksum_mode: true,
+                    ..HeadObjectOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(head.checksum_crc32.as_deref(), Some("zzZZ1w=="));
+        assert_eq!(head.checksum_crc32_c.as_deref(), Some("PjAgZsU="));
+        assert_eq!(
+            head.checksum_sha256.as_deref(),
+            Some("zqI91Lh+iwDRn7nMqu+T6XNTxzU+IHDzuvBa6zmV3/Q=")
+        );
+        assert_eq!(head.checksum_type.as_deref(), Some("FULL_OBJECT"));
+        assert!(head.checksum_sha1.is_none() && head.checksum_crc64_nvme.is_none());
+
+        // A read without the mode sends no header, and the answer's
+        // checksums stay empty.
+        let head = client.head_object("bucket", "doc.txt", None).await.unwrap();
+        assert!(head.checksum_crc32.is_none() && head.checksum_type.is_none());
+        assert!(
+            endpoint.requests()[1]
+                .header("x-amz-checksum-mode")
+                .is_none(),
+            "the plain read sends no checksum mode"
+        );
     }
 
     /// A failed conditional read arrives as a bare `304` or `412` without

@@ -13,8 +13,9 @@
 // limitations under the License.
 
 //! The guard every tool call passes through before the tool runs: it keeps
-//! `--read-only` servers read-only and keeps tool calls inside the buckets
-//! `--allowed-buckets` names.
+//! `--read-only` servers read-only, keeps tool calls inside the buckets
+//! `--allowed-buckets` names, and keeps the tools `--denied-tools` names out
+//! of the tool list and away from the calls.
 
 use rmcp::model::{CallToolRequestParams, ErrorData, Tool};
 use serde_json::Value;
@@ -30,10 +31,8 @@ pub(super) const BUCKET_ARGUMENT_FIELDS: [&str; 4] = [
 ];
 
 /// Admin tools that only read but whose names carry no read verb prefix:
-/// the observability tools, the quota stats, and the replication and tier
-/// statistics (the diff and the backlog are reads too, even though the
-/// backend routes them as POST).
-const NAMED_ADMIN_READ_TOOLS: [&str; 11] = [
+/// observability, quota, temporary account, and KMS status tools.
+const NAMED_ADMIN_READ_TOOLS: [&str; 15] = [
     "admin_server_info",
     "admin_storage_info",
     "admin_cluster_usage",
@@ -41,10 +40,14 @@ const NAMED_ADMIN_READ_TOOLS: [&str; 11] = [
     "admin_bucket_usage",
     "admin_bucket_quota_stats",
     "admin_account_info",
+    "admin_kms_status",
+    "admin_kms_describe_key",
+    "admin_kms_key_status",
     "admin_tier_stats",
     "admin_replication_metrics",
     "admin_replication_diff",
     "admin_replication_mrf",
+    "admin_temporary_account_info",
 ];
 
 /// Whether a tool only reads from the storage. The listing, reading, and
@@ -53,10 +56,12 @@ const NAMED_ADMIN_READ_TOOLS: [&str; 11] = [
 ///
 /// `get_object` is included here so `mode: "read"` (the default) works under
 /// `--read-only`, while `check_request` blocks `mode: "download"` because it
-/// writes to the local filesystem.
+/// writes to the local filesystem. `get_object_torrent` is not: it always
+/// writes a local file and can replace one, so a read-only server refuses
+/// the tool outright.
 pub(super) fn is_read_only_tool(name: &str) -> bool {
     name.starts_with("list_")
-        || name.starts_with("get_")
+        || (name.starts_with("get_") && name != "get_object_torrent")
         || name.starts_with("head_")
         || name == "select_object_content"
         // An admin tool is a read when its name carries a read verb prefix
@@ -69,7 +74,6 @@ pub(super) fn is_read_only_tool(name: &str) -> bool {
             && (name.starts_with("admin_get_")
                 || name.starts_with("admin_list_")
                 || name.starts_with("admin_help_")
-                || name.starts_with("admin_export_")
                 || NAMED_ADMIN_READ_TOOLS.contains(&name)))
 }
 
@@ -80,12 +84,19 @@ pub(super) fn is_admin_tool(name: &str) -> bool {
     name.starts_with("admin_")
 }
 
-/// These tools issue credentials or set a user's secret independently of
-/// the MCP bucket allowlist.
+/// These tools issue, set, or expose credentials that are usable
+/// independently of the MCP bucket allowlist.
 fn manages_credentials(name: &str) -> bool {
     matches!(
         name,
-        "assume_role" | "admin_add_service_account" | "admin_add_user"
+        "assume_role"
+            | "assume_role_with_web_identity"
+            | "admin_add_service_account"
+            | "admin_add_user"
+            | "admin_set_user_secret_key"
+            | "admin_update_service_account"
+            | "admin_export_iam"
+            | "admin_import_iam"
     )
 }
 
@@ -101,17 +112,23 @@ fn kind_of(value: &Value) -> &'static str {
     }
 }
 
-/// What the server may do, from the `--read-only` and
-/// `--allowed-buckets` options.
+/// What the server may do, from the `--read-only`, `--allowed-buckets`, and
+/// `--denied-tools` options.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ToolGuard {
     read_only: bool,
     admin_enabled: bool,
     allowed_buckets: Option<Vec<String>>,
+    denied_tools: Vec<String>,
 }
 
 impl ToolGuard {
-    pub(crate) fn new(read_only: bool, admin_enabled: bool, allowed_buckets: Vec<String>) -> Self {
+    pub(crate) fn new(
+        read_only: bool,
+        admin_enabled: bool,
+        allowed_buckets: Vec<String>,
+        denied_tools: Vec<String>,
+    ) -> Self {
         let mut normalized = Vec::new();
         for entry in allowed_buckets {
             let trimmed = entry.trim();
@@ -124,15 +141,36 @@ impl ToolGuard {
         } else {
             Some(normalized)
         };
+        let mut denied = Vec::new();
+        for entry in denied_tools {
+            let trimmed = entry.trim();
+            if !trimmed.is_empty() && !denied.iter().any(|existing| existing == trimmed) {
+                denied.push(trimmed.to_string());
+            }
+        }
         Self {
             read_only,
             admin_enabled,
             allowed_buckets,
+            denied_tools: denied,
         }
     }
 
-    /// Whether a registered tool should be advertised to MCP clients.
+    /// Whether `--denied-tools` names this tool. Names that match no
+    /// registered tool simply never come up here, so a misspelled entry is
+    /// silently without effect.
+    fn is_denied(&self, name: &str) -> bool {
+        self.denied_tools.iter().any(|denied| denied == name)
+    }
+
+    /// Whether a registered tool should be advertised to MCP clients. A
+    /// denied tool is never advertised, whichever other options are set: the
+    /// denial applies on top of the admin gate, the bucket allowlist, and
+    /// read-only mode.
     pub(crate) fn is_tool_visible(&self, tool: &Tool) -> bool {
+        if self.is_denied(tool.name.as_ref()) {
+            return false;
+        }
         if is_admin_tool(tool.name.as_ref()) && !self.admin_enabled {
             return false;
         }
@@ -155,11 +193,22 @@ impl ToolGuard {
         self.allowed_buckets.as_deref()
     }
 
-    /// Refuse a tool call that would leave the read-only tools, manage
-    /// credentials on an allowlisted server, or name a bucket outside the
-    /// allowlist. The error reaches the MCP client as the tool call's
-    /// failure, so the model can adjust its next call.
+    /// Refuse a tool call that names a denied tool, would leave the
+    /// read-only tools, manage credentials on an allowlisted server, or name
+    /// a bucket outside the allowlist. The error reaches the MCP client as
+    /// the tool call's failure, so the model can adjust its next call.
     pub(crate) fn check_request(&self, request: &CallToolRequestParams) -> Result<(), ErrorData> {
+        if self.is_denied(&request.name) {
+            return Err(ErrorData::invalid_params(
+                format!(
+                    "The '{}' tool is denied on this server (--denied-tools): it is hidden from \
+                     the tool list and every call to it is refused.",
+                    request.name
+                ),
+                None,
+            ));
+        }
+
         if is_admin_tool(&request.name) && !self.admin_enabled {
             return Err(ErrorData::invalid_params(
                 "The admin API tools are disabled on this server: start it with \
@@ -173,7 +222,7 @@ impl ToolGuard {
                 return Err(ErrorData::invalid_params(
                     format!(
                         "The server runs in read-only mode (--read-only): the '{}' tool changes \
-                         the storage and is disabled. Only the listing and reading tools are \
+                         stored state, writes a local file, or issues access and is disabled. Only the listing and reading tools are \
                          served: list_*, get_*, head_*, select_object_content, and the admin_* \
                          reads when --enable-admin is set.",
                         request.name
@@ -199,7 +248,7 @@ impl ToolGuard {
             return Err(ErrorData::invalid_params(
                 format!(
                     "The '{}' tool is disabled while --allowed-buckets is set: the credentials it \
-                     issues or sets would be usable independently of the bucket allowlist.",
+                     issues, sets, or exposes can be used independently of the bucket allowlist.",
                     request.name
                 ),
                 None,
@@ -321,7 +370,7 @@ mod tests {
 
     #[test]
     fn test_read_only_guard_keeps_the_listing_and_reading_tools() {
-        let guard = ToolGuard::new(true, false, Vec::new());
+        let guard = ToolGuard::new(true, false, Vec::new(), Vec::new());
 
         for tool in [
             "list_buckets",
@@ -369,7 +418,7 @@ mod tests {
 
     #[test]
     fn test_read_only_guard_matches_registered_tool_annotations() {
-        let guard = ToolGuard::new(true, true, Vec::new());
+        let guard = ToolGuard::new(true, true, Vec::new(), Vec::new());
         let router = RustfsMcpServer::tool_router();
 
         for tool in router.list_all() {
@@ -423,7 +472,7 @@ mod tests {
         );
 
         // Disabled (the default): not advertised, refused on call.
-        let disabled = ToolGuard::new(false, false, Vec::new());
+        let disabled = ToolGuard::new(false, false, Vec::new(), Vec::new());
         for name in &admin_names {
             let tool = router.get(name).unwrap();
             assert!(
@@ -439,7 +488,7 @@ mod tests {
 
         // Enabled: the read-only admin tools are served, and the bucket
         // allowlist still applies to the ones naming a bucket.
-        let enabled = ToolGuard::new(false, true, Vec::new());
+        let enabled = ToolGuard::new(false, true, Vec::new(), Vec::new());
         for name in &admin_names {
             let tool = router.get(name).unwrap();
             assert!(enabled.is_tool_visible(tool), "{name}");
@@ -449,7 +498,7 @@ mod tests {
             );
         }
 
-        let restricted = ToolGuard::new(false, true, vec!["prod-data".to_string()]);
+        let restricted = ToolGuard::new(false, true, vec!["prod-data".to_string()], Vec::new());
         let error = restricted
             .check_request(&request(
                 "admin_bucket_usage",
@@ -467,7 +516,7 @@ mod tests {
     /// `admin_` prefix counts as a read for `--read-only`, so a tool that
     /// changes something has to be named here — or start with `add_`,
     /// `delete_`, or `set_`, which the guard reads as a change too.
-    const CHANGING_ADMIN_TOOLS: [&str; 17] = [
+    const CHANGING_ADMIN_TOOLS: [&str; 40] = [
         "admin_add_user",
         "admin_delete_user",
         "admin_set_user_policy",
@@ -477,6 +526,14 @@ mod tests {
         "admin_delete_service_account",
         "admin_set_bucket_quota",
         "admin_delete_bucket_quota",
+        "admin_set_user_status",
+        "admin_set_user_secret_key",
+        "admin_update_service_account",
+        "admin_remove_group",
+        "admin_update_group_members",
+        "admin_set_group_status",
+        "admin_import_iam",
+        "admin_export_iam",
         "admin_add_tier",
         "admin_remove_tier",
         "admin_set_remote_target",
@@ -485,6 +542,21 @@ mod tests {
         "admin_remove_notification_target",
         "admin_set_audit_target",
         "admin_remove_audit_target",
+        "admin_kms_create_key",
+        "admin_kms_generate_data_key",
+        "admin_kms_delete_key",
+        "admin_kms_cancel_key_deletion",
+        "admin_kms_enable_key",
+        "admin_kms_disable_key",
+        "admin_kms_rotate_key",
+        "admin_kms_tag_key",
+        "admin_kms_untag_key",
+        "admin_kms_update_key_description",
+        "admin_set_config_kv",
+        "admin_delete_config_kv",
+        "admin_clear_config_history",
+        "admin_restore_config_history",
+        "admin_set_config",
     ];
 
     /// Every admin tool is either a read or a change, and the guard, the
@@ -527,17 +599,171 @@ mod tests {
             );
         }
         // Reads and changes together: the admin surface of this release.
-        assert_eq!(admin_tools.len(), 41);
-        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 17);
+        assert_eq!(admin_tools.len(), 76);
+        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 40);
     }
 
-    /// Credential issuance and user secret changes are unavailable under
-    /// the bucket allowlist.
+    /// `--denied-tools` hides and refuses exactly the tools it names, in an
+    /// otherwise unrestricted read-write server.
+    #[test]
+    fn test_denied_tools_hide_and_refuse_exactly_the_named_tools() {
+        let router = RustfsMcpServer::tool_router();
+        let guard = ToolGuard::new(
+            false,
+            true,
+            Vec::new(),
+            vec![
+                " delete_object ".to_string(),
+                String::new(),
+                "admin_delete_user".to_string(),
+                "delete_object".to_string(),
+            ],
+        );
+
+        // With admin on, no read-only mode, and no allowlist, every
+        // registered tool is served except the ones the list names. The list
+        // is normalized (whitespace, empty entries, duplicates) and the
+        // names keep their case.
+        for tool in router.list_all() {
+            let name = tool.name.as_ref();
+            let denied = name == "delete_object" || name == "admin_delete_user";
+            assert_eq!(!guard.is_tool_visible(&tool), denied, "{name}");
+        }
+
+        for name in ["delete_object", "admin_delete_user"] {
+            let error = guard
+                .check_request(&request(name, None))
+                .unwrap_err()
+                .message;
+            assert!(
+                error.contains(&format!(
+                    "The '{name}' tool is denied on this server (--denied-tools)"
+                )),
+                "{error}"
+            );
+        }
+
+        // An unregistered or misspelled name is silently without effect:
+        // every registered tool keeps working.
+        let guard = ToolGuard::new(
+            false,
+            true,
+            Vec::new(),
+            vec!["nonexistent_tool".to_string(), "list_bucketss".to_string()],
+        );
+        for tool in router.list_all() {
+            assert!(guard.is_tool_visible(&tool), "{}", tool.name);
+        }
+        assert!(guard.check_request(&request("list_buckets", None)).is_ok());
+
+        // Case is kept too, so a differently-cased entry names nothing.
+        let guard = ToolGuard::new(false, true, Vec::new(), vec!["Delete_Object".to_string()]);
+        assert!(guard.is_tool_visible(router.get("delete_object").unwrap()));
+        assert!(guard.check_request(&request("delete_object", None)).is_ok());
+    }
+
+    /// The denial applies on top of `--read-only`: either one that hits
+    /// hides and refuses a tool, and the denial cannot un-hide what
+    /// read-only hides.
+    #[test]
+    fn test_denied_tools_apply_on_top_of_read_only() {
+        let router = RustfsMcpServer::tool_router();
+        let guard = ToolGuard::new(true, true, Vec::new(), vec!["list_buckets".to_string()]);
+
+        // A read tool the list names is hidden and refused as denied.
+        assert!(!guard.is_tool_visible(router.get("list_buckets").unwrap()));
+        let error = guard
+            .check_request(&request("list_buckets", None))
+            .unwrap_err()
+            .message;
+        assert!(error.contains("--denied-tools"), "{error}");
+
+        // The mutating tools stay hidden and keep the read-only refusal.
+        assert!(!guard.is_tool_visible(router.get("delete_object").unwrap()));
+        let error = guard
+            .check_request(&request("delete_object", None))
+            .unwrap_err()
+            .message;
+        assert!(error.contains("read-only mode"), "{error}");
+
+        // The read tools the list does not name are untouched.
+        assert!(guard.is_tool_visible(router.get("list_objects").unwrap()));
+        assert!(guard.check_request(&request("list_objects", None)).is_ok());
+    }
+
+    /// The denial changes neither the `--enable-admin` gate nor the bucket
+    /// allowlist: the admin tools it does not name stay behind their gate,
+    /// and the allowlist still applies next to the denial.
+    #[test]
+    fn test_denied_tools_leave_the_admin_gate_and_the_bucket_allowlist_intact() {
+        let router = RustfsMcpServer::tool_router();
+
+        // With the admin tools off, the listed admin tool is refused by the
+        // denial, and an unlisted one by its own gate.
+        let guard = ToolGuard::new(
+            false,
+            false,
+            Vec::new(),
+            vec!["admin_bucket_usage".to_string()],
+        );
+        let error = guard
+            .check_request(&request("admin_bucket_usage", None))
+            .unwrap_err()
+            .message;
+        assert!(error.contains("--denied-tools"), "{error}");
+        let error = guard
+            .check_request(&request("admin_server_info", None))
+            .unwrap_err()
+            .message;
+        assert!(error.contains("--enable-admin"), "{error}");
+        assert!(!guard.is_tool_visible(router.get("admin_server_info").unwrap()));
+
+        // Under the allowlist, the bucket refusal and the credential rule
+        // still apply beside the denial.
+        let guard = ToolGuard::new(
+            false,
+            true,
+            vec!["prod-data".to_string()],
+            vec!["admin_delete_user".to_string()],
+        );
+        let error = guard
+            .check_request(&request(
+                "copy_object",
+                Some(arguments(&[
+                    ("source_bucket", "prod-data"),
+                    ("destination_bucket", "other"),
+                ])),
+            ))
+            .unwrap_err()
+            .message;
+        assert!(
+            error.contains("The bucket 'other' is not allowed"),
+            "{error}"
+        );
+        assert!(!guard.is_tool_visible(router.get("assume_role").unwrap()));
+        let error = guard
+            .check_request(&request("assume_role", None))
+            .unwrap_err()
+            .message;
+        assert!(error.contains("--allowed-buckets"), "{error}");
+    }
+
+    /// Credential issuance, secret changes, and IAM archives are unavailable
+    /// under the bucket allowlist.
     #[test]
     fn test_bucket_allowlist_refuses_credential_management_tools() {
         let router = RustfsMcpServer::tool_router();
-        let guard = ToolGuard::new(false, true, vec!["prod-data".to_string()]);
-        for name in ["assume_role", "admin_add_service_account", "admin_add_user"] {
+        let guard = ToolGuard::new(false, true, vec!["prod-data".to_string()], Vec::new());
+        for name in [
+            "assume_role",
+            "assume_role_with_web_identity",
+            "admin_add_service_account",
+            "admin_add_user",
+            "admin_set_user_secret_key",
+            "admin_update_service_account",
+            "admin_export_iam",
+            "admin_import_iam",
+        ] {
             let error = guard
                 .check_request(&request(name, None))
                 .unwrap_err()
@@ -552,14 +778,14 @@ mod tests {
 
             // With no allowlist configured the tool is served as before.
             assert!(
-                ToolGuard::new(false, true, Vec::new())
+                ToolGuard::new(false, true, Vec::new(), Vec::new())
                     .check_request(&request(name, None))
                     .is_ok()
             );
         }
         // With the admin tools off, the admin one stays behind its own gate.
         assert!(
-            !ToolGuard::new(false, false, vec!["prod-data".to_string()])
+            !ToolGuard::new(false, false, vec!["prod-data".to_string()], Vec::new())
                 .is_tool_visible(router.get("admin_add_service_account").unwrap())
         );
 
@@ -578,7 +804,7 @@ mod tests {
     /// skipped: the guard lets a call through only whose buckets it read.
     #[test]
     fn test_bucket_allowlist_refuses_bucket_arguments_that_are_not_strings() {
-        let guard = ToolGuard::new(false, false, vec!["prod-data".to_string()]);
+        let guard = ToolGuard::new(false, false, vec!["prod-data".to_string()], Vec::new());
 
         for (value, kind) in [
             (json!(["prod-data", "other"]), "an array"),
@@ -638,7 +864,7 @@ mod tests {
         let mut call = serde_json::Map::new();
         call.insert("bucket_name".to_string(), json!([1]));
         assert!(
-            ToolGuard::new(false, false, Vec::new())
+            ToolGuard::new(false, false, Vec::new(), Vec::new())
                 .check_request(&request("delete_bucket", Some(call)))
                 .is_ok()
         );
@@ -655,6 +881,7 @@ mod tests {
                 "dr-assets".to_string(),
                 "prod-data".to_string(),
             ],
+            Vec::new(),
         );
 
         // A call naming an allowed bucket goes through.
@@ -741,7 +968,7 @@ mod tests {
         assert!(guard.check_request(&request("list_buckets", None)).is_ok());
 
         // An empty or whitespace-only allowlist allows everything.
-        let guard = ToolGuard::new(false, false, vec!["  ".to_string()]);
+        let guard = ToolGuard::new(false, false, vec!["  ".to_string()], Vec::new());
         assert!(guard.allowed_buckets().is_none());
         assert!(
             guard
@@ -754,15 +981,33 @@ mod tests {
     }
 
     #[test]
+    fn test_bucket_allowlist_accepts_external_tier_bucket_and_checks_replication_source() {
+        let guard = ToolGuard::new(false, true, vec!["prod-data".into()], Vec::new());
+        assert!(
+            guard
+                .check_request(&request(
+                    "admin_add_tier",
+                    Some(arguments(&[("tier_bucket", "external-archive")])),
+                ))
+                .is_ok()
+        );
+        assert!(
+            guard
+                .check_request(&request(
+                    "admin_set_remote_target",
+                    Some(arguments(&[("bucket_name", "outside-scope")])),
+                ))
+                .is_err()
+        );
+    }
+
+    #[test]
     fn test_bucket_argument_fields_cover_every_tool_schema() {
-        const NON_BUCKET_NAME_FIELDS: [&str; 5] = [
+        const NON_BUCKET_NAME_FIELDS: [&str; 4] = [
             "bucket_key_enabled",
             "bucket_region",
             "max_buckets",
             "restrict_public_buckets",
-            // A tier's bucket lives on the remote storage service, outside
-            // the cluster the --allowed-buckets allowlist governs.
-            "tier_bucket",
         ];
 
         let router = RustfsMcpServer::tool_router();
@@ -775,7 +1020,12 @@ mod tests {
                 continue;
             };
             for field in properties.keys() {
-                if field.contains("bucket") && !NON_BUCKET_NAME_FIELDS.contains(&field.as_str()) {
+                // This field names the external destination of a tier, not a local bucket.
+                let remote_tier_bucket = tool.name == "admin_add_tier" && field == "tier_bucket";
+                if field.contains("bucket")
+                    && !NON_BUCKET_NAME_FIELDS.contains(&field.as_str())
+                    && !remote_tier_bucket
+                {
                     assert!(
                         BUCKET_ARGUMENT_FIELDS.contains(&field.as_str()),
                         "tool '{}' defines bucket field '{}' missing from BUCKET_ARGUMENT_FIELDS",
