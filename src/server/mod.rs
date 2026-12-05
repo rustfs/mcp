@@ -9007,6 +9007,920 @@ impl RustfsMcpServer {
         text
     }
 
+    /// The heal route for a target: `/v3/heal/{bucket}[/{prefix}]` for a
+    /// bucket scope, the root `/v3/heal/` for a cluster scope, or the
+    /// refusal when the bucket name is not one the storage accepts.
+    fn admin_heal_route(bucket: Option<&str>, prefix: Option<&str>) -> Result<String, String> {
+        let bucket = bucket.filter(|name| !name.is_empty());
+        let Some(bucket) = bucket else {
+            // A prefix without a bucket has no scope: the root route heals
+            // the whole cluster, so a supplied prefix cannot be honored and
+            // silently ignoring it would widen the repair.
+            if prefix.is_some() {
+                return Err("❌ **Invalid heal scope**\n\n\
+                     A `prefix` needs a `bucket_name` to scope it to - a prefix without \
+                     a bucket would start a cluster-wide heal instead of the named \
+                     subtree. Name the bucket, or drop the prefix."
+                    .to_string());
+            }
+            return Ok("/rustfs/admin/v3/heal/".to_string());
+        };
+        let bucket = Self::admin_bucket_segment(bucket)?;
+        let mut route = format!("/rustfs/admin/v3/heal/{bucket}");
+        if let Some(prefix) = prefix.filter(|prefix| !prefix.is_empty()) {
+            // The wildcard route hands the rest of the path to the backend,
+            // which decodes it once: encoding keeps a slashy prefix one
+            // segment and lets `?` or `#` travel inside it.
+            route.push('/');
+            route.push_str(&urlencoding::encode(prefix));
+        }
+        Ok(route)
+    }
+
+    /// The heal start request the backend parses into its heal options:
+    /// the scope check mirrors the backend's (a root heal needs
+    /// `recursive`, or a pool/set pair naming one erasure set), and the
+    /// scan mode is the integer the backend's wire format spells.
+    fn admin_heal_start_body(req: &AdminHealRequest) -> Result<serde_json::Value, String> {
+        let root = req.bucket_name.as_deref().unwrap_or_default().is_empty();
+        if root {
+            match (req.pool, req.set) {
+                (Some(_), Some(_)) | (None, None) => {}
+                _ => {
+                    return Err("❌ **Invalid heal scope**\n\n\
+                         A cluster heal on one erasure set needs both `pool` and `set`; \
+                         a heal of everything needs `recursive: true` (or a bucket scope)."
+                        .to_string());
+                }
+            }
+            if req.pool.is_none() && !req.recursive {
+                return Err("❌ **Invalid heal scope**\n\n\
+                     A cluster-wide heal without a bucket needs `recursive: true` \
+                     (or a `pool` and `set` pair naming one erasure set). Healing every \
+                     object in the cluster is a heavy operation: scope it to a bucket \
+                     when you can."
+                    .to_string());
+            }
+        }
+        let scan_mode = match req.scan_mode {
+            Some(AdminHealScanMode::Deep) => 2,
+            _ => 1,
+        };
+        Ok(serde_json::json!({
+            "recursive": req.recursive,
+            "dryRun": req.dry_run,
+            "remove": req.remove,
+            "recreate": req.recreate,
+            "scanMode": scan_mode,
+            "updateParity": req.update_parity,
+            "pool": req.pool,
+            "set": req.set,
+        }))
+    }
+
+    #[tool(
+        description = "Admin: start a heal scan that repairs damaged or missing object shards (erasure repairs, bit rot). Defaults to a dry run that reports without writing; set dry_run=false to apply repairs. Cluster-wide scans are heavy: scope them to a bucket or prefix when you can. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true)
+    )]
+    pub async fn admin_heal(&self, Parameters(req): Parameters<AdminHealRequest>) -> String {
+        let route = match Self::admin_heal_route(req.bucket_name.as_deref(), req.prefix.as_deref())
+        {
+            Ok(route) => route,
+            Err(refusal) => return refusal,
+        };
+        // A cluster-scope heal repairs data outside any bucket the
+        // allowlist names: the guard only sees bucket arguments, and an
+        // omitted bucket here means everything. Refuse the scope instead
+        // of healing past the configured list.
+        let cluster_scoped = req.bucket_name.as_deref().unwrap_or_default().is_empty();
+        if cluster_scoped && !self.config().normalized_allowed_buckets().is_empty() {
+            return "❌ **Cluster-scope heal is disabled on this server**\n\n\
+                 This server runs with `--allowed-buckets`, and a heal without a bucket \
+                 would repair data outside that list. Scope the heal to a bucket the \
+                 allowlist names."
+                .to_string();
+        }
+        let body = match Self::admin_heal_start_body(&req) {
+            Ok(body) => body,
+            Err(refusal) => return refusal,
+        };
+        let mut path = route;
+        if req.force_start {
+            path.push_str("?forceStart=true");
+        }
+        let value = match self.admin_post(&path, &body).await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to start the heal scan", e),
+        };
+        let target = match req.bucket_name.as_deref() {
+            Some(bucket) if !bucket.is_empty() => {
+                let mut target = bucket.to_string();
+                if let Some(prefix) = req.prefix.as_deref().filter(|p| !p.is_empty()) {
+                    target.push('/');
+                    target.push_str(prefix);
+                }
+                target
+            }
+            _ => "cluster".to_string(),
+        };
+        let fields = vec![
+            ("Target", target),
+            (
+                "Dry run",
+                if req.dry_run {
+                    "yes (nothing written; set dry_run=false to apply repairs)".to_string()
+                } else {
+                    "no (repairs are applied)".to_string()
+                },
+            ),
+            (
+                "Scan mode",
+                match req.scan_mode {
+                    Some(AdminHealScanMode::Deep) => "deep",
+                    _ => "normal",
+                }
+                .to_string(),
+            ),
+            (
+                "Task token",
+                value
+                    .get("clientToken")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Started at",
+                value
+                    .get("startTime")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+        ];
+        let mut text = Self::admin_json_answer("Heal scan started!", fields, &value);
+        text.push_str(
+            "\nℹ️ **Note:** This answer is the backend's admission receipt for the heal \
+             task, not its report: the inspection and repairs run in the background, \
+             and `dry_run: true` records the task as a dry run rather than applying \
+             repairs. Poll admin_background_heal_status for progress.",
+        );
+        if req.dry_run {
+            text.push_str(
+                " Run the tool again with `dry_run: false` to let the applied task \
+                 repair what it finds.",
+            );
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: show the cluster's background heal state (runtime state, queue length, active tasks, healed items, how many nodes answered). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_background_heal_status(&self) -> String {
+        // The status read is served by POST on the wire (a compatibility
+        // quirk of the route); the handler reads no body.
+        let value = match self
+            .admin_post(
+                "/rustfs/admin/v3/background-heal/status",
+                &serde_json::json!({}),
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to read the background heal status", e),
+        };
+        let coverage = |name: &str| {
+            value
+                .pointer(&format!("/coverage/{name}"))
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "?".into())
+        };
+        let fields = vec![
+            (
+                "State",
+                value
+                    .get("state")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Queue length",
+                Self::admin_number(&value, "healQueueLength", "0"),
+            ),
+            (
+                "Active tasks",
+                Self::admin_number(&value, "healActiveTasks", "0"),
+            ),
+            (
+                "Healed items",
+                Self::admin_number(&value, "healed_items", "0"),
+            ),
+            (
+                "Cluster status complete",
+                value
+                    .get("clusterStatusComplete")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Coverage",
+                format!(
+                    "{} of {} nodes answered ({} unknown)",
+                    coverage("responded"),
+                    coverage("expected"),
+                    coverage("unknown")
+                ),
+            ),
+        ];
+        let mut text = Self::admin_json_answer("Background heal status read!", fields, &value);
+        if value.get("clusterStatusComplete") == Some(&serde_json::Value::Bool(false)) {
+            text.push_str(
+                "\nℹ️ **Note:** Some nodes did not answer, so this is a partial view: a \
+                 node that stays unreachable may still be healing.",
+            );
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: observe the missing-reclaim (MRF) state across the cluster - pending responsibilities, failed recreation loops, scanner heal and read repair counters - node by node. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_heal_mrf(&self, Parameters(req): Parameters<AdminHealMrfRequest>) -> String {
+        if let Some(limit) = req.limit
+            && !(1..=32).contains(&limit)
+        {
+            return format!(
+                "❌ **Invalid limit {}**\n\nThe cluster MRF summary pages at most 32 nodes per call.",
+                limit
+            );
+        }
+        let mut path = "/rustfs/admin/v4/heal/mrf/cluster".to_string();
+        let mut query = Vec::new();
+        if let Some(cursor) = req.cursor.as_deref().filter(|c| !c.is_empty()) {
+            query.push(format!("cursor={}", urlencoding::encode(cursor)));
+        }
+        if let Some(limit) = req.limit {
+            query.push(format!("limit={limit}"));
+        }
+        if !query.is_empty() {
+            path.push('?');
+            path.push_str(&query.join("&"));
+        }
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to observe the cluster MRF state", e),
+        };
+        let fields = vec![
+            (
+                "Pending responsibilities",
+                Self::admin_number(&value, "pending_count", "not reported"),
+            ),
+            (
+                "Recreate failed loops",
+                Self::admin_number(&value, "recreate_failed_loops", "not reported"),
+            ),
+            (
+                "Scanner heal executed",
+                Self::admin_number(&value, "scanner_heal_executed", "not reported"),
+            ),
+            (
+                "Read repair executed",
+                Self::admin_number(&value, "read_repair_executed", "not reported"),
+            ),
+            (
+                "Expected nodes",
+                Self::admin_number(&value, "expectedNodes", "?"),
+            ),
+            (
+                "Page complete",
+                value
+                    .get("pageComplete")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Next cursor",
+                value
+                    .get("nextCursor")
+                    .filter(|v| !v.is_null())
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "none (last page)".to_string()),
+            ),
+        ];
+        Self::admin_json_answer("Cluster MRF summary read!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: list the legacy (unverified-generation) MRF responsibilities this node still holds, with their checkpoints and acceptance state. Refresh/recheck/risk-accept actions on individual responsibilities are not exposed here. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_heal_mrf_responsibilities(
+        &self,
+        Parameters(req): Parameters<AdminHealMrfRequest>,
+    ) -> String {
+        if let Some(limit) = req.limit
+            && !(1..=256).contains(&limit)
+        {
+            return format!(
+                "❌ **Invalid limit {}**\n\nThe legacy MRF listing pages between 1 and 256 entries per call.",
+                limit
+            );
+        }
+        let mut path = "/rustfs/admin/v4/heal/mrf/responsibilities".to_string();
+        let mut query = Vec::new();
+        if let Some(cursor) = req.cursor.as_deref().filter(|c| !c.is_empty()) {
+            query.push(format!("cursor={}", urlencoding::encode(cursor)));
+        }
+        if let Some(limit) = req.limit {
+            query.push(format!("limit={limit}"));
+        }
+        if !query.is_empty() {
+            path.push('?');
+            path.push_str(&query.join("&"));
+        }
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error("Failed to list the legacy MRF responsibilities", e);
+            }
+        };
+        let count = |name: &str| Self::admin_number(&value, name, "?");
+        let fields = vec![
+            ("Held", count("heldCount")),
+            ("Generation unknown", count("legacyGenerationUnknownCount")),
+            (
+                "Bucket incarnation changed",
+                count("bucketIncarnationChangedCount"),
+            ),
+            ("Operator accepted", count("operatorAcceptedCount")),
+            (
+                "Next cursor",
+                value
+                    .get("nextCursor")
+                    .filter(|v| !v.is_null())
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "none (last page)".to_string()),
+            ),
+        ];
+        Self::admin_json_answer("Legacy MRF responsibilities listed!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: show the replacement-recovery status - what the cluster knows about shards left behind after disk replacement, per survivor disk, with the local blocks and diagnostics. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_heal_replacement_recovery_status(&self) -> String {
+        let value = match self
+            .admin_get("/rustfs/admin/v4/heal/replacement-recovery")
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error("Failed to read the replacement-recovery status", e);
+            }
+        };
+        let fields = vec![
+            (
+                "Scope",
+                value
+                    .get("scope")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Cluster status definitive",
+                value
+                    .pointer("/cluster/definitive")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Cluster records",
+                value
+                    .pointer("/cluster/records")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len().to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Local blocked generations",
+                value
+                    .get("localBlocked")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len().to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+        ];
+        Self::admin_json_answer("Replacement-recovery status read!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: start rebalancing data across storage pools (moves objects from fuller pools toward emptier ones until usage converges). Runs in the background on every pool; single-pool clusters have nothing to rebalance. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true)
+    )]
+    pub async fn admin_rebalance_start(&self) -> String {
+        let value = match self
+            .admin_post("/rustfs/admin/v3/rebalance/start", &serde_json::json!({}))
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to start the rebalance", e),
+        };
+        let fields = vec![(
+            "Rebalance ID",
+            value
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?")
+                .to_string(),
+        )];
+        let mut text = Self::admin_json_answer("Rebalance started!", fields, &value);
+        text.push_str(
+            "\nℹ️ **Note:** The rebalance runs in the background and moves data between \
+             pools for as long as it takes; watch admin_rebalance_status and stop it with \
+             admin_rebalance_stop when needed. The backend refuses to start while a \
+             decommission is running.",
+        );
+        text
+    }
+
+    #[tool(
+        description = "Admin: show the pool rebalance status (rebalance ID, per-pool progress with bytes/objects/ETA, usage, errors, stop propagation). Answers an error naming 'pool rebalance is not started' before the first rebalance. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_rebalance_status(&self) -> String {
+        let value = match self.admin_get("/rustfs/admin/v3/rebalance/status").await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to read the rebalance status", e),
+        };
+        let fields = vec![
+            (
+                "Rebalance ID",
+                value
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Pools",
+                value
+                    .get("pools")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len().to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Stopped at",
+                value
+                    .get("stoppedAt")
+                    .filter(|v| !v.is_null())
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "still running (or not stopped)".to_string()),
+            ),
+            (
+                "Stop propagation pending",
+                value
+                    .pointer("/stopPropagation/pendingTerminalReload")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+        ];
+        Self::admin_json_answer("Rebalance status read!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: stop a running pool rebalance. The in-flight object moves finish their current step; the pools stop taking new rebalance work. Answers an error when no rebalance is running. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_rebalance_stop(&self) -> String {
+        // The backend answers 200 with an empty body for a successful stop.
+        let value = match self
+            .admin_post("/rustfs/admin/v3/rebalance/stop", &serde_json::json!({}))
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to stop the rebalance", e),
+        };
+        let fields = vec![("Rebalance", "stopped".to_string())];
+        Self::admin_json_answer("Rebalance stopped!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: list the storage pools with their usage, status, and decommission/rebalance state. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_pools_list(&self) -> String {
+        let value = match self.admin_get("/rustfs/admin/v3/pools/list").await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to list the storage pools", e),
+        };
+        let mut lines = String::new();
+        if let Some(pools) = value.as_array() {
+            for pool in pools {
+                let id = pool
+                    .get("id")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into());
+                let status = pool.get("status").and_then(|v| v.as_str()).unwrap_or("?");
+                let used = pool
+                    .get("used")
+                    .and_then(|v| v.as_f64())
+                    .map(|fraction| format!("{:.1}%", fraction * 100.0))
+                    .unwrap_or_else(|| "?".into());
+                let decommission = pool
+                    .get("decommissionStatus")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-");
+                lines.push_str(&format!(
+                    "• pool {id}: {status}, used {used}, decommission {decommission}\n"
+                ));
+            }
+        }
+        let fields = vec![(
+            "Pools",
+            value
+                .as_array()
+                .map(|a| a.len().to_string())
+                .unwrap_or_else(|| "?".into()),
+        )];
+        let mut text = Self::admin_json_answer("Storage pools listed!", fields, &value);
+        if !lines.is_empty() {
+            text.push_str(&format!("\n**Pools:**\n{lines}"));
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: show the status of one storage pool (endpoint layout, total/used size, availability, decommission and rebalance state). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_pools_status(
+        &self,
+        Parameters(req): Parameters<AdminPoolStatusRequest>,
+    ) -> String {
+        // The status route resolves exactly one pool selector on the
+        // backend - there is no all-pools branch - so an omitted or empty
+        // selector serves the pools listing instead of an empty query that
+        // could only fail.
+        let pool = req.pool.as_deref().map(str::trim).filter(|p| !p.is_empty());
+        if pool.is_none() {
+            return self.admin_pools_list().await;
+        }
+        let mut path = "/rustfs/admin/v3/pools/status".to_string();
+        let mut query = Vec::new();
+        query.push(format!("pool={}", urlencoding::encode(pool.unwrap())));
+        if req.by_id {
+            query.push("by-id=true".to_string());
+        }
+        path.push('?');
+        path.push_str(&query.join("&"));
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to read the pool status", e),
+        };
+        let fields = vec![
+            (
+                "Pool requested",
+                req.pool.clone().unwrap_or_else(|| "all".to_string()),
+            ),
+            (
+                "Id",
+                value
+                    .pointer("/pool/id")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Cmdline",
+                value
+                    .pointer("/pool/cmdline")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Status",
+                value
+                    .pointer("/pool/status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Used (%)",
+                value
+                    .pointer("/pool/used")
+                    .and_then(|v| v.as_f64())
+                    .map(|fraction| format!("{:.1}", fraction * 100.0))
+                    .unwrap_or_else(|| "?".into()),
+            ),
+        ];
+        Self::admin_json_answer("Pool status read!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: show the cluster's pool maintenance window state (active or not, mode, who entered it and why, config lock, pending commit, per-peer state). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_pools_maintenance_status(&self) -> String {
+        let value = match self
+            .admin_get("/rustfs/admin/v3/pools/maintenance/status")
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to read the maintenance status", e),
+        };
+        let fields = vec![
+            (
+                "Active",
+                value
+                    .get("active")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Mode",
+                value
+                    .get("mode")
+                    .filter(|v| !v.is_null())
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "none".to_string()),
+            ),
+            (
+                "Entered by",
+                value
+                    .get("enteredBy")
+                    .filter(|v| !v.is_null())
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".to_string()),
+            ),
+            (
+                "Can exit maintenance",
+                value
+                    .get("canExitMaintenance")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Ready for hot reload",
+                value
+                    .get("readyForHotReload")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Peers",
+                value
+                    .get("peers")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len().to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+        ];
+        Self::admin_json_answer("Pool maintenance status read!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: enter the pool maintenance window that freezes pool topology changes while a config or volume change (expand or decommission) is prepared and verified. Pass the mode the window is for. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_pools_maintenance_enter(
+        &self,
+        Parameters(req): Parameters<AdminPoolMaintenanceEnterRequest>,
+    ) -> String {
+        let mode = match req.mode {
+            AdminTopologyReloadMode::Expand => "expand",
+            AdminTopologyReloadMode::Decommission => "decommission",
+        };
+        let mut body = serde_json::json!({ "mode": mode });
+        if let Some(reason) = req.reason.as_deref().filter(|r| !r.is_empty()) {
+            body["reason"] = serde_json::Value::String(reason.to_string());
+        }
+        if let Some(config) = req.config_file_path.as_deref().filter(|c| !c.is_empty()) {
+            body["configFilePath"] = serde_json::Value::String(config.to_string());
+        }
+        let value = match self
+            .admin_post("/rustfs/admin/v3/pools/maintenance/enter", &body)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to enter pool maintenance", e),
+        };
+        let fields = vec![
+            ("Mode", mode.to_string()),
+            (
+                "Maintenance active",
+                value
+                    .get("active")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+        ];
+        let mut text = Self::admin_json_answer("Pool maintenance entered!", fields, &value);
+        text.push_str(
+            "\nℹ️ **Note:** While the window is open, check admin_pools_config_check / \
+             admin_pools_preflight before applying anything, and leave with \
+             admin_pools_maintenance_exit when done.",
+        );
+        text
+    }
+
+    #[tool(
+        description = "Admin: leave the pool maintenance window, optionally applying the candidate topology (volumes or config file) that was prepared in it. With apply=false it only releases the window. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_pools_maintenance_exit(
+        &self,
+        Parameters(req): Parameters<AdminPoolMaintenanceExitRequest>,
+    ) -> String {
+        let mode = match req.mode {
+            Some(AdminTopologyReloadMode::Expand) => Some("expand"),
+            Some(AdminTopologyReloadMode::Decommission) => Some("decommission"),
+            None => None,
+        };
+        // An empty object keeps every unspecified option at the backend's
+        // default (apply=true, no force) - the route answers 400 for a body
+        // it cannot parse.
+        let mut body = serde_json::json!({});
+        if let Some(apply) = req.apply {
+            body["apply"] = serde_json::Value::Bool(apply);
+        }
+        if let Some(force) = req.force {
+            body["force"] = serde_json::Value::Bool(force);
+        }
+        if let Some(mode) = mode {
+            body["mode"] = serde_json::Value::String(mode.to_string());
+        }
+        if let Some(volumes) = req.volumes.as_ref().filter(|v| !v.is_empty()) {
+            body["volumes"] = serde_json::json!(volumes);
+        }
+        if let Some(spec) = req.volumes_spec.as_deref().filter(|s| !s.is_empty()) {
+            body["volumesSpec"] = serde_json::Value::String(spec.to_string());
+        }
+        if let Some(config) = req.config_file_path.as_deref().filter(|c| !c.is_empty()) {
+            body["configFilePath"] = serde_json::Value::String(config.to_string());
+        }
+        let value = match self
+            .admin_post("/rustfs/admin/v3/pools/maintenance/exit", &body)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to exit pool maintenance", e),
+        };
+        let fields = vec![
+            (
+                "Reloaded",
+                value
+                    .get("reloaded")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Aborted",
+                value
+                    .get("aborted")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+        ];
+        Self::admin_json_answer("Pool maintenance exit done!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: check a candidate pool topology configuration (inline volumes or a server-side config file) against the running cluster and get the validity report with per-check findings, without applying anything. The POST endpoint records the last_check_* bookkeeping state, so it is not served under --read-only. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = false, idempotent_hint = true)
+    )]
+    pub async fn admin_pools_config_check(
+        &self,
+        Parameters(req): Parameters<AdminPoolConfigCheckRequest>,
+    ) -> String {
+        let body = Self::admin_pool_config_body(&req);
+        let value = match self
+            .admin_post("/rustfs/admin/v3/pools/config/check", &body)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to check the pool config", e),
+        };
+        let fields = vec![
+            (
+                "Valid",
+                value
+                    .get("valid")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Can exit maintenance",
+                value
+                    .get("canExitMaintenance")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Checks",
+                value
+                    .get("checks")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len().to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Errors",
+                value
+                    .get("errors")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len().to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+        ];
+        Self::admin_json_answer("Pool config checked!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: run the full live reload preflight (config check, maintenance state, movement locks, peer reachability and consistency, candidate disk and format probing) and get the readiness report, without applying anything. The POST endpoint records the last_preflight_* bookkeeping state and probes disks and cluster peers, so it is not served under --read-only. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = false, idempotent_hint = true)
+    )]
+    pub async fn admin_pools_preflight(
+        &self,
+        Parameters(req): Parameters<AdminPoolConfigCheckRequest>,
+    ) -> String {
+        let body = Self::admin_pool_config_body(&req);
+        let value = match self
+            .admin_post("/rustfs/admin/v3/pools/preflight", &body)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to run the pool reload preflight", e),
+        };
+        let fields = vec![
+            (
+                "Ready",
+                value
+                    .get("ready")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Checks",
+                value
+                    .get("checks")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len().to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Errors",
+                value
+                    .get("errors")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len().to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Warnings",
+                value
+                    .get("warnings")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len().to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+        ];
+        Self::admin_json_answer("Pool reload preflight finished!", fields, &value)
+    }
+
+    /// The candidate-topology body both pool evaluation reads take; an
+    /// empty object keeps the running config (the routes answer 400 for a
+    /// body they cannot parse, so `null` is not an option).
+    fn admin_pool_config_body(req: &AdminPoolConfigCheckRequest) -> serde_json::Value {
+        let mut body = serde_json::json!({});
+        if let Some(mode) = req.mode {
+            body["mode"] = serde_json::Value::String(
+                match mode {
+                    AdminTopologyReloadMode::Expand => "expand",
+                    AdminTopologyReloadMode::Decommission => "decommission",
+                }
+                .to_string(),
+            );
+        }
+        if let Some(volumes) = req.volumes.as_ref().filter(|v| !v.is_empty()) {
+            body["volumes"] = serde_json::json!(volumes);
+        }
+        if let Some(spec) = req.volumes_spec.as_deref().filter(|s| !s.is_empty()) {
+            body["volumesSpec"] = serde_json::Value::String(spec.to_string());
+        }
+        if let Some(config) = req.config_file_path.as_deref().filter(|c| !c.is_empty()) {
+            body["configFilePath"] = serde_json::Value::String(config.to_string());
+        }
+        body
+    }
+
     #[tool(
         description = "Admin: export bucket metadata (policy, lifecycle, tagging, versioning, encryption, replication, quota, durability, ETag algorithm, ...) as a ZIP archive that can replace a local file. An allowlisted server requires one allowed bucket. Diagnostic mode saves an inspection-only archive with a manifest of unreadable configurations. Needs --enable-admin and admin-grade credentials",
         annotations(destructive_hint = true)
@@ -12915,6 +13829,20 @@ mod tests {
         )
     }
 
+    /// A server with the admin tools enabled, pointed at a loopback
+    /// endpoint, for the admin tools that talk to it.
+    async fn test_admin_server(endpoint: &str, enable_admin: bool) -> RustfsMcpServer {
+        let config = Config {
+            access_key_id: Some("test_key".to_string()),
+            secret_access_key: Some("test_secret".to_string()),
+            endpoint_url: Some(endpoint.to_string()),
+            force_path_style: true,
+            enable_admin,
+            ..Config::default()
+        };
+        RustfsMcpServer::new(config).await.unwrap()
+    }
+
     #[test]
     fn test_object_attributes_is_annotated_read_only() {
         assert_eq!(hints("get_object_attributes"), (Some(true), None, None));
@@ -13131,7 +14059,7 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 182);
+        assert_eq!(router.list_all().len(), 197);
 
         // The credential-minting tools are not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
@@ -13225,6 +14153,276 @@ mod tests {
             (None, Some(true), None)
         );
         assert_eq!(hints("restore_object"), (None, Some(false), Some(true)));
+    }
+
+    #[test]
+    fn test_ops_admin_tools_annotations() {
+        // The heal, rebalance, and pool reads answer status only.
+        for name in [
+            "admin_background_heal_status",
+            "admin_heal_mrf",
+            "admin_heal_mrf_responsibilities",
+            "admin_heal_replacement_recovery_status",
+            "admin_rebalance_status",
+            "admin_pools_list",
+            "admin_pools_status",
+            "admin_pools_maintenance_status",
+        ] {
+            assert_eq!(hints(name), (Some(true), None, None), "{name}");
+        }
+        // The ops writes change cluster state and say so.
+        for name in [
+            "admin_heal",
+            "admin_rebalance_start",
+            "admin_rebalance_stop",
+            "admin_pools_maintenance_enter",
+            "admin_pools_maintenance_exit",
+        ] {
+            let (read_only, destructive, _) = hints(name);
+            assert_eq!(read_only, None, "{name}");
+            assert_eq!(destructive, Some(true), "{name}");
+        }
+        // The two POST evaluators write maintenance bookkeeping state
+        // (last_check_* / last_preflight_*) and probe disks and peers, so
+        // they are not read-only even though they apply nothing.
+        for name in ["admin_pools_config_check", "admin_pools_preflight"] {
+            assert_eq!(hints(name), (None, Some(false), Some(true)), "{name}");
+        }
+    }
+
+    #[test]
+    fn test_heal_route_covers_the_bucket_prefix_and_cluster_forms() {
+        let route = RustfsMcpServer::admin_heal_route(Some("prod-data"), None).unwrap();
+        assert_eq!(route, "/rustfs/admin/v3/heal/prod-data");
+
+        // A prefix stays one path segment and survives special characters:
+        // the backend route decodes the wildcard once it matches it.
+        let route =
+            RustfsMcpServer::admin_heal_route(Some("prod-data"), Some("reports/2026?x=1")).unwrap();
+        assert_eq!(
+            route,
+            "/rustfs/admin/v3/heal/prod-data/reports%2F2026%3Fx%3D1"
+        );
+
+        // No bucket names the cluster root route, whose trailing slash is
+        // part of the registration - but a prefix without a bucket is
+        // refused: ignoring it would widen the heal to the whole cluster.
+        let route = RustfsMcpServer::admin_heal_route(None, None).unwrap();
+        assert_eq!(route, "/rustfs/admin/v3/heal/");
+        let route = RustfsMcpServer::admin_heal_route(Some(""), None).unwrap();
+        assert_eq!(route, "/rustfs/admin/v3/heal/");
+        for bucket in [None, Some("")] {
+            let refusal =
+                RustfsMcpServer::admin_heal_route(bucket, Some("reports/2026")).unwrap_err();
+            assert!(
+                refusal.contains("A `prefix` needs a `bucket_name`"),
+                "{refusal}"
+            );
+        }
+
+        // A name the storage cannot accept is refused before signing.
+        let refusal = RustfsMcpServer::admin_heal_route(Some("not_a_bucket"), None).unwrap_err();
+        assert!(refusal.contains("Invalid bucket name"), "{refusal}");
+    }
+
+    #[test]
+    fn test_heal_start_body_maps_options_and_refuses_unscoped_cluster_heals() {
+        let base = AdminHealRequest {
+            bucket_name: Some("prod-data".to_string()),
+            prefix: None,
+            dry_run: true,
+            recursive: false,
+            remove: false,
+            recreate: false,
+            scan_mode: None,
+            update_parity: false,
+            force_start: false,
+            pool: None,
+            set: None,
+        };
+        let body = RustfsMcpServer::admin_heal_start_body(&base).unwrap();
+        assert_eq!(body["dryRun"], true);
+        assert_eq!(body["scanMode"], 1);
+        assert_eq!(body["recursive"], false);
+
+        let deep = AdminHealRequest {
+            scan_mode: Some(AdminHealScanMode::Deep),
+            recreate: true,
+            ..base.clone()
+        };
+        let body = RustfsMcpServer::admin_heal_start_body(&deep).unwrap();
+        assert_eq!(body["scanMode"], 2);
+        assert_eq!(body["recreate"], true);
+
+        // A cluster heal needs a scope: recursive, or a pool/set pair.
+        let mut root = base.clone();
+        root.bucket_name = None;
+        root.recursive = true;
+        let body = RustfsMcpServer::admin_heal_start_body(&root).unwrap();
+        assert_eq!(body["recursive"], true);
+
+        root.recursive = false;
+        let refusal = RustfsMcpServer::admin_heal_start_body(&root).unwrap_err();
+        assert!(refusal.contains("recursive: true"), "{refusal}");
+
+        // Half an erasure set address is refused the way the backend would.
+        let mut half_set = root.clone();
+        half_set.pool = Some(0);
+        let refusal = RustfsMcpServer::admin_heal_start_body(&half_set).unwrap_err();
+        assert!(refusal.contains("both `pool` and `set`"), "{refusal}");
+        let mut erasure_set = half_set;
+        erasure_set.set = Some(1);
+        let body = RustfsMcpServer::admin_heal_start_body(&erasure_set).unwrap();
+        assert_eq!(body["pool"], 0);
+        assert_eq!(body["set"], 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_heal_posts_the_start_route_with_options() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|_| {
+            Answer::ok(
+                r#"{"clientToken":"task-1","clientAddress":"10.0.0.1:5000","startTime":"2026-01-01T00:00:00Z"}"#,
+            )
+        });
+        let server = test_admin_server(endpoint.endpoint(), true).await;
+
+        let output = server
+            .admin_heal(Parameters(AdminHealRequest {
+                bucket_name: Some("prod-data".to_string()),
+                prefix: Some("reports/2026".to_string()),
+                dry_run: true,
+                recursive: false,
+                remove: false,
+                recreate: false,
+                scan_mode: Some(AdminHealScanMode::Deep),
+                update_parity: false,
+                force_start: true,
+                pool: None,
+                set: None,
+            }))
+            .await;
+
+        assert!(output.contains("Heal scan started!"), "{output}");
+        assert!(output.contains("task-1"), "{output}");
+        assert!(output.contains("dry_run: false"), "{output}");
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert_eq!(request.method, "POST");
+        assert_eq!(
+            request.target,
+            "/rustfs/admin/v3/heal/prod-data/reports%2F2026?forceStart=true"
+        );
+        let body: serde_json::Value =
+            serde_json::from_str(&request.body_text()).expect("the heal body is JSON");
+        assert_eq!(body["dryRun"], true);
+        assert_eq!(body["scanMode"], 2);
+        assert_eq!(body["recursive"], false);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_heal_refuses_an_unscoped_cluster_heal_locally() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|_| Answer::ok("null"));
+        let server = test_admin_server(endpoint.endpoint(), true).await;
+
+        let output = server
+            .admin_heal(Parameters(AdminHealRequest {
+                bucket_name: None,
+                prefix: None,
+                dry_run: true,
+                recursive: false,
+                remove: false,
+                recreate: false,
+                scan_mode: None,
+                update_parity: false,
+                force_start: false,
+                pool: None,
+                set: None,
+            }))
+            .await;
+
+        assert!(output.contains("Invalid heal scope"), "{output}");
+        // The refusal happens before anything is sent.
+        assert!(endpoint.requests().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_rebalance_and_heal_reads_hit_their_routes() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|_| {
+            Answer::ok(r#"{"id":"rb-1","pools":[],"stoppedAt":null,"state":"idle"}"#)
+        });
+        let server = test_admin_server(endpoint.endpoint(), true).await;
+
+        let status = server.admin_rebalance_status().await;
+        assert!(status.contains("Rebalance status read!"), "{status}");
+        assert_eq!(endpoint.requests()[0].method, "GET");
+        assert_eq!(
+            endpoint.requests()[0].target,
+            "/rustfs/admin/v3/rebalance/status"
+        );
+
+        let heal_status = server.admin_background_heal_status().await;
+        assert!(
+            heal_status.contains("Background heal status read!"),
+            "{heal_status}"
+        );
+        // The background heal status is served by POST on the wire.
+        assert_eq!(endpoint.requests()[1].method, "POST");
+        assert_eq!(
+            endpoint.requests()[1].target,
+            "/rustfs/admin/v3/background-heal/status"
+        );
+
+        let mrf = server
+            .admin_heal_mrf(Parameters(AdminHealMrfRequest {
+                cursor: None,
+                limit: Some(16),
+            }))
+            .await;
+        assert!(mrf.contains("Cluster MRF summary read!"), "{mrf}");
+        assert_eq!(
+            endpoint.requests()[2].target,
+            "/rustfs/admin/v4/heal/mrf/cluster?limit=16"
+        );
+
+        let pools = server.admin_pools_list().await;
+        assert!(pools.contains("Storage pools listed!"), "{pools}");
+        assert_eq!(endpoint.requests()[3].target, "/rustfs/admin/v3/pools/list");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_pools_maintenance_enter_posts_the_parsed_body() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|_| Answer::ok(r#"{"active":true,"mode":"expand"}"#));
+        let server = test_admin_server(endpoint.endpoint(), true).await;
+
+        let output = server
+            .admin_pools_maintenance_enter(Parameters(AdminPoolMaintenanceEnterRequest {
+                mode: AdminTopologyReloadMode::Expand,
+                reason: Some("pool expansion".to_string()),
+                config_file_path: None,
+            }))
+            .await;
+
+        assert!(output.contains("Pool maintenance entered!"), "{output}");
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(
+            requests[0].target,
+            "/rustfs/admin/v3/pools/maintenance/enter"
+        );
+        let body: serde_json::Value =
+            serde_json::from_str(&requests[0].body_text()).expect("the enter body is JSON");
+        assert_eq!(body["mode"], "expand");
+        assert_eq!(body["reason"], "pool expansion");
     }
 
     #[test]

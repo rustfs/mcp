@@ -1,4 +1,4 @@
-# RustFS MCP Server — Complete Tools Reference (182 Tools)
+# RustFS MCP Server — Complete Tools Reference (197 Tools)
 
 <p>
   <a href="../README.md">← Back to README (English)</a> ·
@@ -12,7 +12,7 @@
   <a href="./i18n/README.ar.md">العربية</a>
 </p>
 
-This reference documents all **182 tools** (84 S3-compatible, 98 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
+This reference documents all **197 tools** (84 S3-compatible, 113 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
 
 ## MCP Tool Safety Annotations
 
@@ -44,6 +44,7 @@ On top of the annotations, the server enforces its own guardrails at every call:
 - **[Admin IAM (RustFS, behind --enable-admin)](#admin-iam-rustfs-behind---enable-admin)** (26): [`admin_list_users`](#admin_list_users), [`admin_get_user`](#admin_get_user), [`admin_add_user`](#admin_add_user), [`admin_delete_user`](#admin_delete_user), [`admin_set_user_status`](#admin_set_user_status), [`admin_set_user_secret_key`](#admin_set_user_secret_key), [`admin_set_user_policy`](#admin_set_user_policy), [`admin_list_groups`](#admin_list_groups), [`admin_get_group`](#admin_get_group), [`admin_update_group_members`](#admin_update_group_members), [`admin_set_group_status`](#admin_set_group_status), [`admin_remove_group`](#admin_remove_group), [`admin_list_policies`](#admin_list_policies), [`admin_get_policy`](#admin_get_policy), [`admin_add_policy`](#admin_add_policy), [`admin_delete_policy`](#admin_delete_policy), [`admin_add_service_account`](#admin_add_service_account), [`admin_update_service_account`](#admin_update_service_account), [`admin_list_service_accounts`](#admin_list_service_accounts), [`admin_get_service_account`](#admin_get_service_account), [`admin_delete_service_account`](#admin_delete_service_account), [`admin_temporary_account_info`](#admin_temporary_account_info), [`admin_get_access_key`](#admin_get_access_key), [`admin_list_access_keys_bulk`](#admin_list_access_keys_bulk), [`admin_export_iam`](#admin_export_iam), [`admin_import_iam`](#admin_import_iam)
 - **[Admin Bucket Management (RustFS, behind --enable-admin)](#admin-bucket-management-rustfs-behind---enable-admin)** (8): [`admin_get_bucket_quota`](#admin_get_bucket_quota), [`admin_set_bucket_quota`](#admin_set_bucket_quota), [`admin_delete_bucket_quota`](#admin_delete_bucket_quota), [`admin_bucket_quota_stats`](#admin_bucket_quota_stats), [`admin_list_remote_targets`](#admin_list_remote_targets), [`admin_list_notification_targets`](#admin_list_notification_targets), [`admin_list_notification_arns`](#admin_list_notification_arns), [`admin_list_tiers`](#admin_list_tiers)
 - **[Admin Bucket Operations (RustFS, behind --enable-admin)](#admin-bucket-operations-rustfs-behind---enable-admin)** (16): [`admin_export_bucket_metadata`](#admin_export_bucket_metadata), [`admin_import_bucket_metadata`](#admin_import_bucket_metadata), [`admin_recover_orphaned_bucket`](#admin_recover_orphaned_bucket), [`admin_bucket_durability`](#admin_bucket_durability), [`admin_get_bucket_etag`](#admin_get_bucket_etag), [`admin_set_bucket_etag`](#admin_set_bucket_etag), [`admin_delete_bucket_etag`](#admin_delete_bucket_etag), [`admin_on_demand_migrate`](#admin_on_demand_migrate), [`admin_on_demand_migration_status`](#admin_on_demand_migration_status), [`admin_on_demand_backfill`](#admin_on_demand_backfill), [`admin_integrity_readiness`](#admin_integrity_readiness), [`admin_integrity_inventory`](#admin_integrity_inventory), [`admin_integrity_job_create`](#admin_integrity_job_create), [`admin_integrity_job_status`](#admin_integrity_job_status), [`admin_integrity_job_control`](#admin_integrity_job_control), [`admin_get_hourly_lifecycle`](#admin_get_hourly_lifecycle)
+- **[Admin Ops — Heal, Rebalance & Pools (RustFS, behind --enable-admin)](#admin-ops--heal-rebalance--pools-rustfs-behind---enable-admin)** (15): [`admin_heal`](#admin_heal), [`admin_background_heal_status`](#admin_background_heal_status), [`admin_heal_mrf`](#admin_heal_mrf), [`admin_heal_mrf_responsibilities`](#admin_heal_mrf_responsibilities), [`admin_heal_replacement_recovery_status`](#admin_heal_replacement_recovery_status), [`admin_rebalance_start`](#admin_rebalance_start), [`admin_rebalance_status`](#admin_rebalance_status), [`admin_rebalance_stop`](#admin_rebalance_stop), [`admin_pools_list`](#admin_pools_list), [`admin_pools_status`](#admin_pools_status), [`admin_pools_maintenance_status`](#admin_pools_maintenance_status), [`admin_pools_maintenance_enter`](#admin_pools_maintenance_enter), [`admin_pools_maintenance_exit`](#admin_pools_maintenance_exit), [`admin_pools_config_check`](#admin_pools_config_check), [`admin_pools_preflight`](#admin_pools_preflight)
 - **[Admin Remote Tiers & Targets (RustFS, behind --enable-admin)](#admin-remote-tiers--targets-rustfs-behind---enable-admin)** (13): [`admin_add_tier`](#admin_add_tier), [`admin_remove_tier`](#admin_remove_tier), [`admin_tier_stats`](#admin_tier_stats), [`admin_set_remote_target`](#admin_set_remote_target), [`admin_remove_remote_target`](#admin_remove_remote_target), [`admin_replication_metrics`](#admin_replication_metrics), [`admin_replication_diff`](#admin_replication_diff), [`admin_replication_mrf`](#admin_replication_mrf), [`admin_set_notification_target`](#admin_set_notification_target), [`admin_remove_notification_target`](#admin_remove_notification_target), [`admin_list_audit_targets`](#admin_list_audit_targets), [`admin_set_audit_target`](#admin_set_audit_target), [`admin_remove_audit_target`](#admin_remove_audit_target)
 - **[Admin Site Replication (RustFS, behind --enable-admin)](#admin-site-replication-rustfs-behind---enable-admin)** (6): [`admin_site_replication_info`](#admin_site_replication_info), [`admin_site_replication_status`](#admin_site_replication_status), [`admin_site_replication_metainfo`](#admin_site_replication_metainfo), [`admin_site_replication_repair_status`](#admin_site_replication_repair_status), [`admin_site_replication_resync`](#admin_site_replication_resync), [`admin_site_replication_repair`](#admin_site_replication_repair)
 - **[Admin Config (RustFS, behind --enable-admin)](#admin-config-rustfs-behind---enable-admin)** (8): [`admin_get_config_kv`](#admin_get_config_kv), [`admin_set_config_kv`](#admin_set_config_kv), [`admin_delete_config_kv`](#admin_delete_config_kv), [`admin_help_config_kv`](#admin_help_config_kv), [`admin_list_config_history`](#admin_list_config_history), [`admin_clear_config_history`](#admin_clear_config_history), [`admin_restore_config_history`](#admin_restore_config_history), [`admin_set_config`](#admin_set_config)
@@ -1541,6 +1542,166 @@ List the remote storage tiers configured on the server that lifecycle `Transitio
 
 **Parameters:** none
 
+## Admin Ops — Heal, Rebalance & Pools (RustFS, behind --enable-admin)
+
+Fifteen tools drive the RustFS operations surface: erasure heals, pool rebalancing, and the pool maintenance / preflight workflow. Like the other admin tools they are hidden and refused without `--enable-admin`, need admin-grade credentials and the `--endpoint-url` of the RustFS listener, and render the raw JSON alongside the curated fields. Ten of them read; five change cluster state and are the only ones this group exposes as writes — the whole decommission flow (`/v3/pools/decommission`, `cancel`, `clear`), the service stop/restart/freeze actions, and the MRF responsibility refresh/recheck/risk-accept actions are deliberately not exposed.
+
+### `admin_heal`
+
+Start a heal scan that repairs damaged or missing object shards (erasure repairs, bit rot). The tool defaults to a **dry run** that reports what would be repaired without writing anything; set `dry_run: false` to apply repairs. Scope the scan to a bucket (optionally a prefix under it); a heal of the whole cluster requires `recursive: true` or a `pool`/`set` pair naming one erasure set — anything narrower is refused locally before a request is signed. A `prefix` without a `bucket_name` is refused too: ignoring it would widen the repair to the whole cluster. On a server started with `--allowed-buckets`, a bucket-less (cluster or erasure-set) heal is refused outright — it would repair data outside the allowlist. Cluster-wide scans are heavy: prefer a bucket scope. The backend admits, merges, or refuses concurrent scans (`SlowDown` / `OperationAborted` name the reason); `force_start` asks for a new scan despite an overlapping one. The answer is the backend's admission receipt for the heal task (it carries the task token RustFS assigned) — the inspection and repairs run in the background, and a dry run is recorded as such rather than performed in the call; `admin_background_heal_status` shows the cluster-level progress. Per-task status queries and cancels on the heal route are not exposed here.
+
+**Parameters:**
+
+- `bucket_name` (string, optional): Bucket to heal; omit for a cluster-wide heal (which then needs `recursive: true`, or `pool` + `set`)
+- `prefix` (string, optional): Object prefix under the bucket to scope the scan to; refused without a `bucket_name`
+- `dry_run` (boolean, default `true`): Report without writing; set `false` to apply repairs
+- `recursive` (boolean, default `false`): Descend into nested prefixes instead of the top level only; required for a cluster heal without pool/set
+- `remove` (boolean, default `false`): Remove objects that cannot be repaired at all
+- `recreate` (boolean, default `false`): Recreate missing shards, not only damaged ones
+- `scan_mode` (string, optional): `normal` (default) or `deep` (reads and hashes every byte; much slower)
+- `update_parity` (boolean, default `false`): Adjust parity shards to the current storage class layout
+- `force_start` (boolean, default `false`): Start even when an overlapping heal is running
+- `pool` (integer, optional): Pool index of one erasure set to heal (cluster heal only; with `set`)
+- `set` (integer, optional): Erasure set index (cluster heal only; with `pool`)
+
+**Backend notes:** served by `POST /rustfs/admin/v3/heal/{bucket}` (with an optional `/{prefix}` wildcard segment, or the root `/v3/heal/` form). The body is the heal-options JSON (`dryRun`, `scanMode` as the integers 1/2, ...); `forceStart=true` is a query parameter. The backend rejects `readRepair` for admin heals and always heals under its own object lock, so neither is exposed.
+
+### `admin_background_heal_status`
+
+Show the cluster's background heal state: runtime state (`idle`, `active`, `degraded`, `uninitialized`, `disabled`), queue length, active tasks, healed items, and how many nodes answered (coverage). A partial answer is flagged: when some nodes did not respond the state reads `degraded` rather than a reassuring `idle`.
+
+**Parameters:** none
+
+**Backend notes:** `POST /rustfs/admin/v3/background-heal/status` — a POST route by wire compatibility, reading no body.
+
+### `admin_heal_mrf`
+
+Observe the missing-reclaim (MRF) state across the cluster: pending responsibilities, failed recreation loops, scanner-heal and read-repair counters, node by node, with the topology fingerprint and an opaque `next_cursor` for paging (up to 32 nodes per page).
+
+**Parameters:**
+
+- `cursor` (string, optional): Cursor from the previous page's `next_cursor`
+- `limit` (integer, optional): Nodes per page (1–32)
+
+**Backend notes:** `GET /rustfs/admin/v4/heal/mrf/cluster`.
+
+### `admin_heal_mrf_responsibilities`
+
+List the legacy (unverified-generation) MRF responsibilities the answering node still holds, with checkpoint owner/sequence and the held / generation-unknown / incarnation-changed / operator-accepted counts. The refresh, recheck, and risk-accept **actions** on individual responsibilities are a mutation and are deliberately not exposed.
+
+**Parameters:**
+
+- `cursor` (string, optional): UUID cursor from the previous page's `next_cursor`
+- `limit` (integer, optional): Entries per page (1–256)
+
+**Backend notes:** `GET /rustfs/admin/v4/heal/mrf/responsibilities`.
+
+### `admin_heal_replacement_recovery_status`
+
+Show what the cluster knows about shards left behind after disk replacement: the per-survivor-disk local snapshot, the local blocked generations with reasons, local recovery diagnostics, and the merged cluster records with a `definitive` flag saying whether every node answered.
+
+**Parameters:** none
+
+**Backend notes:** `GET /rustfs/admin/v4/heal/replacement-recovery`.
+
+### `admin_rebalance_start`
+
+Start rebalancing data across storage pools: the backend moves objects from fuller pools toward emptier ones in the background until usage converges. The answer carries the rebalance ID. The backend refuses to start on a single-pool cluster (`NotImplemented`), while a decommission is running, or when a rebalance is already in progress.
+
+**Parameters:** none
+
+**Backend notes:** `POST /rustfs/admin/v3/rebalance/start` (no query parameters — the route rejects them).
+
+### `admin_rebalance_status`
+
+Show the pool rebalance status: rebalance ID, per-pool progress (bytes, objects, versions, remaining buckets, ETA), usage fraction, last errors, cleanup warnings, and whether a stop is still propagating. Before the first rebalance the backend answers `404` "pool rebalance is not started", which this tool surfaces as an error.
+
+**Parameters:** none
+
+**Backend notes:** `GET /rustfs/admin/v3/rebalance/status`.
+
+### `admin_rebalance_stop`
+
+Stop a running pool rebalance. In-flight object moves finish their current step; pools stop taking new rebalance work. Answers an error when no rebalance is running, and reports (as a backend error) when the stop could not be propagated to every peer.
+
+**Parameters:** none
+
+**Backend notes:** `POST /rustfs/admin/v3/rebalance/stop`.
+
+### `admin_pools_list`
+
+List the storage pools with their status, usage fraction, and decommission/rebalance state — the fleet overview the pool tools operate on.
+
+**Parameters:** none
+
+**Backend notes:** `GET /rustfs/admin/v3/pools/list`.
+
+### `admin_pools_status`
+
+Show the status of one storage pool: endpoint cmdline, total/current/used size, availability, decommission info, and rebalance state. Query it by endpoint name or, with `by_id: true`, by zero-based index. The status route resolves exactly one pool selector on the backend, so omitting `pool` serves the pools listing instead (`admin_pools_list`'s answer).
+
+**Parameters:**
+
+- `pool` (string, optional): Pool endpoint name (or index with `by_id`)
+- `by_id` (boolean, default `false`): Interpret `pool` as a zero-based index
+
+**Backend notes:** `GET /rustfs/admin/v3/pools/status?pool=...&by-id=true|false`.
+
+### `admin_pools_maintenance_status`
+
+Show the cluster's pool maintenance window: active or not, mode (`expand` / `decommission`), who entered it and why, config-file lock state, pending commit, last check/preflight/reload outcomes, and the per-peer view.
+
+**Parameters:** none
+
+**Backend notes:** `GET /rustfs/admin/v3/pools/maintenance/status`.
+
+### `admin_pools_maintenance_enter`
+
+Enter the pool maintenance window that freezes pool topology changes while a config or volume change is prepared and verified. `mode` names the change the window is for (`expand` or `decommission`); an optional `reason` is recorded, and `config_file_path` names a server-side candidate config to evaluate.
+
+**Parameters:**
+
+- `mode` (string): `expand` or `decommission`
+- `reason` (string, optional): Why maintenance is entered
+- `config_file_path` (string, optional): Server-side path of a candidate environment config
+
+**Backend notes:** `POST /rustfs/admin/v3/pools/maintenance/enter` with a required JSON body.
+
+### `admin_pools_maintenance_exit`
+
+Leave the pool maintenance window, optionally applying the candidate topology prepared in it (inline `volumes`, a `volumes_spec` string, or a server-side `config_file_path`). With `apply: false` it only releases the window; `force: true` exits despite reported blockers.
+
+**Parameters:**
+
+- `apply` (boolean, optional, default `true`): Apply the pending topology on exit
+- `force` (boolean, optional): Exit even when preflight checks still report blockers
+- `mode` (string, optional): Override the recorded mode
+- `volumes` (string[], optional): Candidate endpoint/volume list
+- `volumes_spec` (string, optional): Candidate endpoint/volume specification string
+- `config_file_path` (string, optional): Server-side path of a candidate environment config
+
+**Backend notes:** `POST /rustfs/admin/v3/pools/maintenance/exit` with an optional JSON body (the backend answers 400 for an unparseable one).
+
+### `admin_pools_config_check`
+
+Check a candidate pool topology configuration — inline volumes, a spec string, or a server-side config file — against the running cluster and get the validity report with per-check findings and errors, without applying anything. Not read-only: the POST endpoint records the check in the maintenance bookkeeping (`last_check_*`), so `--read-only` refuses it.
+
+**Parameters:**
+
+- `mode` (string, optional): `expand` or `decommission`
+- `volumes` (string[], optional): Candidate endpoint/volume list to evaluate
+- `volumes_spec` (string, optional): Candidate endpoint/volume specification string
+- `config_file_path` (string, optional): Server-side path of a candidate environment config
+
+**Backend notes:** `POST /rustfs/admin/v3/pools/config/check` with an optional JSON body. The evaluation records its outcome in the maintenance status (`last_check_*`); it changes no topology.
+
+### `admin_pools_preflight`
+
+Run the full live reload preflight — config check, maintenance state, movement-lock exclusion, peer reachability/config consistency/clock skew, candidate disk and format probing, `RLIMIT_NOFILE` — and get the readiness report, without applying anything. This is the last gate before `admin_pools_maintenance_exit` with a topology to apply. Not read-only: the POST endpoint records the `last_preflight_*` bookkeeping state and probes disks and cluster peers, so `--read-only` refuses it.
+
+**Parameters:** same as `admin_pools_config_check`
+
+**Backend notes:** `POST /rustfs/admin/v3/pools/preflight` with an optional JSON body. The preflight probes disks and peers but changes nothing.
 ---
 
 ## Admin Config (RustFS, behind --enable-admin)
