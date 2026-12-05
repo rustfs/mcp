@@ -18,7 +18,7 @@ use aws_sdk_s3::types::ObjectAttributes;
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
-use super::S3Client;
+use super::{S3Client, validate_sse_pair};
 
 /// Largest number of parts S3 lists per response.
 const MAX_PARTS_PER_PAGE: i32 = 1000;
@@ -114,6 +114,27 @@ impl S3Client {
         object_key: &str,
         version_id: Option<&str>,
     ) -> Result<ObjectAttributesInfo> {
+        self.get_object_attributes_with_sse_customer_key(
+            bucket_name,
+            object_key,
+            version_id,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Read object attributes using an optional SSE-C algorithm and customer key.
+    /// Supply both arguments for an SSE-C object; the key MD5 is computed locally.
+    pub async fn get_object_attributes_with_sse_customer_key(
+        &self,
+        bucket_name: &str,
+        object_key: &str,
+        version_id: Option<&str>,
+        sse_customer_algorithm: Option<&str>,
+        sse_customer_key: Option<&str>,
+    ) -> Result<ObjectAttributesInfo> {
+        let sse = validate_sse_pair("sse_customer", sse_customer_algorithm, sse_customer_key)?;
         debug!(
             "Fetching attributes for object: s3://{}/{}",
             bucket_name, object_key
@@ -134,6 +155,12 @@ impl S3Client {
 
             if let Some(version_id) = version_id {
                 request = request.version_id(version_id);
+            }
+            if let Some(sse) = &sse {
+                request = request
+                    .sse_customer_algorithm(sse.algorithm)
+                    .sse_customer_key(sse.key)
+                    .sse_customer_key_md5(sse.key_md5.as_str());
             }
             request
         };

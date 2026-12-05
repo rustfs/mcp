@@ -1115,6 +1115,14 @@ pub struct GetObjectAttributesRequest {
         description = "Optional version ID to read the attributes of a specific version (default: the current version)"
     )]
     pub version_id: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "For an SSE-C object, use AES256 together with sse_customer_key")]
+    pub sse_customer_algorithm: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Base64-encoded 32-byte SSE-C key, used with sse_customer_algorithm; its MD5 is computed locally"
+    )]
+    pub sse_customer_key: Option<String>,
 }
 
 /// Request payload for retrieving object metadata.

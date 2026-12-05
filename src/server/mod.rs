@@ -1383,7 +1383,7 @@ impl RustfsMcpServer {
 
                 debug!("Successfully retrieved {} buckets", page.buckets.len());
 
-                if page.buckets.is_empty() {
+                if page.buckets.is_empty() && !page.is_truncated {
                     if let Some(allowed) = self.guard.allowed_buckets() {
                         return format!(
                             "No S3 buckets found matching the --allowed-buckets allowlist ({}).",
@@ -4126,7 +4126,13 @@ impl RustfsMcpServer {
 
         match self
             .s3_client
-            .get_object_attributes(&req.bucket_name, &req.object_key, req.version_id.as_deref())
+            .get_object_attributes_with_sse_customer_key(
+                &req.bucket_name,
+                &req.object_key,
+                req.version_id.as_deref(),
+                req.sse_customer_algorithm.as_deref(),
+                req.sse_customer_key.as_deref(),
+            )
             .await
         {
             Ok(result) => {
@@ -4220,6 +4226,7 @@ impl RustfsMcpServer {
                      **Error:** {:#}\n\n\
                      **Possible causes:**\n\
                      • Object (or the requested version) does not exist\n\
+                     • The object uses SSE-C and requires its customer key\n\
                      • The storage backend does not support reading object attributes\n\
                      • AWS credentials lack permission to read object attributes: without a version ID S3 requires s3:GetObject together with s3:GetObjectAttributes, and with a version ID it requires s3:GetObjectVersion together with s3:GetObjectVersionAttributes\n\
                      • Network connectivity issues\n\n\
@@ -8217,6 +8224,124 @@ mod tests {
             output.contains("Filtered by --allowed-buckets (prod-data, dr-assets)"),
             "{output}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_list_buckets_keeps_continuation_for_filtered_empty_page() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            if request.query("continuation-token") == Some("page-2") {
+                return Answer::ok(
+                    "<ListAllMyBucketsResult><Buckets><Bucket><Name>prod-ok</Name></Bucket></Buckets></ListAllMyBucketsResult>",
+                );
+            }
+            Answer::ok(
+                "<ListAllMyBucketsResult><Buckets><Bucket><Name>hidden-bucket</Name></Bucket></Buckets><ContinuationToken>page-2</ContinuationToken></ListAllMyBucketsResult>",
+            )
+        });
+
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("test_key".to_string()),
+            secret_access_key: Some("test_secret".to_string()),
+            endpoint_url: Some(endpoint.endpoint().to_string()),
+            force_path_style: true,
+            allowed_buckets: vec!["prod-ok".to_string()],
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+        let request = |continuation_token| {
+            Parameters(ListBucketsRequest {
+                prefix: None,
+                max_buckets: Some(1),
+                continuation_token,
+                bucket_region: None,
+            })
+        };
+
+        let first = server.list_buckets(request(None)).await;
+        assert!(first.contains("Total buckets on this page: 0"), "{first}");
+        assert!(
+            first.contains("**next_continuation_token:** page-2"),
+            "{first}"
+        );
+        assert!(!first.contains("hidden-bucket"), "{first}");
+        let second = server.list_buckets(request(Some("page-2".into()))).await;
+        assert!(second.contains("1. **prod-ok**"), "{second}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_get_object_attributes_sse_customer_key_on_each_page() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        const KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        const MD5: &str = "cLyPS3KoaSFGi/joRB3OUQ==";
+        const MARKER: &str = "x-amz-part-number-marker";
+
+        let endpoint = FakeS3::start(|request| {
+            let page = if request.header(MARKER) == Some("1") {
+                "<IsTruncated>false</IsTruncated><Part><PartNumber>2</PartNumber><Size>6</Size></Part>"
+            } else {
+                "<IsTruncated>true</IsTruncated><NextPartNumberMarker>1</NextPartNumberMarker><Part><PartNumber>1</PartNumber><Size>5</Size></Part>"
+            };
+            Answer::with_headers(
+                200,
+                format!(
+                    "<GetObjectAttributesOutput><ObjectSize>11</ObjectSize><ObjectParts>{page}</ObjectParts></GetObjectAttributesOutput>"
+                ),
+                [("x-amz-version-id", "version-1")],
+            )
+        });
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("test_key".to_string()),
+            secret_access_key: Some("test_secret".to_string()),
+            endpoint_url: Some(endpoint.endpoint().to_string()),
+            force_path_style: true,
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+        let request = |key: &str| {
+            Parameters(GetObjectAttributesRequest {
+                bucket_name: "test-bucket".into(),
+                object_key: "key".into(),
+                version_id: None,
+                sse_customer_algorithm: Some("AES256".into()),
+                sse_customer_key: Some(key.into()),
+            })
+        };
+
+        let invalid = server.get_object_attributes(request("not-base64")).await;
+        assert!(invalid.contains("sse_customer_key"), "{invalid}");
+        assert!(!invalid.contains("not-base64"), "{invalid}");
+        assert!(endpoint.requests().is_empty());
+
+        let result = server.get_object_attributes(request(KEY)).await;
+        assert!(result.contains("Part 1: 5 bytes"), "{result}");
+        assert!(result.contains("Part 2: 6 bytes"), "{result}");
+        assert!(!result.contains(KEY), "{result}");
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert!(request.has("attributes"));
+            assert_eq!(
+                request.header("x-amz-server-side-encryption-customer-algorithm"),
+                Some("AES256")
+            );
+            assert_eq!(
+                request.header("x-amz-server-side-encryption-customer-key"),
+                Some(KEY)
+            );
+            assert_eq!(
+                request.header("x-amz-server-side-encryption-customer-key-md5"),
+                Some(MD5)
+            );
+        }
+        assert_eq!(requests[0].header(MARKER), None);
+        assert_eq!(requests[1].header(MARKER), Some("1"));
+        assert_eq!(requests[1].query("versionId"), Some("version-1"));
     }
 
     #[test]

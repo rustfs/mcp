@@ -55,7 +55,9 @@ List S3 buckets accessible with the configured credentials, with optional prefix
 - `prefix` (string, optional): Only buckets whose names begin with this prefix are listed
 - `max_buckets` (integer, optional): Maximum number of buckets to return per page (1-10000)
 - `continuation_token` (string, optional): Token from a previous truncated response's `next_continuation_token`
-- `bucket_region` (string, optional): Only buckets in this region are listed
+- `bucket_region` (string, optional): Only buckets in this region are listed when supported by the backend
+
+The MCP client applies the name prefix even when the backend ignores it. RustFS currently returns an unpaginated bucket list and does not apply the region filter. On backends that paginate, a page can contain no matching buckets and still return a continuation token.
 
 ### `create_bucket`
 
@@ -261,6 +263,8 @@ Get the attributes of an object version without downloading its content: ETag, t
 - `bucket_name` (string): Name of the S3 bucket
 - `object_key` (string): S3 object key
 - `version_id` (string, optional): Version ID to read the attributes of a specific version (default: the current version)
+- `sse_customer_algorithm` (string, optional): `AES256` for an SSE-C object; provide together with `sse_customer_key`
+- `sse_customer_key` (string, optional): The object's base64-encoded 32-byte customer key. The tool computes its MD5 locally and uses the pair on every page. Use an HTTPS endpoint for SSE-C.
 
 Reports the checksums the storage backend recorded for the object (uploads through this server send a CRC32 checksum by default; a `COMPOSITE` value combines the part checksums and validates the whole object) and the part details it reports, with the size of every part. Part details follow S3's pagination markers, so objects with more than 1,000 parts report every part; buckets without them may report none even for multipart objects.
 
@@ -1023,7 +1027,7 @@ Get who pays for the requests to a bucket: the bucket owner (the S3 default, rep
 
 ### `put_bucket_request_payment`
 
-Set who pays for the requests to a bucket. Only AWS S3 enforces the setting: with `Requester`, callers must authenticate and cover the request and data-transfer costs, and anonymous access to the bucket is disabled. RustFS stores the setting without enforcing it — no request is charged to a caller and anonymous access stays as the bucket's policy and ACL allow, so it does not restrict access there (use `put_bucket_policy` or `put_bucket_acl`). MinIO does not implement the setting and answers `NotImplemented`.
+Set who pays for the requests to a bucket. Only AWS S3 enforces the setting: with `Requester`, callers must authenticate and cover the request and data-transfer costs, and anonymous access to the bucket is disabled. RustFS stores the setting without enforcing it — no request is charged to a caller and the setting does not change anonymous access. To restrict access on RustFS, update the bucket policy (`put_bucket_policy`); canned ACLs are not enforced. MinIO does not implement the setting and answers `NotImplemented`.
 
 **Parameters:**
 
