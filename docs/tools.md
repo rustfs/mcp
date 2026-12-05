@@ -1359,12 +1359,12 @@ Fifteen tools drive the RustFS operations surface: erasure heals, pool rebalanci
 
 ### `admin_heal`
 
-Start a heal scan that repairs damaged or missing object shards (erasure repairs, bit rot). The tool defaults to a **dry run** that reports what would be repaired without writing anything; set `dry_run: false` to apply repairs. Scope the scan to a bucket (optionally a prefix under it); a heal of the whole cluster requires `recursive: true` or a `pool`/`set` pair naming one erasure set — anything narrower is refused locally before a request is signed. Cluster-wide scans are heavy: prefer a bucket scope. The backend admits, merges, or refuses concurrent scans (`SlowDown` / `OperationAborted` name the reason); `force_start` asks for a new scan despite an overlapping one. The answer carries the task token RustFS assigned. Per-task status queries and cancels on the heal route are not exposed here — `admin_background_heal_status` shows the cluster-level view.
+Start a heal scan that repairs damaged or missing object shards (erasure repairs, bit rot). The tool defaults to a **dry run** that reports what would be repaired without writing anything; set `dry_run: false` to apply repairs. Scope the scan to a bucket (optionally a prefix under it); a heal of the whole cluster requires `recursive: true` or a `pool`/`set` pair naming one erasure set — anything narrower is refused locally before a request is signed. A `prefix` without a `bucket_name` is refused too: ignoring it would widen the repair to the whole cluster. On a server started with `--allowed-buckets`, a bucket-less (cluster or erasure-set) heal is refused outright — it would repair data outside the allowlist. Cluster-wide scans are heavy: prefer a bucket scope. The backend admits, merges, or refuses concurrent scans (`SlowDown` / `OperationAborted` name the reason); `force_start` asks for a new scan despite an overlapping one. The answer is the backend's admission receipt for the heal task (it carries the task token RustFS assigned) — the inspection and repairs run in the background, and a dry run is recorded as such rather than performed in the call; `admin_background_heal_status` shows the cluster-level progress. Per-task status queries and cancels on the heal route are not exposed here.
 
 **Parameters:**
 
 - `bucket_name` (string, optional): Bucket to heal; omit for a cluster-wide heal (which then needs `recursive: true`, or `pool` + `set`)
-- `prefix` (string, optional): Object prefix under the bucket to scope the scan to
+- `prefix` (string, optional): Object prefix under the bucket to scope the scan to; refused without a `bucket_name`
 - `dry_run` (boolean, default `true`): Report without writing; set `false` to apply repairs
 - `recursive` (boolean, default `false`): Descend into nested prefixes instead of the top level only; required for a cluster heal without pool/set
 - `remove` (boolean, default `false`): Remove objects that cannot be repaired at all
@@ -1449,7 +1449,7 @@ List the storage pools with their status, usage fraction, and decommission/rebal
 
 ### `admin_pools_status`
 
-Show the status of one storage pool: endpoint cmdline, total/current/used size, availability, decommission info, and rebalance state. Query it by endpoint name or, with `by_id: true`, by zero-based index; omit `pool` for every pool.
+Show the status of one storage pool: endpoint cmdline, total/current/used size, availability, decommission info, and rebalance state. Query it by endpoint name or, with `by_id: true`, by zero-based index. The status route resolves exactly one pool selector on the backend, so omitting `pool` serves the pools listing instead (`admin_pools_list`'s answer).
 
 **Parameters:**
 
@@ -1495,7 +1495,7 @@ Leave the pool maintenance window, optionally applying the candidate topology pr
 
 ### `admin_pools_config_check`
 
-Check a candidate pool topology configuration — inline volumes, a spec string, or a server-side config file — against the running cluster and get the validity report with per-check findings and errors, without applying anything.
+Check a candidate pool topology configuration — inline volumes, a spec string, or a server-side config file — against the running cluster and get the validity report with per-check findings and errors, without applying anything. Not read-only: the POST endpoint records the check in the maintenance bookkeeping (`last_check_*`), so `--read-only` refuses it.
 
 **Parameters:**
 
@@ -1508,7 +1508,7 @@ Check a candidate pool topology configuration — inline volumes, a spec string,
 
 ### `admin_pools_preflight`
 
-Run the full live reload preflight — config check, maintenance state, movement-lock exclusion, peer reachability/config consistency/clock skew, candidate disk and format probing, `RLIMIT_NOFILE` — and get the readiness report, without applying anything. This is the last gate before `admin_pools_maintenance_exit` with a topology to apply.
+Run the full live reload preflight — config check, maintenance state, movement-lock exclusion, peer reachability/config consistency/clock skew, candidate disk and format probing, `RLIMIT_NOFILE` — and get the readiness report, without applying anything. This is the last gate before `admin_pools_maintenance_exit` with a topology to apply. Not read-only: the POST endpoint records the `last_preflight_*` bookkeeping state and probes disks and cluster peers, so `--read-only` refuses it.
 
 **Parameters:** same as `admin_pools_config_check`
 

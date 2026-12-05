@@ -2934,7 +2934,6 @@ pub enum AdminTopologyReloadMode {
 
 /// Request payload for putting the cluster into pool maintenance mode.
 #[derive(Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
 pub struct AdminPoolMaintenanceEnterRequest {
     #[schemars(
         description = "Topology change the maintenance window prepares for: expand or decommission"
@@ -2952,7 +2951,6 @@ pub struct AdminPoolMaintenanceEnterRequest {
 
 /// Request payload for leaving pool maintenance mode.
 #[derive(Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
 pub struct AdminPoolMaintenanceExitRequest {
     #[serde(default)]
     #[schemars(
@@ -2986,7 +2984,6 @@ pub struct AdminPoolMaintenanceExitRequest {
 /// reports: what a topology with these volumes would look like, and whether
 /// the cluster could apply it right now.
 #[derive(Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
 pub struct AdminPoolConfigCheckRequest {
     #[serde(default)]
     #[schemars(description = "Topology change to check against: expand or decommission")]

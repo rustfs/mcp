@@ -7614,6 +7614,16 @@ impl RustfsMcpServer {
     fn admin_heal_route(bucket: Option<&str>, prefix: Option<&str>) -> Result<String, String> {
         let bucket = bucket.filter(|name| !name.is_empty());
         let Some(bucket) = bucket else {
+            // A prefix without a bucket has no scope: the root route heals
+            // the whole cluster, so a supplied prefix cannot be honored and
+            // silently ignoring it would widen the repair.
+            if prefix.is_some() {
+                return Err("❌ **Invalid heal scope**\n\n\
+                     A `prefix` needs a `bucket_name` to scope it to - a prefix without \
+                     a bucket would start a cluster-wide heal instead of the named \
+                     subtree. Name the bucket, or drop the prefix."
+                    .to_string());
+            }
             return Ok("/rustfs/admin/v3/heal/".to_string());
         };
         let bucket = Self::admin_bucket_segment(bucket)?;
@@ -7679,6 +7689,18 @@ impl RustfsMcpServer {
             Ok(route) => route,
             Err(refusal) => return refusal,
         };
+        // A cluster-scope heal repairs data outside any bucket the
+        // allowlist names: the guard only sees bucket arguments, and an
+        // omitted bucket here means everything. Refuse the scope instead
+        // of healing past the configured list.
+        let cluster_scoped = req.bucket_name.as_deref().unwrap_or_default().is_empty();
+        if cluster_scoped && !self.config().normalized_allowed_buckets().is_empty() {
+            return "❌ **Cluster-scope heal is disabled on this server**\n\n\
+                 This server runs with `--allowed-buckets`, and a heal without a bucket \
+                 would repair data outside that list. Scope the heal to a bucket the \
+                 allowlist names."
+                .to_string();
+        }
         let body = match Self::admin_heal_start_body(&req) {
             Ok(body) => body,
             Err(refusal) => return refusal,
@@ -7738,11 +7760,16 @@ impl RustfsMcpServer {
             ),
         ];
         let mut text = Self::admin_json_answer("Heal scan started!", fields, &value);
+        text.push_str(
+            "\nℹ️ **Note:** This answer is the backend's admission receipt for the heal \
+             task, not its report: the inspection and repairs run in the background, \
+             and `dry_run: true` records the task as a dry run rather than applying \
+             repairs. Poll admin_background_heal_status for progress.",
+        );
         if req.dry_run {
             text.push_str(
-                "\nℹ️ **Note:** This was a dry run: the backend inspected the objects and \
-                 reported what it would repair without writing. Run the tool again with \
-                 `dry_run: false` to let it apply the repairs.",
+                " Run the tool again with `dry_run: false` to let the applied task \
+                 repair what it finds.",
             );
         }
         text
@@ -7790,7 +7817,7 @@ impl RustfsMcpServer {
             ),
             (
                 "Healed items",
-                Self::admin_number(&value, "healedItems", "0"),
+                Self::admin_number(&value, "healed_items", "0"),
             ),
             (
                 "Cluster status complete",
@@ -7867,19 +7894,19 @@ impl RustfsMcpServer {
             ),
             (
                 "Expected nodes",
-                Self::admin_number(&value, "expected_nodes", "?"),
+                Self::admin_number(&value, "expectedNodes", "?"),
             ),
             (
                 "Page complete",
                 value
-                    .get("page_complete")
+                    .get("pageComplete")
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "?".into()),
             ),
             (
                 "Next cursor",
                 value
-                    .get("next_cursor")
+                    .get("nextCursor")
                     .filter(|v| !v.is_null())
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "none (last page)".to_string()),
@@ -7924,20 +7951,17 @@ impl RustfsMcpServer {
         };
         let count = |name: &str| Self::admin_number(&value, name, "?");
         let fields = vec![
-            ("Held", count("held_count")),
-            (
-                "Generation unknown",
-                count("legacy_generation_unknown_count"),
-            ),
+            ("Held", count("heldCount")),
+            ("Generation unknown", count("legacyGenerationUnknownCount")),
             (
                 "Bucket incarnation changed",
-                count("bucket_incarnation_changed_count"),
+                count("bucketIncarnationChangedCount"),
             ),
-            ("Operator accepted", count("operator_accepted_count")),
+            ("Operator accepted", count("operatorAcceptedCount")),
             (
                 "Next cursor",
                 value
-                    .get("next_cursor")
+                    .get("nextCursor")
                     .filter(|v| !v.is_null())
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "none (last page)".to_string()),
@@ -7987,7 +8011,7 @@ impl RustfsMcpServer {
             (
                 "Local blocked generations",
                 value
-                    .get("local_blocked")
+                    .get("localBlocked")
                     .and_then(|v| v.as_array())
                     .map(|a| a.len().to_string())
                     .unwrap_or_else(|| "?".into()),
@@ -8141,18 +8165,22 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminPoolStatusRequest>,
     ) -> String {
+        // The status route resolves exactly one pool selector on the
+        // backend - there is no all-pools branch - so an omitted or empty
+        // selector serves the pools listing instead of an empty query that
+        // could only fail.
+        let pool = req.pool.as_deref().map(str::trim).filter(|p| !p.is_empty());
+        if pool.is_none() {
+            return self.admin_pools_list().await;
+        }
         let mut path = "/rustfs/admin/v3/pools/status".to_string();
         let mut query = Vec::new();
-        if let Some(pool) = req.pool.as_deref().filter(|p| !p.is_empty()) {
-            query.push(format!("pool={}", urlencoding::encode(pool)));
-        }
+        query.push(format!("pool={}", urlencoding::encode(pool.unwrap())));
         if req.by_id {
             query.push("by-id=true".to_string());
         }
-        if !query.is_empty() {
-            path.push('?');
-            path.push_str(&query.join("&"));
-        }
+        path.push('?');
+        path.push_str(&query.join("&"));
         let value = match self.admin_get(&path).await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the pool status", e),
@@ -8366,8 +8394,8 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: check a candidate pool topology configuration (inline volumes or a server-side config file) against the running cluster and get the validity report with per-check findings, without applying anything. Needs --enable-admin and admin-grade credentials",
-        annotations(read_only_hint = true)
+        description = "Admin: check a candidate pool topology configuration (inline volumes or a server-side config file) against the running cluster and get the validity report with per-check findings, without applying anything. The POST endpoint records the last_check_* bookkeeping state, so it is not served under --read-only. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = false, idempotent_hint = true)
     )]
     pub async fn admin_pools_config_check(
         &self,
@@ -8417,8 +8445,8 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: run the full live reload preflight (config check, maintenance state, movement locks, peer reachability and consistency, candidate disk and format probing) and get the readiness report, without applying anything. Needs --enable-admin and admin-grade credentials",
-        annotations(read_only_hint = true)
+        description = "Admin: run the full live reload preflight (config check, maintenance state, movement locks, peer reachability and consistency, candidate disk and format probing) and get the readiness report, without applying anything. The POST endpoint records the last_preflight_* bookkeeping state and probes disks and cluster peers, so it is not served under --read-only. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = false, idempotent_hint = true)
     )]
     pub async fn admin_pools_preflight(
         &self,
@@ -9002,8 +9030,6 @@ mod tests {
             "admin_pools_list",
             "admin_pools_status",
             "admin_pools_maintenance_status",
-            "admin_pools_config_check",
-            "admin_pools_preflight",
         ] {
             assert_eq!(hints(name), (Some(true), None, None), "{name}");
         }
@@ -9018,6 +9044,12 @@ mod tests {
             let (read_only, destructive, _) = hints(name);
             assert_eq!(read_only, None, "{name}");
             assert_eq!(destructive, Some(true), "{name}");
+        }
+        // The two POST evaluators write maintenance bookkeeping state
+        // (last_check_* / last_preflight_*) and probe disks and peers, so
+        // they are not read-only even though they apply nothing.
+        for name in ["admin_pools_config_check", "admin_pools_preflight"] {
+            assert_eq!(hints(name), (None, Some(false), Some(true)), "{name}");
         }
     }
 
@@ -9035,11 +9067,20 @@ mod tests {
             "/rustfs/admin/v3/heal/prod-data/reports%2F2026%3Fx%3D1"
         );
 
-        // No bucket (or an empty one) names the cluster root route, whose
-        // trailing slash is part of the registration.
+        // No bucket names the cluster root route, whose trailing slash is
+        // part of the registration - but a prefix without a bucket is
+        // refused: ignoring it would widen the heal to the whole cluster.
+        let route = RustfsMcpServer::admin_heal_route(None, None).unwrap();
+        assert_eq!(route, "/rustfs/admin/v3/heal/");
+        let route = RustfsMcpServer::admin_heal_route(Some(""), None).unwrap();
+        assert_eq!(route, "/rustfs/admin/v3/heal/");
         for bucket in [None, Some("")] {
-            let route = RustfsMcpServer::admin_heal_route(bucket, Some("ignored")).unwrap();
-            assert_eq!(route, "/rustfs/admin/v3/heal/", "{bucket:?}");
+            let refusal =
+                RustfsMcpServer::admin_heal_route(bucket, Some("reports/2026")).unwrap_err();
+            assert!(
+                refusal.contains("A `prefix` needs a `bucket_name`"),
+                "{refusal}"
+            );
         }
 
         // A name the storage cannot accept is refused before signing.

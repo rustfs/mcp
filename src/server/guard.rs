@@ -32,7 +32,7 @@ pub(super) const BUCKET_ARGUMENT_FIELDS: [&str; 4] = [
 /// Admin tools that only read but whose names carry no read verb prefix:
 /// the observability tools, the quota stats, and the heal / rebalance /
 /// pool status reads.
-const NAMED_ADMIN_READ_TOOLS: [&str; 17] = [
+const NAMED_ADMIN_READ_TOOLS: [&str; 15] = [
     "admin_server_info",
     "admin_storage_info",
     "admin_cluster_usage",
@@ -48,8 +48,6 @@ const NAMED_ADMIN_READ_TOOLS: [&str; 17] = [
     "admin_pools_list",
     "admin_pools_status",
     "admin_pools_maintenance_status",
-    "admin_pools_preflight",
-    "admin_pools_config_check",
 ];
 
 /// Whether a tool only reads from the storage. The listing, reading, and
@@ -472,7 +470,7 @@ mod tests {
     /// `admin_` prefix counts as a read for `--read-only`, so a tool that
     /// changes something has to be named here — or start with `add_`,
     /// `delete_`, or `set_`, which the guard reads as a change too.
-    const CHANGING_ADMIN_TOOLS: [&str; 14] = [
+    const CHANGING_ADMIN_TOOLS: [&str; 16] = [
         "admin_add_user",
         "admin_delete_user",
         "admin_set_user_policy",
@@ -487,6 +485,8 @@ mod tests {
         "admin_rebalance_stop",
         "admin_pools_maintenance_enter",
         "admin_pools_maintenance_exit",
+        "admin_pools_preflight",
+        "admin_pools_config_check",
     ];
 
     /// Every admin tool is either a read or a change, and the guard, the
@@ -530,7 +530,7 @@ mod tests {
         }
         // Reads and changes together: the admin surface of this release.
         assert_eq!(admin_tools.len(), 43);
-        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 14);
+        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 16);
     }
 
     /// Credential issuance and user secret changes are unavailable under
