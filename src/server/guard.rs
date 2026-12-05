@@ -29,6 +29,18 @@ pub(super) const BUCKET_ARGUMENT_FIELDS: [&str; 4] = [
     "target_bucket",
 ];
 
+/// Admin tools that only read but whose names carry no read verb prefix:
+/// the observability tools and the quota stats.
+const NAMED_ADMIN_READ_TOOLS: [&str; 7] = [
+    "admin_server_info",
+    "admin_storage_info",
+    "admin_cluster_usage",
+    "admin_runtime_capabilities",
+    "admin_bucket_usage",
+    "admin_bucket_quota_stats",
+    "admin_account_info",
+];
+
 /// Whether a tool only reads from the storage. The listing, reading, and
 /// S3 Select tools do; everything that writes, deletes, restores, or hands
 /// out a credential-bearing URL does not.
@@ -41,12 +53,18 @@ pub(super) fn is_read_only_tool(name: &str) -> bool {
         || name.starts_with("get_")
         || name.starts_with("head_")
         || name == "select_object_content"
-        // Every admin tool that does not add, delete, or set something is
-        // a read: the observability tools and the IAM listings.
+        // An admin tool is a read when its name carries a read verb prefix
+        // or it is one of the named reads above; every other admin tool
+        // changes something. The list works in this direction so a new
+        // admin write verb — update, remove, reset, restore, rotate — is
+        // hidden under `--read-only` without having to be named here, and
+        // a new admin read has to state that it only reads.
         || (name.starts_with("admin_")
-            && !name.starts_with("admin_add_")
-            && !name.starts_with("admin_delete_")
-            && !name.starts_with("admin_set_"))
+            && (name.starts_with("admin_get_")
+                || name.starts_with("admin_list_")
+                || name.starts_with("admin_help_")
+                || name.starts_with("admin_export_")
+                || NAMED_ADMIN_READ_TOOLS.contains(&name)))
 }
 
 /// Whether a tool talks to the admin API. These tools are hidden and
