@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Added
+
+- `list_objects_v1`: the legacy ListObjects listing with marker pagination (`prefix`, `delimiter`, `max_keys`, `marker`). A truncated page names its next marker — the backend's `NextMarker` when it sends one (delimiter listings only), or the last returned key or prefix otherwise — and the V1 answer names every object's owner
+- `get_object_torrent`: fetch the BitTorrent file of an object to a local path (`bucket_name`, `object_key`, `version_id`, `local_path`), staged and published like download mode. RustFS serves the operation (`s3:GetObjectTorrent`); a requested version travels as the `versionId` subresource, appended before signing because the SDK does not model the parameter on GetObjectTorrent
+- `get_object` takes `part_number`: read one part (1-10000, validated locally like `head_object`) of a multipart object instead of the whole one, in both read and download modes
+- `head_object` takes `checksum_mode`: the read sends `x-amz-checksum-mode: ENABLED` and reports the checksums the version was stored with (CRC32, CRC32C, CRC64NVME, SHA1, SHA256, SHA512) and the checksum type, when the storage backend provides them
+
 ### Dependencies
 
 - Widen the direct `http` requirement to `1.6`, the version the AWS SDK stack already resolves to; `cargo update` and `cargo upgrade` report every other dependency current, and the lockfile is unchanged

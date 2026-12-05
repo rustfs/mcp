@@ -157,6 +157,11 @@ impl S3Client {
         if let Some(range) = &options.range {
             validate_range_header(range)?;
         }
+        if let Some(part_number) = options.part_number {
+            // Anything outside the range is a typo the backend answers with
+            // a bare `InvalidArgument`.
+            super::ensure_part_number(part_number)?;
+        }
         let modified_since = options
             .if_modified_since
             .as_deref()
@@ -181,6 +186,7 @@ impl S3Client {
             .bucket(bucket_name)
             .key(object_key)
             .set_version_id(options.version_id)
+            .set_part_number(options.part_number)
             .set_range(options.range)
             .set_if_match(options.if_match)
             .set_if_none_match(options.if_none_match)
@@ -328,6 +334,75 @@ mod body_tests {
             .unwrap();
         assert_eq!(mcp.size, 5);
         assert!(matches!(mcp.content, InlineObjectContent::Text(text) if text == "hello"));
+    }
+}
+
+/// A part read names the part on the wire in both modes; a part number
+/// outside 1-10000 is refused before it reaches the backend.
+#[cfg(test)]
+mod part_number_tests {
+    use super::*;
+    use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_part_number_travels_on_the_wire_in_both_modes() {
+        let endpoint = FakeS3::start(|_| Answer::ok("hello"));
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        let options = GetObjectOptions {
+            part_number: Some(7),
+            ..GetObjectOptions::default()
+        };
+        let object = client
+            .get_object("bucket", "big.bin", options.clone())
+            .await
+            .unwrap();
+        assert_eq!(object.content.as_deref(), Some(b"hello".as_slice()));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "rustfs-mcp-part-download-{}.txt",
+            std::process::id()
+        ));
+        let (bytes, _) = client
+            .download_object_to_file("bucket", "big.bin", &tmp.to_string_lossy(), options)
+            .await
+            .unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(bytes, 5);
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].query("partNumber"), Some("7"));
+        assert_eq!(requests[1].query("partNumber"), Some("7"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_part_number_out_of_range_is_refused_before_sending() {
+        let endpoint = FakeS3::start(|_| Answer::ok("hello"));
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        for part_number in [0, -1, 10001] {
+            let error = client
+                .get_object(
+                    "bucket",
+                    "big.bin",
+                    GetObjectOptions {
+                        part_number: Some(part_number),
+                        ..GetObjectOptions::default()
+                    },
+                )
+                .await
+                .expect_err("only parts 1 to 10000 exist")
+                .to_string();
+            assert!(
+                error.contains("part_number must be between 1 and 10000"),
+                "{error}"
+            );
+        }
+        assert!(
+            endpoint.requests().is_empty(),
+            "no request may leave for a bad part number"
+        );
     }
 }
 
