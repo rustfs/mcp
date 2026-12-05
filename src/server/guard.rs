@@ -188,6 +188,26 @@ impl ToolGuard {
             Some("this whole-site operation cannot be restricted to allowed buckets.")
         } else if name == "admin_import_bucket_metadata" {
             Some("the archive can affect buckets outside the allowlist.")
+        } else if matches!(
+            name,
+            "admin_site_replication_metainfo" | "admin_site_replication_status"
+        ) {
+            Some("the site-wide response can include metadata for buckets outside the allowlist.")
+        } else if matches!(
+            name,
+            "admin_rebalance_start"
+                | "admin_rebalance_stop"
+                | "admin_pools_maintenance_enter"
+                | "admin_pools_maintenance_exit"
+                | "admin_pools_config_check"
+                | "admin_pools_preflight"
+                | "admin_set_config"
+                | "admin_set_config_kv"
+                | "admin_delete_config_kv"
+                | "admin_clear_config_history"
+                | "admin_restore_config_history"
+        ) {
+            Some("this operation changes cluster-wide state outside the bucket allowlist.")
         } else if manages_credentials(name) {
             Some(
                 "the credentials it issues, sets, or exposes can be used independently of the bucket allowlist.",
@@ -955,8 +975,6 @@ mod tests {
         }
         for name in [
             "admin_site_replication_info",
-            "admin_site_replication_status",
-            "admin_site_replication_metainfo",
             "admin_site_replication_repair_status",
         ] {
             assert!(allowed.is_tool_visible(router.get(name).unwrap()), "{name}");
@@ -964,6 +982,39 @@ mod tests {
                 allowed.check_request(&request(name, None)).is_ok(),
                 "{name}"
             );
+        }
+    }
+
+    #[test]
+    fn test_bucket_allowlist_hides_global_metadata_and_mutations() {
+        let router = RustfsMcpServer::tool_router();
+        let restricted = ToolGuard::new(false, true, vec!["prod-data".into()], Vec::new());
+        let unrestricted = ToolGuard::new(false, true, Vec::new(), Vec::new());
+        for name in [
+            "admin_site_replication_status",
+            "admin_site_replication_metainfo",
+            "admin_rebalance_start",
+            "admin_rebalance_stop",
+            "admin_pools_maintenance_enter",
+            "admin_pools_maintenance_exit",
+            "admin_pools_config_check",
+            "admin_pools_preflight",
+            "admin_set_config",
+            "admin_set_config_kv",
+            "admin_delete_config_kv",
+            "admin_clear_config_history",
+            "admin_restore_config_history",
+        ] {
+            let tool = router.get(name).unwrap();
+            let call = request(name, None);
+            assert!(!restricted.is_tool_visible(tool), "{name}");
+            let error = restricted.check_request(&call).unwrap_err();
+            assert!(
+                error.message.contains("--allowed-buckets"),
+                "{name}: {error}"
+            );
+            assert!(unrestricted.is_tool_visible(tool), "{name}");
+            assert!(unrestricted.check_request(&call).is_ok(), "{name}");
         }
     }
 

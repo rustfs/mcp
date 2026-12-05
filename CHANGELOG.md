@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+### Security
+
+- Require HTTPS for remote admin API connections and presigned POST destinations. Plain HTTP is supported for loopback IPs. Validate presigned POST destinations and send curl form values as literal strings.
+- Enforce bucket allowlists on unscoped site metadata reads and cluster-wide configuration, pool maintenance, and rebalance writes.
+- Open Unix archive inputs and download destinations without waiting on special files. Buffer staged archive writes.
+
+### Changed
+
+- Serialize presigned POST policy conditions directly to reduce allocations while preserving the signed bytes.
+
 ## 0.9.4 - 2026-12-06
 
 This release adds 109 tools for a total of 217 across 28 domains: the S3 surface finishes the data-path parity (V1 listings, torrents, part reads, checksum reports, presigned POST, web-identity STS), a `--denied-tools` guardrail joins the runtime options, and the RustFS admin surface grows from 28 to 133 tools — server configuration, completed IAM, KMS key management, remote tiers and replication/notification/audit targets, site replication, heal/rebalance/pools, per-bucket operations, and diagnostics, plugins and batch jobs. Every new tool is gated behind `--enable-admin`, classified for `--read-only`, and verified against the upstream handlers' routes, methods, and parameter parsing, with the runtime guardrails (`--read-only`, `--allowed-buckets`, `--denied-tools`) applying across the surface.

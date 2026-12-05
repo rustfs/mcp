@@ -376,7 +376,7 @@ Give exactly one destination: `key` pins the object the upload lands at, `key_pr
 - `content_length_min` / `content_length_max` (integer, optional): Smallest / largest upload size in bytes the policy accepts; given together (S3 refuses the range request otherwise), with min not exceeding max
 - `expires_in_secs` (number, optional): Policy validity in seconds, 1-604800 (default: 3600)
 
-The answer carries the form action URL (addressed like every other request: buckets of custom endpoints ride on the path, the AWS default uses virtual-hosted style unless `--force-path-style` is set), the field table (`key`, `Content-Type` when bound, `policy`, `x-amz-algorithm`, `x-amz-credential`, `x-amz-date`, `x-amz-security-token` when configured, `x-amz-signature`), and a ready-to-paste `curl -F` example (the file field goes last).
+The answer carries the form action URL (addressed like every other request: buckets of custom endpoints ride on the path, the AWS default uses path style for dotted buckets or when `--force-path-style` is set), the field table (`key`, `Content-Type` when bound, `policy`, `x-amz-algorithm`, `x-amz-credential`, `x-amz-date`, `x-amz-security-token` when configured, `x-amz-signature`), and a curl example with literal `--form-string` values and the file field last. Presigned POST requires HTTPS for remote endpoints and accepts plain HTTP at a loopback IP for local development.
 
 **WARNING: Anyone holding these form fields can upload under this policy until it expires — share it carefully!**
 
@@ -1196,7 +1196,9 @@ The session policy follows the same rules as for `assume_role` and is checked be
 
 The admin tools talk to the RustFS admin API, a RustFS-only JSON surface served on the same listener as S3 under `/rustfs/admin/...`. The tools require `--enable-admin` and admin-grade credentials. Requests use SigV4 with the S3 credentials, including the session token when present, and RustFS authorizes them with admin IAM actions. The twenty-eight tools split into nineteen that read — server, cluster, and storage identity, IAM listings and lookups, service-account listings, bucket usage and quota reads, and the tier, remote-target, and notification listings — and nine that change something: users and their policies, policies, service accounts, and bucket quotas. Under `--read-only` only the nineteen reads are served.
 
-Set `--endpoint-url` to the HTTP or HTTPS listener. When it includes a path prefix, the client signs the complete path it sends. Use the listener root for a proxy that strips prefixes before RustFS verifies the signature. For HTTPS, use the system trust store or set `SSL_CERT_FILE` to the PEM bundle for your private CA. The request and response body share a 60-second transport deadline. Each answer includes curated fields and up to 64 KiB of raw JSON, with a notice when the JSON is truncated.
+Set `--endpoint-url` to an HTTPS listener. Plain HTTP is accepted for local development at a loopback IP. When it includes a path prefix, the client signs the complete path it sends. Use the listener root for a proxy that strips prefixes before RustFS verifies the signature. For HTTPS, use the system trust store or set `SSL_CERT_FILE` to the PEM bundle for your private CA. The request and response body share a 60-second transport deadline. Each answer includes curated fields and up to 64 KiB of raw JSON, with a notice when the JSON is truncated.
+
+When `--allowed-buckets` is set, the server hides and refuses site replication status and metainfo, rebalance and pool maintenance writes, and server configuration writes. These calls report or change state across buckets.
 
 ### `admin_server_info`
 

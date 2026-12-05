@@ -5272,7 +5272,7 @@ impl RustfsMcpServer {
                 let mut curl = String::from("curl ");
                 for (name, value) in &result.fields {
                     curl.push_str(&format!(
-                        "-F {} ",
+                        "--form-string {} ",
                         shell_single_quote(&format!("{name}={value}"))
                     ));
                 }
@@ -6882,9 +6882,10 @@ impl RustfsMcpServer {
         // The tempfile starts owner-only on Unix. Keep its permissions
         // when replacing a destination that other users could read.
         let (file, staged_path) = staged.into_parts();
-        let mut file = tokio::fs::File::from_std(file);
+        let mut file =
+            tokio::io::BufWriter::with_capacity(64 * 1024, tokio::fs::File::from_std(file));
         let size = admin.stream_archive(path, request, &mut file).await?;
-        drop(file);
+        drop(file.into_inner());
         let absolute = destination.to_string_lossy().into_owned();
         tokio::task::spawn_blocking(move || {
             staged_path
@@ -6899,7 +6900,12 @@ impl RustfsMcpServer {
 
     async fn read_import_archive(file_path: &str, max_bytes: u64) -> anyhow::Result<Vec<u8>> {
         use tokio::io::AsyncReadExt as _;
-        // Check the path before opening so an existing FIFO is never opened.
+        // On Unix a path can resolve to a FIFO at open time. Open without
+        // waiting for a peer, then verify the type of the opened descriptor.
+        let mut options = tokio::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NONBLOCK);
         anyhow::ensure!(
             tokio::fs::metadata(file_path)
                 .await
@@ -6907,7 +6913,8 @@ impl RustfsMcpServer {
                 .is_file(),
             "The input is not a regular archive file"
         );
-        let file = tokio::fs::File::open(file_path)
+        let file = options
+            .open(file_path)
             .await
             .context("Failed to open the archive")?;
         let metadata = file
@@ -15428,9 +15435,10 @@ mod tests {
             "{ok}"
         );
         assert!(
-            ok.contains("-F 'Content-Type=application/pdf' -F 'policy="),
+            ok.contains("--form-string 'Content-Type=application/pdf' --form-string 'policy="),
             "{ok}"
         );
+        assert!(ok.contains("--form-string 'key=docs/report.pdf'"), "{ok}");
         assert!(ok.contains("-F 'file=@<local-file>'"), "{ok}");
         assert!(ok.contains("share it carefully"), "{ok}");
         assert!(!ok.contains("key_prefix"), "{ok}");
