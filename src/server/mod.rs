@@ -5329,14 +5329,11 @@ impl RustfsMcpServer {
                     ));
                 }
                 if let Some(ref algorithm) = req.checksum_algorithm {
-                    // The storage refuses a part of a checksummed upload
-                    // that carries no checksum of the same algorithm -
-                    // RustFS with an InternalError that names nothing.
                     result_text.push_str(&format!(
-                        "\n\n⚠️ **Checksums:** every part uploaded with upload_part has to name \
-                         `checksum_algorithm` set to {algorithm} - a part without it is refused. \
-                         A part copied with upload_part_copy carries none: the storage computes \
-                         the checksum of a copied part itself."
+                        "\n\n**Checksums ({algorithm}):** Set `checksum_algorithm` to {algorithm} on \
+                         each upload_part call. For upload_part_copy, the backend computes the checksum. \
+                         Record the Base64 checksum returned with each part's ETag. For composite-checksum \
+                         uploads, pass the algorithm and value as `checksum` on each part in complete_multipart_upload."
                     ));
                 }
 
@@ -5485,7 +5482,7 @@ impl RustfsMcpServer {
 
     #[tool(
         name = "complete_multipart_upload",
-        description = "Assemble multipart uploads from part numbers, ETags, and part checksums when provided. Parts are sorted by part number.",
+        description = "Assemble a multipart upload from part numbers and ETags. For composite-checksum uploads, include the checksum returned for every part. Parts are sorted by part number.",
         annotations(destructive_hint = true)
     )]
     pub async fn complete_multipart_upload_tool(
@@ -5564,7 +5561,8 @@ impl RustfsMcpServer {
                      **Troubleshooting steps:**\n\
                      1. Call list_parts to verify the uploaded parts and their ETags\n\
                      2. Ensure every part number/ETag pair matches an uploaded part\n\
-                     3. Ensure all parts except the last are at least 5 MB",
+                     3. Ensure all parts except the last are at least 5 MiB\n\n\
+                     4. For a composite-checksum upload, verify each part's `checksum` object against the algorithm and Base64 value returned for that part",
                     bucket_name, e
                 )
             }
@@ -5835,7 +5833,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Upload one part of a multipart upload by copying an existing object server-side, without downloading it: either the whole source object or an inclusive byte range of it (range \"<start>-<end>\"). Assembles large objects from data already in S3. Each part except the last must be at least 5 MB",
+        description = "Upload one part of a multipart upload by copying an existing object server-side, without downloading it: either the whole source object or an inclusive byte range of it (range \"<start>-<end>\"). Assembles large objects from data already in S3. Each part except the last must be at least 5 MiB",
         annotations(destructive_hint = true, idempotent_hint = true)
     )]
     pub async fn upload_part_copy(
@@ -5873,7 +5871,7 @@ impl RustfsMcpServer {
                      • The range is not written as \"<start>-<end>\" (zero-based, inclusive byte offsets of the source object)\n\
                      • The start offset is greater than the end offset\n\n\
                      **Troubleshooting steps:**\n\
-                     1. Pass range as \"<start>-<end>\", e.g. \"0-5242879\" for the first 5 MB of the source object\n\
+                     1. Pass range as \"<start>-<end>\", e.g. \"0-5242879\" for the first 5 MiB of the source object\n\
                      2. Omit range to copy the whole source object as this part\n\
                      3. Check the source object's size with head_object to choose valid offsets",
                     req.part_number, req.bucket_name, e
@@ -5918,7 +5916,7 @@ impl RustfsMcpServer {
 
                 if let Some(size) = result.size {
                     result_text.push_str(&format!(
-                        "**Part Size:** {size} bytes ({:.2} MB)\n",
+                        "**Part Size:** {size} bytes ({:.2} MiB)\n",
                         size as f64 / 1_048_576.0
                     ));
                 }
@@ -5953,11 +5951,11 @@ impl RustfsMcpServer {
                         checksum.algorithm, checksum.value
                     ));
                 }
-                // The same 5 MB rule as a part uploaded from a file, and
+                // The same 5 MiB rule as a part uploaded from a file, and
                 // which part is last is only known when completing.
                 if result.size.is_some_and(|size| size < 5 * 1024 * 1024) {
                     result_text.push_str(
-                        "\n\n⚠️ **Note:** This part is under the 5 MB minimum. As the last part \
+                        "\n\n⚠️ **Note:** This part is under the 5 MiB minimum. As the last part \
                          of the upload it is fine; as any other part, complete_multipart_upload \
                          will refuse the upload with EntityTooSmall - widen the source range \
                          and copy that part again.",
@@ -5988,7 +5986,7 @@ impl RustfsMcpServer {
                      • Upload ID is invalid, expired, or was aborted\n\
                      • Source object (or the requested source version) does not exist\n\
                      • The source object is SSE-C-encrypted and the copy_source_sse_customer_algorithm / copy_source_sse_customer_key pair is missing\n\
-                     • The part is smaller than 5 MB but is not the last part (all other parts must be at least 5 MB)\n\
+                     • The part is smaller than 5 MiB but is not the last part (all other parts must be at least 5 MiB)\n\
                      • The range lies outside the source object\n\
                      • Source bucket is in a different region (not supported by the storage backend)\n\
                      • AWS credentials lack permissions to read the source or upload to this bucket\n\
@@ -5996,7 +5994,7 @@ impl RustfsMcpServer {
                      **Troubleshooting steps:**\n\
                      1. Verify the upload ID with list_parts\n\
                      2. Verify the source object exists using head_object (pass its version ID if one was given)\n\
-                     3. Keep every part except the last at 5 MB or more; smaller parts are rejected by complete_multipart_upload\n\
+                     3. Keep every part except the last at 5 MiB or more; smaller parts are rejected by complete_multipart_upload\n\
                      4. Ensure the source and destination buckets are served by the same region/endpoint\n\
                      5. Check your AWS credentials and permissions",
                     req.part_number, req.bucket_name, e
@@ -8536,6 +8534,10 @@ mod tests {
             output.contains("completing this upload stores the version under COMPLIANCE retention"),
             "{output}"
         );
+        assert!(
+            output.contains("as `checksum` on each part in complete_multipart_upload"),
+            "{output}"
+        );
 
         // What belongs to the object is set when it is created.
         let request = &endpoint.requests()[0];
@@ -8662,7 +8664,11 @@ mod tests {
         })
         .await
         .unwrap();
-        for (range, known_size) in [(Some("3-12"), true), (None, false)] {
+        for (range, size, warned) in [
+            (Some("3-5242881"), Some(5_242_879), true),
+            (Some("3-5242882"), Some(5_242_880), false),
+            (None, None, false),
+        ] {
             let request = serde_json::from_value(serde_json::json!({
                 "bucket_name": "bucket",
                 "object_key": "data.bin",
@@ -8675,25 +8681,55 @@ mod tests {
             .unwrap();
             let output = server.upload_part_copy(Parameters(request)).await;
             assert!(output.contains("Part 1 uploaded successfully"), "{output}");
+            if let Some(size) = size {
+                assert!(
+                    output.contains(&format!("**Part Size:** {size} bytes")),
+                    "{output}"
+                );
+            } else {
+                assert!(!output.contains("**Part Size:**"), "{output}");
+            }
             assert_eq!(
-                output.contains("**Part Size:** 10 bytes"),
-                known_size,
-                "{output}"
-            );
-            assert_eq!(
-                output.contains("under the 5 MB minimum"),
-                known_size,
+                output.contains("under the 5 MiB minimum"),
+                warned,
                 "{output}"
             );
         }
+
+        let part = server
+            .s3_client
+            .upload_part_copy(
+                "bucket",
+                "data.bin",
+                "upload-9",
+                2,
+                "bucket",
+                "source.bin",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(part.etag, "part-one");
+        assert_eq!(part.size, None);
+
         let requests = endpoint.requests();
-        assert_eq!(requests.len(), 2);
+        assert_eq!(requests.len(), 4);
         assert!(requests.iter().all(|request| request.method == "PUT"));
         assert_eq!(
             requests[0].header("x-amz-copy-source-range"),
-            Some("bytes=3-12")
+            Some("bytes=3-5242881")
         );
-        assert_eq!(requests[1].header("x-amz-copy-source-range"), None);
+        assert_eq!(
+            requests[1].header("x-amz-copy-source-range"),
+            Some("bytes=3-5242882")
+        );
+        assert_eq!(requests[2].header("x-amz-copy-source-range"), None);
+        assert_eq!(requests[3].header("x-amz-copy-source-range"), None);
+        assert_eq!(
+            requests[3].header("x-amz-copy-source-server-side-encryption-customer-key"),
+            None
+        );
     }
 
     #[tokio::test]
@@ -8701,6 +8737,7 @@ mod tests {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
         const DIGEST: &str = "kIii3oFiJEV7o0hhohVqCyoBVX8H2kw0Dy7MXj/AOMw=";
+        const LAST_DIGEST: &str = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
         let endpoint = FakeS3::start(|request| match request.method.as_str() {
             "PUT" => Answer::ok(format!(
                 "<CopyPartResult><ETag>part-one</ETag><ChecksumSHA256>{DIGEST}</ChecksumSHA256></CopyPartResult>"
@@ -8708,8 +8745,13 @@ mod tests {
             "GET" => Answer::ok(format!(
                 "<ListPartsResult><IsTruncated>false</IsTruncated><Part><PartNumber>1</PartNumber><ETag>part-one</ETag><ChecksumSHA256>{DIGEST}</ChecksumSHA256></Part></ListPartsResult>"
             )),
-            "POST" => Answer::ok(
+            "POST" if request.body_text().matches("<ChecksumSHA256>").count() == 2 => Answer::ok(
                 "<CompleteMultipartUploadResult><ETag>combined</ETag></CompleteMultipartUploadResult>",
+            ),
+            "POST" => Answer::error(
+                400,
+                "InvalidRequest",
+                "The complete request must include the checksum for each part.",
             ),
             _ => unreachable!("unexpected multipart request"),
         });
@@ -8743,7 +8785,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(listed[0].1.as_ref(), Some(&checksum));
-        let request = serde_json::from_value(serde_json::json!({
+        let mut request = serde_json::json!({
             "bucket_name": "bucket",
             "object_key": "data.bin",
             "upload_id": "upload-9",
@@ -8751,20 +8793,43 @@ mod tests {
                 {"part_number": 2, "etag": "part-two"},
                 {"part_number": part.part_number, "etag": part.etag, "checksum": checksum}
             ]
-        }))
-        .unwrap();
+        });
         let output = server
-            .complete_multipart_upload_tool(Parameters(request))
+            .complete_multipart_upload_tool(Parameters(
+                serde_json::from_value(request.clone()).unwrap(),
+            ))
+            .await;
+        assert!(
+            output.contains("Failed to complete multipart upload"),
+            "{output}"
+        );
+        assert!(
+            output.contains("verify each part's `checksum` object"),
+            "{output}"
+        );
+
+        request["parts"][0]["checksum"] =
+            serde_json::json!({"algorithm": "SHA256", "value": LAST_DIGEST});
+        let output = server
+            .complete_multipart_upload_tool(Parameters(serde_json::from_value(request).unwrap()))
             .await;
         assert!(output.contains("Multipart upload completed"), "{output}");
-        let body = endpoint.requests()[2].body_text();
-        assert!(
-            body.contains(&format!("<ChecksumSHA256>{DIGEST}</ChecksumSHA256>")),
-            "{body}"
-        );
-        assert!(
-            body.find("part-one").unwrap() < body.find("part-two").unwrap(),
-            "{body}"
-        );
+        let body = endpoint.requests()[3].body_text();
+        let parts: Vec<_> = body.split("<Part>").skip(1).collect();
+        assert_eq!(parts.len(), 2, "{body}");
+        for (part, (number, etag, digest)) in parts
+            .into_iter()
+            .zip([(1, "part-one", DIGEST), (2, "part-two", LAST_DIGEST)])
+        {
+            assert!(
+                part.contains(&format!("<PartNumber>{number}</PartNumber>")),
+                "{part}"
+            );
+            assert!(part.contains(&format!("<ETag>{etag}</ETag>")), "{part}");
+            assert!(
+                part.contains(&format!("<ChecksumSHA256>{digest}</ChecksumSHA256>")),
+                "{part}"
+            );
+        }
     }
 }

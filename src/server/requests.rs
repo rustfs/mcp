@@ -1487,7 +1487,7 @@ pub struct CompletedPartWithChecksum {
     pub part: CompletedPartInput,
     #[serde(default)]
     #[schemars(
-        description = "Algorithm and Base64 checksum value returned by upload_part or upload_part_copy"
+        description = "Algorithm and Base64 checksum value returned for this part by upload_part or upload_part_copy. Include this for every part in a composite-checksum upload"
     )]
     pub checksum: Option<crate::s3_client::Checksum>,
 }
