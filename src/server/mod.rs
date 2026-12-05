@@ -5071,6 +5071,128 @@ impl RustfsMcpServer {
     }
 
     #[tool(
+        description = "Generate a presigned S3 POST policy for browser form uploads: the form action URL and its signed fields (key, policy, x-amz-signature, ...) let a client upload an object directly, without embedding AWS credentials in the client",
+        annotations(destructive_hint = false, idempotent_hint = true)
+    )]
+    pub async fn presigned_post(
+        &self,
+        Parameters(req): Parameters<PresignedPostRequest>,
+    ) -> String {
+        // Clamp to the SigV4 limits as documented in the schema
+        // (1-604800 seconds, 7-day maximum).
+        let expires_in_secs = req.expires_in_secs.clamp(1, 604800);
+
+        info!(
+            "Executing presigned_post tool: s3://{} (expires in {}s)",
+            req.bucket_name, expires_in_secs
+        );
+
+        match crate::s3_client::presigned_post(
+            self.config(),
+            &req.bucket_name,
+            req.key.as_deref(),
+            req.key_prefix.as_deref(),
+            req.content_type.as_deref(),
+            req.content_length_min,
+            req.content_length_max,
+            expires_in_secs,
+        ) {
+            Ok(result) => {
+                let expiry_hint = if result.expires_in_secs % 3600 == 0 {
+                    format!("{} hour(s)", result.expires_in_secs / 3600)
+                } else {
+                    format!("{} minute(s)", result.expires_in_secs / 60)
+                };
+
+                let location = match &result.key_prefix {
+                    Some(prefix) => {
+                        format!(
+                            "s3://{}/{}* (any key under the prefix)",
+                            result.bucket, prefix
+                        )
+                    }
+                    None => format!("s3://{}/{}", result.bucket, result.key),
+                };
+
+                let mut result_text = format!(
+                    "✅ **Presigned POST policy generated!**\n\n\
+                     **S3 Location:** {location}\n\
+                     **Valid Until:** {} ({} seconds, ~{})\n\n\
+                     **Form action:**\n```\n{}\n```\n",
+                    result.expiration, result.expires_in_secs, expiry_hint, result.url
+                );
+
+                // Markdown table cells do not carry a raw pipe, so the
+                // values (base64 aside, caller-chosen keys) are escaped.
+                result_text.push_str("\n**Form fields:**\n\n| Field | Value |\n| --- | --- |\n");
+                for (name, value) in &result.fields {
+                    result_text
+                        .push_str(&format!("| `{name}` | `{}` |\n", value.replace('|', "\\|")));
+                }
+
+                if result.key_prefix.is_some() {
+                    result_text.push_str(&format!(
+                        "\n💡 **Note:** the form's `key` field carries `{}`: the browser expands \
+                         `${{filename}}` to the selected file's name, so every upload lands under \
+                         the prefix.",
+                        result.key
+                    ));
+                }
+
+                // The multipart form posts every field and then the file,
+                // so a ready-to-paste example can name them in order.
+                let mut curl = String::from("curl ");
+                for (name, value) in &result.fields {
+                    curl.push_str(&format!(
+                        "-F {} ",
+                        shell_single_quote(&format!("{name}={value}"))
+                    ));
+                }
+                curl.push_str(&format!(
+                    "-F {} {}",
+                    shell_single_quote("file=@<local-file>"),
+                    shell_single_quote(&result.url)
+                ));
+                result_text.push_str(&format!("\n**Upload example:**\n```\n{curl}\n```"));
+
+                if req.expires_in_secs != expires_in_secs {
+                    result_text.push_str(&format!(
+                        "\n\n💡 **Note:** the requested expiry of {} seconds was clamped to the allowed range of 1-604800 seconds.",
+                        req.expires_in_secs
+                    ));
+                }
+
+                result_text.push_str(
+                    "\n\n⚠️ **Note:** Anyone holding these form fields can upload under this policy until it expires — share it carefully.",
+                );
+
+                info!("presigned_post tool executed successfully");
+                result_text
+            }
+            Err(e) => {
+                error!(
+                    "Failed to generate presigned POST policy for s3://{}: {:?}",
+                    req.bucket_name, e
+                );
+
+                format!(
+                    "❌ **Failed to generate presigned POST policy for S3 bucket '{}'**\n\n\
+                     **Error:** {:#}\n\n\
+                     **Possible causes:**\n\
+                     • key and key_prefix are mutually exclusive: give one exact destination (key) or one destination prefix (key_prefix), and neither may be empty\n\
+                     • expires_in_secs is outside the 1-604800 seconds range\n\
+                     • content_length_min and content_length_max must be provided together, non-negative, with min not exceeding max\n\n\
+                     **Troubleshooting steps:**\n\
+                     1. Provide either key or key_prefix\n\
+                     2. Use an expires_in_secs value between 1 and 604800\n\
+                     3. Provide content_length_min and content_length_max together, with min ≤ max",
+                    req.bucket_name, e
+                )
+            }
+        }
+    }
+
+    #[tool(
         description = "Get the cross-origin resource sharing (CORS) rules of an S3 bucket: the origins, HTTP methods, and headers that browsers on other origins may use",
         annotations(read_only_hint = true)
     )]
@@ -8291,7 +8413,7 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 110);
+        assert_eq!(router.list_all().len(), 111);
 
         // The credential-minting tool is not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
@@ -8438,6 +8560,117 @@ mod tests {
     }
 
     #[test]
+    fn test_presigned_post_is_not_annotated_read_only() {
+        // Same reasoning as presigned_url: the tool changes nothing on S3,
+        // but its policy grants upload access until it expires.
+        assert_eq!(hints("presigned_post"), (None, Some(false), Some(true)));
+    }
+
+    /// The presigned POST tool computes everything locally, so the answer
+    /// can be exercised end to end against a loopback endpoint that is
+    /// never contacted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_presigned_post_tool_renders_fields_and_refuses_bad_requests() {
+        let config = Config {
+            access_key_id: Some("test_key".to_string()),
+            secret_access_key: Some("test_secret".to_string()),
+            endpoint_url: Some("http://127.0.0.1:9000".to_string()),
+            force_path_style: true,
+            ..Config::default()
+        };
+        let server = RustfsMcpServer::new(config).await.unwrap();
+
+        let ok = server
+            .presigned_post(Parameters(PresignedPostRequest {
+                bucket_name: "uploads".to_string(),
+                key: Some("docs/report.pdf".to_string()),
+                key_prefix: None,
+                content_type: Some("application/pdf".to_string()),
+                content_length_min: Some(1),
+                content_length_max: Some(100),
+                expires_in_secs: 3600,
+            }))
+            .await;
+        assert!(
+            ok.contains("✅ **Presigned POST policy generated!**"),
+            "{ok}"
+        );
+        assert!(
+            ok.contains("**S3 Location:** s3://uploads/docs/report.pdf"),
+            "{ok}"
+        );
+        assert!(
+            ok.contains("**Form action:**\n```\nhttp://127.0.0.1:9000/uploads\n```"),
+            "{ok}"
+        );
+        assert!(ok.contains("| `policy` | `"), "{ok}");
+        assert!(ok.contains("| `x-amz-signature` | `"), "{ok}");
+        assert!(
+            ok.contains("| `Content-Type` | `application/pdf` |"),
+            "{ok}"
+        );
+        assert!(
+            ok.contains("-F 'Content-Type=application/pdf' -F 'policy="),
+            "{ok}"
+        );
+        assert!(ok.contains("-F 'file=@<local-file>'"), "{ok}");
+        assert!(ok.contains("share it carefully"), "{ok}");
+        assert!(!ok.contains("key_prefix"), "{ok}");
+
+        // Prefix mode explains the ${filename} substitution.
+        let prefix = server
+            .presigned_post(Parameters(PresignedPostRequest {
+                bucket_name: "uploads".to_string(),
+                key: None,
+                key_prefix: Some("incoming/".to_string()),
+                content_type: None,
+                content_length_min: None,
+                content_length_max: None,
+                expires_in_secs: 3600,
+            }))
+            .await;
+        assert!(
+            prefix.contains("**S3 Location:** s3://uploads/incoming/*"),
+            "{prefix}"
+        );
+        assert!(prefix.contains("`incoming/${filename}`"), "{prefix}");
+
+        // The local validations surface as the tool's failure text.
+        let both = server
+            .presigned_post(Parameters(PresignedPostRequest {
+                bucket_name: "uploads".to_string(),
+                key: Some("a".to_string()),
+                key_prefix: Some("b/".to_string()),
+                content_type: None,
+                content_length_min: None,
+                content_length_max: None,
+                expires_in_secs: 3600,
+            }))
+            .await;
+        assert!(
+            both.contains("❌ **Failed to generate presigned POST policy"),
+            "{both}"
+        );
+        assert!(both.contains("mutually exclusive"), "{both}");
+
+        let clamped = server
+            .presigned_post(Parameters(PresignedPostRequest {
+                bucket_name: "uploads".to_string(),
+                key: Some("a".to_string()),
+                key_prefix: None,
+                content_type: None,
+                content_length_min: None,
+                content_length_max: None,
+                expires_in_secs: 999_999_999,
+            }))
+            .await;
+        assert!(
+            clamped.contains("was clamped to the allowed range of 1-604800 seconds"),
+            "{clamped}"
+        );
+    }
+
+    #[test]
     fn test_website_setters_are_annotated_destructive_and_idempotent() {
         // Both calls replace or remove the whole configuration of a bucket,
         // so repeating them converges on the same state.
@@ -8548,6 +8781,7 @@ mod tests {
         assert!(server.get_tool("upload_file").is_none());
         assert!(server.get_tool("delete_bucket").is_none());
         assert!(server.get_tool("presigned_url").is_none());
+        assert!(server.get_tool("presigned_post").is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]

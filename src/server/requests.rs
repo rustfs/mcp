@@ -1422,6 +1422,43 @@ fn default_presign_expiry() -> u64 {
     3600
 }
 
+/// Request payload for generating a presigned POST policy.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct PresignedPostRequest {
+    #[schemars(description = "Name of the S3 bucket")]
+    pub bucket_name: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Exact destination key the upload lands at; give key or key_prefix, not both"
+    )]
+    pub key: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Destination prefix: the upload may land at any key under it (the form's key field becomes prefix${filename}); give key or key_prefix, not both"
+    )]
+    pub key_prefix: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional content type the upload must send: the policy binds the form to exactly this Content-Type"
+    )]
+    pub content_type: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional smallest upload size in bytes the policy accepts, given together with content_length_max"
+    )]
+    pub content_length_min: Option<i64>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional largest upload size in bytes the policy accepts, given together with content_length_min"
+    )]
+    pub content_length_max: Option<i64>,
+    #[serde(default = "default_presign_expiry")]
+    #[schemars(
+        description = "Policy validity in seconds, clamped to 1-604800 (7 days maximum; default 3600)"
+    )]
+    pub expires_in_secs: u64,
+}
+
 /// Request payload for reading a bucket's CORS configuration.
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct GetBucketCorsRequest {
@@ -2508,6 +2545,33 @@ mod tests {
         .unwrap();
         assert_eq!(full.method, PresignMethod::Put);
         assert_eq!(full.expires_in_secs, 86400);
+    }
+
+    #[test]
+    fn test_presign_post_request_deserialization() {
+        let json = r#"{"bucket_name": "test-bucket", "key": "a/b.txt"}"#;
+        let request: PresignedPostRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(request.bucket_name, "test-bucket");
+        assert_eq!(request.key.as_deref(), Some("a/b.txt"));
+        assert!(request.key_prefix.is_none());
+        assert_eq!(request.expires_in_secs, 3600);
+
+        let full: PresignedPostRequest = serde_json::from_str(
+            r#"{
+            "bucket_name": "test-bucket",
+            "key_prefix": "uploads/",
+            "content_type": "application/pdf",
+            "content_length_min": 1,
+            "content_length_max": 1048576,
+            "expires_in_secs": 86400
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(full.key_prefix.as_deref(), Some("uploads/"));
+        assert_eq!(full.content_type.as_deref(), Some("application/pdf"));
+        assert_eq!(full.content_length_min, Some(1));
+        assert_eq!(full.content_length_max, Some(1_048_576));
+        assert_eq!(full.expires_in_secs, 86_400);
     }
 
     #[test]
