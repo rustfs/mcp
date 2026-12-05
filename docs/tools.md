@@ -1557,7 +1557,7 @@ Under `--read-only` this tool stays served (with `--enable-admin` set). The snap
 
 ### `admin_start_batch_job`
 
-Submit a batch job definition to the MinIO-compatible start-job endpoint.
+Submit a batch job definition to the MinIO-compatible start-job endpoint. The backend reads the original definition text line by line.
 
 **Parameters:**
 
@@ -1654,7 +1654,7 @@ A truncated page names its `next_marker` in the answer. Secret configuration val
 
 ### `admin_add_plugin_instance`
 
-Create or replace the configuration of one plugin instance (a notification or audit target): the PUT of the MinIO-compatible instance contract. Setting `enable: on` plus the target's fields installs the instance; the runtime picks it up and converges cluster-wide.
+Create or replace the configuration of one plugin instance (a notification or audit target): the PUT of the MinIO-compatible instance contract. Setting `enable: on` plus the target's fields installs the instance; the runtime picks it up and converges cluster-wide. The instance ID travels as a single path segment with literal colons separating its non-empty URL-safe components.
 
 **Parameters:**
 
@@ -1711,7 +1711,7 @@ Read the object data cache statistics: mode, disabled flag, entries against the 
 
 ### `admin_flush_object_data_cache`
 
-Flush the object data cache: everything, one bucket, or one object — the remediation for a poisoned cache entry short of a node restart.
+Flush the object data cache: everything, one bucket, or one object — the remediation for a poisoned cache entry short of a node restart. A whole-cache flush is refused on a server started with `--allowed-buckets` — it would clear entries of buckets outside the list — and an empty `bucket_name` or `object` is refused everywhere, because the backend reads an empty value as absent and would widen the flush.
 
 **Parameters:**
 

@@ -197,6 +197,17 @@ impl ToolGuard {
         }
     }
 
+    pub(super) fn unscoped_bucket_refusal(
+        &self,
+        name: &str,
+        bucket_provided: bool,
+    ) -> Option<String> {
+        (!bucket_provided
+            && self.allowed_buckets.is_some()
+            && matches!(name, "admin_export_bucket_metadata" | "admin_get_gateway_key_inventory" | "admin_flush_object_data_cache"))
+            .then(|| format!("The 'bucket_name' argument is required for '{name}' while --allowed-buckets is set."))
+    }
+
     /// Whether a registered tool should be advertised to MCP clients. A
     /// denied tool is never advertised, whichever other options are set: the
     /// denial applies on top of the admin gate, the bucket allowlist, and
@@ -288,26 +299,13 @@ impl ToolGuard {
             ));
         }
 
-        if self.allowed_buckets.is_some()
-            && matches!(
-                request.name.as_ref(),
-                "admin_export_bucket_metadata"
-                    | "admin_get_gateway_key_inventory"
-                    | "admin_flush_object_data_cache"
-            )
-            && request
-                .arguments
-                .as_ref()
-                .and_then(|arguments| arguments.get("bucket_name"))
-                .is_none_or(Value::is_null)
-        {
-            return Err(ErrorData::invalid_params(
-                format!(
-                    "The 'bucket_name' argument is required for '{}' while --allowed-buckets is set.",
-                    request.name
-                ),
-                None,
-            ));
+        let bucket_provided = request
+            .arguments
+            .as_ref()
+            .and_then(|arguments| arguments.get("bucket_name"))
+            .is_some_and(|bucket| !bucket.is_null());
+        if let Some(reason) = self.unscoped_bucket_refusal(&request.name, bucket_provided) {
+            return Err(ErrorData::invalid_params(reason, None));
         }
 
         if let (Some(allowed), Some(arguments)) =

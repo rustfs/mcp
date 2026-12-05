@@ -9059,8 +9059,12 @@ impl RustfsMcpServer {
             Ok(admin) => admin,
             Err(e) => return Self::admin_error("The admin API is not available", e),
         };
+        // The endpoint reads the raw body and looks for the top-level job
+        // type, so the definition travels as its original text: wrapping it
+        // in a JSON string would turn a multi-line YAML definition into one
+        // escaped line the line-based parser cannot read.
         let value = match admin
-            .post_yaml("/rustfs/admin/v3/start-job", &req.job_definition)
+            .post_text("/rustfs/admin/v3/start-job", &req.job_definition)
             .await
         {
             Ok(v) => v,
@@ -9513,6 +9517,12 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminGatewayKeyInventoryRequest>,
     ) -> String {
+        if let Some(reason) = self
+            .guard
+            .unscoped_bucket_refusal("admin_get_gateway_key_inventory", req.bucket_name.is_some())
+        {
+            return format!("❌ {reason}");
+        }
         let mut query = Vec::new();
         if let Some(bucket) = &req.bucket_name {
             let bucket = match Self::admin_bucket_segment(bucket) {
@@ -9727,6 +9737,12 @@ impl RustfsMcpServer {
                     Flushing one object requires `bucket_name` next to `object`; flush a whole \
                     bucket with `bucket_name` alone, or everything with no arguments."
                 .to_string();
+        }
+        if let Some(reason) = self
+            .guard
+            .unscoped_bucket_refusal("admin_flush_object_data_cache", req.bucket_name.is_some())
+        {
+            return format!("❌ {reason}");
         }
         let mut query = Vec::new();
         if let Some(bucket) = &req.bucket_name {
@@ -17960,7 +17976,10 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].method, "POST");
         assert_eq!(requests[0].target, "/rustfs/admin/v3/start-job");
-        assert_eq!(requests[0].header("content-type"), Some("application/yaml"));
+        assert_eq!(
+            requests[0].header("content-type"),
+            Some("text/plain; charset=utf-8")
+        );
         assert_eq!(requests[0].body, yaml.as_bytes());
     }
 
@@ -18099,6 +18118,42 @@ mod tests {
             requests[1].query("object"),
             Some("folder/photo + draft.jpg")
         );
+    }
+
+    #[tokio::test]
+    async fn test_admin_diagnostics_refuse_unscoped_handler_calls_with_an_allowlist() {
+        use crate::s3_client::fake_s3::{FakeS3, OK};
+
+        let endpoint = FakeS3::start(|_| OK);
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".into()),
+            secret_access_key: Some("secret".into()),
+            endpoint_url: Some(endpoint.endpoint().to_string()),
+            enable_admin: true,
+            allowed_buckets: vec!["media".into()],
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+        let inventory = server
+            .admin_get_gateway_key_inventory(Parameters(AdminGatewayKeyInventoryRequest {
+                bucket_name: None,
+                max_findings: None,
+            }))
+            .await;
+        let flush = server
+            .admin_flush_object_data_cache(Parameters(AdminFlushObjectDataCacheRequest {
+                bucket_name: None,
+                object: None,
+            }))
+            .await;
+        for output in [inventory, flush] {
+            assert!(
+                output.contains("bucket_name") && output.contains("--allowed-buckets"),
+                "{output}"
+            );
+        }
+        assert!(endpoint.requests().is_empty());
     }
 
     #[tokio::test]

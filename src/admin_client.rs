@@ -377,20 +377,22 @@ impl AdminClient {
         self.request("DELETE", path_and_query, Vec::new()).await
     }
 
-    /// Send a YAML definition as-is and parse a successful JSON response.
-    pub(crate) async fn post_yaml(&self, path_and_query: &str, body: &str) -> Result<Value> {
-        self.request_with_content_type(
-            "POST",
-            path_and_query,
-            "application/yaml",
-            body.as_bytes().to_vec(),
-        )
-        .await
-    }
-
     /// POST an admin path with no body and parse the JSON answer.
     pub async fn post_empty(&self, path_and_query: &str) -> Result<Value> {
         self.request("POST", path_and_query, Vec::new()).await
+    }
+
+    /// POST a plain-text body to an admin path and parse the JSON answer:
+    /// the batch-job route reads the definition as raw text, not as a JSON
+    /// value, so a multi-line YAML definition has to travel byte for byte.
+    pub async fn post_text(&self, path_and_query: &str, body: &str) -> Result<Value> {
+        self.request_with_content_type(
+            "POST",
+            path_and_query,
+            "text/plain; charset=utf-8",
+            body.as_bytes().to_vec(),
+        )
+        .await
     }
 
     /// DELETE an admin path with a JSON body and parse the JSON answer.
