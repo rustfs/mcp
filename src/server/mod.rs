@@ -5748,6 +5748,13 @@ impl RustfsMcpServer {
                 result_text.push_str(
                     "💡 Use these part numbers, ETags, and available checksums with complete_multipart_upload.",
                 );
+                if sse_customer_key.is_some()
+                    && parts.iter().any(|(_, checksum)| checksum.is_none())
+                {
+                    result_text.push_str(
+                        "\n\nFor a composite-checksum upload, use the checksum from upload_part or upload_part_copy for each part whose checksum is missing here.",
+                    );
+                }
 
                 info!("list_parts tool executed successfully");
                 result_text
@@ -8750,6 +8757,7 @@ mod tests {
             .list_parts_sse_tool(Parameters(serde_json::from_value(make(json!({}))).unwrap()))
             .await;
         assert!(list.contains("Found 2 uploaded part(s)"), "{list}");
+        assert!(list.contains("whose checksum is missing here"), "{list}");
         let complete = server
             .complete_multipart_upload_sse_tool(Parameters(
                 serde_json::from_value(make(json!({"parts":[

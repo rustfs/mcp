@@ -354,7 +354,7 @@ Permanently delete multiple objects (up to 1,000 per request) from an S3 bucket 
 
 ### `initiate_multipart_upload`
 
-Start a multipart upload for a large file and get an upload ID for the subsequent part tools. What belongs to the object as a whole — its headers, its server-side encryption, its tags, its checksum algorithm, its Object Lock record — is set here, when the object is created, and applies once the upload is completed. For SSE-C, provide the same destination key and algorithm when starting, uploading or copying parts, and completing. Provide them to `list_parts` if the backend requires them. Use an HTTPS endpoint for SSE-C.
+Start a multipart upload for a large file and get an upload ID for the subsequent part tools. What belongs to the object as a whole — its headers, its server-side encryption, its tags, its checksum algorithm, its Object Lock record — is set here, when the object is created, and applies once the upload is completed. For SSE-C, provide the same destination key and algorithm when starting, uploading or copying parts, and completing. Provide them to `list_parts` if the backend requires them. SSE-C multipart requests require HTTPS. Local testing can use HTTP with a loopback IP such as `127.0.0.1` or `[::1]`. This applies to both keys on multipart copies. Amazon S3 also requires SSE-C to be enabled on the bucket.
 
 **Parameters:**
 
@@ -416,6 +416,8 @@ Upload one part of a multipart upload by copying an existing object server-side.
 ### `list_parts`
 
 List the parts uploaded so far, including each part's ETag and checksum when the backend reports one.
+
+Some backends, including RustFS 1.0.7 for SSE-C uploads, can omit part checksums from this listing. For composite-checksum uploads, keep the digests from `upload_part` and `upload_part_copy` for completion.
 
 **Parameters:**
 

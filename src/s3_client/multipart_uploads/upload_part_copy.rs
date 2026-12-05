@@ -249,6 +249,9 @@ impl S3Client {
 
         let destination_sse =
             validate_sse_pair("sse_customer", destination_sse.0, destination_sse.1)?;
+        if source_encryption.is_some() || destination_sse.is_some() {
+            self.ensure_multipart_sse_transport()?;
+        }
         let mut request = self
             .client
             .upload_part_copy()

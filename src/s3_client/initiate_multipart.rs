@@ -49,6 +49,9 @@ impl S3Client {
         );
 
         let dates = validate_upload_options(&mut options)?;
+        if options.sse_customer_key.is_some() {
+            self.ensure_multipart_sse_transport()?;
+        }
         anyhow::ensure!(
             options.if_match.is_none() && options.if_none_match.is_none(),
             "Conditional writes with if_match or if_none_match use upload_file or upload_content."

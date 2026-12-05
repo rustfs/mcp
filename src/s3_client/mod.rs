@@ -106,6 +106,7 @@ use crate::config::Config;
 #[derive(Debug, Clone)]
 pub struct S3Client {
     client: Client,
+    multipart_sse_endpoint_allowed: bool,
 }
 
 impl S3Client {
@@ -159,8 +160,38 @@ impl S3Client {
 
         info!("S3 client initialized successfully");
 
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            multipart_sse_endpoint_allowed: multipart_sse_endpoint_allowed(
+                config.endpoint_url.as_deref(),
+            ),
+        })
     }
+
+    fn ensure_multipart_sse_transport(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.multipart_sse_endpoint_allowed,
+            "SSE-C multipart requests require an HTTPS endpoint or a loopback IP for local HTTP"
+        );
+        Ok(())
+    }
+}
+
+fn multipart_sse_endpoint_allowed(endpoint: Option<&str>) -> bool {
+    endpoint.is_none_or(|endpoint| {
+        let Ok(uri) = endpoint.parse::<http::Uri>() else {
+            return false;
+        };
+        match (uri.scheme_str(), uri.host()) {
+            (Some("https"), Some(_)) => true,
+            (Some("http"), Some(host)) => host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|address| address.is_loopback()),
+            _ => false,
+        }
+    })
 }
 
 /// Reject a part number outside the 1-10000 range S3 numbers parts in:
@@ -223,6 +254,7 @@ impl S3Client {
 
         Self {
             client: Client::from_conf(config),
+            multipart_sse_endpoint_allowed: multipart_sse_endpoint_allowed(Some(endpoint)),
         }
     }
 }
@@ -231,6 +263,129 @@ impl S3Client {
 mod tests {
     use super::*;
     use crate::s3_client::fake_s3::{Answer, FakeS3, OK};
+
+    #[test]
+    fn multipart_sse_requires_tls_for_custom_non_loopback_endpoints() {
+        assert!(multipart_sse_endpoint_allowed(None));
+        for endpoint in [
+            "https://storage.example:9000/s3",
+            "http://127.0.0.1:9000",
+            "http://[::1]:9000",
+        ] {
+            assert!(multipart_sse_endpoint_allowed(Some(endpoint)), "{endpoint}");
+        }
+        for endpoint in [
+            "http://storage.example",
+            "http://192.0.2.1:9000",
+            "http://127.0.0.1.example",
+            "http://localhost:9000",
+            "storage.example",
+        ] {
+            assert!(
+                !multipart_sse_endpoint_allowed(Some(endpoint)),
+                "{endpoint}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn multipart_sse_refuses_insecure_transport_before_any_request() {
+        let backend = FakeS3::start(|_| Answer::ok("<ListPartsResult/>"));
+        let mut client = S3Client::for_endpoint(backend.endpoint());
+        client.multipart_sse_endpoint_allowed = false;
+        let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let sse = (Some("AES256"), Some(key));
+        let errors = [
+            client
+                .initiate_multipart_upload(
+                    "bucket",
+                    "key",
+                    UploadFileOptions {
+                        sse_customer_algorithm: Some("AES256".into()),
+                        sse_customer_key: Some(key.into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap_err(),
+            client
+                .upload_part_with_sse(
+                    "unused",
+                    "bucket",
+                    "key",
+                    "id",
+                    1,
+                    UploadPartOptions::default(),
+                    sse,
+                )
+                .await
+                .unwrap_err(),
+            client
+                .upload_part_copy_with_encryption(
+                    "bucket", "key", "id", 1, "bucket", "source", None, None, None, None, sse,
+                )
+                .await
+                .unwrap_err(),
+            client
+                .upload_part_copy_with_source_encryption(
+                    "bucket", "key", "id", 1, "bucket", "source", None, None, sse.0, sse.1,
+                )
+                .await
+                .unwrap_err(),
+            client
+                .list_parts_with_sse("bucket", "key", "id", sse)
+                .await
+                .unwrap_err(),
+            client
+                .complete_multipart_upload_with_sse(
+                    "bucket",
+                    "key",
+                    "id",
+                    vec![(1, "etag".into(), None)],
+                    sse,
+                )
+                .await
+                .unwrap_err(),
+        ];
+        for error in errors {
+            let message = error.to_string();
+            assert!(message.contains("require an HTTPS endpoint"), "{message}");
+            assert!(!message.contains(key));
+        }
+        assert!(backend.requests().is_empty());
+        assert!(
+            client
+                .list_parts("bucket", "key", "id")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(backend.requests().len(), 1);
+    }
+
+    #[test]
+    fn multipart_sse_does_not_render_the_key_during_validation_or_debugging() {
+        const KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        const DIGEST: &str = "cLyPS3KoaSFGi/joRB3OUQ==";
+        let options = UploadFileOptions {
+            content_type: Some("application/octet-stream".into()),
+            sse_customer_algorithm: Some("AES256".into()),
+            sse_customer_key: Some(KEY.into()),
+            sse_customer_key_md5: Some(DIGEST.into()),
+            ..Default::default()
+        };
+        let debug = format!("{options:?}");
+        assert!(debug.contains("application/octet-stream"));
+        assert!(!debug.contains(KEY) && !debug.contains(DIGEST));
+        for prefix in ["sse_customer", "copy_source_sse_customer"] {
+            let Err(error) = validate_sse_pair(prefix, Some(KEY), None) else {
+                panic!("a half pair was accepted");
+            };
+            let message = error.to_string();
+            assert!(message.contains(prefix));
+            assert!(!message.contains(KEY));
+        }
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_fake_endpoint_round_trip() {

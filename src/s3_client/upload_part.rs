@@ -121,6 +121,9 @@ impl S3Client {
         sse: (Option<&str>, Option<&str>),
     ) -> Result<(UploadedPart, Option<Checksum>)> {
         let sse = super::validate_sse_pair("sse_customer", sse.0, sse.1)?;
+        if sse.is_some() {
+            self.ensure_multipart_sse_transport()?;
+        }
         info!(
             "Uploading part {} for multipart upload '{}': '{}' -> s3://{}/{}",
             part_number, upload_id, local_path, bucket_name, object_key
