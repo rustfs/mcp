@@ -30,10 +30,8 @@ pub(super) const BUCKET_ARGUMENT_FIELDS: [&str; 4] = [
     "target_bucket",
 ];
 
-/// Admin tools that only read but whose names carry no read verb prefix:
-/// observability, quota, temporary account, KMS, site replication, and
-/// heal / rebalance / pool status tools.
-const NAMED_ADMIN_READ_TOOLS: [&str; 27] = [
+/// Admin tools that only read but whose names carry no read verb prefix.
+const NAMED_ADMIN_READ_TOOLS: [&str; 32] = [
     "admin_server_info",
     "admin_storage_info",
     "admin_cluster_usage",
@@ -52,6 +50,11 @@ const NAMED_ADMIN_READ_TOOLS: [&str; 27] = [
     "admin_site_replication_status",
     "admin_site_replication_metainfo",
     "admin_site_replication_repair_status",
+    "admin_bucket_durability",
+    "admin_on_demand_migration_status",
+    "admin_integrity_readiness",
+    "admin_integrity_inventory",
+    "admin_integrity_job_status",
     "admin_temporary_account_info",
     "admin_background_heal_status",
     "admin_heal_mrf",
@@ -183,6 +186,8 @@ impl ToolGuard {
             "admin_site_replication_resync" | "admin_site_replication_repair"
         ) {
             Some("this whole-site operation cannot be restricted to allowed buckets.")
+        } else if name == "admin_import_bucket_metadata" {
+            Some("the archive can affect buckets outside the allowlist.")
         } else if manages_credentials(name) {
             Some(
                 "the credentials it issues, sets, or exposes can be used independently of the bucket allowlist.",
@@ -279,6 +284,20 @@ impl ToolGuard {
                     "The '{}' tool is disabled while --allowed-buckets is set: {reason}",
                     request.name
                 ),
+                None,
+            ));
+        }
+
+        if self.allowed_buckets.is_some()
+            && request.name == "admin_export_bucket_metadata"
+            && request
+                .arguments
+                .as_ref()
+                .and_then(|arguments| arguments.get("bucket_name"))
+                .is_none_or(Value::is_null)
+        {
+            return Err(ErrorData::invalid_params(
+                "The 'bucket_name' argument is required for bucket metadata export while --allowed-buckets is set.",
                 None,
             ));
         }
@@ -544,7 +563,7 @@ mod tests {
     /// `admin_` prefix counts as a read for `--read-only`, so a tool that
     /// changes something has to be named here — or start with `add_`,
     /// `delete_`, or `set_`, which the guard reads as a change too.
-    const CHANGING_ADMIN_TOOLS: [&str; 49] = [
+    const CHANGING_ADMIN_TOOLS: [&str; 58] = [
         "admin_add_user",
         "admin_delete_user",
         "admin_set_user_policy",
@@ -570,6 +589,15 @@ mod tests {
         "admin_remove_notification_target",
         "admin_set_audit_target",
         "admin_remove_audit_target",
+        "admin_export_bucket_metadata",
+        "admin_import_bucket_metadata",
+        "admin_recover_orphaned_bucket",
+        "admin_set_bucket_etag",
+        "admin_delete_bucket_etag",
+        "admin_on_demand_migrate",
+        "admin_on_demand_backfill",
+        "admin_integrity_job_create",
+        "admin_integrity_job_control",
         "admin_site_replication_resync",
         "admin_site_replication_repair",
         "admin_kms_create_key",
@@ -636,8 +664,8 @@ mod tests {
             );
         }
         // Reads and changes together: the admin surface of this release.
-        assert_eq!(admin_tools.len(), 97);
-        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 49);
+        assert_eq!(admin_tools.len(), 113);
+        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 58);
     }
 
     /// `--denied-tools` hides and refuses exactly the tools it names, in an
@@ -783,6 +811,75 @@ mod tests {
             .unwrap_err()
             .message;
         assert!(error.contains("--allowed-buckets"), "{error}");
+    }
+
+    #[test]
+    fn test_bucket_metadata_archives_respect_read_only_and_bucket_allowlist() {
+        let router = RustfsMcpServer::tool_router();
+        let export = router.get("admin_export_bucket_metadata").unwrap();
+        let import = router.get("admin_import_bucket_metadata").unwrap();
+        let readonly = ToolGuard::new(true, true, Vec::new(), Vec::new());
+        assert!(!readonly.is_tool_visible(export));
+        let export_args = arguments(&[("file_path", "archive.zip"), ("bucket_name", "prod-data")]);
+        let error = readonly
+            .check_request(&request(export.name.as_ref(), Some(export_args.clone())))
+            .unwrap_err()
+            .message;
+        assert!(error.contains("--read-only"), "{error}");
+
+        let restricted = ToolGuard::new(false, true, vec!["prod-data".into()], Vec::new());
+        assert!(restricted.is_tool_visible(export));
+        assert!(!restricted.is_tool_visible(import));
+        assert!(
+            restricted
+                .check_request(&request(export.name.as_ref(), Some(export_args)))
+                .is_ok()
+        );
+        for args in [
+            None,
+            Some(arguments(&[("file_path", "archive.zip")])),
+            Some(
+                serde_json::from_value(json!({"file_path":"archive.zip", "bucket_name":null}))
+                    .unwrap(),
+            ),
+        ] {
+            let error = restricted
+                .check_request(&request(export.name.as_ref(), args))
+                .unwrap_err()
+                .message;
+            assert!(
+                error.contains("bucket_name") && error.contains("--allowed-buckets"),
+                "{error}"
+            );
+        }
+        let outside = arguments(&[
+            ("file_path", "archive.zip"),
+            ("bucket_name", "outside-scope"),
+        ]);
+        let error = restricted
+            .check_request(&request(export.name.as_ref(), Some(outside)))
+            .unwrap_err()
+            .message;
+        assert!(error.contains("outside-scope"), "{error}");
+
+        let file = arguments(&[("file_path", "archive.zip")]);
+        let error = restricted
+            .check_request(&request(import.name.as_ref(), Some(file.clone())))
+            .unwrap_err()
+            .message;
+        assert!(
+            error.contains("--allowed-buckets") && error.contains("archive"),
+            "{error}"
+        );
+        let unrestricted = ToolGuard::new(false, true, Vec::new(), Vec::new());
+        for tool in [export, import] {
+            assert!(unrestricted.is_tool_visible(tool));
+            assert!(
+                unrestricted
+                    .check_request(&request(tool.name.as_ref(), Some(file.clone())))
+                    .is_ok()
+            );
+        }
     }
 
     #[test]
