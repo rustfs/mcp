@@ -1,4 +1,4 @@
-# RustFS MCP Server — Complete Tools Reference (108 Tools)
+# RustFS MCP Server — Complete Tools Reference (109 Tools)
 
 <p>
   <a href="../README.md">← Back to README (English)</a> ·
@@ -12,7 +12,7 @@
   <a href="./i18n/README.ar.md">العربية</a>
 </p>
 
-This reference documents all **108 tools** (80 S3-compatible, 28 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
+This reference documents all **109 tools** (81 S3-compatible, 28 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
 
 ## MCP Tool Safety Annotations
 
@@ -37,7 +37,7 @@ Every tool carries MCP tool annotations that clients can use to decide which cal
 - **[Request Payment](#request-payment)** (2): [`get_bucket_request_payment`](#get_bucket_request_payment), [`put_bucket_request_payment`](#put_bucket_request_payment)
 - **[Transfer Acceleration](#transfer-acceleration)** (2): [`get_bucket_accelerate_configuration`](#get_bucket_accelerate_configuration), [`put_bucket_accelerate_configuration`](#put_bucket_accelerate_configuration)
 - **[Bucket Ownership Controls](#bucket-ownership-controls)** (3): [`get_bucket_ownership_controls`](#get_bucket_ownership_controls), [`put_bucket_ownership_controls`](#put_bucket_ownership_controls), [`delete_bucket_ownership_controls`](#delete_bucket_ownership_controls)
-- **[Temporary Credentials (STS)](#temporary-credentials-sts)** (1): [`assume_role`](#assume_role)
+- **[Temporary Credentials (STS)](#temporary-credentials-sts)** (2): [`assume_role`](#assume_role), [`assume_role_with_web_identity`](#assume_role_with_web_identity)
 - **[Admin (RustFS, behind --enable-admin)](#admin-rustfs-behind---enable-admin)** (6): [`admin_server_info`](#admin_server_info), [`admin_storage_info`](#admin_storage_info), [`admin_cluster_usage`](#admin_cluster_usage), [`admin_runtime_capabilities`](#admin_runtime_capabilities), [`admin_bucket_usage`](#admin_bucket_usage), [`admin_account_info`](#admin_account_info)
 - **[Admin IAM (RustFS, behind --enable-admin)](#admin-iam-rustfs-behind---enable-admin)** (14): [`admin_list_users`](#admin_list_users), [`admin_get_user`](#admin_get_user), [`admin_add_user`](#admin_add_user), [`admin_delete_user`](#admin_delete_user), [`admin_set_user_policy`](#admin_set_user_policy), [`admin_list_groups`](#admin_list_groups), [`admin_get_group`](#admin_get_group), [`admin_list_policies`](#admin_list_policies), [`admin_get_policy`](#admin_get_policy), [`admin_add_policy`](#admin_add_policy), [`admin_delete_policy`](#admin_delete_policy), [`admin_add_service_account`](#admin_add_service_account), [`admin_list_service_accounts`](#admin_list_service_accounts), [`admin_delete_service_account`](#admin_delete_service_account)
 - **[Admin Bucket Management (RustFS, behind --enable-admin)](#admin-bucket-management-rustfs-behind---enable-admin)** (8): [`admin_get_bucket_quota`](#admin_get_bucket_quota), [`admin_set_bucket_quota`](#admin_set_bucket_quota), [`admin_delete_bucket_quota`](#admin_delete_bucket_quota), [`admin_bucket_quota_stats`](#admin_bucket_quota_stats), [`admin_list_remote_targets`](#admin_list_remote_targets), [`admin_list_notification_targets`](#admin_list_notification_targets), [`admin_list_notification_arns`](#admin_list_notification_arns), [`admin_list_tiers`](#admin_list_tiers)
@@ -1117,6 +1117,22 @@ The session policy is checked before anything is sent. RustFS takes `Version` `2
 - `policy` (object, optional): Inline session policy as a JSON policy document that narrows the credentials below the caller's own permissions: `Version` `2012-10-17` and a `Statement` array (a single statement object is accepted), at most 2048 characters as sent
 
 **WARNING: Anyone holding the credentials can use the bucket as this caller until they expire — share them carefully!**
+
+### `assume_role_with_web_identity`
+
+Mint temporary STS credentials with `AssumeRoleWithWebIdentity`: an OIDC web identity token (a JWT) is the authentication, and the credentials carry the identity it proves — narrowed by an inline session policy when one is given, which RustFS enforces on every later call made with them — until they expire. Pass them to another `rustfs-mcp` instance with `--session-token`, or to any S3 client, without embedding the long-lived credentials or the token. Like `assume_role`, this talks to the STS query API on the storage backend's S3 endpoint; RustFS verifies the token against its configured OIDC provider and answers the pinned AWS XML. The tool is not served in read-only mode, and is refused on a server started with `--allowed-buckets`: the credentials it mints carry the token identity's permissions, not the allowlist.
+
+The session policy follows the same rules as for `assume_role` and is checked before anything is sent: `Version` `2012-10-17` only, a `Statement` array, no other top-level key than `Id`, at most 2048 characters as sent — a policy without a statement, with an empty `Version`, or with an unknown top-level key is refused locally. The role ARN and session name are sent for the AWS STS shape; RustFS derives the identity from the token and ignores them (AWS STS requires a real role ARN and reads the session name).
+
+**Parameters:**
+
+- `web_identity_token` (string): OIDC web identity token (a JWT) whose identity the credentials carry; RustFS verifies it against its configured OIDC provider
+- `duration_seconds` (number, optional): Validity of the credentials in seconds, 900-43200 (default: 3600); a value outside this window is refused
+- `role_arn` (string, optional): Role ARN to assume, e.g. `arn:aws:iam::123456789012:role/probe` (sent for the AWS STS shape; RustFS derives the identity from the token)
+- `role_session_name` (string, optional): Session name attached to the credentials (default: `rustfs-mcp`)
+- `policy` (object, optional): Inline session policy as a JSON policy document that narrows the credentials below the identity's own permissions: `Version` `2012-10-17` and a `Statement` array (a single statement object is accepted), at most 2048 characters as sent
+
+**WARNING: Anyone holding the credentials can use the bucket as the identity the token proves until they expire — share them carefully!**
 ---
 
 ## Admin (RustFS, behind --enable-admin)

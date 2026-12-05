@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Added
+
+- `assume_role_with_web_identity`: temporary STS credentials minted from an OIDC web identity token, valid for 15 minutes to 12 hours and optionally narrowed by an inline session policy. The token is the authentication: RustFS verifies it against its configured OIDC provider and derives the identity from it, while the role ARN and session name are sent for the AWS STS shape. The session policy is validated before it is sent with the same rules as `assume_role`, and like `assume_role` the tool is hidden under `--read-only` and refused on a server started with `--allowed-buckets`
+
 ### Dependencies
 
 - Widen the direct `http` requirement to `1.6`, the version the AWS SDK stack already resolves to; `cargo update` and `cargo upgrade` report every other dependency current, and the lockfile is unchanged

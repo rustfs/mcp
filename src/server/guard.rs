@@ -61,7 +61,10 @@ pub(super) fn is_admin_tool(name: &str) -> bool {
 fn manages_credentials(name: &str) -> bool {
     matches!(
         name,
-        "assume_role" | "admin_add_service_account" | "admin_add_user"
+        "assume_role"
+            | "assume_role_with_web_identity"
+            | "admin_add_service_account"
+            | "admin_add_user"
     )
 }
 
@@ -505,7 +508,12 @@ mod tests {
     fn test_bucket_allowlist_refuses_credential_management_tools() {
         let router = RustfsMcpServer::tool_router();
         let guard = ToolGuard::new(false, true, vec!["prod-data".to_string()]);
-        for name in ["assume_role", "admin_add_service_account", "admin_add_user"] {
+        for name in [
+            "assume_role",
+            "assume_role_with_web_identity",
+            "admin_add_service_account",
+            "admin_add_user",
+        ] {
             let error = guard
                 .check_request(&request(name, None))
                 .unwrap_err()
