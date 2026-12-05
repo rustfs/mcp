@@ -71,7 +71,7 @@ aws-sdk-sts = { version = "1.130.0", default-features = false, features = ["defa
 # SigV4 signing for the admin API (RustFS-only JSON surface)
 aws-sigv4 = "1.6.6"
 aws-credential-types = "1.3.1"
-http = "1.1"
+http = "1.6"
 urlencoding = "2.1"
 # The admin API rides on the SDK's own HTTP client (already in the tree for the S3 and STS clients)
 aws-smithy-runtime-api = { version = "1.22.1", default-features = false, features = ["client", "http-1x"] }

@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Dependencies
+
+- Widen the direct `http` requirement to `1.6`, the version the AWS SDK stack already resolves to; `cargo update` and `cargo upgrade` report every other dependency current, and the lockfile is unchanged
+
 ## 0.9.3 - 2026-12-05
 
 This release adds 29 tools for a total of 108 across 21 domains. The RustFS admin API adds 28 tools behind `--enable-admin`, and `assume_role` creates temporary STS credentials. The release expands SSE-C support, multipart checksums, Object Lock at write time, conditional reads, and listing options. It also applies the bucket allowlist to tools that issue credentials or set user secrets.
