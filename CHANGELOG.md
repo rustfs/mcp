@@ -23,6 +23,7 @@ This release adds 29 tools for a total of 108 across 21 domains. The RustFS admi
 - `initiate_multipart_upload` (#95) carries the object record: `checksum_algorithm`, the Object Lock trio, `website_redirect_location`, and `expires`; `upload_part` takes `checksum_algorithm`, so a multipart upload declared with a checksum algorithm completes (RustFS refuses a part of such an upload that carries no matching checksum)
 - SSE-C on `head_object`, `copy_object` — a source pair that decrypts what is read and a destination pair that encrypts what is stored — and `upload_part_copy` (#99)
 - SSE-C on `get_object_attributes` and `select_object_content`. Both validate the algorithm and customer key and compute the key MD5 locally. Attribute requests send the pair on every page (#102, #103)
+- SSE-C multipart uploads end to end (#105): `initiate_multipart_upload`, `upload_part`, `upload_part_copy`, `list_parts`, and `complete_multipart_upload` take the destination customer key (the MD5 computed locally), so a large object can be assembled under one customer key. SSE-C multipart requests require an HTTPS endpoint or a loopback address for local HTTP, upload keys are redacted from `Debug` output, and `list_parts` validates the pagination entries and markers a backend returns
 - The `--log-level` default now names this crate's target (`rustfs_mcp=info`): a server started without the option logs its own `info` lines again (the old default named a former crate name and matched nothing) (#98)
 
 ### Changed
