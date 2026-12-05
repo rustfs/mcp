@@ -70,6 +70,14 @@ impl S3Client {
         let buckets: Vec<BucketInfo> = response
             .buckets()
             .iter()
+            // Some S3-compatible servers (including RustFS) accept the
+            // query parameter but return every accessible bucket.
+            .filter(|bucket| {
+                options
+                    .prefix
+                    .as_deref()
+                    .is_none_or(|prefix| bucket.name().is_some_and(|name| name.starts_with(prefix)))
+            })
             .map(|bucket| {
                 let name = bucket.name().unwrap_or("unknown").to_string();
                 let creation_date = bucket.creation_date().map(|dt| {
@@ -111,7 +119,7 @@ mod backend_tests {
         let endpoint = FakeS3::start(|_| {
             Answer::ok(
                 "<ListAllMyBucketsResult>\
-                 <Buckets><Bucket><Name>prod-a</Name></Bucket></Buckets>\
+                 <Buckets><Bucket><Name>prod-a</Name></Bucket><Bucket><Name>other</Name></Bucket></Buckets>\
                  <ContinuationToken>next-page-token</ContinuationToken>\
                  </ListAllMyBucketsResult>",
             )

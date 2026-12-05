@@ -31,8 +31,8 @@ pub(super) fn payer_note(payer: BucketPayer) -> String {
              cover the request and data-transfer charges, and anonymous access to the bucket is \
              disabled while requester pays is set. Storage backends that only store the setting \
              leave both unchanged: RustFS (1.0.7) stores it without charging callers or disabling \
-             anonymous access, so restrict access there with a bucket policy (put_bucket_policy) \
-             or with ACLs (put_bucket_acl)."
+             anonymous access. To restrict access on RustFS, update the bucket policy \
+             (put_bucket_policy); canned ACLs are not enforced."
                 .to_string()
         }
     }
@@ -50,7 +50,8 @@ mod tests {
         assert!(requester.starts_with("On AWS S3, requests to this bucket cost the callers"));
         assert!(requester.contains("RustFS (1.0.7) stores it without charging callers"));
         assert!(requester.contains("put_bucket_policy"));
-        assert!(requester.contains("put_bucket_acl"));
+        assert!(requester.contains("canned ACLs are not enforced"));
+        assert!(!requester.contains("put_bucket_acl"));
 
         let owner = payer_note(BucketPayer::BucketOwner);
         assert!(owner.starts_with("The bucket owner pays for the requests to this bucket"));
