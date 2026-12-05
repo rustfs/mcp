@@ -15154,7 +15154,7 @@ mod tests {
     /// and the allowlist gates the unscoped inventory and flush.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_admin_diag_tools_refuse_and_serialize_the_reviewed_shapes() {
-        use crate::s3_client::fake_s3::{Answer, FakeS3, OK};
+        use crate::s3_client::fake_s3::{FakeS3, OK};
         use crate::server::requests::{
             AdminAddPluginInstanceRequest, AdminFlushObjectDataCacheRequest,
             AdminGatewayKeyInventoryRequest, AdminPluginKeyValue, AdminStartBatchJobRequest,
