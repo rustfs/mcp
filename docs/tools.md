@@ -1390,7 +1390,7 @@ Enable or disable a group. A disabled group's members lose what the group's poli
 
 ### `admin_export_iam`
 
-Export the whole IAM state as a ZIP archive saved to a local file: policies, users with their secret keys, groups, service accounts, and the policy mappings. Nothing is truncated - the archive reaches the file exactly as the server produced it, however large.
+Export the whole IAM state as a ZIP archive saved to a local file: policies, users with their secret keys, groups, service accounts, and the policy mappings. Nothing is truncated - the archive reaches the file exactly as the server produced it, however large. Although the tool only reads from the storage, a server started with `--read-only` refuses it: the export writes to the local filesystem, like `get_object` in download mode.
 
 **WARNING: The archive carries every user's and service account's secret key. Store it where only admins can read it.**
 

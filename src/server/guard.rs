@@ -192,6 +192,19 @@ impl ToolGuard {
                     None,
                 ));
             }
+
+            // admin_export_iam is a read of the IAM state, but it writes the
+            // export archive to a local path and the archive carries every
+            // user's secret key: like `get_object` in download mode, it is
+            // blocked under --read-only even though the tool reads.
+            if request.name == "admin_export_iam" {
+                return Err(ErrorData::invalid_params(
+                    "The server runs in read-only mode (--read-only): 'admin_export_iam' \
+                     writes the IAM export archive to the local filesystem, and the archive \
+                     carries every user's secret key, so it is disabled.",
+                    None,
+                ));
+            }
         }
 
         if self.allowed_buckets.is_some() && manages_credentials(&request.name) {
@@ -349,6 +362,17 @@ mod tests {
         assert!(download_err.contains("download"), "{download_err}");
         assert!(download_err.contains("read-only mode"), "{download_err}");
 
+        // admin_export_iam reads the IAM state but writes it to a local file,
+        // so a read-only server refuses it like get_object in download mode.
+        // The admin gate runs first, so this guard serves the admin tools.
+        let admin_read_only = ToolGuard::new(true, true, Vec::new());
+        let export_err = admin_read_only
+            .check_request(&request("admin_export_iam", None))
+            .unwrap_err()
+            .message;
+        assert!(export_err.contains("admin_export_iam"), "{export_err}");
+        assert!(export_err.contains("read-only mode"), "{export_err}");
+
         for tool in [
             "upload_file",
             "delete_object",
@@ -387,9 +411,14 @@ mod tests {
                     guard.is_tool_visible(&tool),
                     "read-only tool '{name}' must remain visible under --read-only"
                 );
-                assert!(
+                // admin_export_iam stays visible but its call is refused: it
+                // writes the archive to the local filesystem (see above).
+                let refused_on_call = name == "admin_export_iam";
+                assert_eq!(
                     guard.check_request(&request(name, None)).is_ok(),
-                    "read-only tool '{name}' must be allowed under --read-only"
+                    !refused_on_call,
+                    "read-only tool '{name}' must be allowed under --read-only unless it \
+                     writes locally"
                 );
             } else if name == "get_object" {
                 assert!(guard.is_tool_visible(&tool));
