@@ -53,6 +53,32 @@ pub struct ListObjectsRequest {
     pub fetch_owner: bool,
 }
 
+/// Request payload for the legacy ListObjects V1 listing of a bucket,
+/// whose pages continue on a key marker instead of a continuation token.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct ListObjectsV1Request {
+    #[schemars(description = "Name of the S3 bucket")]
+    pub bucket_name: String,
+    #[serde(default)]
+    #[schemars(description = "Optional prefix to filter objects")]
+    pub prefix: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional character used to group keys, e.g. '/' for directory-style browsing (returns common prefixes as Directories)"
+    )]
+    pub delimiter: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional maximum number of keys to return per page (1-1000, default 1000)"
+    )]
+    pub max_keys: Option<i32>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional key to start listing after: the marker of the previous page (default: the start of the listing)"
+    )]
+    pub marker: Option<String>,
+}
+
 /// Request payload for listing the accessible buckets.
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct ListBucketsRequest {
@@ -613,7 +639,12 @@ pub struct GetObjectRequest {
     pub version_id: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Optional byte range to read - one range per request: 'bytes=0-1023', 'bytes=1024-' (to the end), or 'bytes=-1024' (the last 1024 bytes); partial read, supported in both modes"
+        description = "Optional part number (1-10000) to read one part of a multipart object instead of the whole object (both modes); mutually exclusive with range; anything outside 1-10000 fails locally"
+    )]
+    pub part_number: Option<i32>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional byte range to read - one range per request: 'bytes=0-1023', 'bytes=1024-' (to the end), or 'bytes=-1024' (the last 1024 bytes); partial read, supported in both modes; mutually exclusive with part_number"
     )]
     pub range: Option<String>,
     #[serde(default)]
@@ -692,6 +723,7 @@ impl GetObjectRequest {
     pub(super) fn take_s3_options(&mut self) -> GetObjectOptions {
         GetObjectOptions {
             version_id: self.version_id.take(),
+            part_number: self.part_number,
             // Both modes display the requested range in their result.
             range: self.range.clone(),
             if_modified_since: self.if_modified_since.take(),
@@ -728,6 +760,22 @@ fn default_operation_mode() -> GetObjectMode {
 }
 fn default_max_content_size() -> usize {
     1024 * 1024
+}
+
+/// Request payload for fetching the torrent file of an object.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct GetObjectTorrentRequest {
+    #[schemars(description = "Name of the S3 bucket")]
+    pub bucket_name: String,
+    #[schemars(description = "S3 object key (path/filename in the bucket)")]
+    pub object_key: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional version ID to fetch the torrent of a specific version (default: the current version)"
+    )]
+    pub version_id: Option<String>,
+    #[schemars(description = "Local file path the torrent file is written to")]
+    pub local_path: String,
 }
 
 /// Request payload for reading a bucket's logging configuration.
@@ -1142,6 +1190,11 @@ pub struct HeadObjectRequest {
     pub part_number: Option<i32>,
     #[serde(default)]
     #[schemars(
+        description = "Ask the storage backend to report the checksums the version was stored with (default false); the answer lists the Base64 checksum values and how part-level checksums combine when the backend provides them"
+    )]
+    pub checksum_mode: bool,
+    #[serde(default)]
+    #[schemars(
         description = "Optional ETag; the read succeeds only if the object's ETag matches (412 PreconditionFailed otherwise)"
     )]
     pub if_match: Option<String>,
@@ -1367,6 +1420,43 @@ fn default_presign_method() -> PresignMethod {
 }
 fn default_presign_expiry() -> u64 {
     3600
+}
+
+/// Request payload for generating a presigned POST policy.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct PresignedPostRequest {
+    #[schemars(description = "Name of the S3 bucket")]
+    pub bucket_name: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Exact destination key the upload lands at; give key or key_prefix, not both"
+    )]
+    pub key: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Destination prefix: the upload may land at any key under it (the form's key field becomes prefix${filename}); give key or key_prefix, not both"
+    )]
+    pub key_prefix: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional content type the upload must send: the policy binds the form to exactly this Content-Type"
+    )]
+    pub content_type: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional smallest upload size in bytes the policy accepts, given together with content_length_max"
+    )]
+    pub content_length_min: Option<i64>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional largest upload size in bytes the policy accepts, given together with content_length_min"
+    )]
+    pub content_length_max: Option<i64>,
+    #[serde(default = "default_presign_expiry")]
+    #[schemars(
+        description = "Policy validity in seconds, clamped to 1-604800 (7 days maximum; default 3600)"
+    )]
+    pub expires_in_secs: u64,
 }
 
 /// Request payload for reading a bucket's CORS configuration.
@@ -1655,6 +1745,7 @@ mod tests {
             bucket_name: "test-bucket".to_string(),
             object_key: "test-key".to_string(),
             version_id: None,
+            part_number: None,
             range: None,
             if_match: None,
             if_none_match: None,
@@ -1691,6 +1782,7 @@ mod tests {
             bucket_name: "test-bucket".to_string(),
             object_key: "test-key".to_string(),
             version_id: Some("version123".to_string()),
+            part_number: Some(2),
             range: Some("bytes=0-1023".to_string()),
             if_match: None,
             if_none_match: None,
@@ -1716,6 +1808,7 @@ mod tests {
         assert_eq!(request.bucket_name, deserialized.bucket_name);
         assert_eq!(request.object_key, deserialized.object_key);
         assert_eq!(request.version_id, deserialized.version_id);
+        assert_eq!(request.part_number, deserialized.part_number);
         assert_eq!(request.range, deserialized.range);
         assert_eq!(request.if_modified_since, deserialized.if_modified_since);
         assert_eq!(request.mode, deserialized.mode);
@@ -1734,6 +1827,7 @@ mod tests {
         assert_eq!(request.bucket_name, "test-bucket");
         assert_eq!(request.object_key, "test-key");
         assert!(request.version_id.is_none());
+        assert!(request.part_number.is_none());
         assert!(request.range.is_none());
         assert!(request.if_modified_since.is_none());
         assert!(request.if_unmodified_since.is_none());
@@ -1746,6 +1840,69 @@ mod tests {
     fn test_default_functions() {
         assert_eq!(default_operation_mode(), GetObjectMode::Read);
         assert_eq!(default_max_content_size(), 1024 * 1024);
+    }
+
+    #[test]
+    fn test_list_objects_v1_request_deserialization() {
+        let full: ListObjectsV1Request = serde_json::from_str(
+            r#"{
+            "bucket_name": "legacy",
+            "prefix": "reports/",
+            "delimiter": "/",
+            "max_keys": 10,
+            "marker": "reports/entry-9"
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(full.bucket_name, "legacy");
+        assert_eq!(full.prefix.as_deref(), Some("reports/"));
+        assert_eq!(full.delimiter.as_deref(), Some("/"));
+        assert_eq!(full.max_keys, Some(10));
+        assert_eq!(full.marker.as_deref(), Some("reports/entry-9"));
+
+        let minimal: ListObjectsV1Request =
+            serde_json::from_str(r#"{"bucket_name": "legacy"}"#).unwrap();
+        assert!(minimal.prefix.is_none());
+        assert!(minimal.delimiter.is_none());
+        assert!(minimal.max_keys.is_none());
+        assert!(minimal.marker.is_none());
+    }
+
+    #[test]
+    fn test_get_object_torrent_request_deserialization() {
+        let request: GetObjectTorrentRequest = serde_json::from_str(
+            r#"{
+            "bucket_name": "b",
+            "object_key": "docs/release.iso",
+            "version_id": "v1",
+            "local_path": "/tmp/release.iso.torrent"
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(request.bucket_name, "b");
+        assert_eq!(request.object_key, "docs/release.iso");
+        assert_eq!(request.version_id.as_deref(), Some("v1"));
+        assert_eq!(request.local_path, "/tmp/release.iso.torrent");
+
+        let minimal: GetObjectTorrentRequest = serde_json::from_str(
+            r#"{"bucket_name": "b", "object_key": "k", "local_path": "/tmp/k.torrent"}"#,
+        )
+        .unwrap();
+        assert!(minimal.version_id.is_none());
+    }
+
+    #[test]
+    fn test_head_object_request_checksum_mode_defaults_to_false() {
+        let minimal: HeadObjectRequest =
+            serde_json::from_str(r#"{"bucket_name": "b", "object_key": "k"}"#).unwrap();
+        assert!(!minimal.checksum_mode);
+        assert!(minimal.part_number.is_none());
+
+        let with_checksums: HeadObjectRequest = serde_json::from_str(
+            r#"{"bucket_name": "b", "object_key": "k", "checksum_mode": true}"#,
+        )
+        .unwrap();
+        assert!(with_checksums.checksum_mode);
     }
 
     #[test]
@@ -2388,6 +2545,33 @@ mod tests {
         .unwrap();
         assert_eq!(full.method, PresignMethod::Put);
         assert_eq!(full.expires_in_secs, 86400);
+    }
+
+    #[test]
+    fn test_presign_post_request_deserialization() {
+        let json = r#"{"bucket_name": "test-bucket", "key": "a/b.txt"}"#;
+        let request: PresignedPostRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(request.bucket_name, "test-bucket");
+        assert_eq!(request.key.as_deref(), Some("a/b.txt"));
+        assert!(request.key_prefix.is_none());
+        assert_eq!(request.expires_in_secs, 3600);
+
+        let full: PresignedPostRequest = serde_json::from_str(
+            r#"{
+            "bucket_name": "test-bucket",
+            "key_prefix": "uploads/",
+            "content_type": "application/pdf",
+            "content_length_min": 1,
+            "content_length_max": 1048576,
+            "expires_in_secs": 86400
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(full.key_prefix.as_deref(), Some("uploads/"));
+        assert_eq!(full.content_type.as_deref(), Some("application/pdf"));
+        assert_eq!(full.content_length_min, Some(1));
+        assert_eq!(full.content_length_max, Some(1_048_576));
+        assert_eq!(full.expires_in_secs, 86_400);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-# RustFS MCP Server — Complete Tools Reference (109 Tools)
+# RustFS MCP Server — Complete Tools Reference (112 Tools)
 
 <p>
   <a href="../README.md">← Back to README (English)</a> ·
@@ -12,16 +12,16 @@
   <a href="./i18n/README.ar.md">العربية</a>
 </p>
 
-This reference documents all **109 tools** (81 S3-compatible, 28 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
+This reference documents all **112 tools** (84 S3-compatible, 28 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
 
 ## MCP Tool Safety Annotations
 
-Every tool carries MCP tool annotations that clients can use to decide which calls need confirmation. Tools that only read (`list_*`, `head_*`, `get_*`) set `readOnlyHint`. Tools that overwrite or delete data set `destructiveHint`, and tools that can be repeated safely set `idempotentHint`. Upload, copy, and delete tools do not claim idempotency: with bucket versioning enabled, a repeated call adds another object version or delete marker. `get_object` is deliberately not marked read-only because its `download` mode writes to the local file system.
+Every tool carries MCP tool annotations that clients can use to decide which calls need confirmation. Tools that only read (`list_*`, `head_*`, `get_*`) set `readOnlyHint`. Tools that overwrite or delete data set `destructiveHint`, and tools that can be repeated safely set `idempotentHint`. Upload, copy, and delete tools do not claim idempotency: with bucket versioning enabled, a repeated call adds another object version or delete marker. `get_object` is deliberately not marked read-only because its `download` mode writes to the local file system. `get_object_torrent` is not marked read-only for the same reason: it writes a caller-chosen local file and can replace an existing one, so a server started with `--read-only` refuses it.
 
 ## Categories
 
 - **[Bucket Management & Inspection](#bucket-management--inspection)** (5): [`list_buckets`](#list_buckets), [`create_bucket`](#create_bucket), [`delete_bucket`](#delete_bucket), [`head_bucket`](#head_bucket), [`get_bucket_location`](#get_bucket_location)
-- **[Object Operations & Inspection](#object-operations--inspection)** (12): [`list_objects`](#list_objects), [`get_object`](#get_object), [`upload_file`](#upload_file), [`upload_content`](#upload_content), [`copy_object`](#copy_object), [`head_object`](#head_object), [`get_object_attributes`](#get_object_attributes), [`restore_object`](#restore_object), [`select_object_content`](#select_object_content), [`presigned_url`](#presigned_url), [`delete_object`](#delete_object), [`delete_objects`](#delete_objects)
+- **[Object Operations & Inspection](#object-operations--inspection)** (15): [`list_objects`](#list_objects), [`list_objects_v1`](#list_objects_v1), [`get_object`](#get_object), [`get_object_torrent`](#get_object_torrent), [`upload_file`](#upload_file), [`upload_content`](#upload_content), [`copy_object`](#copy_object), [`head_object`](#head_object), [`get_object_attributes`](#get_object_attributes), [`restore_object`](#restore_object), [`select_object_content`](#select_object_content), [`presigned_url`](#presigned_url), [`presigned_post`](#presigned_post), [`delete_object`](#delete_object), [`delete_objects`](#delete_objects)
 - **[Multipart Uploads & Server-Side Assembly](#multipart-uploads--server-side-assembly)** (7): [`initiate_multipart_upload`](#initiate_multipart_upload), [`upload_part`](#upload_part), [`upload_part_copy`](#upload_part_copy), [`list_parts`](#list_parts), [`list_multipart_uploads`](#list_multipart_uploads), [`complete_multipart_upload`](#complete_multipart_upload), [`abort_multipart_upload`](#abort_multipart_upload)
 - **[Versioning](#versioning)** (4): [`get_bucket_versioning`](#get_bucket_versioning), [`put_bucket_versioning`](#put_bucket_versioning), [`list_object_versions`](#list_object_versions), [`delete_object_versions`](#delete_object_versions)
 - **[Object Lock (WORM Retention & Legal Hold)](#object-lock-worm-retention--legal-hold)** (6): [`get_bucket_lock_configuration`](#get_bucket_lock_configuration), [`put_bucket_lock_configuration`](#put_bucket_lock_configuration), [`get_object_retention`](#get_object_retention), [`put_object_retention`](#put_object_retention), [`get_object_legal_hold`](#get_object_legal_hold), [`put_object_legal_hold`](#put_object_legal_hold)
@@ -113,6 +113,20 @@ List objects in an S3 bucket with optional prefix filtering, directory-style bro
 - `encoding_type` (string, optional): `url` requests URL encoding for keys with characters XML cannot carry. Keys and common prefixes are decoded when the response declares URL encoding. Continuation tokens remain opaque.
 - `fetch_owner` (boolean, optional): Name each object's owner in the listing (default: false)
 
+### `list_objects_v1`
+
+List objects in an S3 bucket with the legacy ListObjects V1 API: optional prefix filtering, directory-style browsing, and marker pagination. Prefer `list_objects` unless a client or a backend integration requires the V1 wire format.
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the S3 bucket
+- `prefix` (string, optional): Prefix to filter objects
+- `delimiter` (string, optional): Character to group keys by (e.g. `/` for directory browsing; matching prefixes are returned as Directories)
+- `max_keys` (number, optional): Maximum keys per page, 1-1000 (default: 1000)
+- `marker` (string, optional): Key to start listing after — the marker of the previous page (default: the start of the listing)
+
+The V1 listing pages on a key `marker` instead of the V2 continuation token. A truncated page reports the next marker: the backend's `NextMarker` when it sends one (it only does with a `delimiter`), or the last returned key or prefix otherwise. The V1 answer names every object's owner, which is reported in the listing.
+
 ### `get_object`
 
 Retrieve an object from S3 with two operation modes: read content directly or download to a file. Supports byte-range partial reads and conditional reads.
@@ -124,7 +138,8 @@ Download mode streams to a temporary file next to the destination and replaces t
 - `bucket_name` (string): Source S3 bucket
 - `object_key` (string): S3 object key
 - `version_id` (string, optional): Version ID for versioned objects
-- `range` (string, optional): One byte range to read — `bytes=0-1023`, `bytes=1024-` (to the end), or `bytes=-1024` (the last 1024 bytes); partial read in both modes. Anything else (no `bytes=`, several ranges, a last byte before the first) fails locally
+- `part_number` (number, optional): Part number (1-10000; anything else fails locally) to read one part of a multipart object instead of the whole object (both modes). Mutually exclusive with `range`: a part read cannot also carry a byte range, and the combination is refused locally before anything is sent
+- `range` (string, optional): One byte range to read — `bytes=0-1023`, `bytes=1024-` (to the end), or `bytes=-1024` (the last 1024 bytes); partial read in both modes; mutually exclusive with `part_number`. Anything else (no `bytes=`, several ranges, a last byte before the first) fails locally
 - `if_match` (string, optional): ETag or wildcard; succeeds only if the object's ETag matches (both modes)
 - `if_none_match` (string, optional): ETag or wildcard; succeeds only if the object's ETag differs (both modes)
 - `if_modified_since` (string, optional): Timestamp — ISO 8601 (`2030-01-05T00:00:00Z`) or the HTTP date the listings report as `Last Modified` (`Sat, 05 Jan 2030 00:00:00 GMT`), so a listed timestamp can be echoed back as it is; succeeds only if the object was modified after this time (both modes). A failed condition is reported as "not modified" rather than as a bare error
@@ -141,6 +156,19 @@ Download mode streams to a temporary file next to the destination and replaces t
 - `checksum_mode` (boolean, optional): Request the stored checksum so the SDK can verify the response when supported (both modes, default false)
 - `sse_customer_algorithm` (string, optional): `AES256` (exact spelling); goes together with `sse_customer_key` (both modes; half-specified pairs and non-`AES256` algorithms fail locally)
 - `sse_customer_key` (string, optional): The base64-encoded 32-byte key an SSE-C-encrypted object was written with; the key's MD5 is computed locally and a bad key fails before the request (both modes)
+
+### `get_object_torrent`
+
+Fetch the BitTorrent file of an S3 object (GetObjectTorrent) and write it to a local path. The torrent file carries the metadata a BitTorrent client needs to fetch the object's data from the storage backend's seeders and peers; it contains no object data itself. Like download mode, the file is staged next to the destination and only published once the body has been read completely. The tool replaces an existing file at `local_path` and is therefore not read-only: a server started with `--read-only` refuses it, and the annotations warn that it overwrites.
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the S3 bucket
+- `object_key` (string): S3 object key
+- `version_id` (string, optional): Version ID to fetch the torrent of a specific version (default: the current version); travels as the `versionId` subresource of the request
+- `local_path` (string): Local file path the torrent file is written to
+
+RustFS serves the operation (`s3:GetObjectTorrent`); a backend that does not serve it, or credentials without the permission, answer an error that the tool reports. The local directory must be writable. Verified against RustFS main (commit `0c6e4fd47`): the gateway registers the operation but answers a torrent request for an existing object with `404 NoSuchKey`, so on that build the tool reports the backend's error for every key — the request itself travels as the S3 spec defines it, which the SDK wire tests pin down.
 
 ### `upload_file`
 
@@ -247,6 +275,7 @@ Retrieve metadata (size, ETag, content type, storage class, server-side encrypti
 - `object_key` (string): S3 object key
 - `version_id` (string, optional): Version ID for versioned objects
 - `part_number` (number, optional): Part number (1-10000; anything else fails locally) to read the metadata of one part of a multipart object; the answer reports the part and `parts_count` when the storage backend provides them (AWS S3 does, RustFS does not)
+- `checksum_mode` (boolean, optional): Ask the storage backend to report the checksums the version was stored with (`x-amz-checksum-mode: ENABLED`, default false); the answer lists every reported checksum (CRC32, CRC32C, CRC64NVME, SHA1, SHA256, SHA512 — the Base64 values of the `x-amz-checksum-*` headers) and the `checksum_type` (how part-level checksums combine into the object-level one) when the backend provides them
 - `if_match` (string, optional): ETag; succeeds only if the object's ETag matches (`412 PreconditionFailed` otherwise)
 - `if_none_match` (string, optional): ETag or wildcard; succeeds only if the object's ETag differs (`304 Not Modified` on a match)
 - `if_modified_since` (string, optional): Timestamp in ISO 8601 (`2030-01-05T00:00:00Z`) or as the HTTP date the listings report (`Sat, 05 Jan 2030 00:00:00 GMT`); succeeds only if the object was modified after this time (`304` otherwise)
@@ -322,6 +351,25 @@ Generate a time-limited presigned URL for an S3 object, allowing download or upl
 - `response_content_disposition` (string, optional): `get` only: override the `Content-Disposition` header returned on download (e.g. `attachment; filename=report.pdf`)
 
 **WARNING: Anyone holding the URL can perform the granted operation until it expires — share it carefully!**
+
+### `presigned_post`
+
+Generate a presigned S3 POST policy for browser form uploads: the client posts a multipart form (the returned fields plus the file) to the returned action URL, uploading an object directly without embedding AWS credentials in the client. The policy and its SigV4 signature are computed locally from the configured credentials — no request is sent, so generation works offline. Like `presigned_url`, the tool grants access and is hidden under `--read-only`.
+
+Give exactly one destination: `key` pins the object the upload lands at, `key_prefix` allows any key under a prefix (the form's `key` field then carries `prefix${filename}`, which the browser expands to the uploaded file's name). When the server was started with `--session-token`, the token is bound into the policy and the form fields, so the policy is unusable without it. The policy expires at the ISO 8601 moment the answer reports; the form fields must be sent unchanged or the signature check fails.
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the S3 bucket
+- `key` (string, optional): Exact destination key the upload lands at; give `key` or `key_prefix`, not both
+- `key_prefix` (string, optional): Destination prefix: the upload may land at any key under it; give `key` or `key_prefix`, not both
+- `content_type` (string, optional): Content-Type the upload must send; the policy binds the form to exactly this type
+- `content_length_min` / `content_length_max` (integer, optional): Smallest / largest upload size in bytes the policy accepts; given together (S3 refuses the range request otherwise), with min not exceeding max
+- `expires_in_secs` (number, optional): Policy validity in seconds, 1-604800 (default: 3600)
+
+The answer carries the form action URL (addressed like every other request: buckets of custom endpoints ride on the path, the AWS default uses virtual-hosted style unless `--force-path-style` is set), the field table (`key`, `Content-Type` when bound, `policy`, `x-amz-algorithm`, `x-amz-credential`, `x-amz-date`, `x-amz-security-token` when configured, `x-amz-signature`), and a ready-to-paste `curl -F` example (the file field goes last).
+
+**WARNING: Anyone holding these form fields can upload under this policy until it expires — share it carefully!**
 
 ### `delete_object`
 
