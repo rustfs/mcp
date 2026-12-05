@@ -53,6 +53,32 @@ pub struct ListObjectsRequest {
     pub fetch_owner: bool,
 }
 
+/// Request payload for the legacy ListObjects V1 listing of a bucket,
+/// whose pages continue on a key marker instead of a continuation token.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct ListObjectsV1Request {
+    #[schemars(description = "Name of the S3 bucket")]
+    pub bucket_name: String,
+    #[serde(default)]
+    #[schemars(description = "Optional prefix to filter objects")]
+    pub prefix: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional character used to group keys, e.g. '/' for directory-style browsing (returns common prefixes as Directories)"
+    )]
+    pub delimiter: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional maximum number of keys to return per page (1-1000, default 1000)"
+    )]
+    pub max_keys: Option<i32>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional key to start listing after: the marker of the previous page (default: the start of the listing)"
+    )]
+    pub marker: Option<String>,
+}
+
 /// Request payload for listing the accessible buckets.
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct ListBucketsRequest {
@@ -613,7 +639,12 @@ pub struct GetObjectRequest {
     pub version_id: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Optional byte range to read - one range per request: 'bytes=0-1023', 'bytes=1024-' (to the end), or 'bytes=-1024' (the last 1024 bytes); partial read, supported in both modes"
+        description = "Optional part number (1-10000) to read one part of a multipart object instead of the whole object (both modes); mutually exclusive with range; anything outside 1-10000 fails locally"
+    )]
+    pub part_number: Option<i32>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional byte range to read - one range per request: 'bytes=0-1023', 'bytes=1024-' (to the end), or 'bytes=-1024' (the last 1024 bytes); partial read, supported in both modes; mutually exclusive with part_number"
     )]
     pub range: Option<String>,
     #[serde(default)]
@@ -692,6 +723,7 @@ impl GetObjectRequest {
     pub(super) fn take_s3_options(&mut self) -> GetObjectOptions {
         GetObjectOptions {
             version_id: self.version_id.take(),
+            part_number: self.part_number,
             // Both modes display the requested range in their result.
             range: self.range.clone(),
             if_modified_since: self.if_modified_since.take(),
@@ -728,6 +760,22 @@ fn default_operation_mode() -> GetObjectMode {
 }
 fn default_max_content_size() -> usize {
     1024 * 1024
+}
+
+/// Request payload for fetching the torrent file of an object.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct GetObjectTorrentRequest {
+    #[schemars(description = "Name of the S3 bucket")]
+    pub bucket_name: String,
+    #[schemars(description = "S3 object key (path/filename in the bucket)")]
+    pub object_key: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional version ID to fetch the torrent of a specific version (default: the current version)"
+    )]
+    pub version_id: Option<String>,
+    #[schemars(description = "Local file path the torrent file is written to")]
+    pub local_path: String,
 }
 
 /// Request payload for reading a bucket's logging configuration.
@@ -1142,6 +1190,11 @@ pub struct HeadObjectRequest {
     pub part_number: Option<i32>,
     #[serde(default)]
     #[schemars(
+        description = "Ask the storage backend to report the checksums the version was stored with (default false); the answer lists the Base64 checksum values and how part-level checksums combine when the backend provides them"
+    )]
+    pub checksum_mode: bool,
+    #[serde(default)]
+    #[schemars(
         description = "Optional ETag; the read succeeds only if the object's ETag matches (412 PreconditionFailed otherwise)"
     )]
     pub if_match: Option<String>,
@@ -1367,6 +1420,43 @@ fn default_presign_method() -> PresignMethod {
 }
 fn default_presign_expiry() -> u64 {
     3600
+}
+
+/// Request payload for generating a presigned POST policy.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct PresignedPostRequest {
+    #[schemars(description = "Name of the S3 bucket")]
+    pub bucket_name: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Exact destination key the upload lands at; give key or key_prefix, not both"
+    )]
+    pub key: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Destination prefix: the upload may land at any key under it (the form's key field becomes prefix${filename}); give key or key_prefix, not both"
+    )]
+    pub key_prefix: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional content type the upload must send: the policy binds the form to exactly this Content-Type"
+    )]
+    pub content_type: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional smallest upload size in bytes the policy accepts, given together with content_length_max"
+    )]
+    pub content_length_min: Option<i64>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional largest upload size in bytes the policy accepts, given together with content_length_min"
+    )]
+    pub content_length_max: Option<i64>,
+    #[serde(default = "default_presign_expiry")]
+    #[schemars(
+        description = "Policy validity in seconds, clamped to 1-604800 (7 days maximum; default 3600)"
+    )]
+    pub expires_in_secs: u64,
 }
 
 /// Request payload for reading a bucket's CORS configuration.
@@ -1655,6 +1745,7 @@ mod tests {
             bucket_name: "test-bucket".to_string(),
             object_key: "test-key".to_string(),
             version_id: None,
+            part_number: None,
             range: None,
             if_match: None,
             if_none_match: None,
@@ -1691,6 +1782,7 @@ mod tests {
             bucket_name: "test-bucket".to_string(),
             object_key: "test-key".to_string(),
             version_id: Some("version123".to_string()),
+            part_number: Some(2),
             range: Some("bytes=0-1023".to_string()),
             if_match: None,
             if_none_match: None,
@@ -1716,6 +1808,7 @@ mod tests {
         assert_eq!(request.bucket_name, deserialized.bucket_name);
         assert_eq!(request.object_key, deserialized.object_key);
         assert_eq!(request.version_id, deserialized.version_id);
+        assert_eq!(request.part_number, deserialized.part_number);
         assert_eq!(request.range, deserialized.range);
         assert_eq!(request.if_modified_since, deserialized.if_modified_since);
         assert_eq!(request.mode, deserialized.mode);
@@ -1734,6 +1827,7 @@ mod tests {
         assert_eq!(request.bucket_name, "test-bucket");
         assert_eq!(request.object_key, "test-key");
         assert!(request.version_id.is_none());
+        assert!(request.part_number.is_none());
         assert!(request.range.is_none());
         assert!(request.if_modified_since.is_none());
         assert!(request.if_unmodified_since.is_none());
@@ -1746,6 +1840,69 @@ mod tests {
     fn test_default_functions() {
         assert_eq!(default_operation_mode(), GetObjectMode::Read);
         assert_eq!(default_max_content_size(), 1024 * 1024);
+    }
+
+    #[test]
+    fn test_list_objects_v1_request_deserialization() {
+        let full: ListObjectsV1Request = serde_json::from_str(
+            r#"{
+            "bucket_name": "legacy",
+            "prefix": "reports/",
+            "delimiter": "/",
+            "max_keys": 10,
+            "marker": "reports/entry-9"
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(full.bucket_name, "legacy");
+        assert_eq!(full.prefix.as_deref(), Some("reports/"));
+        assert_eq!(full.delimiter.as_deref(), Some("/"));
+        assert_eq!(full.max_keys, Some(10));
+        assert_eq!(full.marker.as_deref(), Some("reports/entry-9"));
+
+        let minimal: ListObjectsV1Request =
+            serde_json::from_str(r#"{"bucket_name": "legacy"}"#).unwrap();
+        assert!(minimal.prefix.is_none());
+        assert!(minimal.delimiter.is_none());
+        assert!(minimal.max_keys.is_none());
+        assert!(minimal.marker.is_none());
+    }
+
+    #[test]
+    fn test_get_object_torrent_request_deserialization() {
+        let request: GetObjectTorrentRequest = serde_json::from_str(
+            r#"{
+            "bucket_name": "b",
+            "object_key": "docs/release.iso",
+            "version_id": "v1",
+            "local_path": "/tmp/release.iso.torrent"
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(request.bucket_name, "b");
+        assert_eq!(request.object_key, "docs/release.iso");
+        assert_eq!(request.version_id.as_deref(), Some("v1"));
+        assert_eq!(request.local_path, "/tmp/release.iso.torrent");
+
+        let minimal: GetObjectTorrentRequest = serde_json::from_str(
+            r#"{"bucket_name": "b", "object_key": "k", "local_path": "/tmp/k.torrent"}"#,
+        )
+        .unwrap();
+        assert!(minimal.version_id.is_none());
+    }
+
+    #[test]
+    fn test_head_object_request_checksum_mode_defaults_to_false() {
+        let minimal: HeadObjectRequest =
+            serde_json::from_str(r#"{"bucket_name": "b", "object_key": "k"}"#).unwrap();
+        assert!(!minimal.checksum_mode);
+        assert!(minimal.part_number.is_none());
+
+        let with_checksums: HeadObjectRequest = serde_json::from_str(
+            r#"{"bucket_name": "b", "object_key": "k", "checksum_mode": true}"#,
+        )
+        .unwrap();
+        assert!(with_checksums.checksum_mode);
     }
 
     #[test]
@@ -2391,6 +2548,33 @@ mod tests {
     }
 
     #[test]
+    fn test_presign_post_request_deserialization() {
+        let json = r#"{"bucket_name": "test-bucket", "key": "a/b.txt"}"#;
+        let request: PresignedPostRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(request.bucket_name, "test-bucket");
+        assert_eq!(request.key.as_deref(), Some("a/b.txt"));
+        assert!(request.key_prefix.is_none());
+        assert_eq!(request.expires_in_secs, 3600);
+
+        let full: PresignedPostRequest = serde_json::from_str(
+            r#"{
+            "bucket_name": "test-bucket",
+            "key_prefix": "uploads/",
+            "content_type": "application/pdf",
+            "content_length_min": 1,
+            "content_length_max": 1048576,
+            "expires_in_secs": 86400
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(full.key_prefix.as_deref(), Some("uploads/"));
+        assert_eq!(full.content_type.as_deref(), Some("application/pdf"));
+        assert_eq!(full.content_length_min, Some(1));
+        assert_eq!(full.content_length_max, Some(1_048_576));
+        assert_eq!(full.expires_in_secs, 86_400);
+    }
+
+    #[test]
     fn test_presign_method_serialization() {
         let get_json = serde_json::to_string(&PresignMethod::Get).unwrap();
         let put_json = serde_json::to_string(&PresignMethod::Put).unwrap();
@@ -2671,6 +2855,40 @@ mod tests {
         assert!(minimal.content_type.is_none());
         assert!(minimal.metadata.is_none());
     }
+
+    #[test]
+    fn test_assume_role_with_web_identity_request_deserialization() {
+        let json = r#"{
+            "web_identity_token": "eyJhbGciOiJSUzI1NiJ9.payload",
+            "duration_seconds": 1800,
+            "role_arn": "arn:aws:iam::123456789012:role/probe",
+            "role_session_name": "web-session",
+            "policy": {"Version": "2012-10-17", "Statement": {"Effect": "Allow", "Action": "s3:ListBucket", "Resource": "*"}}
+        }"#;
+        let request: AssumeRoleWithWebIdentityRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(request.web_identity_token, "eyJhbGciOiJSUzI1NiJ9.payload");
+        assert_eq!(request.duration_seconds, 1800);
+        assert_eq!(
+            request.role_arn.as_deref(),
+            Some("arn:aws:iam::123456789012:role/probe")
+        );
+        assert_eq!(request.role_session_name.as_deref(), Some("web-session"));
+        assert!(request.policy.is_some());
+
+        // Only the token is required: the AWS shape fields and the policy
+        // are optional, and the duration defaults to an hour.
+        let minimal: AssumeRoleWithWebIdentityRequest =
+            serde_json::from_str(r#"{"web_identity_token": "the-token"}"#).unwrap();
+        assert_eq!(minimal.web_identity_token, "the-token");
+        assert_eq!(minimal.duration_seconds, 3600);
+        assert!(minimal.role_arn.is_none());
+        assert!(minimal.role_session_name.is_none());
+        assert!(minimal.policy.is_none());
+
+        // The token is the authentication: without it the request does not
+        // parse.
+        assert!(serde_json::from_str::<AssumeRoleWithWebIdentityRequest>(r#"{}"#).is_err());
+    }
 }
 
 /// Request payload for minting temporary STS credentials.
@@ -2702,6 +2920,34 @@ fn default_sts_duration() -> i32 {
 
 fn default_true() -> bool {
     true
+}
+
+/// Request payload for minting temporary STS credentials from a web
+/// identity token.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AssumeRoleWithWebIdentityRequest {
+    #[schemars(
+        description = "OIDC web identity token (a JWT) whose identity the credentials carry; RustFS verifies it against its configured OIDC provider"
+    )]
+    pub web_identity_token: String,
+    #[serde(default = "default_sts_duration")]
+    #[schemars(
+        description = "Validity of the credentials in seconds, 900-43200 (default: 3600); a value outside this window is refused"
+    )]
+    pub duration_seconds: i32,
+    #[serde(default)]
+    #[schemars(
+        description = "Role ARN to assume, e.g. arn:aws:iam::123456789012:role/probe (sent for the AWS STS shape; RustFS derives the identity from the token)"
+    )]
+    pub role_arn: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Session name to attach to the credentials (default: rustfs-mcp)")]
+    pub role_session_name: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Inline session policy as a JSON object that narrows the credentials below the identity's own permissions: Version \"2012-10-17\" (the only one RustFS takes) and a Statement array - a single statement object is accepted and sent as an array - of at most 2048 characters as sent; a policy without a statement, with an empty Version, or with an unknown top-level key is refused"
+    )]
+    pub policy: Option<std::collections::BTreeMap<String, serde_json::Value>>,
 }
 
 /// Request payload for the admin per-prefix usage read.
@@ -2804,6 +3050,105 @@ pub struct AdminListServiceAccountsRequest {
     #[serde(default)]
     #[schemars(description = "User whose service accounts are listed (default: all)")]
     pub user: Option<String>,
+}
+
+/// Request payload for enabling or disabling an IAM user.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminSetUserStatusRequest {
+    #[schemars(description = "Access key of the IAM user whose status is set")]
+    pub access_key: String,
+    #[schemars(description = "New status: enabled or disabled")]
+    pub status: String,
+}
+
+/// Request payload for replacing an IAM user's secret key.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminSetUserSecretKeyRequest {
+    #[schemars(description = "Access key of the IAM user whose secret key is replaced")]
+    pub access_key: String,
+    #[schemars(description = "New secret key (at least 8 characters); shown in this call only")]
+    pub secret_key: String,
+}
+
+/// Request payload for updating a service account.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminUpdateServiceAccountRequest {
+    #[schemars(description = "Access key of the service account to update")]
+    pub access_key: String,
+    #[serde(default)]
+    #[schemars(description = "New secret key (at least 8 characters); shown in this call only")]
+    pub new_secret_key: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "New status: enabled or disabled")]
+    pub new_status: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "New display name of the service account")]
+    pub new_name: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "New description of the service account")]
+    pub new_description: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "New inline session policy as a JSON object (Version + Statement) that replaces the previous one"
+    )]
+    pub new_policy: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+}
+
+/// Request payload for the bulk access key listing.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminListAccessKeysBulkRequest {
+    #[serde(default)]
+    #[schemars(
+        description = "Users whose access keys are listed (default: the calling identity only)"
+    )]
+    pub users: Option<Vec<String>>,
+    #[serde(default)]
+    #[schemars(description = "List the access keys of every user; cannot be combined with users")]
+    pub all: Option<bool>,
+    #[serde(default)]
+    #[schemars(
+        description = "Which keys to include: all (default), users-only (IAM users), sts-only (temporary credentials), or svcacc-only (service accounts)"
+    )]
+    pub list_type: Option<String>,
+}
+
+/// Request payload for adding or removing IAM group members.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminUpdateGroupMembersRequest {
+    #[schemars(description = "Name of the IAM group (it is created by the first member add)")]
+    pub group: String,
+    #[schemars(description = "Users to add to, or remove from, the group")]
+    pub members: Vec<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Set true to remove the members from the group (default: false, add them)"
+    )]
+    pub remove: bool,
+}
+
+/// Request payload for enabling or disabling an IAM group.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminSetGroupStatusRequest {
+    #[schemars(description = "Name of the IAM group")]
+    pub group: String,
+    #[schemars(description = "New group status: enabled or disabled")]
+    pub status: String,
+}
+
+/// Request payload naming the local file an IAM export archive is saved to.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminExportIamRequest {
+    #[schemars(description = "Local path the iam-assets.zip archive is written to")]
+    pub file_path: String,
+}
+
+/// Request payload naming the local IAM archive to import.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminImportIamRequest {
+    #[schemars(
+        description = "Local path of the iam-assets.zip archive to import (as admin_export_iam saves it)"
+    )]
+    pub file_path: String,
 }
 
 /// Request payload naming one bucket for an admin read or write.
@@ -3001,4 +3346,444 @@ pub struct AdminPoolConfigCheckRequest {
         description = "Server-side path of a candidate environment config file to evaluate"
     )]
     pub config_file_path: Option<String>,
+}
+
+/// Request payload naming one server config subsystem (with an optional
+/// target) for a read.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminGetConfigKvRequest {
+    #[schemars(
+        description = "Subsystem to read, optionally with a named target: \"notify_webhook\" or \"notify_webhook:primary\" (the default target when no :target is given); admin_help_config_kv lists the subsystems"
+    )]
+    pub key: String,
+}
+
+/// Request payload for setting server config entries of one subsystem.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminSetConfigKvRequest {
+    #[schemars(
+        description = "Subsystem to change, e.g. notify_webhook or scanner; unknown subsystems or keys are refused"
+    )]
+    pub subsystem: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Named target of a multi-target subsystem, e.g. primary to change notify_webhook:primary (default: the subsystem's default target)"
+    )]
+    pub target: Option<String>,
+    #[schemars(
+        description = "Entries to set as key/value pairs, e.g. {\"enable\": \"on\", \"endpoint\": \"http://host:8080/rustfs\"}; values are sent as quoted strings, existing entries with the same key are replaced"
+    )]
+    pub settings: std::collections::BTreeMap<String, String>,
+}
+
+/// Request payload for deleting server config entries.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminDeleteConfigKvRequest {
+    #[schemars(description = "Subsystem to change, e.g. notify_webhook")]
+    pub subsystem: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Named target of a multi-target subsystem (default: the subsystem's default target)"
+    )]
+    pub target: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Keys to delete from the target; omit or send an empty list to delete the whole target, every entry it has included"
+    )]
+    pub keys: Option<Vec<String>>,
+}
+
+/// Request payload for the config help read.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminHelpConfigKvRequest {
+    #[serde(default)]
+    #[schemars(
+        description = "Subsystem to describe, e.g. notify_webhook (default: list the subsystems this server takes)"
+    )]
+    pub sub_system: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Single key of the subsystem to describe (needs sub_system)")]
+    pub key: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Set true to name the RUSTFS_... environment variables the entries map to instead of the config keys"
+    )]
+    pub env: bool,
+}
+
+/// Request payload for listing the server config history.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminListConfigHistoryRequest {
+    #[serde(default = "default_config_history_count")]
+    #[schemars(description = "How many of the most recent entries to return (default: 10)")]
+    pub count: u32,
+}
+
+fn default_config_history_count() -> u32 {
+    10
+}
+
+/// Request payload naming one server config history entry.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminConfigHistoryIdRequest {
+    #[schemars(
+        description = "RestoreID of the history entry, from admin_list_config_history; admin_clear_config_history also takes \"all\" for every entry"
+    )]
+    pub restore_id: String,
+}
+
+/// Request payload for importing a full server configuration.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminSetConfigRequest {
+    #[schemars(
+        description = "The complete server configuration as config lines, one subsystem per line, e.g. \"notify_webhook enable=off\\nscanner speed=default\"; every subsystem the text does not name is reset to its defaults"
+    )]
+    pub config: String,
+}
+
+/// Request payload naming one KMS key by its ID or ARN.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminKmsKeyIdRequest {
+    #[schemars(
+        description = "ID or ARN of the KMS key, e.g. as admin_list_kms_keys or admin_kms_create_key reported it"
+    )]
+    pub key_id: String,
+}
+
+/// Request payload for reading one KMS key's metadata.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminKmsGetKeyRequest {
+    #[schemars(description = "ID or ARN of the KMS key")]
+    pub key_id: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Also collect the configuration that still points at the key (bucket default encryption settings, service default key) so the blast radius of a deletion can be read off (default: false)"
+    )]
+    pub include_impact: Option<bool>,
+}
+
+/// Request payload for listing KMS keys.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminKmsListKeysRequest {
+    #[serde(default)]
+    #[schemars(
+        description = "Optional page size; the backend applies its own default and cap when omitted"
+    )]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional marker to resume a listing from the next_marker of a truncated page"
+    )]
+    pub marker: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional status filter: Active, Disabled, PendingDeletion, or Deleted"
+    )]
+    pub status: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional usage filter: EncryptDecrypt or SignVerify")]
+    pub usage: Option<String>,
+}
+
+/// Request payload for creating a KMS key.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminKmsCreateKeyRequest {
+    #[serde(default)]
+    #[schemars(
+        description = "Optional name for the key, stored as its reserved `name` tag; a random ID is generated when omitted"
+    )]
+    pub name: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "What the key may be used for: EncryptDecrypt (default) or SignVerify"
+    )]
+    pub key_usage: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional description of the key")]
+    pub description: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional tags as a JSON object of key/value pairs; a `name` entry must agree with `name`"
+    )]
+    pub tags: Option<std::collections::BTreeMap<String, String>>,
+}
+
+/// Request payload for deriving a data encryption key from a KMS key.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminKmsGenerateDataKeyRequest {
+    #[schemars(description = "ID or ARN of the KMS key to derive the data key from")]
+    pub key_id: String,
+    #[schemars(
+        description = "Data key specification: Aes256 (32 bytes), Aes128 (16 bytes), or ChaCha20 (32 bytes)"
+    )]
+    pub key_spec: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional encryption context as a JSON object of key/value pairs, cryptographically bound to the ciphertext"
+    )]
+    pub encryption_context: Option<std::collections::BTreeMap<String, String>>,
+}
+
+/// Request payload for deleting (scheduling the deletion of) a KMS key.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminKmsDeleteKeyRequest {
+    #[schemars(description = "ID or ARN of the KMS key to delete")]
+    pub key_id: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional waiting window in days before the key material is destroyed (the backend applies its default when omitted)"
+    )]
+    pub pending_window_in_days: Option<u32>,
+    #[serde(default)]
+    #[schemars(
+        description = "Permanently destroy a key already pending deletion. Requires RUSTFS_KMS_ALLOW_IMMEDIATE_DELETION=true on the server, no remaining configuration references, and confirm_key_id matching key_id exactly"
+    )]
+    pub force_immediate: Option<bool>,
+    #[serde(default)]
+    #[schemars(
+        description = "Echo of key_id, required when force_immediate is true; the backend refuses an immediate deletion whose echo does not match"
+    )]
+    pub confirm_key_id: Option<String>,
+}
+
+/// Request payload for replacing a KMS key's description.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminKmsUpdateKeyDescriptionRequest {
+    #[schemars(description = "ID or ARN of the KMS key")]
+    pub key_id: String,
+    #[schemars(description = "New description; an empty string clears the stored one")]
+    pub description: String,
+}
+
+/// Request payload for adding or overwriting KMS key tags.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminKmsTagKeyRequest {
+    #[schemars(description = "ID or ARN of the KMS key")]
+    pub key_id: String,
+    #[schemars(
+        description = "Tags to add or overwrite as a JSON object of key/value pairs; tags outside it are left untouched, and the reserved `name` tag cannot be rewritten"
+    )]
+    pub tags: std::collections::BTreeMap<String, String>,
+}
+
+/// Request payload for removing KMS key tags.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminKmsUntagKeyRequest {
+    #[schemars(description = "ID or ARN of the KMS key")]
+    pub key_id: String,
+    #[schemars(
+        description = "Tag keys to remove; keys that are not set are ignored, and the reserved `name` tag cannot be removed"
+    )]
+    pub tag_keys: Vec<String>,
+}
+
+/// Request payload for adding a remote storage tier (an ILM transition destination).
+#[derive(Serialize, Deserialize, JsonSchema, Clone)]
+pub struct AdminAddTierRequest {
+    #[schemars(
+        description = "Remote tier type: minio, s3, r2, wasabi, rustfs, aliyun, tencent, huaweicloud, azure, or gcs"
+    )]
+    pub tier_type: String,
+    #[schemars(description = "Tier name; the server requires an UPPERCASE name, e.g. WARM-MINIO")]
+    pub name: String,
+    #[schemars(
+        description = "Endpoint of the remote storage service, e.g. https://s3.amazonaws.com"
+    )]
+    pub endpoint: String,
+    #[schemars(
+        description = "Bucket on the remote storage service that receives the transitioned objects"
+    )]
+    pub tier_bucket: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Access key of the remote storage credentials; required for every type except gcs"
+    )]
+    pub access_key: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Secret key of the remote storage credentials; required for every type except gcs and never echoed back"
+    )]
+    pub secret_key: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional prefix under which the transitioned objects are stored on the remote service"
+    )]
+    pub prefix: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Region of the remote storage service. Required for Wasabi tiers; optional for other providers"
+    )]
+    pub region: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional storage class on the remote service (s3, rustfs, and gcs tiers). Leave unset for Azure"
+    )]
+    pub storage_class: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "gcs tiers only: the service-account credentials JSON, used instead of the access/secret key pair; never echoed back"
+    )]
+    pub gcs_creds: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Azure service-principal tenant ID is unsupported. Leave unset")]
+    pub azure_tenant_id: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Azure service-principal client ID is unsupported. Leave unset")]
+    pub azure_client_id: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Azure service-principal client secret is unsupported. Leave unset")]
+    pub azure_client_secret: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Skip the server-side reference checks, e.g. add a tier whose remote backend is not empty (default false)"
+    )]
+    pub force: Option<bool>,
+}
+
+/// Request payload for removing a remote storage tier.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminRemoveTierRequest {
+    #[schemars(description = "Name of the tier to remove, e.g. WARM-MINIO")]
+    pub tier_name: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Skip the server-side reference checks, e.g. remove a tier still named by a lifecycle rule (default false)"
+    )]
+    pub force: Option<bool>,
+}
+
+/// Request payload for reading the tier statistics.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminTierStatsRequest {
+    #[serde(default)]
+    #[schemars(description = "Optional tier name to scope the answer to, e.g. WARM-MINIO")]
+    pub tier: Option<String>,
+}
+
+/// Request payload for pointing a bucket's replication at a remote target.
+#[derive(Serialize, Deserialize, JsonSchema, Clone)]
+pub struct AdminSetRemoteTargetRequest {
+    #[schemars(description = "Name of the local source bucket that replicates into the target")]
+    pub bucket_name: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Remote endpoint, e.g. https://peer.example.com:9000. Required on creation and when replacing the connection"
+    )]
+    pub endpoint: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Remote destination bucket. Required on creation and when replacing the connection"
+    )]
+    pub target_bucket: String,
+    #[schemars(
+        description = "What the target serves: replication (bucket replication destination, default) or ilm (lifecycle transition destination)"
+    )]
+    pub target_type: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Remote access key. Required on creation and when replacing the connection"
+    )]
+    pub access_key: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Remote secret key. Required on creation and when replacing the connection; never echoed back"
+    )]
+    pub secret_key: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional session token of the remote credentials")]
+    pub session_token: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "ARN of the target to update; required when update is true")]
+    pub arn: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Update the target named by arn. Omit all connection fields for a sync, proxy, bandwidth, or path-only update. Changing the connection requires its endpoint, target bucket, access key and secret key (default false)"
+    )]
+    pub update: Option<bool>,
+    #[serde(default)]
+    #[schemars(
+        description = "Connect over HTTPS. When omitted, defaults to true for an https:// endpoint and false otherwise"
+    )]
+    pub secure: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Optional proxy path style of the remote endpoint: auto, on, or off")]
+    pub path: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional region of the remote deployment (creation only)")]
+    pub region: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional replication bandwidth limit in bytes per second")]
+    pub bandwidth_limit: Option<i64>,
+    #[serde(default)]
+    #[schemars(
+        description = "Synchronous replication: answer the write only after the remote copy exists (default false)"
+    )]
+    pub replication_sync: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Optional storage class used for the remote writes (creation only)")]
+    pub storage_class: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Skip the remote TLS certificate verification (HTTPS targets only, default false)"
+    )]
+    pub skip_tls_verify: Option<bool>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional PEM bundle of a private CA to trust for the remote TLS connection (HTTPS targets only)"
+    )]
+    pub ca_cert_pem: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Do not proxy GET/HEAD reads for missing objects from this target (default false)"
+    )]
+    pub disable_proxy: Option<bool>,
+}
+
+/// Request payload for removing a bucket's remote replication target.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminRemoveRemoteTargetRequest {
+    #[schemars(description = "Name of the local source bucket the target belongs to")]
+    pub bucket_name: String,
+    #[schemars(
+        description = "ARN of the remote target to remove, as admin_set_remote_target or admin_list_remote_targets reported it"
+    )]
+    pub arn: String,
+}
+
+/// Request payload for a replication diff.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminReplicationDiffRequest {
+    #[schemars(description = "Name of the replicated bucket")]
+    pub bucket_name: String,
+    #[serde(default)]
+    #[schemars(description = "Optional prefix to narrow the scan to, e.g. reports/2026/")]
+    pub prefix: Option<String>,
+}
+
+/// Request payload naming a notification or audit target instance.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminTargetNameRequest {
+    #[schemars(
+        description = "Target type: notify_webhook, notify_amqp, notify_kafka, notify_mqtt, notify_mysql, notify_nats, notify_postgres, notify_redis, or notify_pulsar (audit targets use the audit_ prefix: audit_webhook, audit_kafka, audit_mqtt, audit_amqp, audit_nats, audit_pulsar)"
+    )]
+    pub target_type: String,
+    #[schemars(description = "Name of the target instance, e.g. primary-hook")]
+    pub target_name: String,
+}
+
+/// Request payload for configuring a notification or audit target instance.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminSetTargetRequest {
+    #[schemars(
+        description = "Target type: notify_webhook, notify_amqp, notify_kafka, notify_mqtt, notify_mysql, notify_nats, notify_postgres, notify_redis, or notify_pulsar (audit targets use the audit_ prefix: audit_webhook, audit_kafka, audit_mqtt, audit_amqp, audit_nats, audit_pulsar)"
+    )]
+    pub target_type: String,
+    #[schemars(
+        description = "Name of the target instance to create or replace, e.g. primary-hook"
+    )]
+    pub target_name: String,
+    #[schemars(
+        description = "Configuration of the target as key/value pairs, e.g. {\"endpoint\": \"http://127.0.0.1:3000/hook\", \"auth_token\": \"...\"}; the server enables the target and validates the keys. Values are sent to the server once and are not echoed back"
+    )]
+    pub key_values: std::collections::BTreeMap<String, String>,
 }

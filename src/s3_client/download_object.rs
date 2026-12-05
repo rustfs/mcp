@@ -95,7 +95,9 @@ impl S3Client {
 
 /// Stage next to the destination so publication can replace it atomically.
 /// Resolve existing symlinks to retain the normal file-write behavior.
-fn stage_download(path: &Path) -> Result<(NamedTempFile, PathBuf, Option<Permissions>)> {
+/// Shared with the downloads that come back from other GETs (the torrent
+/// file of an object).
+pub(crate) fn stage_download(path: &Path) -> Result<(NamedTempFile, PathBuf, Option<Permissions>)> {
     let filename = path.file_name().context("Download path must name a file")?;
     let requested_parent = path
         .parent()
