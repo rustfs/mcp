@@ -45,7 +45,7 @@ pub struct ListObjectsRequest {
     pub start_after: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Request URL-encoded keys, so keys with spaces or non-ASCII characters come back as plain ASCII (the only supported value is url)"
+        description = "List with encoding-type=url (any capitalization; the only value a backend defines, the default omits the option): keys with characters XML cannot carry become listable, and the keys and prefixes of the answer are decoded back to their raw form"
     )]
     pub encoding_type: Option<String>,
     #[serde(default)]
@@ -116,7 +116,7 @@ pub struct UploadFileRequest {
     pub kms_key_id: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Optional URL-encoded tag set to store on the object, e.g. tier=critical&env=prod"
+        description = "Optional URL-encoded key=value tag set to store on the object, e.g. tier=critical&env=prod (a set that is not made of such pairs is refused)"
     )]
     pub tagging: Option<String>,
     #[serde(default)]
@@ -217,7 +217,7 @@ pub struct UploadContentRequest {
     pub kms_key_id: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Optional URL-encoded tag set to store on the object, e.g. tier=critical&env=prod"
+        description = "Optional URL-encoded key=value tag set to store on the object, e.g. tier=critical&env=prod (a set that is not made of such pairs is refused)"
     )]
     pub tagging: Option<String>,
     #[serde(default)]
@@ -958,12 +958,12 @@ pub struct CopyObjectRequest {
     pub copy_source_if_none_match: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Copy only if the source object was modified after this ISO 8601 timestamp; the copy fails with a precondition error otherwise"
+        description = "Copy only if the source object was modified after this date - ISO 8601 (2030-01-05T00:00:00Z) or the HTTP date the listings report as Last Modified (Sat, 05 Jan 2030 00:00:00 GMT); the copy fails with a precondition error otherwise, and an unparseable value is refused"
     )]
     pub copy_source_if_modified_since: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Copy only if the source object was not modified after this ISO 8601 timestamp; the copy fails with a precondition error otherwise"
+        description = "Copy only if the source object was not modified after this date - ISO 8601 (2030-01-05T00:00:00Z) or the HTTP date the listings report as Last Modified (Sat, 05 Jan 2030 00:00:00 GMT); the copy fails with a precondition error otherwise, and an unparseable value is refused"
     )]
     pub copy_source_if_unmodified_since: Option<String>,
     #[serde(default)]
@@ -978,7 +978,7 @@ pub struct CopyObjectRequest {
     pub kms_key_id: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "URL-encoded tag set to store on the copy (e.g. tier=critical&env=prod); requires tagging_directive of REPLACE"
+        description = "URL-encoded key=value tag set to store on the copy, e.g. tier=critical&env=prod (a set that is not made of such pairs is refused); requires tagging_directive of REPLACE"
     )]
     pub tagging: Option<String>,
     #[serde(default)]
@@ -1200,22 +1200,22 @@ pub struct SelectObjectContentRequest {
     pub input_format: crate::s3_client::SelectInputFormat,
     #[serde(default)]
     #[schemars(
-        description = "Compression the object is stored with: \"none\" (the default), \"gzip\", or \"bzip2\""
+        description = "Compression the object is stored with: \"none\" (the default), \"gzip\", or \"bzip2\"; Parquet objects are never compressed, so anything but none is refused for them"
     )]
     pub input_compression: Option<crate::s3_client::SelectCompression>,
     #[serde(default)]
     #[schemars(
-        description = "CSV objects only: character separating the fields of a row (default \",\")"
+        description = "CSV objects only (refused for the other formats): character separating the fields of a row (default \",\")"
     )]
     pub csv_field_delimiter: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "CSV objects only: how the first row is laid out: \"use\" names the columns (the default), \"none\" means no header row, \"ignore\" skips it"
+        description = "CSV objects only (refused for the other formats): how the first row is laid out: \"use\" names the columns (the default), \"none\" means no header row, \"ignore\" skips it"
     )]
     pub csv_file_header_info: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "JSON objects only: \"lines\" (one JSON value per line, the default) or \"document\" (one JSON document)"
+        description = "JSON objects only (refused for the other formats): \"lines\" (one JSON value per line, the default) or \"document\" (one JSON document)"
     )]
     pub json_type: Option<crate::s3_client::SelectJsonType>,
     #[serde(default)]
@@ -1411,7 +1411,7 @@ pub struct InitiateMultipartUploadRequest {
     pub kms_key_id: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Optional URL-encoded tag set to store on the object once it is assembled, e.g. tier=critical"
+        description = "Optional URL-encoded key=value tag set to store on the object once it is assembled, e.g. tier=critical&env=prod (a set that is not made of such pairs is refused)"
     )]
     pub tagging: Option<String>,
     #[serde(default)]

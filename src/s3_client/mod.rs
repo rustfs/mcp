@@ -19,6 +19,7 @@ mod bucket_admin;
 mod bucket_probe;
 mod complete_multipart;
 mod copy_object;
+mod copy_source;
 mod cors;
 mod create_bucket;
 mod delete_bucket;

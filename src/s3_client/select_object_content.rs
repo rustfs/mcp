@@ -144,9 +144,9 @@ pub struct SelectContentResult {
 }
 
 /// One event of the select answer stream, reduced to what the tool keeps.
-/// Public so the collection loop can run against synthesized events in the
-/// tests: the wire framing of a select answer is binary and not worth
-/// faking end to end.
+/// Public so the collection step can run against synthesized events in a
+/// unit test; the loop around it is tested with the events framed the way
+/// the wire carries them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SelectEvent {
     Records(Vec<u8>),
@@ -224,8 +224,7 @@ fn collect_event(event: SelectEvent, records: &mut Vec<u8>, cap: usize) -> Optio
             None
         }
         SelectEvent::Stats(_) | SelectEvent::Ignored => None,
-        // The end event arrives last; the loop decides whether the answer
-        // was complete from the records it kept.
+        // The end event arrives last; the loop marks the answer complete.
         SelectEvent::End => None,
     }
 }
@@ -316,9 +315,11 @@ impl S3Client {
     /// the records the query returns up to a cap of bytes.
     ///
     /// The parameters are validated locally first — a non-empty SQL
-    /// expression, the formats, a scan range that makes sense — so a
-    /// mistake fails before any request is sent. The scan range works on
-    /// CSV objects only, the way S3 defines it.
+    /// expression, the formats, a scan range that makes sense, options that
+    /// belong to the object's format — so a mistake fails before any
+    /// request is sent. The scan range works on CSV objects only, the way
+    /// S3 defines it. An answer that ends without its End event is an
+    /// error, not a query that returned what it sent.
     #[allow(clippy::too_many_arguments)]
     pub async fn select_object_content(
         &self,
@@ -363,8 +364,8 @@ impl S3Client {
             }
             if input_format != SelectInputFormat::Csv {
                 return Err(anyhow::anyhow!(
-                    "A scan range works on CSV objects only, and this object is read as {:?}",
-                    input_format
+                    "A scan range works on CSV objects only, and this object is read as {}",
+                    input_format.as_str()
                 ));
             }
             if compression != SelectCompression::None {
@@ -373,6 +374,30 @@ impl S3Client {
                      compressed"
                 ));
             }
+        }
+
+        // The per-format options have to match the object: RustFS answers
+        // a Parquet object named as compressed with InvalidRequestParameter,
+        // and silently ignores an option of another format, which would run
+        // the query against a layout the object does not have.
+        if input_format == SelectInputFormat::Parquet && compression != SelectCompression::None {
+            return Err(anyhow::anyhow!(
+                "A Parquet object is not read as compressed: leave input_compression at \"none\" \
+                 for input_format \"parquet\""
+            ));
+        }
+        if csv_options.is_some() && input_format != SelectInputFormat::Csv {
+            return Err(anyhow::anyhow!(
+                "csv_field_delimiter and csv_file_header_info apply to CSV objects only, and this \
+                 object is read as {}",
+                input_format.as_str()
+            ));
+        }
+        if json_type.is_some() && input_format != SelectInputFormat::Json {
+            return Err(anyhow::anyhow!(
+                "json_type applies to JSON objects only, and this object is read as {}",
+                input_format.as_str()
+            ));
         }
 
         let output_format =
@@ -435,9 +460,21 @@ impl S3Client {
             }
         }
 
-        // The query stopped mid-answer: that is a truncation, unless it
-        // ended on its own or never returned anything at all.
-        let truncated = truncated || (!reached_end && !records.is_empty());
+        // The cap ends the collection on purpose. Anything else that stops
+        // the answer before its End event is the backend cutting it short:
+        // backends send the event after the last record (RustFS too, with or
+        // without rows), so its absence means the answer is not the query's.
+        if !reached_end && !truncated {
+            anyhow::bail!(
+                "Failed to read the select answer of s3://{bucket_name}/{object_key}: the storage \
+                 backend ended it without an End event{}",
+                if records.is_empty() {
+                    " and without returning any record"
+                } else {
+                    "; the records it returned are incomplete"
+                }
+            );
+        }
         let result = SelectContentResult {
             bucket: bucket_name.to_string(),
             key: object_key.to_string(),
@@ -749,16 +786,268 @@ mod tests {
             "{error}"
         );
 
+        // A Parquet object is never compressed, and an option of another
+        // format has nothing to do in the request.
+        let error = shown(
+            client
+                .select_object_content(
+                    "data",
+                    "log.parquet",
+                    "SELECT * FROM S3Object",
+                    SelectInputFormat::Parquet,
+                    SelectCompression::Gzip,
+                    &None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_err(),
+        );
+        assert!(
+            error.starts_with("A Parquet object is not read as compressed:"),
+            "{error}"
+        );
+
+        let semicolon = Some(SelectCsvOptions {
+            field_delimiter: Some(";".to_string()),
+            file_header_info: None,
+        });
+        for (input_format, csv_options, json_type, expected) in [
+            (
+                SelectInputFormat::Json,
+                &semicolon,
+                None,
+                "csv_field_delimiter and csv_file_header_info apply to CSV objects only, and \
+                 this object is read as json",
+            ),
+            (
+                SelectInputFormat::Parquet,
+                &None,
+                Some(SelectJsonType::Document),
+                "json_type applies to JSON objects only, and this object is read as parquet",
+            ),
+        ] {
+            let error = shown(
+                client
+                    .select_object_content(
+                        "data",
+                        "log",
+                        "SELECT * FROM S3Object",
+                        input_format,
+                        SelectCompression::None,
+                        csv_options,
+                        json_type,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap_err(),
+            );
+            assert!(error.starts_with(expected), "{error}");
+        }
+
         // Not one request went out for any of it.
         assert!(endpoint.requests().is_empty());
     }
 
-    /// The select request against an endpoint that closes the answer
-    /// stream right away, so the wire shape is checked while the query
-    /// comes back empty.
+    /// The events of a select answer, framed the way the wire carries them:
+    /// the lengths, their CRC, the headers, the payload, the message CRC.
+    mod framed {
+        /// The CRC32 of the event stream framing, as ZIP files compute it.
+        fn crc32(bytes: &[u8]) -> [u8; 4] {
+            let mut crc = u32::MAX;
+            for byte in bytes {
+                crc ^= u32::from(*byte);
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & 0u32.wrapping_sub(crc & 1));
+                }
+            }
+            (!crc).to_be_bytes()
+        }
+
+        fn event(event_type: &str, content_type: Option<&str>, payload: &[u8]) -> Vec<u8> {
+            fn header(name: &str, value: &str) -> Vec<u8> {
+                let mut header = vec![name.len() as u8];
+                header.extend_from_slice(name.as_bytes());
+                header.push(7); // a string value
+                header.extend_from_slice(&(value.len() as u16).to_be_bytes());
+                header.extend_from_slice(value.as_bytes());
+                header
+            }
+
+            let mut headers = [
+                header(":message-type", "event"),
+                header(":event-type", event_type),
+            ]
+            .concat();
+            if let Some(content_type) = content_type {
+                headers.extend(header(":content-type", content_type));
+            }
+
+            let mut frame = Vec::new();
+            frame.extend_from_slice(&((16 + headers.len() + payload.len()) as u32).to_be_bytes());
+            frame.extend_from_slice(&(headers.len() as u32).to_be_bytes());
+            frame.extend_from_slice(&crc32(&frame));
+            frame.extend_from_slice(&headers);
+            frame.extend_from_slice(payload);
+            frame.extend_from_slice(&crc32(&frame));
+            frame
+        }
+
+        pub(super) fn records(payload: &[u8]) -> Vec<u8> {
+            event("Records", Some("application/octet-stream"), payload)
+        }
+
+        /// The statistics event, the way RustFS sends it.
+        pub(super) fn stats() -> Vec<u8> {
+            event(
+                "Stats",
+                Some("text/xml"),
+                br#"<?xml version="1.0" encoding="UTF-8"?><Stats><BytesProcessed>29</BytesProcessed><BytesReturned>12</BytesReturned><BytesScanned>29</BytesScanned></Stats>"#,
+            )
+        }
+
+        pub(super) fn cont() -> Vec<u8> {
+            event("Cont", None, b"")
+        }
+
+        pub(super) fn end() -> Vec<u8> {
+            event("End", None, b"")
+        }
+
+        #[test]
+        fn test_event_matches_the_wire_layout() {
+            // total = 16 + headers + payload; both CRCs are verified by the
+            // SDK's decoder in the tests that use these frames.
+            let frame = end();
+            assert_eq!(
+                u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize,
+                frame.len()
+            );
+            let stats = stats();
+            assert_eq!(
+                u32::from_be_bytes(stats[..4].try_into().unwrap()) as usize,
+                stats.len()
+            );
+        }
+    }
+
+    /// The query of the tests below, against an endpoint that answers with
+    /// the given event stream.
+    async fn select(body: Vec<u8>, max_output_bytes: Option<i64>) -> Result<SelectContentResult> {
+        let endpoint = crate::s3_client::fake_s3::FakeS3::start(move |_| {
+            crate::s3_client::fake_s3::Answer::binary(body.clone())
+        });
+        S3Client::for_endpoint(endpoint.endpoint())
+            .select_object_content(
+                "data",
+                "t.csv",
+                "SELECT * FROM S3Object",
+                SelectInputFormat::Csv,
+                SelectCompression::None,
+                &None,
+                None,
+                None,
+                None,
+                max_output_bytes,
+            )
+            .await
+    }
+
+    /// A complete answer: the records of every event, the statistics, and
+    /// nothing from the events in between.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_answer_is_collected_until_its_end_event() {
+        let result = select(
+            [
+                framed::records(b"ada,3\n"),
+                framed::cont(),
+                framed::records(b"lin,5\n"),
+                framed::stats(),
+                framed::end(),
+            ]
+            .concat(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.records, "ada,3\nlin,5\n");
+        assert!(!result.truncated);
+        assert_eq!(
+            result.stats,
+            Some(SelectStats {
+                bytes_scanned: Some(29),
+                bytes_processed: Some(29),
+                bytes_returned: Some(12),
+            })
+        );
+
+        // A query without a row answers with the statistics and the end
+        // alone, the way RustFS does: that is a complete, empty answer.
+        let result = select([framed::stats(), framed::end()].concat(), None)
+            .await
+            .unwrap();
+        assert_eq!(result.records, "");
+        assert!(!result.truncated);
+        assert!(result.stats.is_some());
+    }
+
+    /// The records stop at the cap, and the answer says so.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_answer_stops_at_the_cap() {
+        let result = select(
+            [
+                framed::records(&vec![b'x'; 2_000]),
+                framed::records(b"tail\n"),
+                framed::end(),
+            ]
+            .concat(),
+            Some(SELECT_MIN_OUTPUT_BYTES_LIMIT),
+        )
+        .await
+        .unwrap();
+        assert!(result.truncated);
+        assert_eq!(result.records.len(), SELECT_MIN_OUTPUT_BYTES_LIMIT as usize);
+    }
+
+    /// An answer that ends without its End event is not the query's answer,
+    /// with or without records: it used to be reported as a query that
+    /// returned nothing, or as one cut off at the cap.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_answer_cut_short_is_an_error() {
+        for body in [Vec::new(), framed::stats()] {
+            let error = shown(select(body.clone(), None).await.unwrap_err());
+            assert!(
+                error.starts_with(
+                    "Failed to read the select answer of s3://data/t.csv: the storage backend \
+                     ended it without an End event and without returning any record"
+                ),
+                "{body:?}: {error}"
+            );
+        }
+
+        let error = shown(select(framed::records(b"ada,3\n"), None).await.unwrap_err());
+        assert!(
+            error.starts_with(
+                "Failed to read the select answer of s3://data/t.csv: the storage backend \
+                 ended it without an End event; the records it returned are incomplete"
+            ),
+            "{error}"
+        );
+    }
+
+    /// The select request against an endpoint that answers with a complete
+    /// event stream, so the wire shape is checked together with the answer.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_select_addresses_the_object_with_the_query_document() {
-        let endpoint = crate::s3_client::fake_s3::FakeS3::start(|_| crate::s3_client::fake_s3::OK);
+        let endpoint = crate::s3_client::fake_s3::FakeS3::start(|_| {
+            crate::s3_client::fake_s3::Answer::binary(
+                [framed::records(b"ada,3\n"), framed::end()].concat(),
+            )
+        });
         let client = S3Client::for_endpoint(endpoint.endpoint());
 
         let csv_options = Some(SelectCsvOptions {
@@ -780,7 +1069,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(result.records, "");
+        assert_eq!(result.records, "ada,3\n");
         assert!(!result.truncated);
         assert_eq!(result.expression, "SELECT s._2 FROM S3Object s");
 
@@ -814,7 +1103,9 @@ mod tests {
     /// a named column with `EvaluatorBindingDoesNotExist`).
     #[tokio::test(flavor = "multi_thread")]
     async fn test_csv_defaults_to_a_named_first_row() {
-        let endpoint = crate::s3_client::fake_s3::FakeS3::start(|_| crate::s3_client::fake_s3::OK);
+        let endpoint = crate::s3_client::fake_s3::FakeS3::start(|_| {
+            crate::s3_client::fake_s3::Answer::binary(framed::end())
+        });
         let client = S3Client::for_endpoint(endpoint.endpoint());
 
         let csv_options = Some(SelectCsvOptions {
