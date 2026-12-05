@@ -31,9 +31,9 @@ pub(super) const BUCKET_ARGUMENT_FIELDS: [&str; 4] = [
 ];
 
 /// Admin tools that only read but whose names carry no read verb prefix:
-/// observability, quota, temporary account, KMS, and heal / rebalance /
-/// pool status tools.
-const NAMED_ADMIN_READ_TOOLS: [&str; 23] = [
+/// observability, quota, temporary account, KMS, site replication, and
+/// heal / rebalance / pool status tools.
+const NAMED_ADMIN_READ_TOOLS: [&str; 27] = [
     "admin_server_info",
     "admin_storage_info",
     "admin_cluster_usage",
@@ -48,6 +48,10 @@ const NAMED_ADMIN_READ_TOOLS: [&str; 23] = [
     "admin_replication_metrics",
     "admin_replication_diff",
     "admin_replication_mrf",
+    "admin_site_replication_info",
+    "admin_site_replication_status",
+    "admin_site_replication_metainfo",
+    "admin_site_replication_repair_status",
     "admin_temporary_account_info",
     "admin_background_heal_status",
     "admin_heal_mrf",
@@ -172,6 +176,22 @@ impl ToolGuard {
         self.denied_tools.iter().any(|denied| denied == name)
     }
 
+    fn bucket_allowlist_refusal(&self, name: &str) -> Option<&'static str> {
+        self.allowed_buckets.as_ref()?;
+        if matches!(
+            name,
+            "admin_site_replication_resync" | "admin_site_replication_repair"
+        ) {
+            Some("this whole-site operation cannot be restricted to allowed buckets.")
+        } else if manages_credentials(name) {
+            Some(
+                "the credentials it issues, sets, or exposes can be used independently of the bucket allowlist.",
+            )
+        } else {
+            None
+        }
+    }
+
     /// Whether a registered tool should be advertised to MCP clients. A
     /// denied tool is never advertised, whichever other options are set: the
     /// denial applies on top of the admin gate, the bucket allowlist, and
@@ -183,7 +203,7 @@ impl ToolGuard {
         if is_admin_tool(tool.name.as_ref()) && !self.admin_enabled {
             return false;
         }
-        if self.allowed_buckets.is_some() && manages_credentials(tool.name.as_ref()) {
+        if self.bucket_allowlist_refusal(tool.name.as_ref()).is_some() {
             return false;
         }
         !self.read_only || is_read_only_tool(tool.name.as_ref())
@@ -253,11 +273,10 @@ impl ToolGuard {
             }
         }
 
-        if self.allowed_buckets.is_some() && manages_credentials(&request.name) {
+        if let Some(reason) = self.bucket_allowlist_refusal(&request.name) {
             return Err(ErrorData::invalid_params(
                 format!(
-                    "The '{}' tool is disabled while --allowed-buckets is set: the credentials it \
-                     issues, sets, or exposes can be used independently of the bucket allowlist.",
+                    "The '{}' tool is disabled while --allowed-buckets is set: {reason}",
                     request.name
                 ),
                 None,
@@ -525,7 +544,7 @@ mod tests {
     /// `admin_` prefix counts as a read for `--read-only`, so a tool that
     /// changes something has to be named here — or start with `add_`,
     /// `delete_`, or `set_`, which the guard reads as a change too.
-    const CHANGING_ADMIN_TOOLS: [&str; 47] = [
+    const CHANGING_ADMIN_TOOLS: [&str; 49] = [
         "admin_add_user",
         "admin_delete_user",
         "admin_set_user_policy",
@@ -551,6 +570,8 @@ mod tests {
         "admin_remove_notification_target",
         "admin_set_audit_target",
         "admin_remove_audit_target",
+        "admin_site_replication_resync",
+        "admin_site_replication_repair",
         "admin_kms_create_key",
         "admin_kms_generate_data_key",
         "admin_kms_delete_key",
@@ -615,8 +636,8 @@ mod tests {
             );
         }
         // Reads and changes together: the admin surface of this release.
-        assert_eq!(admin_tools.len(), 91);
-        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 47);
+        assert_eq!(admin_tools.len(), 97);
+        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 49);
     }
 
     /// `--denied-tools` hides and refuses exactly the tools it names, in an
@@ -762,6 +783,38 @@ mod tests {
             .unwrap_err()
             .message;
         assert!(error.contains("--allowed-buckets"), "{error}");
+    }
+
+    #[test]
+    fn test_bucket_allowlist_hides_and_refuses_whole_site_recovery() {
+        let router = RustfsMcpServer::tool_router();
+        let allowed = ToolGuard::new(false, true, vec!["prod-data".into()], Vec::new());
+        let unrestricted = ToolGuard::new(false, true, Vec::new(), Vec::new());
+        for name in [
+            "admin_site_replication_resync",
+            "admin_site_replication_repair",
+        ] {
+            let tool = router.get(name).unwrap();
+            let call = request(name, None);
+            assert!(!allowed.is_tool_visible(tool), "{name}");
+            let error = allowed.check_request(&call).unwrap_err().message;
+            assert!(error.contains("--allowed-buckets"), "{error}");
+            assert!(error.contains("whole-site"), "{error}");
+            assert!(unrestricted.is_tool_visible(tool), "{name}");
+            assert!(unrestricted.check_request(&call).is_ok(), "{name}");
+        }
+        for name in [
+            "admin_site_replication_info",
+            "admin_site_replication_status",
+            "admin_site_replication_metainfo",
+            "admin_site_replication_repair_status",
+        ] {
+            assert!(allowed.is_tool_visible(router.get(name).unwrap()), "{name}");
+            assert!(
+                allowed.check_request(&request(name, None)).is_ok(),
+                "{name}"
+            );
+        }
     }
 
     /// Credential issuance, secret changes, and IAM archives are unavailable
