@@ -3220,7 +3220,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Fetch the BitTorrent file of an S3 object (GetObjectTorrent) and write it to a local path. The torrent file lets a BitTorrent client fetch the object's data from the storage backend's seeders and peers; it contains no object data itself. Not read-only: the tool writes a local file and replaces an existing one, so a server started with --read-only refuses it",
+        description = "Fetch the BitTorrent file of an S3 object (GetObjectTorrent) and write it to a local path. The torrent file lets a BitTorrent client fetch the object's data from the storage backend's seeders and peers; it contains no object data itself. Requires a backend that serves torrents. RustFS returns 404 NoSuchKey for torrent requests even when the object exists. Not read-only: the tool writes a local file and replaces an existing one, so a server started with --read-only refuses it",
         annotations(destructive_hint = true, idempotent_hint = true)
     )]
     pub async fn get_object_torrent(
@@ -3283,14 +3283,14 @@ impl RustfsMcpServer {
                      **Local Path:** {}\n\
                      **Error:** {:#}\n\n\
                      **Possible causes:**\n\
-                     • Object does not exist in the specified bucket\n\
-                     • AWS credentials lack the s3:GetObjectTorrent permission\n\
+                     • The object or its torrent is unavailable\n\
+                     • The S3 credentials lack the s3:GetObjectTorrent permission\n\
                      • The storage backend does not serve GetObjectTorrent\n\
                      • Cannot write to the specified local path\n\
                      • Network connectivity issues\n\n\
                      **Troubleshooting steps:**\n\
-                     1. Verify the object exists using list_objects or head_object\n\
-                     2. Check your AWS credentials and permissions\n\
+                     1. Check whether the backend serves torrents. RustFS returns 404 NoSuchKey even when the object exists. Use head_object to check object existence separately\n\
+                     2. Check your S3 credentials and permissions\n\
                      3. Ensure the local directory exists and is writable",
                     req.bucket_name, req.object_key, req.local_path, e
                 )
@@ -11012,12 +11012,14 @@ mod tests {
         );
         assert_eq!(endpoint.requests()[1].query("versionId"), Some("version 1"));
 
+        // A torrent 404 can also come from RustFS for an existing object;
+        // it must not clobber a destination file or imply the key is absent.
         let output = server
             .get_object_torrent(Parameters(
                 serde_json::from_value(serde_json::json!({
                     "bucket_name": "bucket",
                     "object_key": "absent.txt",
-                    "local_path": dir.path().join("absent.torrent").to_string_lossy()
+                    "local_path": destination.to_string_lossy()
                 }))
                 .unwrap(),
             ))
@@ -11026,7 +11028,11 @@ mod tests {
             output.contains("**Failed to fetch the torrent file from S3**"),
             "{output}"
         );
-        assert!(output.contains("NoSuchKey"), "{output}");
+        assert!(
+            output.contains("RustFS returns 404 NoSuchKey even when the object exists"),
+            "{output}"
+        );
+        assert_eq!(std::fs::read(destination).unwrap(), TORRENT_BODY.as_bytes());
     }
 
     /// `head_object` reports the checksums of a version when the read asks
