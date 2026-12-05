@@ -61,6 +61,28 @@ pub struct ListObjectsResult {
     pub key_count: i32,
 }
 
+/// Options for `list_objects_v1`, the legacy listing whose pages continue
+/// on a key `marker` instead of an opaque token.
+#[derive(Debug, Clone, Default)]
+pub struct ListObjectsV1Options {
+    pub prefix: Option<String>,
+    pub delimiter: Option<String>,
+    pub max_keys: Option<i32>,
+    pub marker: Option<String>,
+}
+
+/// Result payload for `list_objects_v1`. A truncated page continues from
+/// `next_marker`; when the backend sends none (it only does with a
+/// `delimiter`), the last returned key or prefix names the next marker.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListObjectsV1Result {
+    pub objects: Vec<ObjectInfo>,
+    pub common_prefixes: Vec<String>,
+    pub is_truncated: bool,
+    pub next_marker: Option<String>,
+    pub max_keys: Option<i32>,
+}
+
 /// Options for uploading a local file to S3.
 #[derive(Clone, Default)]
 pub struct UploadFileOptions {
@@ -153,6 +175,12 @@ impl std::fmt::Debug for UploadFileOptions {
 #[derive(Debug, Clone, Default)]
 pub struct GetObjectOptions {
     pub version_id: Option<String>,
+    /// Read one part of a multipart object (1-10000) instead of the whole
+    /// object; mutually exclusive with `range`, which the backend refuses
+    /// on a part read.
+    pub part_number: Option<i32>,
+    /// Byte range of the whole object; mutually exclusive with
+    /// `part_number`.
     pub range: Option<String>,
     pub if_modified_since: Option<String>,
     pub if_unmodified_since: Option<String>,
@@ -240,6 +268,7 @@ mod tests {
     fn test_get_object_options_default() {
         let options = GetObjectOptions::default();
         assert!(options.version_id.is_none());
+        assert!(options.part_number.is_none());
         assert!(options.range.is_none());
         assert!(options.if_modified_since.is_none());
         assert!(options.if_unmodified_since.is_none());
@@ -254,6 +283,46 @@ mod tests {
         assert!(options.max_keys.is_none());
         assert!(options.continuation_token.is_none());
         assert!(options.start_after.is_none());
+    }
+
+    #[test]
+    fn test_list_objects_v1_options_default() {
+        let options = ListObjectsV1Options::default();
+        assert!(options.prefix.is_none());
+        assert!(options.delimiter.is_none());
+        assert!(options.max_keys.is_none());
+        assert!(options.marker.is_none());
+    }
+
+    #[test]
+    fn test_list_objects_v1_result_serialization() {
+        let result = ListObjectsV1Result {
+            objects: vec![ObjectInfo {
+                key: "doc.txt".to_string(),
+                size: Some(3),
+                last_modified: Some("2026-12-05T00:00:00Z".to_string()),
+                etag: Some("\"abc\"".to_string()),
+                storage_class: Some("STANDARD".to_string()),
+                owner: Some("rustfs (owner-1)".to_string()),
+            }],
+            common_prefixes: vec!["reports/".to_string()],
+            is_truncated: true,
+            next_marker: Some("doc.txt".to_string()),
+            max_keys: Some(2),
+        };
+
+        let json = serde_json::to_string(&result).unwrap();
+        let deserialized: ListObjectsV1Result = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(deserialized.objects[0].key, "doc.txt");
+        assert_eq!(
+            deserialized.objects[0].owner.as_deref(),
+            Some("rustfs (owner-1)")
+        );
+        assert_eq!(deserialized.common_prefixes, ["reports/"]);
+        assert!(deserialized.is_truncated);
+        assert_eq!(deserialized.next_marker.as_deref(), Some("doc.txt"));
+        assert_eq!(deserialized.max_keys, Some(2));
     }
 
     #[test]
