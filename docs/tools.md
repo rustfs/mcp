@@ -171,7 +171,7 @@ Fetch the BitTorrent file of an S3 object (GetObjectTorrent) and write it to a l
 - `version_id` (string, optional): Version ID to fetch the torrent of a specific version (default: the current version); travels as the `versionId` subresource of the request
 - `local_path` (string): Local file path the torrent file is written to
 
-RustFS serves the operation (`s3:GetObjectTorrent`); a backend that does not serve it, or credentials without the permission, answer an error that the tool reports. The local directory must be writable. Verified against RustFS main (commit `0c6e4fd47`): the gateway registers the operation but answers a torrent request for an existing object with `404 NoSuchKey`, so on that build the tool reports the backend's error for every key — the request itself travels as the S3 spec defines it, which the SDK wire tests pin down.
+Requires a backend that serves torrents, credentials with `s3:GetObjectTorrent` permission, and a writable local directory. RustFS registers the operation but does not serve torrent files: it returns `404 NoSuchKey` even for an existing object. Use `head_object` to check object existence separately or `get_object` to download the object itself.
 
 ### `upload_file`
 
