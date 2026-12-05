@@ -107,8 +107,10 @@ impl S3Client {
         .await
     }
 
+    /// Upload a part and return its checksum when the backend provides one.
+    /// For an SSE-C destination, pass the (algorithm, Base64 key) pair from initiation.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn upload_part_with_sse(
+    pub async fn upload_part_with_sse(
         &self,
         local_path: &str,
         bucket_name: &str,

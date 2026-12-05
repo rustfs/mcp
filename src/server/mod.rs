@@ -5263,13 +5263,27 @@ impl RustfsMcpServer {
         }
     }
 
-    #[tool(
-        description = "Initiate a multipart upload for a large file and return an upload ID used by upload_part, list_parts, complete_multipart_upload, and abort_multipart_upload",
-        annotations(destructive_hint = false)
-    )]
+    /// Start a multipart upload.
     pub async fn initiate_multipart_upload(
         &self,
         Parameters(req): Parameters<InitiateMultipartUploadRequest>,
+    ) -> String {
+        self.initiate_multipart_upload_sse_tool(Parameters(req.into()))
+            .await
+    }
+
+    #[tool(
+        name = "initiate_multipart_upload",
+        description = "Initiate a multipart upload for a large file and return an upload ID used by upload_part, list_parts, complete_multipart_upload, and abort_multipart_upload",
+        annotations(destructive_hint = false)
+    )]
+    async fn initiate_multipart_upload_sse_tool(
+        &self,
+        Parameters(MultipartSseRequest {
+            request: req,
+            sse_customer_algorithm,
+            sse_customer_key,
+        }): Parameters<MultipartSseRequest<InitiateMultipartUploadRequest>>,
     ) -> String {
         info!(
             "Executing initiate_multipart_upload tool: s3://{}/{}",
@@ -5293,8 +5307,8 @@ impl RustfsMcpServer {
             object_lock_legal_hold_status: req.object_lock_legal_hold_status.clone(),
             website_redirect_location: req.website_redirect_location.clone(),
             expires: req.expires.clone(),
-            sse_customer_algorithm: req.sse_customer_algorithm.clone(),
-            sse_customer_key: req.sse_customer_key.clone(),
+            sse_customer_algorithm: sse_customer_algorithm.clone(),
+            sse_customer_key: sse_customer_key.clone(),
             ..UploadFileOptions::default()
         };
 
@@ -5316,7 +5330,7 @@ impl RustfsMcpServer {
                     result.bucket, result.key, result.upload_id
                 );
 
-                if req.sse_customer_key.is_some() {
+                if sse_customer_key.is_some() {
                     result_text.push_str("\n\n**SSE-C:** Pass the same algorithm and key on each part upload and on completion. Provide them to list_parts when the backend requires them.");
                 }
                 if let Some(ref ct) = req.content_type {
@@ -5369,11 +5383,24 @@ impl RustfsMcpServer {
         }
     }
 
+    /// Upload a local file as one multipart part.
+    pub async fn upload_part(&self, Parameters(req): Parameters<UploadPartRequest>) -> String {
+        self.upload_part_sse_tool(Parameters(req.into())).await
+    }
+
     #[tool(
+        name = "upload_part",
         description = "Upload a local file as a single multipart part (part numbers 1-10000); record the returned ETag for complete_multipart_upload",
         annotations(destructive_hint = true, idempotent_hint = true)
     )]
-    pub async fn upload_part(&self, Parameters(req): Parameters<UploadPartRequest>) -> String {
+    async fn upload_part_sse_tool(
+        &self,
+        Parameters(MultipartSseRequest {
+            request: req,
+            sse_customer_algorithm,
+            sse_customer_key,
+        }): Parameters<MultipartSseRequest<UploadPartRequest>>,
+    ) -> String {
         info!(
             "Executing upload_part tool: part {} from '{}' -> s3://{}/{}",
             req.part_number, req.local_file_path, req.bucket_name, req.object_key
@@ -5399,8 +5426,8 @@ impl RustfsMcpServer {
                     checksum_algorithm: req.checksum_algorithm,
                 },
                 (
-                    req.sse_customer_algorithm.as_deref(),
-                    req.sse_customer_key.as_deref(),
+                    sse_customer_algorithm.as_deref(),
+                    sse_customer_key.as_deref(),
                 ),
             )
             .await
@@ -5485,12 +5512,18 @@ impl RustfsMcpServer {
             req.parts
                 .into_iter()
                 .map(|part| (part.part_number, part.etag, None)),
-            (
-                req.sse_customer_algorithm.as_deref(),
-                req.sse_customer_key.as_deref(),
-            ),
+            (None, None),
         )
         .await
+    }
+
+    /// Complete a multipart upload using part ETags and available checksums.
+    pub async fn complete_multipart_upload_tool(
+        &self,
+        Parameters(req): Parameters<CompleteMultipartUploadRequest<CompletedPartWithChecksum>>,
+    ) -> String {
+        self.complete_multipart_upload_sse_tool(Parameters(req.into()))
+            .await
     }
 
     #[tool(
@@ -5498,9 +5531,15 @@ impl RustfsMcpServer {
         description = "Assemble a multipart upload from part numbers and ETags. For composite-checksum uploads, include the checksum returned for every part. Parts are sorted by part number.",
         annotations(destructive_hint = true)
     )]
-    pub async fn complete_multipart_upload_tool(
+    async fn complete_multipart_upload_sse_tool(
         &self,
-        Parameters(mut req): Parameters<CompleteMultipartUploadRequest<CompletedPartWithChecksum>>,
+        Parameters(MultipartSseRequest {
+            request: mut req,
+            sse_customer_algorithm,
+            sse_customer_key,
+        }): Parameters<
+            MultipartSseRequest<CompleteMultipartUploadRequest<CompletedPartWithChecksum>>,
+        >,
     ) -> String {
         req.parts.sort_unstable_by_key(|part| part.part.part_number);
         self.complete_multipart_response(
@@ -5511,8 +5550,8 @@ impl RustfsMcpServer {
                 .into_iter()
                 .map(|part| (part.part.part_number, part.part.etag, part.checksum)),
             (
-                req.sse_customer_algorithm.as_deref(),
-                req.sse_customer_key.as_deref(),
+                sse_customer_algorithm.as_deref(),
+                sse_customer_key.as_deref(),
             ),
         )
         .await
@@ -5635,11 +5674,24 @@ impl RustfsMcpServer {
         }
     }
 
+    /// List uploaded parts and their available checksums.
+    pub async fn list_parts(&self, Parameters(req): Parameters<ListPartsRequest>) -> String {
+        self.list_parts_sse_tool(Parameters(req.into())).await
+    }
+
     #[tool(
+        name = "list_parts",
         description = "List uploaded parts with ETags and available checksums for complete_multipart_upload",
         annotations(read_only_hint = true)
     )]
-    pub async fn list_parts(&self, Parameters(req): Parameters<ListPartsRequest>) -> String {
+    async fn list_parts_sse_tool(
+        &self,
+        Parameters(MultipartSseRequest {
+            request: req,
+            sse_customer_algorithm,
+            sse_customer_key,
+        }): Parameters<MultipartSseRequest<ListPartsRequest>>,
+    ) -> String {
         info!(
             "Executing list_parts tool: s3://{}/{}",
             req.bucket_name, req.object_key
@@ -5652,8 +5704,8 @@ impl RustfsMcpServer {
                 &req.object_key,
                 &req.upload_id,
                 (
-                    req.sse_customer_algorithm.as_deref(),
-                    req.sse_customer_key.as_deref(),
+                    sse_customer_algorithm.as_deref(),
+                    sse_customer_key.as_deref(),
                 ),
             )
             .await
@@ -5858,13 +5910,26 @@ impl RustfsMcpServer {
         }
     }
 
-    #[tool(
-        description = "Upload one part of a multipart upload by copying an existing object server-side, without downloading it: either the whole source object or an inclusive byte range of it (range \"<start>-<end>\"). Assembles large objects from data already in S3. Each part except the last must be at least 5 MiB",
-        annotations(destructive_hint = true, idempotent_hint = true)
-    )]
+    /// Upload a multipart part by copying an object or byte range.
     pub async fn upload_part_copy(
         &self,
         Parameters(req): Parameters<UploadPartCopyRequest>,
+    ) -> String {
+        self.upload_part_copy_sse_tool(Parameters(req.into())).await
+    }
+
+    #[tool(
+        name = "upload_part_copy",
+        description = "Upload one part of a multipart upload by copying an existing object server-side, without downloading it: either the whole source object or an inclusive byte range of it (range \"<start>-<end>\"). Assembles large objects from data already in S3. Each part except the last must be at least 5 MiB",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    async fn upload_part_copy_sse_tool(
+        &self,
+        Parameters(MultipartSseRequest {
+            request: req,
+            sse_customer_algorithm,
+            sse_customer_key,
+        }): Parameters<MultipartSseRequest<UploadPartCopyRequest>>,
     ) -> String {
         info!(
             "Executing upload_part_copy tool: part {} from s3://{}/{} -> s3://{}/{}",
@@ -5920,8 +5985,8 @@ impl RustfsMcpServer {
                 req.copy_source_sse_customer_algorithm.as_deref(),
                 req.copy_source_sse_customer_key.as_deref(),
                 (
-                    req.sse_customer_algorithm.as_deref(),
-                    req.sse_customer_key.as_deref(),
+                    sse_customer_algorithm.as_deref(),
+                    sse_customer_key.as_deref(),
                 ),
             )
             .await
@@ -8623,6 +8688,23 @@ mod tests {
         })
         .await
         .unwrap();
+        for name in [
+            "initiate_multipart_upload",
+            "upload_part",
+            "upload_part_copy",
+            "list_parts",
+            "complete_multipart_upload",
+        ] {
+            let tool = server.get_tool(name).expect("multipart tool is registered");
+            let properties = tool.input_schema["properties"].as_object().unwrap();
+            let required = tool.input_schema["required"].as_array().unwrap();
+            assert!(required.contains(&json!("bucket_name")), "{name}");
+            assert!(!properties.contains_key("request"), "{name}");
+            for field in ["sse_customer_algorithm", "sse_customer_key"] {
+                assert!(properties.contains_key(field), "{name}: {field}");
+                assert!(!required.contains(&json!(field)), "{name}: {field}");
+            }
+        }
         let make = |extra: Value| {
             let mut req = json!({
                 "bucket_name":"bucket", "object_key":"key", "upload_id":"upload-9",
@@ -8634,7 +8716,7 @@ mod tests {
             req
         };
         let invalid = server
-            .initiate_multipart_upload(Parameters(
+            .initiate_multipart_upload_sse_tool(Parameters(
                 serde_json::from_value(make(json!({"sse_customer_key":"malformed-key"}))).unwrap(),
             ))
             .await;
@@ -8642,10 +8724,12 @@ mod tests {
         assert!(endpoint.requests().is_empty());
 
         let init = server
-            .initiate_multipart_upload(Parameters(serde_json::from_value(make(json!({}))).unwrap()))
+            .initiate_multipart_upload_sse_tool(Parameters(
+                serde_json::from_value(make(json!({}))).unwrap(),
+            ))
             .await;
         assert!(init.contains("Multipart upload initiated"), "{init}");
-        let copy = server.upload_part_copy(Parameters(serde_json::from_value(make(json!({
+        let copy = server.upload_part_copy_sse_tool(Parameters(serde_json::from_value(make(json!({
             "part_number":1, "source_bucket":"bucket", "source_key":"source",
             "copy_source_sse_customer_algorithm":"AES256", "copy_source_sse_customer_key":SOURCE_KEY
         }))).unwrap())).await;
@@ -8654,7 +8738,7 @@ mod tests {
         let path = dir.path().join("part");
         tokio::fs::write(&path, b"part").await.unwrap();
         let upload = server
-            .upload_part(Parameters(
+            .upload_part_sse_tool(Parameters(
                 serde_json::from_value(make(json!({
                     "part_number":2, "local_file_path":path,
                 })))
@@ -8663,11 +8747,11 @@ mod tests {
             .await;
         assert!(upload.contains("uploaded successfully"), "{upload}");
         let list = server
-            .list_parts(Parameters(serde_json::from_value(make(json!({}))).unwrap()))
+            .list_parts_sse_tool(Parameters(serde_json::from_value(make(json!({}))).unwrap()))
             .await;
         assert!(list.contains("Found 2 uploaded part(s)"), "{list}");
         let complete = server
-            .complete_multipart_upload_tool(Parameters(
+            .complete_multipart_upload_sse_tool(Parameters(
                 serde_json::from_value(make(json!({"parts":[
                     {"part_number":2,"etag":"uploaded"}, {"part_number":1,"etag":"copied"}
                 ]})))
@@ -8746,8 +8830,6 @@ mod tests {
                 upload_id: "upload-9".to_string(),
                 part_number: 2,
                 checksum_algorithm: Some("SHA256".to_string()),
-                sse_customer_algorithm: None,
-                sse_customer_key: None,
             }))
             .await;
         let _ = tokio::fs::remove_file(&part_path).await;
@@ -8792,8 +8874,6 @@ mod tests {
                 upload_id: "upload-9".to_string(),
                 part_number: 2,
                 checksum_algorithm: Some("sha256".to_string()),
-                sse_customer_algorithm: None,
-                sse_customer_key: None,
             }))
             .await;
         let _ = tokio::fs::remove_file(&part_path).await;

@@ -57,7 +57,28 @@ impl S3Client {
         bucket_name: &str,
         object_key: &str,
         upload_id: &str,
+        parts: Vec<(i32, String, Option<Checksum>)>,
+    ) -> Result<CompletedMultipartResult> {
+        self.complete_multipart_upload_with_sse(
+            bucket_name,
+            object_key,
+            upload_id,
+            parts,
+            (None, None),
+        )
+        .await
+    }
+
+    /// Complete a multipart upload using part ETags and available checksums.
+    /// Parts are sorted by part number. For SSE-C, pass the (algorithm, Base64 key)
+    /// pair from initiation.
+    pub async fn complete_multipart_upload_with_sse(
+        &self,
+        bucket_name: &str,
+        object_key: &str,
+        upload_id: &str,
         mut parts: Vec<(i32, String, Option<Checksum>)>,
+        sse: (Option<&str>, Option<&str>),
     ) -> Result<CompletedMultipartResult> {
         parts.sort_unstable_by_key(|(number, _, _)| *number);
         self.complete_sorted_multipart_parts(
@@ -65,7 +86,7 @@ impl S3Client {
             object_key,
             upload_id,
             parts.into_iter(),
-            (None, None),
+            sse,
         )
         .await
     }

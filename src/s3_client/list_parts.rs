@@ -57,7 +57,9 @@ impl S3Client {
             .await
     }
 
-    pub(crate) async fn list_parts_with_sse(
+    /// List all uploaded parts and their available checksums. For an SSE-C upload,
+    /// the supplied (algorithm, Base64 key) pair is sent on every page.
+    pub async fn list_parts_with_sse(
         &self,
         bucket_name: &str,
         object_key: &str,

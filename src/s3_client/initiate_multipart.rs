@@ -34,8 +34,9 @@ impl S3Client {
     /// The multipart create carries the write options the part tools can
     /// honor: the object's headers, its server-side encryption, its Object
     /// Lock record, and its checksum algorithm all belong to the object and
-    /// are set here, once. For SSE-C, callers must use the same customer
-    /// key on subsequent part uploads and completion.
+    /// are set here, once. For SSE-C, use the same customer key with
+    /// [`S3Client::upload_part_with_sse`], [`S3Client::upload_part_copy_with_encryption`],
+    /// and [`S3Client::complete_multipart_upload_with_sse`].
     pub async fn initiate_multipart_upload(
         &self,
         bucket_name: &str,

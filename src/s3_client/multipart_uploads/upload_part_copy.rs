@@ -217,8 +217,11 @@ impl S3Client {
         .await
     }
 
+    /// Copy a part and return its available checksum. For an SSE-C destination,
+    /// pass the (algorithm, Base64 key) pair from initiation in `destination_sse`.
+    /// The `copy_source_sse_customer_*` parameters describe the source object.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn upload_part_copy_with_encryption(
+    pub async fn upload_part_copy_with_encryption(
         &self,
         bucket_name: &str,
         object_key: &str,

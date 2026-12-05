@@ -1394,6 +1394,33 @@ pub struct DeleteBucketCorsRequest {
     pub bucket_name: String,
 }
 
+/// Extend multipart tool inputs while keeping their existing Rust request types.
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct MultipartSseRequest<R> {
+    #[serde(flatten)]
+    pub(crate) request: R,
+    #[serde(default)]
+    #[schemars(
+        description = "AES256 for the SSE-C destination. Use with sse_customer_key and match the pair supplied at initiation on later requests."
+    )]
+    pub(crate) sse_customer_algorithm: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Base64-encoded 32-byte destination customer key. The MD5 is computed locally. For a copy, provide a separate copy_source key for an SSE-C source."
+    )]
+    pub(crate) sse_customer_key: Option<String>,
+}
+
+impl<R> From<R> for MultipartSseRequest<R> {
+    fn from(request: R) -> Self {
+        Self {
+            request,
+            sse_customer_algorithm: None,
+            sse_customer_key: None,
+        }
+    }
+}
+
 /// Request payload for initiating a multipart upload.
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct InitiateMultipartUploadRequest {
@@ -1469,16 +1496,6 @@ pub struct InitiateMultipartUploadRequest {
         description = "Optional Expires header served with the object: an ISO 8601 timestamp or an HTTP date (e.g. Sat, 05 Jan 2030 00:00:00 GMT)"
     )]
     pub expires: Option<String>,
-    #[serde(default)]
-    #[schemars(
-        description = "For an SSE-C destination, instead of managed encryption, use AES256 together with sse_customer_key"
-    )]
-    pub sse_customer_algorithm: Option<String>,
-    #[serde(default)]
-    #[schemars(
-        description = "Base64-encoded 32-byte customer key used with sse_customer_algorithm; its MD5 is computed locally"
-    )]
-    pub sse_customer_key: Option<String>,
 }
 
 /// A part recorded for multipart upload completion.
@@ -1522,16 +1539,6 @@ pub struct UploadPartRequest {
         description = "Optional checksum algorithm of this part - the tool computes the value: CRC32, CRC32C, SHA1, SHA256, or CRC64NVME. Set it to the algorithm the multipart upload was created with: such an upload only accepts parts carrying a checksum of that algorithm"
     )]
     pub checksum_algorithm: Option<String>,
-    #[serde(default)]
-    #[schemars(
-        description = "For the SSE-C destination; match initialization, use AES256 together with sse_customer_key"
-    )]
-    pub sse_customer_algorithm: Option<String>,
-    #[serde(default)]
-    #[schemars(
-        description = "Base64-encoded 32-byte customer key used with sse_customer_algorithm; its MD5 is computed locally"
-    )]
-    pub sse_customer_key: Option<String>,
 }
 
 /// Request payload for completing a multipart upload.
@@ -1547,16 +1554,6 @@ pub struct CompleteMultipartUploadRequest<P = CompletedPartInput> {
         description = "Parts to assemble, in any order (sorted by part number automatically)"
     )]
     pub parts: Vec<P>,
-    #[serde(default)]
-    #[schemars(
-        description = "For the SSE-C destination; match initialization, use AES256 together with sse_customer_key"
-    )]
-    pub sse_customer_algorithm: Option<String>,
-    #[serde(default)]
-    #[schemars(
-        description = "Base64-encoded 32-byte customer key used with sse_customer_algorithm; its MD5 is computed locally"
-    )]
-    pub sse_customer_key: Option<String>,
 }
 
 /// Request payload for aborting a multipart upload.
@@ -1579,16 +1576,6 @@ pub struct ListPartsRequest {
     pub object_key: String,
     #[schemars(description = "Upload ID returned by initiate_multipart_upload")]
     pub upload_id: String,
-    #[serde(default)]
-    #[schemars(
-        description = "For the SSE-C destination when the backend requires its key, use AES256 together with sse_customer_key"
-    )]
-    pub sse_customer_algorithm: Option<String>,
-    #[serde(default)]
-    #[schemars(
-        description = "Base64-encoded 32-byte customer key used with sse_customer_algorithm; its MD5 is computed locally"
-    )]
-    pub sse_customer_key: Option<String>,
 }
 
 /// Request payload for listing the in-progress multipart uploads of a bucket.
@@ -1656,16 +1643,6 @@ pub struct UploadPartCopyRequest {
         description = "The base64-encoded 32-byte key the source object was written with, together with copy_source_sse_customer_algorithm; the key's MD5 is computed locally and a malformed key fails before the request"
     )]
     pub copy_source_sse_customer_key: Option<String>,
-    #[serde(default)]
-    #[schemars(
-        description = "For the SSE-C destination; use separate copy_source fields for the source, use AES256 together with sse_customer_key"
-    )]
-    pub sse_customer_algorithm: Option<String>,
-    #[serde(default)]
-    #[schemars(
-        description = "Base64-encoded 32-byte customer key used with sse_customer_algorithm; its MD5 is computed locally"
-    )]
-    pub sse_customer_key: Option<String>,
 }
 
 #[cfg(test)]
