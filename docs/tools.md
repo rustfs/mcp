@@ -1,4 +1,4 @@
-# RustFS MCP Server — Complete Tools Reference (112 Tools)
+# RustFS MCP Server — Complete Tools Reference (120 Tools)
 
 <p>
   <a href="../README.md">← Back to README (English)</a> ·
@@ -12,7 +12,7 @@
   <a href="./i18n/README.ar.md">العربية</a>
 </p>
 
-This reference documents all **112 tools** (84 S3-compatible, 28 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
+This reference documents all **120 tools** (84 S3-compatible, 36 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
 
 ## MCP Tool Safety Annotations
 
@@ -43,6 +43,7 @@ On top of the annotations, the server enforces its own guardrails at every call:
 - **[Admin (RustFS, behind --enable-admin)](#admin-rustfs-behind---enable-admin)** (6): [`admin_server_info`](#admin_server_info), [`admin_storage_info`](#admin_storage_info), [`admin_cluster_usage`](#admin_cluster_usage), [`admin_runtime_capabilities`](#admin_runtime_capabilities), [`admin_bucket_usage`](#admin_bucket_usage), [`admin_account_info`](#admin_account_info)
 - **[Admin IAM (RustFS, behind --enable-admin)](#admin-iam-rustfs-behind---enable-admin)** (14): [`admin_list_users`](#admin_list_users), [`admin_get_user`](#admin_get_user), [`admin_add_user`](#admin_add_user), [`admin_delete_user`](#admin_delete_user), [`admin_set_user_policy`](#admin_set_user_policy), [`admin_list_groups`](#admin_list_groups), [`admin_get_group`](#admin_get_group), [`admin_list_policies`](#admin_list_policies), [`admin_get_policy`](#admin_get_policy), [`admin_add_policy`](#admin_add_policy), [`admin_delete_policy`](#admin_delete_policy), [`admin_add_service_account`](#admin_add_service_account), [`admin_list_service_accounts`](#admin_list_service_accounts), [`admin_delete_service_account`](#admin_delete_service_account)
 - **[Admin Bucket Management (RustFS, behind --enable-admin)](#admin-bucket-management-rustfs-behind---enable-admin)** (8): [`admin_get_bucket_quota`](#admin_get_bucket_quota), [`admin_set_bucket_quota`](#admin_set_bucket_quota), [`admin_delete_bucket_quota`](#admin_delete_bucket_quota), [`admin_bucket_quota_stats`](#admin_bucket_quota_stats), [`admin_list_remote_targets`](#admin_list_remote_targets), [`admin_list_notification_targets`](#admin_list_notification_targets), [`admin_list_notification_arns`](#admin_list_notification_arns), [`admin_list_tiers`](#admin_list_tiers)
+- **[Admin Config (RustFS, behind --enable-admin)](#admin-config-rustfs-behind---enable-admin)** (8): [`admin_get_config_kv`](#admin_get_config_kv), [`admin_set_config_kv`](#admin_set_config_kv), [`admin_delete_config_kv`](#admin_delete_config_kv), [`admin_help_config_kv`](#admin_help_config_kv), [`admin_list_config_history`](#admin_list_config_history), [`admin_clear_config_history`](#admin_clear_config_history), [`admin_restore_config_history`](#admin_restore_config_history), [`admin_set_config`](#admin_set_config)
 
 ---
 
@@ -1417,3 +1418,81 @@ List the ARNs of the notification targets, for use in `put_bucket_notification` 
 List the remote storage tiers configured on the server that lifecycle `Transition` rules move cold objects to (S3, MinIO, GCS, Azure, ...).
 
 **Parameters:** none
+
+---
+
+## Admin Config (RustFS, behind --enable-admin)
+
+Nine tools manage the server configuration through the RustFS admin API: reading and changing settings per subsystem, the help the server publishes for them, and the config history the server records before every change. Like the other admin tools they are hidden and refused without `--enable-admin`, need admin-grade credentials and the `--endpoint-url` of the RustFS listener, and render the raw answer (JSON or config lines) alongside the curated fields, cut at 64 KiB with a notice.
+
+The server stores its configuration as config lines — one subsystem per line, `subsystem key="value" ...`, with an optional `subsystem:target` scope for multi-target subsystems such as `notify_webhook:primary`. A subsystem is *dynamic* when the server applies changes to it at once (notifications, scanner, storage class, audit sinks); every other subsystem takes its new configuration at the next restart. Before each change the server records the previous configuration as a history snapshot, so every change can be rolled back with `admin_restore_config_history`. Sensitive values (secrets, passwords, tokens, private keys) are masked as `*redacted*` by the server itself; no secret ever leaves it unmasked.
+
+### `admin_get_config_kv`
+
+Read the current config entries of one subsystem, optionally of one named target. The server answers with the config lines it would accept back, sensitive values masked as `*redacted*`; lines beginning with `#` are environment variable overrides that take precedence over the stored values.
+
+**Parameters:**
+
+- `key` (string): Subsystem to read, optionally with a target: `notify_webhook` or `notify_webhook:primary` (the default target when no `:target` is given)
+
+### `admin_set_config_kv`
+
+Set one or more entries of a server config subsystem (and optionally one named target). The change is one directive line on the wire — `subsystem[:target] key="value" ...` — and dynamic subsystems apply at once; the previous configuration is kept as a history entry `admin_restore_config_history` can roll back to. The subsystem, target, and keys are single words: whitespace, quotes, backslashes, `=`, and control characters are refused locally, because any of them could turn one entry into another directive line; a value carries no control characters either (its quotes and backslashes are escaped the way the server's own renderer escapes them).
+
+**Parameters:**
+
+- `subsystem` (string): Subsystem to change, e.g. `notify_webhook` or `scanner`
+- `target` (string, optional): Named target of a multi-target subsystem, e.g. `primary` to change `notify_webhook:primary` (default: the subsystem's default target)
+- `settings` (object): Entries to set as key/value pairs, e.g. `{"enable": "on", "endpoint": "http://host:8080/rustfs"}`; keys are single words without whitespace or `=`
+
+### `admin_delete_config_kv`
+
+Delete entries of a subsystem target; the deleted entries fall back to their defaults. Without `keys` the whole target's configuration is deleted — the subsystem target runs on its defaults again.
+
+**Parameters:**
+
+- `subsystem` (string): Subsystem to change, e.g. `notify_webhook`
+- `target` (string, optional): Named target of a multi-target subsystem (default: the subsystem's default target)
+- `keys` (array of strings, optional): Keys to delete from the target; omit or send an empty list to delete the whole target, every entry it has included
+
+### `admin_help_config_kv`
+
+Show the config help the server publishes: the keys, types, and defaults one subsystem takes, or — without `sub_system` — the list of subsystems this server takes. With `env=true` the `RUSTFS_...` environment variables the entries map to are named instead of the config keys. Only subsystems the server has help metadata for are described; asking for another is an error.
+
+**Parameters:**
+
+- `sub_system` (string, optional): Subsystem to describe, e.g. `notify_webhook` (default: list the subsystems)
+- `key` (string, optional): Single key of the subsystem to describe (needs `sub_system`)
+- `env` (boolean, optional): Set true to name the environment variables instead of the config keys (default: false)
+
+### `admin_list_config_history`
+
+List the config history — the snapshots the server records before every config change, most recent last. Each entry names its `RestoreID` and creation time; its `Data` field carries the configuration the snapshot restores, with sensitive values shown as `*redacted*`.
+
+**Parameters:**
+
+- `count` (integer, optional): How many of the most recent entries to return (default: 10)
+
+### `admin_clear_config_history`
+
+Delete config history snapshots — the undo records of earlier config changes. After they are gone the configurations they recorded can no longer be restored. `restore_id` `all` deletes every snapshot at once.
+
+**Parameters:**
+
+- `restore_id` (string): `RestoreID` of one history entry (from `admin_list_config_history`), or `all` for every entry
+
+### `admin_restore_config_history`
+
+Restore the server configuration from one history snapshot: the ENTIRE current configuration is replaced by the one recorded under the `RestoreID`, and every setting changed since the snapshot is lost. The configuration the restore replaced is itself recorded as a new history entry, so a restore can be undone by restoring that entry. A restore takes exactly one snapshot — `all` is refused.
+
+**Parameters:**
+
+- `restore_id` (string): `RestoreID` of the history entry to restore (from `admin_list_config_history`)
+
+### `admin_set_config`
+
+Replace the ENTIRE server configuration with the given config lines (one subsystem per line, e.g. `notify_webhook enable=off`): every subsystem the text does not name is reset to its defaults. Prefer `admin_set_config_kv` to change single entries. The configuration as it was is kept as a history entry, so the import can be rolled back with `admin_restore_config_history`.
+
+**Parameters:**
+
+- `config` (string): The complete server configuration as config lines, e.g. `notify_webhook enable=off\nscanner speed=default`

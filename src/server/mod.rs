@@ -61,7 +61,8 @@ pub struct RustfsMcpServer {
     guard: guard::ToolGuard,
 }
 
-/// How much of the backend's raw JSON one admin answer appends.
+/// How much of the backend's raw answer (JSON or the config routes'
+/// plain text) one admin answer appends.
 const MAX_ADMIN_RAW_JSON_BYTES: usize = 64 * 1024;
 
 /// Present enough of each string for the preview without scanning a large
@@ -6890,6 +6891,31 @@ impl RustfsMcpServer {
         format!("❌ **{label}**\n\n**Error:** {:#}\n", e)
     }
 
+    /// Render one admin read whose answer is plain text (the config
+    /// routes): the curated fields, then the directive lines the backend
+    /// answered, cut at [`MAX_ADMIN_RAW_JSON_BYTES`] with a notice — the
+    /// text counterpart of [`Self::admin_json_answer`].
+    fn admin_text_answer(label: &str, fields: Vec<(&'static str, String)>, text: &str) -> String {
+        let mut result_text = format!("✅ **{label}**\n\n");
+        for (name, rendered) in fields {
+            writeln!(result_text, "**{name}:** {rendered}")
+                .expect("writing to a String cannot fail");
+        }
+        result_text.push_str("\n**Config:**\n```text\n");
+        if text.len() <= MAX_ADMIN_RAW_JSON_BYTES {
+            result_text.push_str(text);
+            result_text.push_str("\n```");
+            return result_text;
+        }
+        let cut = text.floor_char_boundary(MAX_ADMIN_RAW_JSON_BYTES);
+        result_text.push_str(&text[..cut]);
+        result_text.push_str(
+            "\n```\n\nℹ️ The config text is truncated. Read single subsystems with \
+             admin_get_config_kv to see the rest.",
+        );
+        result_text
+    }
+
     /// A number the backend reports, or what to say when it does not: the
     /// admin API answers `null` while a value is not set or, for usage
     /// figures, not measured yet.
@@ -8106,6 +8132,507 @@ impl RustfsMcpServer {
         }
         text
     }
+
+    #[tool(
+        description = "Admin: read the current server config entries of one subsystem, optionally of one named target (key like notify_webhook or notify_webhook:primary). The server shows sensitive values as *redacted*. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_get_config_kv(
+        &self,
+        Parameters(req): Parameters<AdminGetConfigKvRequest>,
+    ) -> String {
+        let key = req.key.trim();
+        if !valid_config_component(key) {
+            return "❌ **Invalid config key**\n\n\
+                    Give the subsystem to read, optionally with a target such as \
+                    notify_webhook:primary - a single word with no whitespace, quotes, \
+                    backslashes, or '='. admin_help_config_kv lists the subsystems."
+                .to_string();
+        }
+        let path = format!(
+            "/rustfs/admin/v3/get-config-kv?key={}",
+            urlencoding::encode(key)
+        );
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let text = match admin.get_text(&path).await {
+            Ok(text) => text,
+            Err(e) => {
+                return Self::admin_error(&format!("Failed to read the config of '{key}'"), e);
+            }
+        };
+        let mut fields = vec![("Subsystem", key.to_string())];
+        if text.contains("*redacted*") {
+            fields.push((
+                "Redaction",
+                "The server masks sensitive values; this answer carries them only masked"
+                    .to_string(),
+            ));
+        }
+        Self::admin_text_answer("Config retrieved!", fields, &text)
+    }
+
+    #[tool(
+        description = "Admin: set one or more entries of a server config subsystem (subsystem + optional target + key/value settings). Dynamic subsystems apply at once; the previous configuration is kept as a history entry admin_restore_config_history can roll back to. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_set_config_kv(
+        &self,
+        Parameters(req): Parameters<AdminSetConfigKvRequest>,
+    ) -> String {
+        let subsystem = req.subsystem.trim();
+        if !valid_config_component(subsystem) {
+            return "❌ **Invalid config subsystem**\n\n\
+                    Give the subsystem to change as a single word with no whitespace, \
+                    quotes, backslashes, or '=' (e.g. notify_webhook) - \
+                    admin_help_config_kv lists the subsystems and their keys."
+                .to_string();
+        }
+        if let Some(target) = req.target.as_deref().map(str::trim).filter(|target| {
+            !target.is_empty()
+                && *target != "default"
+                && *target != "_"
+                && !valid_config_component(target)
+        }) {
+            return format!(
+                "❌ **Invalid config target '{target}'**\n\n\
+                 A target is a single word with no whitespace, quotes, backslashes, \
+                 or '=' - a crafted one could reach other targets' settings."
+            );
+        }
+        if req.settings.is_empty() {
+            return "❌ **No settings to apply**\n\n\
+                    Give at least one key/value pair in settings, e.g. \
+                    {\"enable\": \"on\"}. Removing entries is admin_delete_config_kv's job."
+                .to_string();
+        }
+        if let Some((bad_key, _bad_value)) = req.settings.iter().find(|(key, value)| {
+            !valid_config_component(key) || value.chars().any(char::is_control)
+        }) {
+            return format!(
+                "❌ **Invalid config key '{}'**\n\n\
+                 Keys are single words without whitespace, quotes, backslashes, or '=' \
+                 (the content belongs into the value), and a value carries no control \
+                 characters such as line breaks: one of the two would turn this entry \
+                 into another directive.",
+                bad_key.escape_debug()
+            );
+        }
+        let scope = config_scope(subsystem, req.target.as_deref());
+        let pairs = req
+            .settings
+            .iter()
+            .map(|(key, value)| format_kv_pair(key, value))
+            .collect::<Vec<_>>();
+        let directives = format!("{scope} {}", pairs.join(" "));
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin
+            .put_text("/rustfs/admin/v3/set-config-kv", &directives)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(&format!("Failed to set the config of '{scope}'"), e);
+            }
+        };
+        let fields = vec![
+            ("Subsystem", scope.clone()),
+            (
+                "Set",
+                req.settings.keys().cloned().collect::<Vec<_>>().join(", "),
+            ),
+        ];
+        let mut text = Self::admin_json_answer("Config updated!", fields, &value);
+        text.push_str(
+            "\nℹ️ **Note:** Dynamic subsystems (notifications, scanner, storage class, ...) \
+             apply at once; the rest takes effect after a restart. The configuration as it \
+             was is kept as a config history entry - roll back with \
+             admin_restore_config_history.",
+        );
+        text
+    }
+
+    #[tool(
+        description = "Admin: delete entries of a server config subsystem target; without keys the whole target's entries are deleted, reverting it to its defaults. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_delete_config_kv(
+        &self,
+        Parameters(req): Parameters<AdminDeleteConfigKvRequest>,
+    ) -> String {
+        let subsystem = req.subsystem.trim();
+        if !valid_config_component(subsystem) {
+            return "❌ **Invalid config subsystem**\n\n\
+                    Give the subsystem to change as a single word with no whitespace, \
+                    quotes, backslashes, or '=' (e.g. notify_webhook)."
+                .to_string();
+        }
+        if let Some(target) = req.target.as_deref().map(str::trim).filter(|target| {
+            !target.is_empty()
+                && *target != "default"
+                && *target != "_"
+                && !valid_config_component(target)
+        }) {
+            return format!(
+                "❌ **Invalid config target '{target}'**\n\n\
+                 A target is a single word with no whitespace, quotes, backslashes, \
+                 or '=' - a crafted one could reach other targets' settings."
+            );
+        }
+        let keys = req.keys.unwrap_or_default();
+        for key in &keys {
+            if !valid_config_component(key) {
+                return format!(
+                    "❌ **Invalid config key '{key}'**\n\n\
+                     Keys are single words without whitespace, quotes, backslashes, or '='. \
+                     Omit keys entirely to delete the whole subsystem target."
+                );
+            }
+        }
+        let scope = config_scope(subsystem, req.target.as_deref());
+        let directives = if keys.is_empty() {
+            scope.clone()
+        } else {
+            format!("{scope} {}", keys.join(" "))
+        };
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin
+            .delete_with_text_body("/rustfs/admin/v3/del-config-kv", &directives)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(&format!("Failed to delete the config of '{scope}'"), e);
+            }
+        };
+        let fields = vec![
+            ("Subsystem", scope),
+            (
+                "Deleted",
+                if keys.is_empty() {
+                    "the whole target: every entry is back at its default".to_string()
+                } else {
+                    format!("{} (back at their defaults)", keys.join(", "))
+                },
+            ),
+        ];
+        let mut text = Self::admin_json_answer("Config entries deleted!", fields, &value);
+        if keys.is_empty() {
+            text.push_str(
+                "\nℹ️ **Note:** The whole target's configuration was deleted - the subsystem \
+                 target runs on its defaults again. Set the entries again with \
+                 admin_set_config_kv, or roll the change back with admin_restore_config_history.",
+            );
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: show the server config help - the keys, types, and defaults one subsystem takes (sub_system + optional key), or the list of subsystems this server takes when sub_system is omitted. With env=true the RUSTFS_... environment variables are named instead. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_help_config_kv(
+        &self,
+        Parameters(req): Parameters<AdminHelpConfigKvRequest>,
+    ) -> String {
+        let mut query = Vec::new();
+        if let Some(sub_system) = req
+            .sub_system
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            query.push(format!("subSys={}", urlencoding::encode(sub_system)));
+        }
+        if let Some(key) = req.key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            query.push(format!("key={}", urlencoding::encode(key)));
+        }
+        if req.env {
+            query.push("env=true".to_string());
+        }
+        let path = if query.is_empty() {
+            "/rustfs/admin/v3/help-config-kv".to_string()
+        } else {
+            format!("/rustfs/admin/v3/help-config-kv?{}", query.join("&"))
+        };
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to read the config help", e),
+        };
+        let fields = vec![
+            (
+                "Sub-system",
+                value
+                    .get("subSys")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("all this server takes")
+                    .to_string(),
+            ),
+            (
+                "Description",
+                value
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Multiple targets",
+                value
+                    .get("multipleTargets")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+        ];
+        let mut entries = String::new();
+        if let Some(keys_help) = value.get("keysHelp").and_then(|v| v.as_array()) {
+            for entry in keys_help {
+                let key = entry.get("key").and_then(|v| v.as_str()).unwrap_or("?");
+                let type_name = entry.get("type").and_then(|v| v.as_str()).unwrap_or("?");
+                let optional = entry
+                    .get("optional")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let description = entry
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                // The top-level help lists subsystems, which carry no type.
+                let shape = if type_name.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({type_name}{})", if optional { ", optional" } else { "" })
+                };
+                entries.push_str(&format!("• {key}{shape}: {description}\n"));
+            }
+        }
+        let mut text = Self::admin_json_answer("Config help retrieved!", fields, &value);
+        if !entries.is_empty() {
+            text.push_str(&format!("\n**Keys:**\n{entries}"));
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: list the server config history - the snapshots the server records before every config change, from which admin_restore_config_history rolls back. Each entry names its RestoreID and creation time. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_list_config_history(
+        &self,
+        Parameters(req): Parameters<AdminListConfigHistoryRequest>,
+    ) -> String {
+        let path = format!(
+            "/rustfs/admin/v3/list-config-history-kv?count={}",
+            req.count
+        );
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to list the config history", e),
+        };
+        let mut entries = String::new();
+        if let Some(list) = value.as_array() {
+            for entry in list {
+                let restore_id = entry
+                    .get("RestoreID")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                let create_time = entry
+                    .get("CreateTime")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                entries.push_str(&format!("• {restore_id} (recorded {create_time})\n"));
+            }
+        }
+        let fields = vec![(
+            "Entries",
+            value
+                .as_array()
+                .map(|a| a.len().to_string())
+                .unwrap_or_else(|| "?".into()),
+        )];
+        let mut text = Self::admin_json_answer("Config history listed!", fields, &value);
+        if !entries.is_empty() {
+            text.push_str(&format!("\n**History:**\n{entries}"));
+        }
+        text.push_str(
+            "\nℹ️ **Note:** Each entry's Data field carries the configuration it restores, \
+             with sensitive values shown as *redacted*. Roll back to one with \
+             admin_restore_config_history; clear snapshots with admin_clear_config_history.",
+        );
+        text
+    }
+
+    #[tool(
+        description = "Admin: delete server config history snapshots (the undo records of earlier config changes). restore_id \"all\" deletes every snapshot - earlier configurations can then no longer be restored. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_clear_config_history(
+        &self,
+        Parameters(req): Parameters<AdminConfigHistoryIdRequest>,
+    ) -> String {
+        let restore_id = req.restore_id.trim();
+        if restore_id.is_empty() {
+            return "❌ **Missing restore ID**\n\n\
+                    Give the RestoreID of one history entry (admin_list_config_history lists \
+                    them) or \"all\" to delete every entry."
+                .to_string();
+        }
+        let path = format!(
+            "/rustfs/admin/v3/clear-config-history-kv?restoreId={}",
+            urlencoding::encode(restore_id)
+        );
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.delete_json(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to delete the config history entry '{restore_id}'"),
+                    e,
+                );
+            }
+        };
+        let fields = vec![(
+            "Deleted",
+            if restore_id == "all" {
+                "every config history snapshot".to_string()
+            } else {
+                format!("config history snapshot {restore_id}")
+            },
+        )];
+        let mut text = Self::admin_json_answer("Config history cleared!", fields, &value);
+        if restore_id == "all" {
+            text.push_str(
+                "\n⚠️ **Warning:** Every history snapshot is gone. The configurations they \
+                 recorded can no longer be restored, and future rollbacks have nothing to \
+                 fall back to beyond the snapshots later changes create.",
+            );
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: restore the server configuration from a config history snapshot - the ENTIRE current configuration is replaced by the one recorded under the RestoreID (admin_list_config_history lists them). Every setting changed since the snapshot is lost. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_restore_config_history(
+        &self,
+        Parameters(req): Parameters<AdminConfigHistoryIdRequest>,
+    ) -> String {
+        let restore_id = req.restore_id.trim();
+        if restore_id.is_empty() || restore_id == "all" {
+            return "❌ **Invalid restore ID**\n\n\
+                    Give the RestoreID of one history entry - a restore takes exactly one \
+                    snapshot, and \"all\" only clears history (admin_clear_config_history)."
+                .to_string();
+        }
+        let path = format!(
+            "/rustfs/admin/v3/restore-config-history-kv?restoreId={}",
+            urlencoding::encode(restore_id)
+        );
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.put_empty(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to restore the config history entry '{restore_id}'"),
+                    e,
+                );
+            }
+        };
+        let fields = vec![("Restored", format!("snapshot {restore_id}"))];
+        let mut text = Self::admin_json_answer("Config restored!", fields, &value);
+        text.push_str(
+            "\n⚠️ **Note:** The whole server configuration is now the one recorded under \
+             this RestoreID - settings changed since the snapshot are gone. The configuration \
+             the restore replaced was itself recorded as a new history entry, so the change \
+             can be undone by restoring that entry. Verify a single subsystem with admin_get_config_kv.",
+        );
+        text
+    }
+
+    #[tool(
+        description = "Admin: replace the ENTIRE server configuration with the given config lines (one subsystem per line, e.g. notify_webhook enable=off) - every subsystem the text does not name is reset to its defaults. Prefer admin_set_config_kv to change single entries. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_set_config(
+        &self,
+        Parameters(req): Parameters<AdminSetConfigRequest>,
+    ) -> String {
+        let config = req.config.trim();
+        if config.is_empty() {
+            return "❌ **Empty configuration**\n\n\
+                    This import replaces the whole server config: give at least one config \
+                    line, e.g. notify_webhook enable=off. To change single entries use \
+                    admin_set_config_kv instead."
+                .to_string();
+        }
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.put_text("/rustfs/admin/v3/config", config).await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to import the server config", e),
+        };
+        let lines = config.lines().count();
+        let fields = vec![("Config lines", lines.to_string())];
+        let mut text = Self::admin_json_answer("Server config replaced!", fields, &value);
+        text.push_str(
+            "\n⚠️ **Note:** The server configuration is now exactly the text of this call - \
+             subsystems it did not name are back at their defaults. The configuration as it \
+             was is kept as a config history entry: verify a subsystem with admin_get_config_kv and roll \
+             back with admin_restore_config_history if needed.",
+        );
+        text
+    }
+}
+
+/// Whether one config component — a subsystem, a target, or a key — is
+/// safe to serialize into a directive line: a single word with no
+/// whitespace, quotes, backslashes, `=`, or control characters, any of
+/// which would let it break out of its token or start another directive.
+/// A key of only quotes, for example, vanishes in the backend's
+/// tokenization and turns a key deletion into a whole-target deletion.
+fn valid_config_component(value: &str) -> bool {
+    !value.is_empty()
+        && !value
+            .chars()
+            .any(|c| c.is_whitespace() || c == '"' || c == '\\' || c == '=' || c.is_control())
+}
+
+/// The `subsystem` or `subsystem:target` scope a config directive line
+/// names. An empty target, `default`, or the server's `_` delimiter all
+/// name the default target and are dropped, mirroring the backend's own
+/// normalization. Callers validate both components first.
+fn config_scope(subsystem: &str, target: Option<&str>) -> String {
+    match target.map(str::trim) {
+        Some(target) if !target.is_empty() && target != "default" && target != "_" => {
+            format!("{subsystem}:{target}")
+        }
+        _ => subsystem.to_string(),
+    }
+}
+
+/// One `key="value"` token of a config directive line, quoted and escaped
+/// the way the backend's own renderer quotes and escapes them.
+fn format_kv_pair(key: &str, value: &str) -> String {
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    format!(r#"{key}="{escaped}""#)
 }
 
 /// The number of entries a list answer carries, for the summary line.
@@ -8548,7 +9075,7 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 112);
+        assert_eq!(router.list_all().len(), 120);
 
         // The credential-minting tools are not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
@@ -8580,6 +9107,9 @@ mod tests {
             "admin_list_notification_targets",
             "admin_list_notification_arns",
             "admin_list_tiers",
+            "admin_get_config_kv",
+            "admin_help_config_kv",
+            "admin_list_config_history",
         ] {
             assert_eq!(hints(name), (Some(true), None, None), "{name}");
         }
@@ -8600,6 +9130,11 @@ mod tests {
             "put_bucket_accelerate_configuration",
             "put_bucket_ownership_controls",
             "delete_bucket_ownership_controls",
+            "admin_set_config_kv",
+            "admin_delete_config_kv",
+            "admin_clear_config_history",
+            "admin_restore_config_history",
+            "admin_set_config",
         ] {
             assert_eq!(hints(name), (None, Some(true), Some(true)), "{name}");
         }
@@ -9263,6 +9798,528 @@ mod tests {
             endpoint.requests()[0].target,
             "/rustfs/admin/v3/quota/probe.bucket-1"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_config_kv_tools_speak_the_directive_routes() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3, OK};
+
+        let endpoint = FakeS3::start(|request| {
+            match (
+                request.method.as_str(),
+                request.query("key").unwrap_or_default(),
+            ) {
+                ("GET", "notify_webhook:primary") => Answer::with_headers(
+                    200,
+                    "notify_webhook:primary endpoint=\"http://events.local\" enable=on",
+                    [("Content-Type", "text/plain; charset=utf-8")],
+                ),
+                ("PUT", "") | ("DELETE", "") => OK,
+                _ => unreachable!("unexpected config request {request:?}"),
+            }
+        });
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".to_string()),
+            secret_access_key: Some("secret".to_string()),
+            endpoint_url: Some(endpoint.endpoint().to_string()),
+            enable_admin: true,
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+
+        // The read sends the selector as the query parameter the handler
+        // parses and renders the answer's directive lines verbatim.
+        let output = server
+            .admin_get_config_kv(Parameters(AdminGetConfigKvRequest {
+                key: "notify_webhook:primary".to_string(),
+            }))
+            .await;
+        assert!(output.contains("Config retrieved!"), "{output}");
+        assert!(
+            output.contains("notify_webhook:primary endpoint=\"http://events.local\" enable=on"),
+            "{output}"
+        );
+        assert_eq!(
+            endpoint.requests()[0].target,
+            "/rustfs/admin/v3/get-config-kv?key=notify_webhook%3Aprimary"
+        );
+
+        // The write turns subsystem, target, and settings into the single
+        // directive line the handler tokenizes, with values quoted and
+        // escaped the way its renderer quotes them.
+        let output = server
+            .admin_set_config_kv(Parameters(AdminSetConfigKvRequest {
+                subsystem: "notify_webhook".to_string(),
+                target: Some("primary".to_string()),
+                settings: [
+                    ("enable".to_string(), "on".to_string()),
+                    (
+                        "endpoint".to_string(),
+                        "http://events.local/set\"up".to_string(),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            }))
+            .await;
+        assert!(output.contains("Config updated!"), "{output}");
+        assert!(output.contains("config history entry"), "{output}");
+        let put = &endpoint.requests()[1];
+        assert_eq!(put.method, "PUT");
+        assert_eq!(put.target, "/rustfs/admin/v3/set-config-kv");
+        assert_eq!(
+            put.body_text(),
+            "notify_webhook:primary enable=\"on\" endpoint=\"http://events.local/set\\\"up\""
+        );
+        assert_eq!(
+            put.header("content-type"),
+            Some("text/plain; charset=utf-8")
+        );
+
+        // Deleting named entries sends bare keys; deleting without keys
+        // sends the scope alone, which reverts the whole target.
+        let output = server
+            .admin_delete_config_kv(Parameters(AdminDeleteConfigKvRequest {
+                subsystem: "notify_webhook".to_string(),
+                target: Some("primary".to_string()),
+                keys: Some(vec!["endpoint".to_string(), "enable".to_string()]),
+            }))
+            .await;
+        assert!(output.contains("Config entries deleted!"), "{output}");
+        assert_eq!(endpoint.requests()[2].method, "DELETE");
+        assert_eq!(
+            endpoint.requests()[2].body_text(),
+            "notify_webhook:primary endpoint enable"
+        );
+
+        let output = server
+            .admin_delete_config_kv(Parameters(AdminDeleteConfigKvRequest {
+                subsystem: "scanner".to_string(),
+                target: None,
+                keys: None,
+            }))
+            .await;
+        assert!(
+            output.contains("every entry is back at its default"),
+            "{output}"
+        );
+        assert_eq!(
+            endpoint.requests()[3].target,
+            "/rustfs/admin/v3/del-config-kv"
+        );
+        assert_eq!(endpoint.requests()[3].body_text(), "scanner");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_config_kv_tools_refuse_bad_input_before_signing() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|_| Answer::ok("null"));
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".to_string()),
+            secret_access_key: Some("secret".to_string()),
+            endpoint_url: Some(endpoint.endpoint().to_string()),
+            enable_admin: true,
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+
+        let refused = server
+            .admin_get_config_kv(Parameters(AdminGetConfigKvRequest {
+                key: "   ".to_string(),
+            }))
+            .await;
+        assert!(refused.contains("Invalid config key"), "{refused}");
+
+        let refused = server
+            .admin_set_config_kv(Parameters(AdminSetConfigKvRequest {
+                subsystem: "notify_webhook".to_string(),
+                target: None,
+                settings: std::collections::BTreeMap::new(),
+            }))
+            .await;
+        assert!(refused.contains("No settings to apply"), "{refused}");
+
+        for key in ["", "two words", "key=value"] {
+            let refused = server
+                .admin_set_config_kv(Parameters(AdminSetConfigKvRequest {
+                    subsystem: "notify_webhook".to_string(),
+                    target: None,
+                    settings: [(key.to_string(), "v".to_string())].into_iter().collect(),
+                }))
+                .await;
+            assert!(
+                refused.contains(&format!("Invalid config key '{key}'")),
+                "{refused}"
+            );
+            let refused = server
+                .admin_delete_config_kv(Parameters(AdminDeleteConfigKvRequest {
+                    subsystem: "notify_webhook".to_string(),
+                    target: None,
+                    keys: Some(vec![key.to_string()]),
+                }))
+                .await;
+            assert!(
+                refused.contains(&format!("Invalid config key '{key}'")),
+                "{refused}"
+            );
+        }
+
+        // Nothing reached the server: every refusal is local.
+        assert!(endpoint.requests().is_empty(), "nothing was sent");
+    }
+
+    /// The reviewed injection shapes stay local: a crafted target, a
+    /// quote-only or backslashed key, and a value with a line break are
+    /// refused before anything is signed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_config_kv_tools_refuse_injection_shapes_before_sending() {
+        use crate::s3_client::fake_s3::{FakeS3, OK};
+
+        let endpoint = FakeS3::start(|_| OK);
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".to_string()),
+            secret_access_key: Some("secret".to_string()),
+            endpoint_url: Some(endpoint.endpoint().to_string()),
+            enable_admin: true,
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+
+        // A target that smuggles a second scope after a line break.
+        let refused = server
+            .admin_set_config_kv(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "subsystem": "notify_webhook",
+                    "target": "primary\nnotify_webhook:backup",
+                    "settings": {"enable": "on"}
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(refused.contains("Invalid config target"), "{refused}");
+
+        // The same smuggled scope on the delete path, where it would widen
+        // a single-target deletion.
+        let refused = server
+            .admin_delete_config_kv(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "subsystem": "notify_webhook",
+                    "target": "primary\nnotify_webhook:backup",
+                    "keys": ["enable"]
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(refused.contains("Invalid config target"), "{refused}");
+
+        // A subsystem with '=' or whitespace cannot open its own directive.
+        for subsystem in ["notify_webhook enable=off", "notify_webhook enable"] {
+            let refused = server
+                .admin_set_config_kv(Parameters(
+                    serde_json::from_value(serde_json::json!({
+                        "subsystem": subsystem,
+                        "settings": {"enable": "on"}
+                    }))
+                    .unwrap(),
+                ))
+                .await;
+            assert!(
+                refused.contains("Invalid config subsystem"),
+                "{subsystem}: {refused}"
+            );
+        }
+
+        // A key of only quotes vanishes in the backend's tokenization and
+        // would widen a key deletion to the whole target; a backslash
+        // changes the key the backend reads.
+        for key in ["\"\"", "en\\able", "enable on", "enable=on", ""] {
+            let refused = server
+                .admin_set_config_kv(Parameters(
+                    serde_json::from_value(serde_json::json!({
+                        "subsystem": "notify_webhook",
+                        "settings": {key: "on"}
+                    }))
+                    .unwrap(),
+                ))
+                .await;
+            assert!(refused.contains("Invalid config key"), "{key:?}: {refused}");
+
+            let refused = server
+                .admin_delete_config_kv(Parameters(
+                    serde_json::from_value(serde_json::json!({
+                        "subsystem": "notify_webhook",
+                        "keys": [key]
+                    }))
+                    .unwrap(),
+                ))
+                .await;
+            assert!(refused.contains("Invalid config key"), "{key:?}: {refused}");
+        }
+
+        // A value with a line break would start its own directive line.
+        let refused = server
+            .admin_set_config_kv(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "subsystem": "notify_webhook",
+                    "settings": {"url": "http://one\nnotify_webhook enable=off"}
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(refused.contains("Invalid config key"), "{refused}");
+
+        assert!(
+            endpoint.requests().is_empty(),
+            "no injection shape may reach the backend"
+        );
+    }
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_config_help_builds_the_query_and_lists_the_keys() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            let answer = if request.target == "/rustfs/admin/v3/help-config-kv" {
+                serde_json::json!({
+                    "subSys": "",
+                    "description": "",
+                    "multipleTargets": false,
+                    "keysHelp": [
+                        {"key": "notify_webhook", "type": "", "description": "publish bucket notifications to webhook endpoints", "optional": false, "multipleTargets": true},
+                        {"key": "scanner", "type": "", "description": "configure background data scanner scheduling", "optional": false, "multipleTargets": false},
+                    ],
+                })
+            } else {
+                assert_eq!(request.query("subSys"), Some("notify_webhook"));
+                assert_eq!(request.query("env"), Some("true"));
+                serde_json::json!({
+                    "subSys": "notify_webhook",
+                    "description": "publish bucket notifications to webhook endpoints",
+                    "multipleTargets": true,
+                    "keysHelp": [
+                        {"key": "enable", "type": "on|off", "description": "enable notify_webhook target, default is 'off'", "optional": false, "multipleTargets": false},
+                        {"key": "queue_dir", "type": "path", "description": "staging dir for undelivered messages", "optional": true, "multipleTargets": false},
+                    ],
+                })
+            };
+            Answer::ok(answer.to_string())
+        });
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".to_string()),
+            secret_access_key: Some("secret".to_string()),
+            endpoint_url: Some(endpoint.endpoint().to_string()),
+            enable_admin: true,
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+
+        // Without a subsystem the top-level help lists the subsystems.
+        let output = server
+            .admin_help_config_kv(Parameters(AdminHelpConfigKvRequest {
+                sub_system: None,
+                key: None,
+                env: false,
+            }))
+            .await;
+        assert!(output.contains("Config help retrieved!"), "{output}");
+        assert!(
+            output.contains("• notify_webhook: publish bucket notifications to webhook endpoints"),
+            "{output}"
+        );
+        assert_eq!(
+            endpoint.requests()[0].target,
+            "/rustfs/admin/v3/help-config-kv"
+        );
+
+        // A subsystem with env=true asks for the environment variable names.
+        let output = server
+            .admin_help_config_kv(Parameters(AdminHelpConfigKvRequest {
+                sub_system: Some("notify_webhook".to_string()),
+                key: None,
+                env: true,
+            }))
+            .await;
+        assert!(output.contains("Config help retrieved!"), "{output}");
+        assert!(output.contains("• enable (on|off):"), "{output}");
+        assert!(output.contains("• queue_dir (path, optional):"), "{output}");
+        assert_eq!(
+            endpoint.requests()[1].target,
+            "/rustfs/admin/v3/help-config-kv?subSys=notify_webhook&env=true"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_config_history_list_clear_and_restore() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3, OK};
+
+        let endpoint = FakeS3::start(|request| {
+            let path = request.target.split('?').next().unwrap_or_default();
+            match path {
+                "/rustfs/admin/v3/list-config-history-kv" => {
+                    assert_eq!(request.query("count"), Some("2"));
+                    Answer::ok(
+                        serde_json::json!([
+                            {"RestoreID": "id-older", "CreateTime": "2026-12-04T10:00:00Z", "Data": "notify_webhook enable=off", "DataRedacted": true},
+                            {"RestoreID": "id-newer", "CreateTime": "2026-12-04T11:00:00Z", "Data": "notify_webhook enable=on", "DataRedacted": true},
+                        ])
+                        .to_string(),
+                    )
+                }
+                "/rustfs/admin/v3/clear-config-history-kv" => OK,
+                "/rustfs/admin/v3/restore-config-history-kv" => OK,
+                _ => unreachable!("unexpected history request {request:?}"),
+            }
+        });
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".to_string()),
+            secret_access_key: Some("secret".to_string()),
+            endpoint_url: Some(endpoint.endpoint().to_string()),
+            enable_admin: true,
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+
+        let output = server
+            .admin_list_config_history(Parameters(AdminListConfigHistoryRequest { count: 2 }))
+            .await;
+        assert!(output.contains("Config history listed!"), "{output}");
+        assert!(output.contains("**Entries:** 2"), "{output}");
+        assert!(
+            output.contains("• id-older (recorded 2026-12-04T10:00:00Z)"),
+            "{output}"
+        );
+        assert!(output.contains("admin_restore_config_history"), "{output}");
+
+        let output = server
+            .admin_clear_config_history(Parameters(AdminConfigHistoryIdRequest {
+                restore_id: "id-older".to_string(),
+            }))
+            .await;
+        assert!(output.contains("Config history cleared!"), "{output}");
+        assert_eq!(
+            endpoint.requests()[1].target,
+            "/rustfs/admin/v3/clear-config-history-kv?restoreId=id-older"
+        );
+
+        // Clearing everything is named as the point of no return it is.
+        let output = server
+            .admin_clear_config_history(Parameters(AdminConfigHistoryIdRequest {
+                restore_id: "all".to_string(),
+            }))
+            .await;
+        assert!(
+            output.contains("Every history snapshot is gone"),
+            "{output}"
+        );
+
+        // A restore PUTs the RestoreID as the query parameter, with no body.
+        let output = server
+            .admin_restore_config_history(Parameters(AdminConfigHistoryIdRequest {
+                restore_id: "id-newer".to_string(),
+            }))
+            .await;
+        assert!(output.contains("Config restored!"), "{output}");
+        let put = &endpoint.requests()[3];
+        assert_eq!(put.method, "PUT");
+        assert_eq!(
+            put.target,
+            "/rustfs/admin/v3/restore-config-history-kv?restoreId=id-newer"
+        );
+        assert!(put.body.is_empty());
+
+        // A restore takes exactly one snapshot: "all" is refused locally.
+        let refused = server
+            .admin_restore_config_history(Parameters(AdminConfigHistoryIdRequest {
+                restore_id: "all".to_string(),
+            }))
+            .await;
+        assert!(refused.contains("Invalid restore ID"), "{refused}");
+        assert_eq!(endpoint.requests().len(), 4);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_full_config_import_refuses_an_empty_text() {
+        use crate::s3_client::fake_s3::{FakeS3, OK};
+
+        let endpoint = FakeS3::start(|request| match request.method.as_str() {
+            "PUT" => OK,
+            _ => unreachable!("unexpected config request {request:?}"),
+        });
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".to_string()),
+            secret_access_key: Some("secret".to_string()),
+            endpoint_url: Some(endpoint.endpoint().to_string()),
+            enable_admin: true,
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+
+        // The import sends the config lines as the text body, trimmed.
+        let output = server
+            .admin_set_config(Parameters(AdminSetConfigRequest {
+                config: "notify_webhook enable=off\nscanner speed=default\n".to_string(),
+            }))
+            .await;
+        assert!(output.contains("Server config replaced!"), "{output}");
+        assert!(output.contains("**Config lines:** 2"), "{output}");
+        let put = &endpoint.requests()[0];
+        assert_eq!(put.method, "PUT");
+        assert_eq!(put.target, "/rustfs/admin/v3/config");
+        assert_eq!(
+            put.body_text(),
+            "notify_webhook enable=off\nscanner speed=default"
+        );
+
+        // An empty text would wipe the config to defaults: refused locally.
+        let refused = server
+            .admin_set_config(Parameters(AdminSetConfigRequest {
+                config: "   ".to_string(),
+            }))
+            .await;
+        assert!(refused.contains("Empty configuration"), "{refused}");
+        assert_eq!(endpoint.requests().len(), 1);
+    }
+
+    #[test]
+    fn test_admin_text_answer_cuts_huge_payloads() {
+        let exact = RustfsMcpServer::admin_text_answer(
+            "Config!",
+            Vec::new(),
+            &"x".repeat(MAX_ADMIN_RAW_JSON_BYTES),
+        );
+        assert!(exact.ends_with("```"), "{exact}");
+        assert!(!exact.contains("truncated"), "{exact}");
+
+        let truncated = RustfsMcpServer::admin_text_answer(
+            "Config!",
+            Vec::new(),
+            &"y".repeat(MAX_ADMIN_RAW_JSON_BYTES + 1),
+        );
+        assert!(
+            truncated.contains("The config text is truncated"),
+            "{truncated}"
+        );
+        assert!(truncated.contains("admin_get_config_kv"), "{truncated}");
+
+        // The cut lands inside a multibyte character here and rounds down.
+        let padding = "文".repeat(MAX_ADMIN_RAW_JSON_BYTES / 3 + 10);
+        let truncated = RustfsMcpServer::admin_text_answer("Config!", Vec::new(), &padding);
+        assert!(
+            truncated.contains("The config text is truncated"),
+            "{truncated}"
+        );
+        let (block, _) = truncated
+            .split_once("```text\n")
+            .and_then(|(_, block)| block.split_once("\n```"))
+            .expect("the config block is present");
+        assert!(padding.starts_with(block));
+        assert!(block.len() < MAX_ADMIN_RAW_JSON_BYTES);
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -3065,3 +3065,96 @@ pub struct AdminSetBucketQuotaRequest {
     )]
     pub quota: i64,
 }
+
+/// Request payload naming one server config subsystem (with an optional
+/// target) for a read.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminGetConfigKvRequest {
+    #[schemars(
+        description = "Subsystem to read, optionally with a named target: \"notify_webhook\" or \"notify_webhook:primary\" (the default target when no :target is given); admin_help_config_kv lists the subsystems"
+    )]
+    pub key: String,
+}
+
+/// Request payload for setting server config entries of one subsystem.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminSetConfigKvRequest {
+    #[schemars(
+        description = "Subsystem to change, e.g. notify_webhook or scanner; unknown subsystems or keys are refused"
+    )]
+    pub subsystem: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Named target of a multi-target subsystem, e.g. primary to change notify_webhook:primary (default: the subsystem's default target)"
+    )]
+    pub target: Option<String>,
+    #[schemars(
+        description = "Entries to set as key/value pairs, e.g. {\"enable\": \"on\", \"endpoint\": \"http://host:8080/rustfs\"}; values are sent as quoted strings, existing entries with the same key are replaced"
+    )]
+    pub settings: std::collections::BTreeMap<String, String>,
+}
+
+/// Request payload for deleting server config entries.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminDeleteConfigKvRequest {
+    #[schemars(description = "Subsystem to change, e.g. notify_webhook")]
+    pub subsystem: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Named target of a multi-target subsystem (default: the subsystem's default target)"
+    )]
+    pub target: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Keys to delete from the target; omit or send an empty list to delete the whole target, every entry it has included"
+    )]
+    pub keys: Option<Vec<String>>,
+}
+
+/// Request payload for the config help read.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminHelpConfigKvRequest {
+    #[serde(default)]
+    #[schemars(
+        description = "Subsystem to describe, e.g. notify_webhook (default: list the subsystems this server takes)"
+    )]
+    pub sub_system: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Single key of the subsystem to describe (needs sub_system)")]
+    pub key: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Set true to name the RUSTFS_... environment variables the entries map to instead of the config keys"
+    )]
+    pub env: bool,
+}
+
+/// Request payload for listing the server config history.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminListConfigHistoryRequest {
+    #[serde(default = "default_config_history_count")]
+    #[schemars(description = "How many of the most recent entries to return (default: 10)")]
+    pub count: u32,
+}
+
+fn default_config_history_count() -> u32 {
+    10
+}
+
+/// Request payload naming one server config history entry.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminConfigHistoryIdRequest {
+    #[schemars(
+        description = "RestoreID of the history entry, from admin_list_config_history; admin_clear_config_history also takes \"all\" for every entry"
+    )]
+    pub restore_id: String,
+}
+
+/// Request payload for importing a full server configuration.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminSetConfigRequest {
+    #[schemars(
+        description = "The complete server configuration as config lines, one subsystem per line, e.g. \"notify_webhook enable=off\\nscanner speed=default\"; every subsystem the text does not name is reset to its defaults"
+    )]
+    pub config: String,
+}

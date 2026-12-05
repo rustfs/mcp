@@ -131,11 +131,19 @@ impl AdminClient {
         })
     }
 
-    /// Issue one signed admin request and parse the JSON answer.
+    /// Issue one signed admin request and hand the success answer's bytes
+    /// back: the status check and the error excerpt are shared by every
+    /// answer shape (JSON and the config routes' plain text).
     ///
     /// `path_and_query` is the already-encoded path with optional query,
     /// e.g. `/rustfs/admin/v3/info`.
-    async fn request(&self, method: &str, path_and_query: &str, payload: Vec<u8>) -> Result<Value> {
+    async fn send_signed(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        content_type: &str,
+        payload: Vec<u8>,
+    ) -> Result<(http::response::Parts, Vec<u8>)> {
         debug!("Admin request: {} {}", method, path_and_query);
         anyhow::ensure!(
             path_and_query.starts_with('/'),
@@ -176,7 +184,7 @@ impl AdminClient {
             .uri(uri)
             .header(HOST, self.host.clone())
             .header(ACCEPT, "application/json")
-            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_TYPE, content_type)
             .body(SdkBody::from(payload))
             .context("Failed to build the admin request")?;
         let (headers, _) = instructions.into_parts();
@@ -217,21 +225,13 @@ impl AdminClient {
             return Err(anyhow::Error::msg(message));
         }
 
-        // Several admin writes answer `200` with an empty body; a
-        // successful call with nothing to say comes back as JSON null.
-        if body.is_empty() {
-            return Ok(Value::Null);
-        }
-        serde_json::from_slice(&body).with_context(|| {
-            let content_type = parts
-                .headers
-                .get(CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or("none");
-            format!(
-                "The admin answer is not valid JSON (status {status}, content type {content_type})"
-            )
-        })
+        Ok((parts, body))
+    }
+
+    /// Issue one signed admin request and parse the JSON answer.
+    async fn request(&self, method: &str, path_and_query: &str, payload: Vec<u8>) -> Result<Value> {
+        self.request_with_content_type(method, path_and_query, "application/json", payload)
+            .await
     }
 
     /// Send and consume the HTTP response under the caller's single transport deadline.
@@ -289,6 +289,77 @@ impl AdminClient {
     /// DELETE an admin path and parse the JSON answer.
     pub async fn delete_json(&self, path_and_query: &str) -> Result<Value> {
         self.request("DELETE", path_and_query, Vec::new()).await
+    }
+
+    /// GET an admin path and decode the answer as UTF-8 text: the config
+    /// routes answer `text/plain` directive lines rather than JSON.
+    pub async fn get_text(&self, path_and_query: &str) -> Result<String> {
+        let (_, body) = self
+            .send_signed(
+                "GET",
+                path_and_query,
+                "text/plain; charset=utf-8",
+                Vec::new(),
+            )
+            .await?;
+        String::from_utf8(body).map_err(|error| {
+            anyhow::Error::new(error).context("The admin answer is not valid UTF-8 text")
+        })
+    }
+
+    /// PUT a plain-text body (the config directive lines) to an admin path
+    /// and parse the JSON answer, which a successful write leaves empty.
+    pub async fn put_text(&self, path_and_query: &str, body: &str) -> Result<Value> {
+        self.request_with_content_type(
+            "PUT",
+            path_and_query,
+            "text/plain; charset=utf-8",
+            body.as_bytes().to_vec(),
+        )
+        .await
+    }
+
+    /// DELETE an admin path with a plain-text body (the config directive
+    /// lines naming what to remove) and parse the JSON answer.
+    pub async fn delete_with_text_body(&self, path_and_query: &str, body: &str) -> Result<Value> {
+        self.request_with_content_type(
+            "DELETE",
+            path_and_query,
+            "text/plain; charset=utf-8",
+            body.as_bytes().to_vec(),
+        )
+        .await
+    }
+
+    /// Issue one signed admin request with an explicit request content
+    /// type and parse the JSON answer.
+    async fn request_with_content_type(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        content_type: &str,
+        payload: Vec<u8>,
+    ) -> Result<Value> {
+        let (parts, body) = self
+            .send_signed(method, path_and_query, content_type, payload)
+            .await?;
+
+        // Several admin writes answer `200` with an empty body; a
+        // successful call with nothing to say comes back as JSON null.
+        if body.is_empty() {
+            return Ok(Value::Null);
+        }
+        let status = parts.status;
+        serde_json::from_slice(&body).with_context(|| {
+            let content_type = parts
+                .headers
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("none");
+            format!(
+                "The admin answer is not valid JSON (status {status}, content type {content_type})"
+            )
+        })
     }
 }
 
@@ -603,6 +674,99 @@ mod tests {
         assert_eq!(requests[0].method, "POST");
         assert_eq!(requests[0].target, "/rustfs/admin/v3/example");
         assert_eq!(requests[0].body_text(), body.to_string());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_get_text_reads_the_plain_text_config_answer() {
+        // The config routes answer text/plain directive lines.
+        let endpoint = FakeS3::start(|_| {
+            Answer::with_headers(
+                200,
+                "notify_webhook:primary endpoint=\"http://events.local/rustfs\" enable=off",
+                [("Content-Type", "text/plain; charset=utf-8")],
+            )
+        });
+        let client = client(endpoint.endpoint(), None);
+
+        let text = client
+            .get_text("/rustfs/admin/v3/get-config-kv?key=notify_webhook%3Aprimary")
+            .await
+            .expect("the text answer decodes");
+
+        assert_eq!(
+            text,
+            "notify_webhook:primary endpoint=\"http://events.local/rustfs\" enable=off"
+        );
+        let request = &endpoint.requests()[0];
+        assert_eq!(request.method, "GET");
+        assert_eq!(
+            request.target,
+            "/rustfs/admin/v3/get-config-kv?key=notify_webhook%3Aprimary"
+        );
+        assert_eq!(request.query("key"), Some("notify_webhook:primary"));
+        assert!(request.body.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_get_text_refuses_an_answer_that_is_not_utf_8() {
+        let endpoint = FakeS3::start(|_| Answer::binary(vec![0xff, 0xfe, b'a']));
+        let client = client(endpoint.endpoint(), None);
+
+        let error = client
+            .get_text("/rustfs/admin/v3/config")
+            .await
+            .expect_err("bytes no text decodes are an error")
+            .to_string();
+
+        assert!(error.contains("not valid UTF-8"), "{error}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_put_text_signs_and_sends_the_directive_body() {
+        let endpoint = FakeS3::start(|_| OK);
+        let client = client(endpoint.endpoint(), None);
+        let directives = "notify_webhook:primary endpoint=\"http://events.local/rustfs\" enable=on";
+
+        let value = client
+            .put_text("/rustfs/admin/v3/set-config-kv", directives)
+            .await
+            .expect("the empty answer is null");
+
+        assert!(value.is_null());
+        let request = &endpoint.requests()[0];
+        assert_eq!(request.method, "PUT");
+        assert_eq!(request.target, "/rustfs/admin/v3/set-config-kv");
+        assert_eq!(request.body_text(), directives);
+        // The signed digest is the digest of the text body that was sent.
+        assert_eq!(
+            request.header("x-amz-content-sha256"),
+            Some(sha256_hex(directives.as_bytes()).as_str())
+        );
+        assert_eq!(
+            request.header("content-type"),
+            Some("text/plain; charset=utf-8")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_delete_with_text_body_sends_the_directive_body() {
+        let endpoint = FakeS3::start(|_| OK);
+        let client = client(endpoint.endpoint(), None);
+
+        let value = client
+            .delete_with_text_body("/rustfs/admin/v3/del-config-kv", "notify_webhook endpoint")
+            .await
+            .expect("the empty answer is null");
+
+        assert!(value.is_null());
+        let request = &endpoint.requests()[0];
+        assert_eq!(request.method, "DELETE");
+        assert_eq!(request.target, "/rustfs/admin/v3/del-config-kv");
+        assert_eq!(request.body_text(), "notify_webhook endpoint");
+        assert_eq!(
+            request.header("content-type"),
+            Some("text/plain; charset=utf-8")
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
