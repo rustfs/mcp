@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use anyhow::{Context, Result};
+use aws_sdk_s3::primitives::DateTime;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
 
@@ -113,17 +114,27 @@ impl std::fmt::Debug for CopyObjectOptions {
     }
 }
 
-/// The SSE-C pairs of a copy, validated: the one the copy is stored with
-/// (its destination) and the one its source is encrypted with.
-struct CopyEncryption<'a> {
+/// Validated values the request builder uses directly.
+struct ValidatedCopy<'a> {
     destination: Option<SseCustomerKey<'a>>,
     source: Option<SseCustomerKey<'a>>,
+    modified_since: Option<DateTime>,
+    unmodified_since: Option<DateTime>,
 }
 
 /// Validate the copy options that S3 would otherwise refuse on the wire,
 /// before anything is sent.
-fn validate_copy_options(options: &CopyObjectOptions) -> Result<CopyEncryption<'_>> {
-    let encryption = copy_encryption(options)?;
+fn validate_copy_options(options: &CopyObjectOptions) -> Result<ValidatedCopy<'_>> {
+    let destination = validate_sse_pair(
+        "sse_customer",
+        options.sse_customer_algorithm.as_deref(),
+        options.sse_customer_key.as_deref(),
+    )?;
+    let source = validate_sse_pair(
+        "copy_source_sse_customer",
+        options.copy_source_sse_customer_algorithm.as_deref(),
+        options.copy_source_sse_customer_key.as_deref(),
+    )?;
     if let Some(encryption) = &options.server_side_encryption {
         super::upload_options::validate_server_side_encryption(encryption)?;
     }
@@ -142,7 +153,7 @@ fn validate_copy_options(options: &CopyObjectOptions) -> Result<CopyEncryption<'
     // The copy is stored with one kind of encryption: RustFS answers a
     // request naming both with "a request may name a server-managed
     // encryption algorithm or a customer-provided key, not both".
-    if encryption.destination.is_some()
+    if destination.is_some()
         && (options.server_side_encryption.is_some() || options.kms_key_id.is_some())
     {
         anyhow::bail!(
@@ -174,30 +185,21 @@ fn validate_copy_options(options: &CopyObjectOptions) -> Result<CopyEncryption<'
         );
     }
 
-    if let Some(date) = &options.copy_source_if_modified_since {
-        parse_amz_date(date).context("Invalid copy_source_if_modified_since")?;
-    }
-    if let Some(date) = &options.copy_source_if_unmodified_since {
-        parse_amz_date(date).context("Invalid copy_source_if_unmodified_since")?;
-    }
-
-    Ok(encryption)
-}
-
-/// Validate the two SSE-C pairs a copy can name. The messages name the
-/// parameters as the copy spells them.
-fn copy_encryption(options: &CopyObjectOptions) -> Result<CopyEncryption<'_>> {
-    Ok(CopyEncryption {
-        destination: validate_sse_pair(
-            "sse_customer",
-            options.sse_customer_algorithm.as_deref(),
-            options.sse_customer_key.as_deref(),
-        )?,
-        source: validate_sse_pair(
-            "copy_source_sse_customer",
-            options.copy_source_sse_customer_algorithm.as_deref(),
-            options.copy_source_sse_customer_key.as_deref(),
-        )?,
+    Ok(ValidatedCopy {
+        destination,
+        source,
+        modified_since: options
+            .copy_source_if_modified_since
+            .as_deref()
+            .map(parse_amz_date)
+            .transpose()
+            .context("Invalid copy_source_if_modified_since")?,
+        unmodified_since: options
+            .copy_source_if_unmodified_since
+            .as_deref()
+            .map(parse_amz_date)
+            .transpose()
+            .context("Invalid copy_source_if_unmodified_since")?,
     })
 }
 
@@ -280,30 +282,31 @@ impl S3Client {
             source_bucket, source_key, destination_bucket, destination_key
         );
 
+        let validated = validate_copy_options(&options)?;
         let copy_source = copy_source_header(
             source_bucket,
             source_key,
             options.source_version_id.as_deref(),
         );
 
-        let encryption = validate_copy_options(&options)?;
-
         let mut request = self
             .client
             .copy_object()
             .bucket(destination_bucket)
             .key(destination_key)
-            .copy_source(copy_source);
+            .copy_source(copy_source)
+            .set_copy_source_if_modified_since(validated.modified_since)
+            .set_copy_source_if_unmodified_since(validated.unmodified_since);
 
         // The source's key decrypts what is read; the destination's key
         // encrypts what is stored. Each travels with its MD5.
-        if let Some(pair) = &encryption.source {
+        if let Some(pair) = &validated.source {
             request = request
                 .copy_source_sse_customer_algorithm(pair.algorithm)
                 .copy_source_sse_customer_key(pair.key)
                 .copy_source_sse_customer_key_md5(pair.key_md5.as_str());
         }
-        if let Some(pair) = &encryption.destination {
+        if let Some(pair) = &validated.destination {
             request = request
                 .sse_customer_algorithm(pair.algorithm)
                 .sse_customer_key(pair.key)
@@ -311,25 +314,11 @@ impl S3Client {
         }
 
         // The source conditionals apply whatever the metadata directives do.
-        // The dates were validated with the rest of the options, so the `?`
-        // only spells out which field failed.
         if let Some(if_match) = &options.copy_source_if_match {
             request = request.copy_source_if_match(if_match);
         }
         if let Some(if_none_match) = &options.copy_source_if_none_match {
             request = request.copy_source_if_none_match(if_none_match);
-        }
-        if let Some(if_modified_since) = &options.copy_source_if_modified_since {
-            request = request.copy_source_if_modified_since(
-                parse_amz_date(if_modified_since)
-                    .context("Failed to parse copy_source_if_modified_since date")?,
-            );
-        }
-        if let Some(if_unmodified_since) = &options.copy_source_if_unmodified_since {
-            request = request.copy_source_if_unmodified_since(
-                parse_amz_date(if_unmodified_since)
-                    .context("Failed to parse copy_source_if_unmodified_since date")?,
-            );
         }
 
         // The copy's own encryption and tags, applied on the destination.
@@ -367,11 +356,11 @@ impl S3Client {
                     source_key,
                     HeadObjectOptions {
                         version_id: options.source_version_id.clone(),
-                        sse_customer_algorithm: encryption
+                        sse_customer_algorithm: validated
                             .source
                             .as_ref()
                             .map(|pair| pair.algorithm.to_string()),
-                        sse_customer_key: encryption
+                        sse_customer_key: validated
                             .source
                             .as_ref()
                             .map(|pair| pair.key.to_string()),
@@ -419,7 +408,7 @@ impl S3Client {
         ))?;
 
         let copy_result = response.copy_object_result();
-        let server_side_encryption = if encryption.destination.is_some() {
+        let server_side_encryption = if validated.destination.is_some() {
             Some("AES256 (SSE-C)".to_string())
         } else {
             response

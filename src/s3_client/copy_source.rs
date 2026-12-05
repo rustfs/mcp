@@ -22,47 +22,35 @@ pub(super) fn copy_source_header(
     source_key: &str,
     source_version_id: Option<&str>,
 ) -> String {
-    let source = format!("{source_bucket}/{}", encode_copy_source_key(source_key));
-    match source_version_id {
-        // The `?` follows the encoded key, so a `?` or `#` inside the key
-        // cannot be mistaken for the query. A version ID is an opaque token,
-        // so its `/` is encoded like any other reserved character.
-        Some(version_id) => format!(
-            "{source}?versionId={}",
-            encode_copy_source_version(version_id)
-        ),
-        None => source,
+    const VERSION_QUERY: &str = "?versionId=";
+    let version_len = source_version_id.map_or(0, |version| VERSION_QUERY.len() + version.len());
+    let mut source =
+        String::with_capacity(source_bucket.len() + 1 + source_key.len() + version_len);
+    source.push_str(source_bucket);
+    source.push('/');
+    append_encoded(&mut source, source_key, true);
+    if let Some(version_id) = source_version_id {
+        source.push_str(VERSION_QUERY);
+        append_encoded(&mut source, version_id, false);
     }
+    source
 }
 
-/// Percent-encode an S3 object key for the `x-amz-copy-source` header,
-/// preserving `/` path separators. Unreserved characters
-/// (`A-Z a-z 0-9 - _ . ~`) are kept as-is; everything else becomes `%XX`.
-pub(super) fn encode_copy_source_key(key: &str) -> String {
-    percent_encode(key, true)
-}
-
-/// Percent-encode a version ID for the `versionId` part of the
-/// `x-amz-copy-source` header. A version ID is an opaque token, so `/` is
-/// encoded like any other reserved character.
-pub(super) fn encode_copy_source_version(version_id: &str) -> String {
-    percent_encode(version_id, false)
-}
-
-/// Percent-encode `value`, keeping unreserved characters
-/// (`A-Z a-z 0-9 - _ . ~`) and, when `keep_slash` is set, `/`.
-pub(super) fn percent_encode(value: &str, keep_slash: bool) -> String {
-    let mut encoded = String::with_capacity(value.len());
+/// Encode the UTF-8 bytes directly into the final header. A slash can
+/// delimit the key path and is escaped inside the opaque version ID.
+fn append_encoded(encoded: &mut String, value: &str, keep_slash: bool) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     for byte in value.bytes() {
         let unreserved =
             matches!(byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~');
         if unreserved || (keep_slash && byte == b'/') {
-            encoded.push(byte as char);
+            encoded.push(char::from(byte));
         } else {
-            encoded.push_str(&format!("%{byte:02X}"));
+            encoded.push('%');
+            encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+            encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
         }
     }
-    encoded
 }
 
 #[cfg(test)]
@@ -89,23 +77,29 @@ mod tests {
             ),
             "src/a.txt?versionId=3sL4kqtJlcpXroDTDmJ%2BrmSpXd3dIbrHY%2BMTRCxf3vjVBH40Nr8X8gdRQBpUMLUo"
         );
-        assert_eq!(encode_copy_source_version("a/b=c"), "a%2Fb%3Dc");
+        assert_eq!(
+            copy_source_header("src", "key", Some("a/b=c")),
+            "src/key?versionId=a%2Fb%3Dc"
+        );
     }
 
     #[test]
     fn test_encode_copy_source_key() {
-        assert_eq!(encode_copy_source_key("plain-key.txt"), "plain-key.txt");
         assert_eq!(
-            encode_copy_source_key("path/with spaces/file name.json"),
-            "path/with%20spaces/file%20name.json"
+            copy_source_header("src", "plain-key.txt", None),
+            "src/plain-key.txt"
         );
         assert_eq!(
-            encode_copy_source_key("unicode/文件.txt"),
-            "unicode/%E6%96%87%E4%BB%B6.txt"
+            copy_source_header("src", "path/with spaces/file name.json", None),
+            "src/path/with%20spaces/file%20name.json"
         );
         assert_eq!(
-            encode_copy_source_key("special~chars_-.,()"),
-            "special~chars_-.%2C%28%29"
+            copy_source_header("src", "unicode/文件.txt", None),
+            "src/unicode/%E6%96%87%E4%BB%B6.txt"
+        );
+        assert_eq!(
+            copy_source_header("src", "special~chars_-.,()", None),
+            "src/special~chars_-.%2C%28%29"
         );
     }
 

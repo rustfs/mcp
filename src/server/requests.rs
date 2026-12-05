@@ -45,7 +45,7 @@ pub struct ListObjectsRequest {
     pub start_after: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "List with encoding-type=url (any capitalization; the only value a backend defines, the default omits the option): keys with characters XML cannot carry become listable, and the keys and prefixes of the answer are decoded back to their raw form"
+        description = "Request URL encoding for keys which cannot appear in XML. Keys and common prefixes are decoded when the response declares URL encoding."
     )]
     pub encoding_type: Option<String>,
     #[serde(default)]

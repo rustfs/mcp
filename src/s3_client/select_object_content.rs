@@ -16,6 +16,7 @@ use anyhow::{Context, Result};
 use aws_sdk_s3::types::{
     CompressionType, CsvInput, CsvOutput, FileHeaderInfo, InputSerialization, JsonInput,
     JsonOutput, JsonType, OutputSerialization, ParquetInput, ScanRange,
+    SelectObjectContentEventStream,
 };
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
@@ -143,90 +144,42 @@ pub struct SelectContentResult {
     pub stats: Option<SelectStats>,
 }
 
-/// One event of the select answer stream, reduced to what the tool keeps.
-/// Public so the collection step can run against synthesized events in a
-/// unit test; the loop around it is tested with the events framed the way
-/// the wire carries them.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum SelectEvent {
-    Records(Vec<u8>),
-    Stats(SelectStats),
-    End,
-    /// Anything else (progress, continuation) the answer may carry.
-    Ignored,
+/// An event can split a UTF-8 character, so the cap applies to the joined bytes.
+fn append_records(records: &mut Vec<u8>, event: &[u8], cap: usize) -> bool {
+    let count = event.len().min(cap - records.len());
+    records.extend_from_slice(&event[..count]);
+    count < event.len()
 }
 
-impl SelectEvent {
-    /// Reduce an SDK event. The SDK models them behind a cloned enum, so
-    /// the mapping lives here instead of in the loop.
-    pub(crate) fn from_sdk(
-        event: aws_sdk_s3::types::SelectObjectContentEventStream,
-    ) -> Result<Self> {
-        match event {
-            aws_sdk_s3::types::SelectObjectContentEventStream::Records(records) => {
-                Ok(Self::Records(
-                    records
-                        .payload()
-                        .map(|payload| payload.as_ref().to_vec())
-                        .unwrap_or_default(),
-                ))
-            }
-            aws_sdk_s3::types::SelectObjectContentEventStream::Stats(stats) => {
-                stats.details().map_or_else(
-                    || Ok(Self::Ignored),
-                    |details| {
-                        Ok(Self::Stats(SelectStats {
-                            bytes_scanned: details.bytes_scanned(),
-                            bytes_processed: details.bytes_processed(),
-                            bytes_returned: details.bytes_returned(),
-                        }))
-                    },
-                )
-            }
-            aws_sdk_s3::types::SelectObjectContentEventStream::End(_) => Ok(Self::End),
-            _ => Ok(Self::Ignored),
+fn decode_records(records: Vec<u8>, cap: usize, truncated: bool) -> (String, bool) {
+    let invalid = match String::from_utf8(records) {
+        Ok(text) => return (text, truncated),
+        Err(invalid) => invalid,
+    };
+    let mut text = String::with_capacity(invalid.as_bytes().len());
+    let mut chunks = invalid.as_bytes().utf8_chunks().peekable();
+    while let Some(chunk) = chunks.next() {
+        let valid = chunk.valid();
+        let end = valid.floor_char_boundary(cap - text.len());
+        text.push_str(&valid[..end]);
+        if end < valid.len() {
+            return (text, true);
         }
-    }
-}
-
-/// Trim a byte slice to the longest valid UTF-8 prefix of at most `max_len`
-/// bytes, avoiding mid-codepoint splits when truncating multi-byte text.
-fn trim_to_utf8_boundary(bytes: &[u8], max_len: usize) -> &[u8] {
-    if bytes.len() <= max_len {
-        return bytes;
-    }
-    let mut end = max_len;
-    // Walk back past any UTF-8 continuation bytes (`10xxxxxx`), and if the
-    // leading byte itself starts a multi-byte sequence that doesn't fit,
-    // drop that incomplete character too.
-    while end > 0 && (bytes[end] & 0b1100_0000) == 0b1000_0000 {
-        end -= 1;
-    }
-    if end < max_len && std::str::from_utf8(&bytes[..end]).is_err() {
-        return &bytes[..max_len];
-    }
-    &bytes[..end]
-}
-
-/// One step of the record collection: fold an event into the records,
-/// giving up once they pass the cap. `Some(truncated)` ends the loop.
-fn collect_event(event: SelectEvent, records: &mut Vec<u8>, cap: usize) -> Option<bool> {
-    match event {
-        SelectEvent::Records(bytes) => {
-            if records.len() + bytes.len() > cap {
-                // Keep the bytes that still fit without splitting a UTF-8
-                // character mid-sequence, then stop collecting.
-                let remaining = cap.saturating_sub(records.len());
-                records.extend_from_slice(trim_to_utf8_boundary(&bytes, remaining));
-                return Some(true);
-            }
-            records.extend_from_slice(&bytes);
-            None
+        if chunk.invalid().is_empty() {
+            continue;
         }
-        SelectEvent::Stats(_) | SelectEvent::Ignored => None,
-        // The end event arrives last; the loop marks the answer complete.
-        SelectEvent::End => None,
+        if truncated
+            && chunks.peek().is_none()
+            && str::from_utf8(chunk.invalid()).is_err_and(|error| error.error_len().is_none())
+        {
+            break;
+        }
+        if cap - text.len() < '�'.len_utf8() {
+            return (text, true);
+        }
+        text.push('�');
     }
+    (text, truncated)
 }
 
 /// The input serialization of a select request. The CSV header setting is
@@ -426,6 +379,7 @@ impl S3Client {
         // The records arrive as an event stream; collect them until the
         // query ends or the cap cuts the collection short.
         let mut payload = response.payload;
+        let cap = max_output_bytes as usize;
         let mut records = Vec::new();
         let mut stats = None;
         let mut truncated = false;
@@ -441,22 +395,31 @@ impl S3Client {
                 break;
             };
 
-            match SelectEvent::from_sdk(event).with_context(|| {
-                format!("Failed to read the select answer of s3://{bucket_name}/{object_key}")
-            })? {
-                SelectEvent::Stats(details) => stats = Some(details),
-                SelectEvent::End => {
+            match event {
+                SelectObjectContentEventStream::Stats(event) => {
+                    if let Some(details) = event.details() {
+                        stats = Some(SelectStats {
+                            bytes_scanned: details.bytes_scanned(),
+                            bytes_processed: details.bytes_processed(),
+                            bytes_returned: details.bytes_returned(),
+                        });
+                    }
+                }
+                SelectObjectContentEventStream::End(_) => {
                     reached_end = true;
                     break;
                 }
-                other => {
-                    if collect_event(other, &mut records, max_output_bytes as usize) == Some(true) {
+                SelectObjectContentEventStream::Records(event) => {
+                    if let Some(bytes) = event.payload()
+                        && append_records(&mut records, bytes.as_ref(), cap)
+                    {
                         truncated = true;
                         // The answer is of no further use to a truncated
                         // reader; dropping the receiver closes the stream.
                         break;
                     }
                 }
+                _ => {}
             }
         }
 
@@ -475,11 +438,13 @@ impl S3Client {
                 }
             );
         }
+        drop(payload);
+        let (records, truncated) = decode_records(records, cap, truncated);
         let result = SelectContentResult {
             bucket: bucket_name.to_string(),
             key: object_key.to_string(),
             expression: expression.to_string(),
-            records: String::from_utf8_lossy(&records).into_owned(),
+            records,
             truncated,
             stats,
         };
@@ -496,7 +461,6 @@ impl S3Client {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aws_sdk_s3::types::Stats;
 
     /// The error and everything behind it, the way a tool response shows it.
     fn shown(error: anyhow::Error) -> String {
@@ -523,110 +487,62 @@ mod tests {
     }
 
     #[test]
-    fn test_collect_event_folds_records_and_stops_at_the_cap() {
+    fn test_records_at_the_exact_cap_and_past_it() {
         let mut records = Vec::new();
-
-        // Records fold until the cap is hit.
-        assert_eq!(
-            collect_event(SelectEvent::Records(b"a,b\n".to_vec()), &mut records, 8),
-            None
-        );
-        assert_eq!(records, b"a,b\n");
-        // A record that fits exactly is kept whole.
-        assert_eq!(
-            collect_event(SelectEvent::Records(b"c,d\n".to_vec()), &mut records, 8),
-            None
-        );
+        assert!(!append_records(&mut records, b"a,b\n", 8));
+        assert!(!append_records(&mut records, b"c,d\n", 8));
         assert_eq!(records, b"a,b\nc,d\n");
-
-        // The record that would pass the cap keeps what fits, then stops.
+        assert!(append_records(&mut records, b"extra", 8));
         assert_eq!(
-            collect_event(SelectEvent::Records(b"e,f,g\n".to_vec()), &mut records, 8),
-            Some(true)
+            decode_records(records, 8, true),
+            ("a,b\nc,d\n".into(), true)
         );
-        assert_eq!(records, b"a,b\nc,d\n");
+    }
 
-        // Stats and ignored events never touch the records.
+    #[test]
+    fn test_record_cap_preserves_utf8_split_across_events() {
+        let bytes = "a中文".as_bytes();
         let mut records = Vec::new();
-        assert_eq!(
-            collect_event(
-                SelectEvent::Stats(SelectStats {
-                    bytes_scanned: Some(1),
-                    bytes_processed: None,
-                    bytes_returned: None,
-                }),
-                &mut records,
-                8
-            ),
-            None
-        );
-        assert_eq!(collect_event(SelectEvent::Ignored, &mut records, 8), None);
-        assert!(records.is_empty());
+        assert!(!append_records(&mut records, &bytes[..2], 5));
+        assert!(append_records(&mut records, &bytes[2..], 5));
+        assert_eq!(decode_records(records, 5, true), ("a中".into(), true));
 
-        // Truncating multi-byte UTF-8 text stops on a valid character boundary.
         let mut records = Vec::new();
+        assert!(!append_records(&mut records, &bytes[..2], bytes.len()));
+        assert!(!append_records(&mut records, &bytes[2..], bytes.len()));
         assert_eq!(
-            collect_event(
-                SelectEvent::Records("a中文".as_bytes().to_vec()),
-                &mut records,
-                3
-            ),
-            Some(true)
+            decode_records(records, bytes.len(), false),
+            ("a中文".into(), false)
         );
-        assert_eq!(std::str::from_utf8(&records).unwrap(), "a");
+    }
 
-        // Case-insensitive CSV file_header_info is accepted.
-        let upper = SelectCsvOptions {
+    #[test]
+    fn test_lossy_text_is_bounded_after_replacement() {
+        assert_eq!(
+            decode_records(b"a\xffb".to_vec(), 3, false),
+            ("a".into(), true)
+        );
+        assert_eq!(
+            decode_records(b"a\xffb".to_vec(), 5, false),
+            ("a�b".into(), false)
+        );
+    }
+
+    #[test]
+    fn test_accepts_case_insensitive_csv_header_setting() {
+        let options = SelectCsvOptions {
             field_delimiter: None,
-            file_header_info: Some("USE".to_string()),
+            file_header_info: Some("USE".into()),
         };
         assert!(
             input_serialization(
                 SelectInputFormat::Csv,
                 SelectCompression::None,
-                Some(&upper),
+                Some(&options),
                 None
             )
             .is_ok()
         );
-    }
-
-    #[test]
-    fn test_events_reduce_from_the_sdk_values() {
-        let records = aws_sdk_s3::types::RecordsEvent::builder()
-            .payload(aws_sdk_s3::primitives::Blob::new(b"name\nada\n".to_vec()))
-            .build();
-        let event = SelectEvent::from_sdk(
-            aws_sdk_s3::types::SelectObjectContentEventStream::Records(records),
-        )
-        .unwrap();
-        assert_eq!(event, SelectEvent::Records(b"name\nada\n".to_vec()));
-
-        let stats = Stats::builder()
-            .bytes_scanned(1024)
-            .bytes_processed(512)
-            .bytes_returned(9)
-            .build();
-        let event =
-            SelectEvent::from_sdk(aws_sdk_s3::types::SelectObjectContentEventStream::Stats(
-                aws_sdk_s3::types::StatsEvent::builder()
-                    .details(stats)
-                    .build(),
-            ))
-            .unwrap();
-        assert_eq!(
-            event,
-            SelectEvent::Stats(SelectStats {
-                bytes_scanned: Some(1024),
-                bytes_processed: Some(512),
-                bytes_returned: Some(9),
-            })
-        );
-
-        let end = aws_sdk_s3::types::SelectObjectContentEventStream::End(
-            aws_sdk_s3::types::EndEvent::builder().build(),
-        );
-        assert_eq!(SelectEvent::from_sdk(end).unwrap(), SelectEvent::End);
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -22,11 +22,10 @@ pub(super) fn result_note(result: &SelectContentResult, cap: i64) -> String {
 
     if result.truncated {
         note.push_str(&format!(
-            "The records stopped at the {} byte cap of this tool, not at the end of the query: \
-             narrow the expression (a WHERE clause, fewer columns), or run the query again with \
+            "The displayed records reached the {cap}-byte output budget. \
+             Narrow the expression (a WHERE clause, fewer columns), or run the query again with \
              a higher max_output_bytes (up to {}). A scan range (CSV objects only) keeps the \
              query off the parts of the object you do not need. ",
-            result.records.len(),
             crate::s3_client::SELECT_MAX_OUTPUT_BYTES_LIMIT
         ));
     }
@@ -81,8 +80,11 @@ mod tests {
     fn test_result_note_tells_a_truncated_answer_what_to_do() {
         let truncated = result(true, 1000, None);
         let note = result_note(&truncated, 1024);
-        assert!(note.contains("stopped at the 1000 byte cap"), "{note}");
-        assert!(note.contains("narrow the expression"), "{note}");
+        assert!(
+            note.contains("reached the 1024-byte output budget"),
+            "{note}"
+        );
+        assert!(note.contains("Narrow the expression"), "{note}");
         assert!(note.contains("5242880"), "{note}");
         assert!(note.contains("RustFS and MinIO support it"), "{note}");
 
@@ -96,7 +98,7 @@ mod tests {
             }),
         );
         let note = result_note(&complete, 1024);
-        assert!(!note.contains("cap of this tool"), "{note}");
+        assert!(!note.contains("output budget"), "{note}");
         assert!(note.contains("returned 10 bytes"), "{note}");
         assert!(note.contains("2048 bytes were read"), "{note}");
         assert!(

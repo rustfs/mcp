@@ -36,7 +36,7 @@ pub struct CopyRange {
 pub struct CopiedPart {
     pub part_number: i32,
     pub etag: String,
-    /// Size in bytes; S3 does not report it for a copied part.
+    /// Byte count of a successful ranged copy. Whole-object copies report no size.
     pub size: Option<i64>,
     pub last_modified: Option<String>,
 }
@@ -71,6 +71,11 @@ impl CopyRange {
     /// `x-amz-copy-source-range` header value for this range.
     pub fn to_header(self) -> String {
         format!("bytes={}-{}", self.start, self.end)
+    }
+
+    fn byte_count(self) -> Option<i64> {
+        let count = self.end.checked_sub(self.start)?.checked_add(1)?;
+        i64::try_from(count).ok()
     }
 }
 
@@ -236,7 +241,9 @@ impl S3Client {
             "Failed to copy part {part_number} for s3://{bucket_name}/{object_key} from s3://{source_bucket}/{source_key}"
         ))?;
 
-        let result = copied_part(part_number, &response)?;
+        let mut result = copied_part(part_number, &response)?;
+        // A successful inclusive-range copy has a known size without a HEAD request.
+        result.size = range.and_then(CopyRange::byte_count);
 
         info!(
             "Part {} uploaded by server-side copy from s3://{}/{} (ETag {})",

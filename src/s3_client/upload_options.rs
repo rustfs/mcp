@@ -166,7 +166,14 @@ pub(super) fn validate_tagging(tagging: &str) -> Result<()> {
     if tagging.is_empty() {
         return Err(invalid("it is empty".to_string()));
     }
-    for pair in tagging.split('&').filter(|pair| !pair.is_empty()) {
+    let mut pairs = tagging
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .peekable();
+    if pairs.peek().is_none() {
+        return Err(invalid("it has no tag pairs".to_string()));
+    }
+    for pair in pairs {
         let Some((key, _)) = pair.split_once('=') else {
             return Err(invalid(format!("'{pair}' has no '='")));
         };
@@ -621,6 +628,8 @@ mod data_path_tests {
     fn test_tagging_is_refused_by_naming_what_is_wrong_with_it() {
         for (tagging, reason) in [
             ("", "it is empty"),
+            ("&", "it has no tag pairs"),
+            ("&&&", "it has no tag pairs"),
             ("tier", "'tier' has no '='"),
             ("tier=critical&env", "'env' has no '='"),
             ("=critical", "'=critical' has an empty key"),

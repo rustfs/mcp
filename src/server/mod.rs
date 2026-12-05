@@ -4035,8 +4035,8 @@ impl RustfsMcpServer {
         let csv_options = req.csv_field_delimiter.is_some() || req.csv_file_header_info.is_some();
         let csv_options = if csv_options {
             Some(crate::s3_client::SelectCsvOptions {
-                field_delimiter: req.csv_field_delimiter.clone(),
-                file_header_info: req.csv_file_header_info.clone(),
+                field_delimiter: req.csv_field_delimiter,
+                file_header_info: req.csv_file_header_info,
             })
         } else {
             None
@@ -8518,6 +8518,54 @@ mod tests {
             "{output}"
         );
         assert_eq!(endpoint.requests().len(), 1, "nothing more was sent");
+    }
+
+    #[tokio::test]
+    async fn test_copied_part_reports_ranged_size_but_no_assumed_whole_object_size() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint =
+            FakeS3::start(|_| Answer::ok("<CopyPartResult><ETag>part-one</ETag></CopyPartResult>"));
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".into()),
+            secret_access_key: Some("secret".into()),
+            endpoint_url: Some(endpoint.endpoint().into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        for (range, known_size) in [(Some("3-12"), true), (None, false)] {
+            let request = serde_json::from_value(serde_json::json!({
+                "bucket_name": "bucket",
+                "object_key": "data.bin",
+                "upload_id": "upload-9",
+                "part_number": 1,
+                "source_bucket": "bucket",
+                "source_key": "source.bin",
+                "range": range
+            }))
+            .unwrap();
+            let output = server.upload_part_copy(Parameters(request)).await;
+            assert!(output.contains("Part 1 uploaded successfully"), "{output}");
+            assert_eq!(
+                output.contains("**Part Size:** 10 bytes"),
+                known_size,
+                "{output}"
+            );
+            assert_eq!(
+                output.contains("under the 5 MB minimum"),
+                known_size,
+                "{output}"
+            );
+        }
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(|request| request.method == "PUT"));
+        assert_eq!(
+            requests[0].header("x-amz-copy-source-range"),
+            Some("bytes=3-12")
+        );
+        assert_eq!(requests[1].header("x-amz-copy-source-range"), None);
     }
 
     #[tokio::test]

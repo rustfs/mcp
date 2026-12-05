@@ -108,7 +108,7 @@ List objects in an S3 bucket with optional prefix filtering, directory-style bro
 - `max_keys` (number, optional): Maximum keys per page, 1-1000 (default: 1000)
 - `continuation_token` (string, optional): Token from a truncated response to fetch the next page
 - `start_after` (string, optional): Key to start listing after (ignored when a continuation token is provided)
-- `encoding_type` (string, optional): `url` lists with `encoding-type=url`, which is the only way keys with characters XML cannot carry are listable at all; the keys and prefixes of the answer are decoded back, so they arrive in their raw form as without the option (any capitalization; anything else fails locally)
+- `encoding_type` (string, optional): `url` requests URL encoding for keys with characters XML cannot carry. Keys and common prefixes are decoded when the response declares URL encoding. Continuation tokens remain opaque.
 - `fetch_owner` (boolean, optional): Name each object's owner in the listing (default: false)
 
 ### `get_object`
@@ -386,7 +386,7 @@ Upload a local file as a single multipart part (part numbers 1-10000). Each part
 
 ### `upload_part_copy`
 
-Upload one part of a multipart upload by copying an existing object server-side, without downloading it. The part is either the whole source object or an inclusive byte range of it (`range` as `"<start>-<end>"`), which lets the agent assemble a large object from data already in S3. Record the returned ETag for `complete_multipart_upload`. Each part except the last must cover at least 5 MB; a copied part under that size is answered with a note saying so.
+Upload one part of a multipart upload by copying an existing object server-side. The part is either the whole source object or an inclusive byte range (`range` as `"<start>-<end>"`). Record the returned ETag and any checksum for `complete_multipart_upload`. Each part except the last must cover at least 5 MiB. A ranged copy reports its byte count and warns when it falls below that minimum.
 
 **Parameters:**
 
