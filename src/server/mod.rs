@@ -48,7 +48,7 @@ use tracing::{debug, error, info};
 use crate::config::Config;
 use crate::s3_client::{
     CopyObjectOptions, HeadObjectOptions, ListBucketsOptions, ListObjectsOptions, PresignMethod,
-    S3Client, UploadFileOptions,
+    S3Client, UploadFileOptions, UploadPartOptions,
 };
 use shell_quote::shell_single_quote;
 
@@ -5236,6 +5236,12 @@ impl RustfsMcpServer {
             content_disposition: req.content_disposition.clone(),
             content_encoding: req.content_encoding.clone(),
             content_language: req.content_language.clone(),
+            checksum_algorithm: req.checksum_algorithm.clone(),
+            object_lock_mode: req.object_lock_mode.clone(),
+            object_lock_retain_until_date: req.object_lock_retain_until_date.clone(),
+            object_lock_legal_hold_status: req.object_lock_legal_hold_status.clone(),
+            website_redirect_location: req.website_redirect_location.clone(),
+            expires: req.expires.clone(),
             ..UploadFileOptions::default()
         };
 
@@ -5259,6 +5265,28 @@ impl RustfsMcpServer {
 
                 if let Some(ref ct) = req.content_type {
                     result_text.push_str(&format!("\n\n**Content Type:** {ct}"));
+                }
+                if let Some(ref mode) = req.object_lock_mode {
+                    result_text.push_str(&format!(
+                        "\n\n⚠️ **Object Lock:** completing this upload stores the version under \
+                         {mode} retention until {}. Until the retention expires, the version \
+                         cannot be deleted or overwritten (GOVERNANCE retention can be lifted \
+                         early by a user allowed to bypass it).",
+                        req.object_lock_retain_until_date
+                            .as_deref()
+                            .unwrap_or("the given date")
+                    ));
+                }
+                if let Some(ref algorithm) = req.checksum_algorithm {
+                    // The storage refuses a part of a checksummed upload
+                    // that carries no checksum of the same algorithm -
+                    // RustFS with an InternalError that names nothing.
+                    result_text.push_str(&format!(
+                        "\n\n⚠️ **Checksums:** every part uploaded with upload_part has to name \
+                         `checksum_algorithm` set to {algorithm} - a part without it is refused. \
+                         A part copied with upload_part_copy carries none: the storage computes \
+                         the checksum of a copied part itself."
+                    ));
                 }
 
                 info!("initiate_multipart_upload tool executed successfully");
@@ -5308,17 +5336,20 @@ impl RustfsMcpServer {
 
         match self
             .s3_client
-            .upload_part_from_file(
+            .upload_part(
                 &req.local_file_path,
                 &req.bucket_name,
                 &req.object_key,
                 &req.upload_id,
                 req.part_number,
+                UploadPartOptions {
+                    checksum_algorithm: req.checksum_algorithm.clone(),
+                },
             )
             .await
         {
             Ok(result) => {
-                format!(
+                let mut result_text = format!(
                     "✅ **Part {} uploaded successfully!**\n\n\
                      **S3 Location:** s3://{}/{}\n\
                      **Part Number:** {}\n\
@@ -5334,7 +5365,19 @@ impl RustfsMcpServer {
                     result.size as f64 / 1_048_576.0,
                     result.etag,
                     result.part_number
-                )
+                );
+                // Every part but the last has to be at least 5 MB, and
+                // which one is last is only known when completing: say so
+                // here instead of letting the completion fail.
+                if result.size < 5 * 1024 * 1024 {
+                    result_text.push_str(
+                        "\n\n⚠️ **Note:** This part is under the 5 MB minimum. As the last part \
+                         of the upload it is fine; as any other part, complete_multipart_upload \
+                         will refuse the upload with EntityTooSmall - merge it with a \
+                         neighboring part and upload that part again.",
+                    );
+                }
+                result_text
             }
             Err(e) => {
                 error!(
@@ -5350,12 +5393,16 @@ impl RustfsMcpServer {
                      • Local file does not exist or is not readable\n\
                      • Part number is out of the 1-10000 range\n\
                      • Parts must be at least 5 MB each (except the last part)\n\
+                     • The multipart upload was created with a checksum algorithm and this part \
+                     named another one or none - RustFS answers such a part with an \
+                     InternalError; pass the upload's algorithm as checksum_algorithm\n\
                      • AWS credentials lack permissions to upload\n\n\
                      **Troubleshooting steps:**\n\
                      1. Verify the upload ID with list_parts\n\
                      2. Verify the local file exists and is readable\n\
                      3. Ensure each part (except the last) is at least 5 MB\n\
-                     4. Check your AWS credentials and permissions",
+                     4. Pass checksum_algorithm when initiate_multipart_upload named one\n\
+                     5. Check your AWS credentials and permissions",
                     req.part_number, req.bucket_name, e
                 )
             }
@@ -5807,6 +5854,17 @@ impl RustfsMcpServer {
                      You can also call list_parts at any time to see all uploaded parts.",
                     result.etag, result.part_number
                 ));
+
+                // The same 5 MB rule as a part uploaded from a file, and
+                // which part is last is only known when completing.
+                if result.size.is_some_and(|size| size < 5 * 1024 * 1024) {
+                    result_text.push_str(
+                        "\n\n⚠️ **Note:** This part is under the 5 MB minimum. As the last part \
+                         of the upload it is fine; as any other part, complete_multipart_upload \
+                         will refuse the upload with EntityTooSmall - widen the source range \
+                         and copy that part again.",
+                    );
+                }
 
                 info!(
                     "upload_part_copy tool executed successfully: part {} of s3://{}/{}",
@@ -8221,5 +8279,142 @@ mod tests {
             endpoint.requests()[0].target,
             "/rustfs/admin/v3/quota/probe.bucket-1"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_initiate_multipart_sets_the_object_record_up_front() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|_| {
+            Answer::ok(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                 <InitiateMultipartUploadResult><Bucket>locked</Bucket><Key>big.bin</Key>\
+                 <UploadId>upload-9</UploadId></InitiateMultipartUploadResult>",
+            )
+        });
+        let config = Config {
+            access_key_id: Some("test_key".to_string()),
+            secret_access_key: Some("test_secret".to_string()),
+            endpoint_url: Some(endpoint.endpoint().to_string()),
+            force_path_style: true,
+            ..Config::default()
+        };
+        let server = RustfsMcpServer::new(config).await.unwrap();
+
+        let output = server
+            .initiate_multipart_upload(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "bucket_name": "locked",
+                    "object_key": "big.bin",
+                    "checksum_algorithm": "SHA256",
+                    "object_lock_mode": "COMPLIANCE",
+                    "object_lock_retain_until_date": "2030-01-05T00:00:00Z",
+                    "website_redirect_location": "/moved",
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(output.contains("Upload ID:** `upload-9`"), "{output}");
+        assert!(
+            output.contains("completing this upload stores the version under COMPLIANCE retention"),
+            "{output}"
+        );
+
+        // What belongs to the object is set when it is created.
+        let request = &endpoint.requests()[0];
+        assert_eq!(request.header("x-amz-checksum-algorithm"), Some("SHA256"));
+        assert_eq!(request.header("x-amz-object-lock-mode"), Some("COMPLIANCE"));
+        assert!(
+            request
+                .header("x-amz-object-lock-retain-until-date")
+                .is_some(),
+            "the retention date travels"
+        );
+        assert_eq!(
+            request.header("x-amz-website-redirect-location"),
+            Some("/moved")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_small_part_answers_with_the_minimum_size_note() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint =
+            FakeS3::start(|_| Answer::with_headers(200, "", [("ETag", "\"small-part\"")]));
+        let config = Config {
+            access_key_id: Some("test_key".to_string()),
+            secret_access_key: Some("test_secret".to_string()),
+            endpoint_url: Some(endpoint.endpoint().to_string()),
+            force_path_style: true,
+            ..Config::default()
+        };
+        let server = RustfsMcpServer::new(config).await.unwrap();
+
+        // A part under the 5 MB every other part needs: fine as the last
+        // part, refused by the completion as any other. The upload named a
+        // checksum algorithm, so the part carries a checksum of it.
+        let part_path =
+            std::env::temp_dir().join(format!("rustfs-mcp-small-part-{}", std::process::id()));
+        tokio::fs::write(&part_path, b"small part").await.unwrap();
+        let output = server
+            .upload_part(Parameters(UploadPartRequest {
+                local_file_path: part_path.to_string_lossy().into_owned(),
+                bucket_name: "bucket".to_string(),
+                object_key: "big.bin".to_string(),
+                upload_id: "upload-9".to_string(),
+                part_number: 2,
+                checksum_algorithm: Some("SHA256".to_string()),
+            }))
+            .await;
+        let _ = tokio::fs::remove_file(&part_path).await;
+
+        assert!(output.contains("Part 2 uploaded successfully!"), "{output}");
+        assert!(
+            output.contains("This part is under the 5 MB minimum"),
+            "{output}"
+        );
+        assert!(output.contains("EntityTooSmall"), "{output}");
+        // The SDK computed the part's SHA256 while streaming it, and sends
+        // it as a trailer of the chunked body: the digest is the one of the
+        // part's bytes, which is what the storage verifies.
+        let request = &endpoint.requests()[0];
+        assert_eq!(
+            request.header("x-amz-sdk-checksum-algorithm"),
+            Some("SHA256"),
+            "the algorithm travels"
+        );
+        assert_eq!(
+            request.header("x-amz-trailer"),
+            Some("x-amz-checksum-sha256"),
+            "the checksum is announced as the trailer"
+        );
+        assert!(
+            request
+                .body_text()
+                .contains("x-amz-checksum-sha256:kIii3oFiJEV7o0hhohVqCyoBVX8H2kw0Dy7MXj/AOMw="),
+            "the trailer carries the part's digest"
+        );
+
+        // A misspelled algorithm is refused before anything is sent.
+        let part_path =
+            std::env::temp_dir().join(format!("rustfs-mcp-small-part-{}b", std::process::id()));
+        tokio::fs::write(&part_path, b"small part").await.unwrap();
+        let output = server
+            .upload_part(Parameters(UploadPartRequest {
+                local_file_path: part_path.to_string_lossy().into_owned(),
+                bucket_name: "bucket".to_string(),
+                object_key: "big.bin".to_string(),
+                upload_id: "upload-9".to_string(),
+                part_number: 2,
+                checksum_algorithm: Some("sha256".to_string()),
+            }))
+            .await;
+        let _ = tokio::fs::remove_file(&part_path).await;
+        assert!(
+            output.contains("Invalid checksum_algorithm 'sha256'"),
+            "{output}"
+        );
+        assert_eq!(endpoint.requests().len(), 1, "nothing more was sent");
     }
 }

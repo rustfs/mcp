@@ -41,8 +41,8 @@ impl S3Client {
         let sse_key_md5 = super::validate_sse_customer_pair(
             options.sse_customer_algorithm.as_deref(),
             options.sse_customer_key.as_deref(),
-        )?
-        .or(options.sse_customer_key_md5);
+            options.sse_customer_key_md5.as_deref(),
+        )?;
 
         let mut request = self.client.get_object().bucket(bucket_name).key(object_key);
 
@@ -51,6 +51,7 @@ impl S3Client {
         }
 
         if let Some(range) = &options.range {
+            super::get_object::validate_range_header(range)?;
             request = request.range(range);
         }
 
@@ -62,24 +63,17 @@ impl S3Client {
             request = request.if_none_match(if_none_match);
         }
 
+        // The same two spellings as the reads in memory accept.
         if let Some(if_modified_since) = &options.if_modified_since {
-            request = request.if_modified_since(
-                aws_sdk_s3::primitives::DateTime::from_str(
-                    if_modified_since,
-                    aws_sdk_s3::primitives::DateTimeFormat::DateTime,
-                )
-                .context("Failed to parse if_modified_since date")?,
-            );
+            let date = super::upload_options::parse_amz_date(if_modified_since)
+                .context("Failed to parse if_modified_since date")?;
+            request = request.if_modified_since(date);
         }
 
         if let Some(if_unmodified_since) = &options.if_unmodified_since {
-            request = request.if_unmodified_since(
-                aws_sdk_s3::primitives::DateTime::from_str(
-                    if_unmodified_since,
-                    aws_sdk_s3::primitives::DateTimeFormat::DateTime,
-                )
-                .context("Failed to parse if_unmodified_since date")?,
-            );
+            let date = super::upload_options::parse_amz_date(if_unmodified_since)
+                .context("Failed to parse if_unmodified_since date")?;
+            request = request.if_unmodified_since(date);
         }
 
         // An SSE-C-encrypted object only answers reads that carry the key
@@ -99,9 +93,22 @@ impl S3Client {
         }
 
         debug!("Executing S3 get_object request for download");
-        let response = request.send().await.context(format!(
-            "Failed to get object from s3://{bucket_name}/{object_key}"
-        ))?;
+        // A failed conditional read (`304` or `412`) arrives without a body;
+        // its outcome is named instead of the bare unhandled error.
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(err) => {
+                if let Some(failure) = super::conditional_read_failure(
+                    &err,
+                    &format!("s3://{bucket_name}/{object_key}"),
+                ) {
+                    return Err(failure);
+                }
+                return Err(err).context(format!(
+                    "Failed to get object from s3://{bucket_name}/{object_key}"
+                ));
+            }
+        };
 
         let local_file_path = Path::new(local_path);
 
