@@ -483,6 +483,13 @@ mod tests {
             restore_in_progress: None,
             restore_expiry: None,
             parts_count: None,
+            checksum_crc32: None,
+            checksum_crc32_c: None,
+            checksum_crc64_nvme: None,
+            checksum_sha1: None,
+            checksum_sha256: None,
+            checksum_sha512: None,
+            checksum_type: None,
         };
 
         // Overrides take precedence; unspecified fields fall back to the source.
