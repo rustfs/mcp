@@ -54,7 +54,7 @@ mod types;
 mod upload_content;
 mod upload_file;
 mod upload_options;
-use upload_options::validate_sse_customer_pair;
+use upload_options::{validate_sse_customer_pair, validate_sse_pair};
 mod upload_part;
 mod versioning;
 mod website;

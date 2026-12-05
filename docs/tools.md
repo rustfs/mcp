@@ -226,8 +226,12 @@ Copy an object server-side within the same bucket or across buckets, without dow
 - `kms_key_id` (string, optional): KMS key ID to encrypt the copy with (requires `server_side_encryption` of `aws:kms` or `aws:kms:dsse`; RustFS additionally needs a configured and running KMS service)
 - `tagging` (string, optional): URL-encoded tag set to store on the copy (e.g. `tier=critical&env=prod`); requires `tagging_directive` of `REPLACE`
 - `tagging_directive` (string, optional): Whether the copy keeps the source tags (`COPY`, the S3 default) or replaces them (`REPLACE`); a tag set can only be stored with `REPLACE`
+- `sse_customer_algorithm` (string, optional): Store the copy with SSE-C: `AES256` (exact spelling); goes together with `sse_customer_key`, and neither goes together with `server_side_encryption` or `kms_key_id` (RustFS: "a request may name a server-managed encryption algorithm or a customer-provided key, not both"). The answer reports the copy as `AES256 (SSE-C)`
+- `sse_customer_key` (string, optional): The base64-encoded 32-byte customer key the copy is stored with; its MD5 is computed locally and a malformed key fails before the request
+- `copy_source_sse_customer_algorithm` (string, optional): Read an SSE-C-encrypted source object: `AES256` (exact spelling); goes together with `copy_source_sse_customer_key` — a source written with a customer key answers `400` without the pair. It can travel with `server_side_encryption`: it decrypts what is read and does not choose how the copy is stored
+- `copy_source_sse_customer_key` (string, optional): The base64-encoded 32-byte key the source object was written with. A copy that overrides metadata reads the source's metadata first, with this key
 
-The options are validated locally before anything is sent: a `kms_key_id` without a KMS encryption, an unknown `tagging_directive`, or a `tagging` set without `REPLACE` are refused with a clear message.
+The options are validated locally before anything is sent: a `kms_key_id` without KMS encryption, an unknown `tagging_directive`, a `tagging` set without `REPLACE`, an invalid SSE-C pair, or an SSE-C destination key combined with server-managed encryption are refused with a clear message.
 
 ### `head_object`
 
@@ -243,6 +247,8 @@ Retrieve metadata (size, ETag, content type, storage class, server-side encrypti
 - `if_none_match` (string, optional): ETag or wildcard; succeeds only if the object's ETag differs (`304 Not Modified` on a match)
 - `if_modified_since` (string, optional): Timestamp in ISO 8601 (`2030-01-05T00:00:00Z`) or as the HTTP date the listings report (`Sat, 05 Jan 2030 00:00:00 GMT`); succeeds only if the object was modified after this time (`304` otherwise)
 - `if_unmodified_since` (string, optional): Timestamp in the same two spellings; succeeds only if the object was not modified after this time (`412` otherwise)
+- `sse_customer_algorithm` (string, optional): `AES256` (exact spelling); goes together with `sse_customer_key` to read an object written with a customer key — such an object answers `400` without the pair, on RustFS as on AWS S3 (half-specified pairs and non-`AES256` algorithms fail locally)
+- `sse_customer_key` (string, optional): The base64-encoded 32-byte key the object was written with; the key's MD5 is computed locally and travels with the request (the backends refuse a pair without it). The answer reports the algorithm and that MD5
 
 ### `get_object_attributes`
 
@@ -390,6 +396,8 @@ Upload one part of a multipart upload by copying an existing object server-side,
 - `source_key` (string): Key of the source object to copy
 - `source_version_id` (string, optional): Version ID of the source object; copies that specific version instead of the latest one
 - `range` (string, optional): Byte range of the source object to copy as `"<start>-<end>"` (zero-based, inclusive byte offsets, e.g. `0-5242879` for the first 5 MB); omit it to copy the whole source object
+- `copy_source_sse_customer_algorithm` (string, optional): Read an SSE-C-encrypted source object: `AES256` (exact spelling); goes together with `copy_source_sse_customer_key`
+- `copy_source_sse_customer_key` (string, optional): The base64-encoded 32-byte key the source object was written with; a source under a customer key answers `400` without the pair, and a half-specified pair fails locally
 
 ### `list_parts`
 
