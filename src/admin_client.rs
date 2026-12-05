@@ -43,6 +43,7 @@ use http::header::{ACCEPT, CONTENT_TYPE, HOST, HeaderValue, LOCATION};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 use tokio::time::{Instant, timeout_at};
 use tracing::{debug, info};
 
@@ -54,11 +55,11 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the connector waits for the response headers.
 const RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
-/// The biggest admin answer this client reads.
+/// The biggest admin answer buffered in memory (JSON, text, and error bodies).
 const MAX_BODY: usize = 8 * 1024 * 1024;
-/// The biggest binary artifact this client saves: the inspect archive bounds
-/// its payload at 16 MiB on the server, and the authenticated framing adds a
-/// fixed header plus a record header and tag per 64 KiB chunk on top.
+
+/// The inspect archive the admin routes answer is a bounded binary
+/// stream (the server caps it well below this).
 pub(crate) const MAX_ARCHIVE_BODY: usize = 17 * 1024 * 1024;
 /// Bound the reservation made from a response length before reading any bytes.
 const MAX_INITIAL_BODY_CAPACITY: usize = 64 * 1024;
@@ -135,43 +136,16 @@ impl AdminClient {
         })
     }
 
-    /// Issue one signed admin request and parse the JSON answer.
-    ///
-    /// `path_and_query` is the already-encoded path with optional query,
-    /// e.g. `/rustfs/admin/v3/info`.
-    async fn request(&self, method: &str, path_and_query: &str, payload: Vec<u8>) -> Result<Value> {
-        let (parts, body) = self
-            .request_raw(method, path_and_query, payload, MAX_BODY)
-            .await?;
-
-        // Several admin writes answer `200` with an empty body; a
-        // successful call with nothing to say comes back as JSON null.
-        if body.is_empty() {
-            return Ok(Value::Null);
-        }
-        serde_json::from_slice(&body).with_context(|| {
-            let content_type = parts
-                .headers
-                .get(CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or("none");
-            let status = parts.status;
-            format!(
-                "The admin answer is not valid JSON (status {status}, content type {content_type})"
-            )
-        })
-    }
-
-    /// Issue one signed admin request and hand back the raw answer bytes with
-    /// the response headers, without parsing anything. Used for the admin
-    /// endpoints whose answer is a bounded binary artifact rather than JSON.
-    async fn request_raw(
+    /// Sign and send one request, leaving its response body unread.
+    /// The caller uses the same deadline when consuming the body.
+    async fn send_signed_response(
         &self,
         method: &str,
         path_and_query: &str,
+        content_type: &str,
         payload: Vec<u8>,
-        max_body: usize,
-    ) -> Result<(http::response::Parts, Vec<u8>)> {
+        deadline: Instant,
+    ) -> Result<(http::response::Parts, SdkBody)> {
         debug!("Admin request: {} {}", method, path_and_query);
         anyhow::ensure!(
             path_and_query.starts_with('/'),
@@ -212,7 +186,7 @@ impl AdminClient {
             .uri(uri)
             .header(HOST, self.host.clone())
             .header(ACCEPT, "application/json")
-            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_TYPE, content_type)
             .body(SdkBody::from(payload))
             .context("Failed to build the admin request")?;
         let (headers, _) = instructions.into_parts();
@@ -224,47 +198,97 @@ impl AdminClient {
         }
         let request = HttpRequest::try_from(request)
             .context("Failed to prepare the admin request for the transport")?;
+        self.send(request, deadline).await
+    }
+
+    async fn send_signed(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        content_type: &str,
+        payload: Vec<u8>,
+    ) -> Result<(http::response::Parts, Vec<u8>)> {
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
         let (parts, body) = self
-            .send(request, Instant::now() + REQUEST_TIMEOUT, max_body)
+            .send_signed_response(method, path_and_query, content_type, payload, deadline)
             .await?;
-
-        let status = parts.status;
-        if !status.is_success() {
-            let excerpt: String = String::from_utf8_lossy(&body)
-                .chars()
-                .take(ERROR_EXCERPT_CHARS)
-                .collect();
-            let mut message = format!("The admin API answered {status}");
-            // A proxy or an ingress in front of RustFS may answer a redirect.
-            if status.is_redirection()
-                && let Some(location) = parts
-                    .headers
-                    .get(LOCATION)
-                    .and_then(|value| value.to_str().ok())
-            {
-                message.push_str(&format!(
-                    " and redirects to {location} (check --endpoint-url and ingress routing)"
-                ));
-            }
-            message.push_str(": ");
-            message.push_str(&if excerpt.is_empty() {
-                "(no body)".to_string()
-            } else {
-                excerpt
-            });
-            return Err(anyhow::Error::msg(message));
+        let body = Self::read_body(body, deadline).await?;
+        if !parts.status.is_success() {
+            return Err(Self::status_error(&parts, &body));
         }
-
         Ok((parts, body))
     }
 
-    /// Send and consume the HTTP response under the caller's single transport deadline.
+    fn status_error(parts: &http::response::Parts, body: &[u8]) -> anyhow::Error {
+        let status = parts.status;
+        let excerpt: String = String::from_utf8_lossy(body)
+            .chars()
+            .take(ERROR_EXCERPT_CHARS)
+            .collect();
+        let mut message = format!("The admin API answered {status}");
+        // A proxy or an ingress in front of RustFS may answer a redirect.
+        if status.is_redirection()
+            && let Some(location) = parts
+                .headers
+                .get(LOCATION)
+                .and_then(|value| value.to_str().ok())
+        {
+            message.push_str(&format!(
+                " and redirects to {location} (check --endpoint-url and ingress routing)"
+            ));
+        }
+        message.push_str(": ");
+        message.push_str(&if excerpt.is_empty() {
+            "(no body)".to_string()
+        } else {
+            excerpt
+        });
+        anyhow::Error::msg(message)
+    }
+
+    /// POST a JSON body to an admin path and answer the raw bytes,
+    /// bounded at `max`: the inspect-archive route answers a binary
+    /// archive rather than JSON, and a non-success answer is an error
+    /// quoting a bounded excerpt.
+    pub async fn post_raw(
+        &self,
+        path_and_query: &str,
+        body: &Value,
+        max: usize,
+    ) -> Result<Vec<u8>> {
+        let payload =
+            serde_json::to_vec(body).context("Failed to encode the admin request body")?;
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        let (parts, raw) = self
+            .send_signed_response(
+                "POST",
+                path_and_query,
+                "application/json",
+                payload,
+                deadline,
+            )
+            .await?;
+        let raw = timeout_at(deadline, read_capped(raw, max))
+            .await
+            .context("Timed out reading the admin answer body")??;
+        if !parts.status.is_success() {
+            return Err(Self::status_error(&parts, &raw));
+        }
+        Ok(raw)
+    }
+
+    /// Issue one signed admin request and parse the JSON answer.
+    async fn request(&self, method: &str, path_and_query: &str, payload: Vec<u8>) -> Result<Value> {
+        self.request_with_content_type(method, path_and_query, "application/json", payload)
+            .await
+    }
+
+    /// Wait for the response headers under the caller's transport deadline.
     async fn send(
         &self,
         request: HttpRequest,
         deadline: Instant,
-        max_body: usize,
-    ) -> Result<(http::response::Parts, Vec<u8>)> {
+    ) -> Result<(http::response::Parts, SdkBody)> {
         let response = timeout_at(deadline, self.connector.call(request))
             .await
             .context("Timed out waiting for the admin endpoint")?
@@ -281,10 +305,13 @@ impl AdminClient {
             .try_into_http1x()
             .context("The admin answer is not a valid HTTP response")?
             .into_parts();
-        let body = timeout_at(deadline, read_capped(body, max_body))
-            .await
-            .context("Timed out reading the admin answer body")??;
         Ok((parts, body))
+    }
+
+    async fn read_body(body: SdkBody, deadline: Instant) -> Result<Vec<u8>> {
+        timeout_at(deadline, read_capped(body, MAX_BODY))
+            .await
+            .context("Timed out reading the admin answer body")?
     }
 
     /// GET an admin path and parse the JSON answer.
@@ -292,29 +319,63 @@ impl AdminClient {
         self.request("GET", path_and_query, Vec::new()).await
     }
 
+    /// Stream a successful IAM export into a staged file.
+    pub(crate) async fn stream_iam_export(
+        &self,
+        writer: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<u64> {
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        let (parts, body) = self
+            .send_signed_response(
+                "GET",
+                "/rustfs/admin/v3/export-iam",
+                "application/json",
+                Vec::new(),
+                deadline,
+            )
+            .await?;
+        if !parts.status.is_success() {
+            let body = Self::read_body(body, deadline).await?;
+            return Err(Self::status_error(&parts, &body));
+        }
+
+        timeout_at(deadline, async {
+            let mut stream = ByteStream::new(body);
+            let mut bytes_written = 0;
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.context("Failed to read the IAM archive")?;
+                writer
+                    .write_all(&chunk)
+                    .await
+                    .context("Failed to write the IAM archive")?;
+                bytes_written += chunk.len() as u64;
+            }
+            writer
+                .flush()
+                .await
+                .context("Failed to flush the IAM archive")?;
+            Ok(bytes_written)
+        })
+        .await
+        .context("Timed out streaming the IAM archive")?
+    }
+
+    /// Upload IAM archive bytes and parse the JSON import report.
+    pub(crate) async fn import_iam(&self, archive: Vec<u8>) -> Result<Value> {
+        self.request_with_content_type(
+            "PUT",
+            "/rustfs/admin/v3/import-iam",
+            "application/zip",
+            archive,
+        )
+        .await
+    }
+
     /// POST a JSON body to an admin path and parse the JSON answer.
     pub async fn post_json(&self, path: &str, body: &Value) -> Result<Value> {
         let payload =
             serde_json::to_vec(body).context("Failed to encode the admin request body")?;
         self.request("POST", path, payload).await
-    }
-
-    /// POST an admin path without a body and parse the JSON answer.
-    pub async fn post_empty(&self, path: &str) -> Result<Value> {
-        self.request("POST", path, Vec::new()).await
-    }
-
-    /// POST a JSON body to an admin path whose answer is a bounded binary
-    /// artifact, and hand the bytes back unparsed.
-    ///
-    /// `max_body` must cover what the endpoint can stream: the inspect
-    /// archive caps its payload at 16 MiB on the server, and the framing adds
-    /// a small constant plus a header and tag per 64 KiB chunk.
-    pub async fn post_raw(&self, path: &str, body: &Value, max_body: usize) -> Result<Vec<u8>> {
-        let payload =
-            serde_json::to_vec(body).context("Failed to encode the admin request body")?;
-        let (_parts, bytes) = self.request_raw("POST", path, payload, max_body).await?;
-        Ok(bytes)
     }
 
     /// PUT a JSON body to an admin path and parse the JSON answer.
@@ -332,6 +393,94 @@ impl AdminClient {
     /// DELETE an admin path and parse the JSON answer.
     pub async fn delete_json(&self, path_and_query: &str) -> Result<Value> {
         self.request("DELETE", path_and_query, Vec::new()).await
+    }
+
+    /// POST an admin path with no body and parse the JSON answer.
+    pub async fn post_empty(&self, path_and_query: &str) -> Result<Value> {
+        self.request("POST", path_and_query, Vec::new()).await
+    }
+
+    /// DELETE an admin path with a JSON body and parse the JSON answer.
+    ///
+    /// The KMS key-deletion route carries its whole request in the body: an
+    /// immediate deletion asked for in a URL would end up in shell history
+    /// and proxy logs, which is exactly why the route moved it out of the
+    /// query string.
+    pub async fn delete_json_with_body(&self, path_and_query: &str, body: &Value) -> Result<Value> {
+        let payload =
+            serde_json::to_vec(body).context("Failed to encode the admin request body")?;
+        self.request("DELETE", path_and_query, payload).await
+    }
+
+    /// GET an admin path and decode the answer as UTF-8 text: the config
+    /// routes answer `text/plain` directive lines rather than JSON.
+    pub async fn get_text(&self, path_and_query: &str) -> Result<String> {
+        let (_, body) = self
+            .send_signed(
+                "GET",
+                path_and_query,
+                "text/plain; charset=utf-8",
+                Vec::new(),
+            )
+            .await?;
+        String::from_utf8(body).map_err(|error| {
+            anyhow::Error::new(error).context("The admin answer is not valid UTF-8 text")
+        })
+    }
+
+    /// PUT a plain-text body (the config directive lines) to an admin path
+    /// and parse the JSON answer, which a successful write leaves empty.
+    pub async fn put_text(&self, path_and_query: &str, body: &str) -> Result<Value> {
+        self.request_with_content_type(
+            "PUT",
+            path_and_query,
+            "text/plain; charset=utf-8",
+            body.as_bytes().to_vec(),
+        )
+        .await
+    }
+
+    /// DELETE an admin path with a plain-text body (the config directive
+    /// lines naming what to remove) and parse the JSON answer.
+    pub async fn delete_with_text_body(&self, path_and_query: &str, body: &str) -> Result<Value> {
+        self.request_with_content_type(
+            "DELETE",
+            path_and_query,
+            "text/plain; charset=utf-8",
+            body.as_bytes().to_vec(),
+        )
+        .await
+    }
+
+    /// Issue one signed admin request with an explicit request content
+    /// type and parse the JSON answer.
+    async fn request_with_content_type(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        content_type: &str,
+        payload: Vec<u8>,
+    ) -> Result<Value> {
+        let (parts, body) = self
+            .send_signed(method, path_and_query, content_type, payload)
+            .await?;
+
+        // Several admin writes answer `200` with an empty body; a
+        // successful call with nothing to say comes back as JSON null.
+        if body.is_empty() {
+            return Ok(Value::Null);
+        }
+        let status = parts.status;
+        serde_json::from_slice(&body).with_context(|| {
+            let content_type = parts
+                .headers
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("none");
+            format!(
+                "The admin answer is not valid JSON (status {status}, content type {content_type})"
+            )
+        })
     }
 }
 
@@ -591,10 +740,10 @@ mod tests {
             .try_into()
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(1);
-        let result = timeout_at(
-            deadline + Duration::from_secs(2),
-            client.send(request, deadline, MAX_BODY),
-        )
+        let result = timeout_at(deadline + Duration::from_secs(2), async {
+            let (_, body) = client.send(request, deadline).await?;
+            AdminClient::read_body(body, deadline).await
+        })
         .await;
         server.abort();
         let error = result
@@ -646,6 +795,143 @@ mod tests {
         assert_eq!(requests[0].method, "POST");
         assert_eq!(requests[0].target, "/rustfs/admin/v3/example");
         assert_eq!(requests[0].body_text(), body.to_string());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_delete_with_body_sends_and_signs_the_body() {
+        let endpoint = FakeS3::start(|_| Answer::ok(r#"{"success":true}"#));
+        let client = client(endpoint.endpoint(), None);
+        let body = serde_json::json!({ "key_id": "key-a", "force_immediate": true, "confirm_key_id": "key-a" });
+
+        let value = client
+            .delete_json_with_body("/rustfs/admin/v3/kms/keys/delete", &body)
+            .await
+            .expect("the DELETE answer parses");
+
+        assert_eq!(value["success"], true);
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert_eq!(request.method, "DELETE");
+        assert_eq!(request.target, "/rustfs/admin/v3/kms/keys/delete");
+        assert_eq!(request.body_text(), body.to_string());
+        // The signature covers the body that was sent.
+        assert_eq!(
+            request.header("x-amz-content-sha256"),
+            Some(sha256_hex(body.to_string().as_bytes()).as_str())
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_put_bytes_sends_raw_bytes_and_parses_the_answer() {
+        let endpoint = FakeS3::start(|_| Answer::ok(r#"{"added":{"policies":["p1"]}}"#));
+        let client = client(endpoint.endpoint(), None);
+        let archive: Vec<u8> = [b'P', b'K', 5, 6].into_iter().collect();
+
+        let value = client
+            .import_iam(archive.clone())
+            .await
+            .expect("the import report parses");
+
+        assert_eq!(value["added"]["policies"][0], "p1");
+        let request = &endpoint.requests()[0];
+        assert_eq!(request.method, "PUT");
+        assert_eq!(request.target, "/rustfs/admin/v3/import-iam");
+        assert_eq!(request.body, archive);
+        assert_eq!(request.header("content-type"), Some("application/zip"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_get_text_reads_the_plain_text_config_answer() {
+        // The config routes answer text/plain directive lines.
+        let endpoint = FakeS3::start(|_| {
+            Answer::with_headers(
+                200,
+                "notify_webhook:primary endpoint=\"http://events.local/rustfs\" enable=off",
+                [("Content-Type", "text/plain; charset=utf-8")],
+            )
+        });
+        let client = client(endpoint.endpoint(), None);
+
+        let text = client
+            .get_text("/rustfs/admin/v3/get-config-kv?key=notify_webhook%3Aprimary")
+            .await
+            .expect("the text answer decodes");
+
+        assert_eq!(
+            text,
+            "notify_webhook:primary endpoint=\"http://events.local/rustfs\" enable=off"
+        );
+        let request = &endpoint.requests()[0];
+        assert_eq!(request.method, "GET");
+        assert_eq!(
+            request.target,
+            "/rustfs/admin/v3/get-config-kv?key=notify_webhook%3Aprimary"
+        );
+        assert_eq!(request.query("key"), Some("notify_webhook:primary"));
+        assert!(request.body.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_get_text_refuses_an_answer_that_is_not_utf_8() {
+        let endpoint = FakeS3::start(|_| Answer::binary(vec![0xff, 0xfe, b'a']));
+        let client = client(endpoint.endpoint(), None);
+
+        let error = client
+            .get_text("/rustfs/admin/v3/config")
+            .await
+            .expect_err("bytes no text decodes are an error")
+            .to_string();
+
+        assert!(error.contains("not valid UTF-8"), "{error}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_put_text_signs_and_sends_the_directive_body() {
+        let endpoint = FakeS3::start(|_| OK);
+        let client = client(endpoint.endpoint(), None);
+        let directives = "notify_webhook:primary endpoint=\"http://events.local/rustfs\" enable=on";
+
+        let value = client
+            .put_text("/rustfs/admin/v3/set-config-kv", directives)
+            .await
+            .expect("the empty answer is null");
+
+        assert!(value.is_null());
+        let request = &endpoint.requests()[0];
+        assert_eq!(request.method, "PUT");
+        assert_eq!(request.target, "/rustfs/admin/v3/set-config-kv");
+        assert_eq!(request.body_text(), directives);
+        // The signed digest is the digest of the text body that was sent.
+        assert_eq!(
+            request.header("x-amz-content-sha256"),
+            Some(sha256_hex(directives.as_bytes()).as_str())
+        );
+        assert_eq!(
+            request.header("content-type"),
+            Some("text/plain; charset=utf-8")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_delete_with_text_body_sends_the_directive_body() {
+        let endpoint = FakeS3::start(|_| OK);
+        let client = client(endpoint.endpoint(), None);
+
+        let value = client
+            .delete_with_text_body("/rustfs/admin/v3/del-config-kv", "notify_webhook endpoint")
+            .await
+            .expect("the empty answer is null");
+
+        assert!(value.is_null());
+        let request = &endpoint.requests()[0];
+        assert_eq!(request.method, "DELETE");
+        assert_eq!(request.target, "/rustfs/admin/v3/del-config-kv");
+        assert_eq!(request.body_text(), "notify_webhook endpoint");
+        assert_eq!(
+            request.header("content-type"),
+            Some("text/plain; charset=utf-8")
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
