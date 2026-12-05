@@ -1833,6 +1833,7 @@ dependencies = [
  "base64",
  "clap",
  "http",
+ "libc",
  "md-5",
  "mime_guess",
  "rmcp",

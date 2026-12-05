@@ -106,12 +106,26 @@ pub(crate) fn stage_download(path: &Path) -> Result<(NamedTempFile, PathBuf, Opt
     std::fs::create_dir_all(requested_parent)?;
 
     let (destination, permissions) = match std::fs::symlink_metadata(path) {
-        Ok(_) => {
+        Ok(path_metadata) => {
             let destination = std::fs::canonicalize(path)?;
-            let metadata = std::fs::metadata(&destination)?;
+            let regular = if path_metadata.file_type().is_symlink() {
+                std::fs::metadata(&destination)?.is_file()
+            } else {
+                path_metadata.is_file()
+            };
+            anyhow::ensure!(regular, "Download target must be a regular file");
+            // Probe the existing target without truncating it. Nonblocking
+            // open avoids waiting on a FIFO if the destination changes.
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.custom_flags(libc::O_NONBLOCK);
+            }
+            let target = options.open(&destination)?;
+            let metadata = target.metadata()?;
             anyhow::ensure!(metadata.is_file(), "Download target must be a regular file");
-            // Check the existing write permissions without truncating the file.
-            std::fs::OpenOptions::new().write(true).open(&destination)?;
             (destination, Some(metadata.permissions()))
         }
         Err(error) if error.kind() == ErrorKind::NotFound => (

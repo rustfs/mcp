@@ -189,19 +189,22 @@ impl S3Client {
 /// replay.
 pub(super) fn https_or_loopback_endpoint_allowed(endpoint: Option<&str>) -> bool {
     endpoint.is_none_or(|endpoint| {
-        let Ok(uri) = endpoint.parse::<http::Uri>() else {
-            return false;
-        };
-        match (uri.scheme_str(), uri.host()) {
-            (Some("https"), Some(_)) => true,
-            (Some("http"), Some(host)) => host
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|address| address.is_loopback()),
-            _ => false,
-        }
+        endpoint
+            .parse::<http::Uri>()
+            .is_ok_and(|uri| https_or_loopback_uri_allowed(&uri))
     })
+}
+
+pub(crate) fn https_or_loopback_uri_allowed(uri: &http::Uri) -> bool {
+    match (uri.scheme_str(), uri.host()) {
+        (Some("https"), Some(_)) => true,
+        (Some("http"), Some(host)) => host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback()),
+        _ => false,
+    }
 }
 
 /// Reject a part number outside the 1-10000 range S3 numbers parts in:

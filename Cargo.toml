@@ -106,6 +106,10 @@ tempfile = "3.27.0"
 md-5 = "0.11"
 base64 = "0.23.1"
 
+[target.'cfg(unix)'.dependencies]
+# Nonblocking local opens let the archive paths reject special files.
+libc = "0.2"
+
 [dev-dependencies]
 sha2 = "0.11.3"
 

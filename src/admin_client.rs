@@ -103,6 +103,11 @@ impl AdminClient {
             );
         }
 
+        anyhow::ensure!(
+            crate::s3_client::https_or_loopback_uri_allowed(&uri),
+            "The admin API requires HTTPS or a loopback IP for local HTTP"
+        );
+
         let builder = Connector::builder().connector_settings(
             HttpConnectorSettings::builder()
                 .connect_timeout(CONNECT_TIMEOUT)
@@ -221,7 +226,8 @@ impl AdminClient {
 
     fn status_error(parts: &http::response::Parts, body: &[u8]) -> anyhow::Error {
         let status = parts.status;
-        let excerpt: String = String::from_utf8_lossy(body)
+        let excerpt_limit = body.len().min(ERROR_EXCERPT_CHARS * 4);
+        let excerpt: String = String::from_utf8_lossy(&body[..excerpt_limit])
             .chars()
             .take(ERROR_EXCERPT_CHARS)
             .collect();
@@ -1141,6 +1147,19 @@ mod tests {
                 "{error}"
             );
         }
+
+        let remote_http = Config {
+            endpoint_url: Some("http://storage.example.com:9000".to_string()),
+            ..missing.clone()
+        };
+        let error =
+            AdminClient::new(&remote_http).expect_err("remote administrative traffic must use TLS");
+        assert!(
+            error
+                .to_string()
+                .contains("requires HTTPS or a loopback IP"),
+            "{error}"
+        );
 
         // Both HTTP and HTTPS endpoints build a client, IPv6 literals too.
         for endpoint in [

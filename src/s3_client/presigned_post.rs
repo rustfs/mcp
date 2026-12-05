@@ -28,7 +28,6 @@ use anyhow::{Context, Result};
 use aws_sigv4::sign::v4::{calculate_signature, generate_signing_key};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::time::{Duration, SystemTime};
 use tracing::{debug, info};
 
@@ -148,6 +147,11 @@ fn presigned_post_at(
         (None, None) => {}
     }
 
+    anyhow::ensure!(
+        crate::admin_client::is_valid_bucket_name(bucket_name),
+        "The presigned POST bucket must be a valid bucket name"
+    );
+    let url = form_action(config, bucket_name)?;
     let amz_date = format_amz_date(now)?;
     let scope_date = &amz_date[..8];
     let credential = format!(
@@ -166,32 +170,39 @@ fn presigned_post_at(
     // Array-form conditions keep the document free of JSON objects, whose
     // key order serde_json does not guarantee.
     let key_condition = match (key, key_prefix) {
-        (Some(key), _) => json!(["eq", "$key", key]),
-        (_, Some(prefix)) => json!(["starts-with", "$key", prefix]),
+        (Some(key), _) => PostCondition::Text("eq", "$key", key),
+        (_, Some(prefix)) => PostCondition::Text("starts-with", "$key", prefix),
         _ => unreachable!("one destination was validated above"),
     };
-    let mut conditions = vec![json!(["eq", "$bucket", bucket_name]), key_condition];
+    let mut conditions = Vec::with_capacity(8);
+    conditions.push(PostCondition::Text("eq", "$bucket", bucket_name));
+    conditions.push(key_condition);
     if let Some(content_type) = content_type {
-        conditions.push(json!(["eq", "$Content-Type", content_type]));
+        conditions.push(PostCondition::Text("eq", "$Content-Type", content_type));
     }
     if let (Some(min), Some(max)) = (content_length_min, content_length_max) {
-        conditions.push(json!(["content-length-range", min, max]));
+        conditions.push(PostCondition::Length("content-length-range", min, max));
     }
-    conditions.push(json!(["eq", "$x-amz-algorithm", "AWS4-HMAC-SHA256"]));
-    conditions.push(json!(["eq", "$x-amz-credential", credential]));
-    conditions.push(json!(["eq", "$x-amz-date", amz_date]));
+    conditions.push(PostCondition::Text(
+        "eq",
+        "$x-amz-algorithm",
+        "AWS4-HMAC-SHA256",
+    ));
+    conditions.push(PostCondition::Text("eq", "$x-amz-credential", &credential));
+    conditions.push(PostCondition::Text("eq", "$x-amz-date", &amz_date));
     // The policy must bind the token too: a form signed for one session
     // must not be replayable with another's.
-    if let Some(token) = config.normalized_session_token() {
-        conditions.push(json!(["eq", "$x-amz-security-token", token]));
+    let session_token = config.normalized_session_token();
+    if let Some(token) = session_token {
+        conditions.push(PostCondition::Text("eq", "$x-amz-security-token", token));
     }
 
-    let policy_document = serde_json::to_string(&PostPolicy {
-        expiration: expiration.clone(),
+    let policy_document = serde_json::to_vec(&PostPolicy {
+        expiration: &expiration,
         conditions,
     })
     .context("Failed to render the POST policy document")?;
-    let policy = base64::engine::general_purpose::STANDARD.encode(policy_document.as_bytes());
+    let policy = base64::engine::general_purpose::STANDARD.encode(&policy_document);
 
     let signing_key = generate_signing_key(config.secret_access_key(), now, &config.region, "s3");
     let signature = calculate_signature(&signing_key, policy.as_bytes());
@@ -205,7 +216,7 @@ fn presigned_post_at(
             .to_string(),
     };
 
-    let mut fields = Vec::new();
+    let mut fields = Vec::with_capacity(8);
     fields.push(("key".to_string(), form_key));
     if let Some(content_type) = content_type {
         fields.push(("Content-Type".to_string(), content_type.to_string()));
@@ -217,13 +228,13 @@ fn presigned_post_at(
     ));
     fields.push(("x-amz-credential".to_string(), credential));
     fields.push(("x-amz-date".to_string(), amz_date));
-    if let Some(token) = config.normalized_session_token() {
+    if let Some(token) = session_token {
         fields.push(("x-amz-security-token".to_string(), token.to_string()));
     }
     fields.push(("x-amz-signature".to_string(), signature));
 
     let result = PresignedPostResult {
-        url: form_action(config, bucket_name),
+        url,
         bucket: bucket_name.to_string(),
         key: fields[0].1.clone(),
         key_prefix: key_prefix.map(str::to_string),
@@ -246,9 +257,18 @@ fn presigned_post_at(
 /// document byte-for-byte stable: struct fields serialize in declaration
 /// order.
 #[derive(Serialize)]
-struct PostPolicy {
-    expiration: String,
-    conditions: Vec<serde_json::Value>,
+struct PostPolicy<'a> {
+    expiration: &'a str,
+    conditions: Vec<PostCondition<'a>>,
+}
+
+/// SigV4 POST conditions are arrays. Borrow values from the request and
+/// signing state so the JSON encoder can write them directly.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum PostCondition<'a> {
+    Text(&'static str, &'static str, &'a str),
+    Length(&'static str, i64, i64),
 }
 
 /// The URL the browser posts the form to, addressed the same way the S3
@@ -256,13 +276,39 @@ struct PostPolicy {
 /// path (the client forces path style for them), while the AWS default
 /// uses virtual-hosted style unless `--force-path-style` asks for the
 /// path.
-fn form_action(config: &Config, bucket_name: &str) -> String {
-    match &config.endpoint_url {
-        Some(endpoint) => format!("{}/{bucket_name}", endpoint.trim_end_matches('/')),
-        None if config.force_path_style => {
-            format!("https://s3.{}.amazonaws.com/{bucket_name}", config.region)
-        }
-        None => format!("https://{bucket_name}.s3.{}.amazonaws.com", config.region),
+fn form_action(config: &Config, bucket_name: &str) -> Result<String> {
+    if let Some(endpoint) = &config.endpoint_url {
+        let uri: http::Uri = endpoint
+            .parse()
+            .context("Invalid presigned POST endpoint URL")?;
+        anyhow::ensure!(
+            super::https_or_loopback_uri_allowed(&uri),
+            "Presigned POST requires HTTPS or a loopback IP for local HTTP"
+        );
+        anyhow::ensure!(
+            uri.query().is_none()
+                && !endpoint.contains('#')
+                && uri
+                    .authority()
+                    .is_some_and(|authority| !authority.as_str().contains('@')),
+            "The presigned POST endpoint cannot contain a query, fragment, or user information"
+        );
+        return Ok(format!("{}/{bucket_name}", endpoint.trim_end_matches('/')));
+    }
+
+    let region = &config.region;
+    anyhow::ensure!(
+        !region.is_empty()
+            && region
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'),
+        "Invalid region for the AWS presigned POST endpoint"
+    );
+    // A dotted bucket is outside the wildcard certificate's single-label scope.
+    if config.force_path_style || bucket_name.contains('.') {
+        Ok(format!("https://s3.{region}.amazonaws.com/{bucket_name}"))
+    } else {
+        Ok(format!("https://{bucket_name}.s3.{region}.amazonaws.com"))
     }
 }
 
@@ -481,13 +527,13 @@ mod tests {
 
         config.force_path_style = true;
         assert_eq!(
-            form_action(&config, "b"),
+            form_action(&config, "b").unwrap(),
             "https://s3.us-east-1.amazonaws.com/b"
         );
 
         config.force_path_style = false;
         assert_eq!(
-            form_action(&config, "b"),
+            form_action(&config, "b").unwrap(),
             "https://b.s3.us-east-1.amazonaws.com"
         );
 
@@ -495,9 +541,58 @@ mod tests {
         // does not double up.
         config.endpoint_url = Some("http://127.0.0.1:9000".to_string());
         config.force_path_style = false;
-        assert_eq!(form_action(&config, "b"), "http://127.0.0.1:9000/b");
+        assert_eq!(
+            form_action(&config, "b").unwrap(),
+            "http://127.0.0.1:9000/b"
+        );
         config.endpoint_url = Some("http://127.0.0.1:9000/".to_string());
-        assert_eq!(form_action(&config, "b"), "http://127.0.0.1:9000/b");
+        assert_eq!(
+            form_action(&config, "b").unwrap(),
+            "http://127.0.0.1:9000/b"
+        );
+    }
+
+    #[test]
+    fn test_presigned_post_validates_the_form_destination() {
+        let mut config = golden_config();
+        let call = |config: &Config, bucket| {
+            presigned_post_at(
+                config,
+                bucket,
+                Some("file.txt"),
+                None,
+                None,
+                None,
+                None,
+                3600,
+                SystemTime::UNIX_EPOCH,
+            )
+        };
+        for bucket in ["", "Invalid Bucket", "bucket/name"] {
+            let error = call(&config, bucket).expect_err("an invalid bucket cannot form a grant");
+            assert!(error.to_string().contains("valid bucket name"), "{error}");
+        }
+        let dotted = call(&config, "bucket.data").unwrap();
+        assert_eq!(dotted.url, "https://s3.us-east-1.amazonaws.com/bucket.data");
+        config.region = "bad-region.invalid".to_string();
+        let error = call(&config, "bucket-data").expect_err("region must form a DNS label");
+        assert!(error.to_string().contains("Invalid region"), "{error}");
+        config.region = "us-east-1".to_string();
+
+        for endpoint in [
+            "http://storage.example.com",
+            "https://user@storage.example.com",
+            "https://storage.example.com/rustfs?token=example",
+            "https://storage.example.com/rustfs#fragment",
+        ] {
+            config.endpoint_url = Some(endpoint.to_string());
+            assert!(call(&config, "bucket-data").is_err(), "{endpoint}");
+        }
+        config.endpoint_url = Some("https://storage.example.com/rustfs/".to_string());
+        assert_eq!(
+            call(&config, "bucket-data").unwrap().url,
+            "https://storage.example.com/rustfs/bucket-data"
+        );
     }
 
     /// The local validations: one destination exactly, the expiry range,
