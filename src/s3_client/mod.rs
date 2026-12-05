@@ -32,12 +32,14 @@ mod encryption;
 pub(crate) mod fake_s3;
 mod get_object;
 pub(crate) use get_object::InlineObjectContent;
+mod get_object_torrent;
 mod head_object;
 mod health_check;
 mod initiate_multipart;
 mod lifecycle;
 mod list_buckets;
 mod list_objects;
+mod list_objects_v1;
 mod list_parts;
 mod logging;
 mod multipart_uploads;
@@ -45,6 +47,7 @@ mod notification;
 mod object_attributes;
 mod object_lock;
 mod ownership_controls;
+mod presigned_post;
 mod presigned_url;
 mod public_access_block;
 mod replication;
@@ -82,6 +85,7 @@ pub use notification::*;
 pub use object_attributes::{Checksum, ObjectAttributesInfo, ObjectPart};
 pub use object_lock::*;
 pub use ownership_controls::*;
+pub use presigned_post::*;
 pub use presigned_url::*;
 pub use public_access_block::*;
 pub use replication::*;
@@ -162,7 +166,7 @@ impl S3Client {
 
         Ok(Self {
             client,
-            multipart_sse_endpoint_allowed: multipart_sse_endpoint_allowed(
+            multipart_sse_endpoint_allowed: https_or_loopback_endpoint_allowed(
                 config.endpoint_url.as_deref(),
             ),
         })
@@ -177,7 +181,12 @@ impl S3Client {
     }
 }
 
-fn multipart_sse_endpoint_allowed(endpoint: Option<&str>) -> bool {
+/// Whether the endpoint speaks a transport this client trusts with a
+/// credential-bearing body: HTTPS always, or plain HTTP only on a loopback
+/// address for local setups. The SSE-C multipart requests and the STS web
+/// identity request share the rule — both carry a secret an observer could
+/// replay.
+pub(super) fn https_or_loopback_endpoint_allowed(endpoint: Option<&str>) -> bool {
     endpoint.is_none_or(|endpoint| {
         let Ok(uri) = endpoint.parse::<http::Uri>() else {
             return false;
@@ -254,7 +263,7 @@ impl S3Client {
 
         Self {
             client: Client::from_conf(config),
-            multipart_sse_endpoint_allowed: multipart_sse_endpoint_allowed(Some(endpoint)),
+            multipart_sse_endpoint_allowed: https_or_loopback_endpoint_allowed(Some(endpoint)),
         }
     }
 }
@@ -266,13 +275,16 @@ mod tests {
 
     #[test]
     fn multipart_sse_requires_tls_for_custom_non_loopback_endpoints() {
-        assert!(multipart_sse_endpoint_allowed(None));
+        assert!(https_or_loopback_endpoint_allowed(None));
         for endpoint in [
             "https://storage.example:9000/s3",
             "http://127.0.0.1:9000",
             "http://[::1]:9000",
         ] {
-            assert!(multipart_sse_endpoint_allowed(Some(endpoint)), "{endpoint}");
+            assert!(
+                https_or_loopback_endpoint_allowed(Some(endpoint)),
+                "{endpoint}"
+            );
         }
         for endpoint in [
             "http://storage.example",
@@ -282,7 +294,7 @@ mod tests {
             "storage.example",
         ] {
             assert!(
-                !multipart_sse_endpoint_allowed(Some(endpoint)),
+                !https_or_loopback_endpoint_allowed(Some(endpoint)),
                 "{endpoint}"
             );
         }

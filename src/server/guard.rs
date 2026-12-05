@@ -47,10 +47,12 @@ const NAMED_ADMIN_READ_TOOLS: [&str; 7] = [
 ///
 /// `get_object` is included here so `mode: "read"` (the default) works under
 /// `--read-only`, while `check_request` blocks `mode: "download"` because it
-/// writes to the local filesystem.
+/// writes to the local filesystem. `get_object_torrent` is not: it always
+/// writes a local file and can replace one, so a read-only server refuses
+/// the tool outright.
 pub(super) fn is_read_only_tool(name: &str) -> bool {
     name.starts_with("list_")
-        || name.starts_with("get_")
+        || (name.starts_with("get_") && name != "get_object_torrent")
         || name.starts_with("head_")
         || name == "select_object_content"
         // An admin tool is a read when its name carries a read verb prefix
@@ -79,7 +81,10 @@ pub(super) fn is_admin_tool(name: &str) -> bool {
 fn manages_credentials(name: &str) -> bool {
     matches!(
         name,
-        "assume_role" | "admin_add_service_account" | "admin_add_user"
+        "assume_role"
+            | "assume_role_with_web_identity"
+            | "admin_add_service_account"
+            | "admin_add_user"
     )
 }
 
@@ -528,7 +533,12 @@ mod tests {
     fn test_bucket_allowlist_refuses_credential_management_tools() {
         let router = RustfsMcpServer::tool_router();
         let guard = ToolGuard::new(false, true, vec!["prod-data".to_string()]);
-        for name in ["assume_role", "admin_add_service_account", "admin_add_user"] {
+        for name in [
+            "assume_role",
+            "assume_role_with_web_identity",
+            "admin_add_service_account",
+            "admin_add_user",
+        ] {
             let error = guard
                 .check_request(&request(name, None))
                 .unwrap_err()

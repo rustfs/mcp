@@ -47,8 +47,8 @@ use tracing::{debug, error, info};
 
 use crate::config::Config;
 use crate::s3_client::{
-    CopyObjectOptions, HeadObjectOptions, ListBucketsOptions, ListObjectsOptions, PresignMethod,
-    S3Client, UploadFileOptions, UploadPartOptions,
+    CopyObjectOptions, HeadObjectOptions, ListBucketsOptions, ListObjectsOptions,
+    ListObjectsV1Options, PresignMethod, S3Client, UploadFileOptions, UploadPartOptions,
 };
 use shell_quote::shell_single_quote;
 
@@ -2151,6 +2151,165 @@ impl RustfsMcpServer {
     }
 
     #[tool(
+        description = "List objects in a specific S3 bucket with the legacy ListObjects V1 API: optional prefix filtering, directory-style browsing (delimiter), and marker pagination (max_keys + marker). Prefer list_objects unless a client or a backend integration requires the V1 wire format",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn list_objects_v1(
+        &self,
+        Parameters(req): Parameters<ListObjectsV1Request>,
+    ) -> String {
+        info!(
+            "Executing list_objects_v1 tool for bucket: {}",
+            req.bucket_name
+        );
+
+        // The legacy listing pages at most 1000 keys per request, the way
+        // its V2 successor does.
+        let max_keys = req.max_keys.map(|keys| keys.clamp(1, 1000));
+
+        let options = ListObjectsV1Options {
+            prefix: req.prefix.clone(),
+            delimiter: req.delimiter.clone(),
+            max_keys,
+            marker: req.marker.clone(),
+        };
+
+        match self
+            .s3_client
+            .list_objects_v1(&req.bucket_name, options)
+            .await
+        {
+            Ok(result) => {
+                debug!(
+                    "Successfully retrieved {} objects and {} common prefixes from bucket '{}' (V1)",
+                    result.objects.len(),
+                    result.common_prefixes.len(),
+                    req.bucket_name
+                );
+
+                if result.objects.is_empty() && result.common_prefixes.is_empty() {
+                    let prefix_msg = req
+                        .prefix
+                        .as_ref()
+                        .map(|p| format!(" with prefix '{p}'"))
+                        .unwrap_or_default();
+                    return format!(
+                        "No objects found in bucket '{}'{prefix_msg}. The bucket may be empty or the prefix may not match any objects.",
+                        req.bucket_name
+                    );
+                }
+
+                let mut result_text = format!(
+                    "Found {} object(s) in bucket **{}**",
+                    result.objects.len(),
+                    req.bucket_name
+                );
+
+                if let Some(ref p) = req.prefix {
+                    result_text.push_str(&format!(" with prefix '{p}'"));
+                }
+                result_text.push_str(" (ListObjects V1):\n\n");
+
+                if !result.common_prefixes.is_empty() {
+                    result_text.push_str("**Directories:**\n");
+                    for (index, prefix) in result.common_prefixes.iter().enumerate() {
+                        result_text.push_str(&format!("{}. 📁 {prefix}\n", index + 1));
+                    }
+                    result_text.push('\n');
+                }
+
+                for (index, obj) in result.objects.iter().enumerate() {
+                    result_text.push_str(&format!("{}. **{}**\n", index + 1, obj.key));
+
+                    if let Some(size) = obj.size {
+                        result_text.push_str(&format!("   - Size: {size} bytes\n"));
+                    }
+
+                    if let Some(ref last_modified) = obj.last_modified {
+                        result_text.push_str(&format!("   - Last Modified: {last_modified}\n"));
+                    }
+
+                    if let Some(ref etag) = obj.etag {
+                        result_text.push_str(&format!("   - ETag: {etag}\n"));
+                    }
+
+                    if let Some(ref storage_class) = obj.storage_class {
+                        result_text.push_str(&format!("   - Storage Class: {storage_class}\n"));
+                    }
+
+                    if let Some(ref owner) = obj.owner {
+                        result_text.push_str(&format!("   - Owner: {owner}\n"));
+                    }
+
+                    result_text.push('\n');
+                }
+
+                if result.is_truncated {
+                    // A V1 page continues from a marker, not a token: the
+                    // backend's NextMarker, or — when it sends none, which
+                    // it only does with a delimiter — the lexicographically
+                    // greatest returned key or prefix. The greatest one is
+                    // the only entry a marker can resume after: a mixed
+                    // page of `a.txt` and `b/` repeats `b/` if the fallback
+                    // settled for `a.txt`.
+                    let last_key = result.objects.last().map(|obj| obj.key.as_str());
+                    let last_prefix = result.common_prefixes.last().map(String::as_str);
+                    let fallback = [last_key, last_prefix]
+                        .into_iter()
+                        .flatten()
+                        .max()
+                        .map(str::to_string);
+                    let next_marker = result.next_marker.clone().or(fallback);
+                    result_text.push_str("**Note:** Results are truncated. ");
+                    match next_marker {
+                        Some(marker) => result_text.push_str(&format!(
+                            "Call this tool again with marker=\"{marker}\" to fetch the next page.\n"
+                        )),
+                        None => result_text.push_str(
+                            "Call this tool again with a later marker to fetch the next page.\n",
+                        ),
+                    }
+                    result_text.push('\n');
+                }
+
+                result_text.push_str("---\n");
+                result_text.push_str(&format!(
+                    "Total: {} object(s), {} directory/ies",
+                    result.objects.len(),
+                    result.common_prefixes.len()
+                ));
+
+                if let Some(max_keys) = result.max_keys {
+                    result_text.push_str(&format!(", Max keys: {max_keys}"));
+                }
+
+                info!(
+                    "list_objects_v1 tool executed successfully for bucket '{}'",
+                    req.bucket_name
+                );
+                result_text
+            }
+            Err(e) => {
+                error!(
+                    "Failed to list objects (V1) in bucket '{}': {:?}",
+                    req.bucket_name, e
+                );
+
+                format!(
+                    "Failed to list objects in S3 bucket '{}' (ListObjects V1): {}\n\nPossible causes:\n\
+                     • Bucket does not exist or is not accessible\n\
+                     • AWS credentials lack permissions to list objects in this bucket\n\
+                     • Network connectivity issues\n\
+                     • Custom endpoint is misconfigured\n\
+                     • Bucket name contains invalid characters\n\n\
+                     Please verify the bucket name, your AWS configuration, and permissions.",
+                    req.bucket_name, e
+                )
+            }
+        }
+    }
+
+    #[tool(
         description = "Get the versioning configuration of an S3 bucket: enabled, suspended, or never enabled",
         annotations(read_only_hint = true)
     )]
@@ -3052,6 +3211,85 @@ impl RustfsMcpServer {
     }
 
     #[tool(
+        description = "Fetch the BitTorrent file of an S3 object (GetObjectTorrent) and write it to a local path. The torrent file lets a BitTorrent client fetch the object's data from the storage backend's seeders and peers; it contains no object data itself. Not read-only: the tool writes a local file and replaces an existing one, so a server started with --read-only refuses it",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn get_object_torrent(
+        &self,
+        Parameters(req): Parameters<GetObjectTorrentRequest>,
+    ) -> String {
+        info!(
+            "Executing get_object_torrent tool: s3://{}/{} -> {}",
+            req.bucket_name, req.object_key, req.local_path
+        );
+
+        match self
+            .s3_client
+            .get_object_torrent(
+                &req.bucket_name,
+                &req.object_key,
+                req.version_id.as_deref(),
+                &req.local_path,
+            )
+            .await
+        {
+            Ok((bytes, absolute_path)) => {
+                info!(
+                    "get_object_torrent tool executed successfully: {} bytes saved to {}",
+                    bytes, absolute_path
+                );
+
+                let mut result_text = format!(
+                    "✅ **Torrent file fetched successfully!**\n\n\
+                     **S3 Location:** s3://{}/{}\n\
+                     **Local Path (requested):** {}\n\
+                     **Absolute Path:** {}\n\
+                     **File Size:** {} bytes\n\n\
+                     **✨ Torrent saved successfully!** A BitTorrent client can now use it to fetch \
+                     the object's data:\n\
+                     `{}`",
+                    req.bucket_name,
+                    req.object_key,
+                    req.local_path,
+                    absolute_path,
+                    bytes,
+                    absolute_path
+                );
+                if let Some(ref version_id) = req.version_id {
+                    result_text.push_str(&format!(
+                        "\n\n**Version:** the torrent of version `{version_id}`"
+                    ));
+                }
+                result_text
+            }
+            Err(e) => {
+                error!(
+                    "Failed to fetch the torrent of s3://{}/{}: {:?}",
+                    req.bucket_name, req.object_key, e
+                );
+
+                format!(
+                    "❌ **Failed to fetch the torrent file from S3**\n\n\
+                     **S3 Location:** s3://{}/{}\n\
+                     **Local Path:** {}\n\
+                     **Error:** {:#}\n\n\
+                     **Possible causes:**\n\
+                     • Object does not exist in the specified bucket\n\
+                     • AWS credentials lack the s3:GetObjectTorrent permission\n\
+                     • The storage backend does not serve GetObjectTorrent\n\
+                     • Cannot write to the specified local path\n\
+                     • Network connectivity issues\n\n\
+                     **Troubleshooting steps:**\n\
+                     1. Verify the object exists using list_objects or head_object\n\
+                     2. Check your AWS credentials and permissions\n\
+                     3. Ensure the local directory exists and is writable",
+                    req.bucket_name, req.object_key, req.local_path, e
+                )
+            }
+        }
+    }
+
+    #[tool(
         description = "Upload a local file to an S3 bucket",
         annotations(destructive_hint = true)
     )]
@@ -3804,6 +4042,7 @@ impl RustfsMcpServer {
                 HeadObjectOptions {
                     version_id: req.version_id.clone(),
                     part_number: req.part_number,
+                    checksum_mode: req.checksum_mode,
                     if_match: req.if_match.clone(),
                     if_none_match: req.if_none_match.clone(),
                     if_modified_since: req.if_modified_since.clone(),
@@ -3867,6 +4106,32 @@ impl RustfsMcpServer {
                 if let Some(parts_count) = result.parts_count {
                     result_text.push_str(&format!("**Parts Count:** {parts_count}\n"));
                 }
+
+                // The checksums only travel with a read that asked for them
+                // (checksum_mode); every algorithm the version was stored
+                // with is reported, with how part-level checksums combine.
+                let checksums = [
+                    ("CRC32", &result.checksum_crc32),
+                    ("CRC32C", &result.checksum_crc32_c),
+                    ("CRC64NVME", &result.checksum_crc64_nvme),
+                    ("SHA1", &result.checksum_sha1),
+                    ("SHA256", &result.checksum_sha256),
+                    ("SHA512", &result.checksum_sha512),
+                ];
+                if checksums.iter().any(|(_, value)| value.is_some()) {
+                    result_text.push_str("\n**Checksums:**\n");
+                    for (algorithm, value) in checksums.iter().filter(|(_, value)| value.is_some())
+                    {
+                        result_text.push_str(&format!(
+                            "• {algorithm}: `{}`\n",
+                            value.as_deref().unwrap_or_default()
+                        ));
+                    }
+                    if let Some(ref checksum_type) = result.checksum_type {
+                        result_text.push_str(&format!("• Type: {checksum_type}\n"));
+                    }
+                }
+
                 if let Some(ref version_id) = result.version_id {
                     result_text.push_str(&format!("**Version ID:** {version_id}\n"));
                 }
@@ -4703,6 +4968,118 @@ impl RustfsMcpServer {
     }
 
     #[tool(
+        description = "Mint temporary STS credentials (AssumeRoleWithWebIdentity) from an OIDC web identity token, valid for 15 minutes to 12 hours. The token is the authentication: the credentials carry the identity it proves, optionally narrowed by an inline session policy. The token travels as the request body, so the endpoint must speak HTTPS — plain HTTP is only accepted on a loopback address for a local setup. Not available in read-only mode or on a server started with --allowed-buckets",
+        annotations(destructive_hint = false)
+    )]
+    pub async fn assume_role_with_web_identity(
+        &self,
+        Parameters(req): Parameters<AssumeRoleWithWebIdentityRequest>,
+    ) -> String {
+        info!(
+            "Executing assume_role_with_web_identity tool for {} second(s)",
+            req.duration_seconds
+        );
+
+        let duration_seconds = req.duration_seconds;
+        if !(crate::s3_client::MIN_DURATION_SECONDS..=crate::s3_client::MAX_DURATION_SECONDS)
+            .contains(&duration_seconds)
+        {
+            return format!(
+                "❌ **Invalid duration_seconds {}**\n\n\
+                 The credentials stay valid for 900-43200 seconds (15 minutes to 12 hours) \
+                 — adjust duration_seconds and try again.",
+                duration_seconds
+            );
+        }
+
+        let role_arn = req
+            .role_arn
+            .clone()
+            .unwrap_or_else(|| crate::s3_client::DEFAULT_ROLE_ARN.to_string());
+        let role_session_name = req
+            .role_session_name
+            .clone()
+            .unwrap_or_else(|| crate::s3_client::DEFAULT_SESSION_NAME.to_string());
+        // The policy is checked before anything is sent: a backend that
+        // refuses it names no field, and RustFS accepts one without a
+        // statement by minting credentials that can do nothing.
+        let policy = match &req.policy {
+            Some(policy) => match crate::s3_client::session_policy_document(policy) {
+                Ok(document) => Some(document),
+                Err(error) => {
+                    return format!(
+                        "❌ **Invalid session policy**\n\n\
+                             **Error:** {error:#}\n\n\
+                             Pass a JSON policy document with `Version` (\"2012-10-17\") and a \
+                             `Statement` array, at most {} characters as sent.",
+                        crate::s3_client::MAX_SESSION_POLICY_CHARS
+                    );
+                }
+            },
+            None => None,
+        };
+
+        match crate::s3_client::assume_role_with_web_identity(
+            self.config(),
+            &req.web_identity_token,
+            duration_seconds,
+            &role_arn,
+            &role_session_name,
+            policy.as_deref(),
+        )
+        .await
+        {
+            Ok(credentials) => {
+                info!("assume_role_with_web_identity tool executed successfully");
+                let mut result_text = format!(
+                    "✅ **Temporary credentials minted!**\n\n\
+                     **Access Key ID:** {}\n\
+                     **Secret Access Key:** {}\n\
+                     **Session Token:** {}\n",
+                    credentials.access_key_id,
+                    credentials.secret_access_key,
+                    credentials.session_token
+                );
+                if let Some(ref expiration) = credentials.expiration {
+                    result_text.push_str(&format!("**Valid Until:** {expiration}\n"));
+                }
+                result_text.push_str(
+                    "\nℹ️ **Note:** The credentials carry the identity the web identity token \
+                     proves (narrowed by the session policy when one was given) until they \
+                     expire — share them carefully. Pass them to another rustfs-mcp instance \
+                     with `--session-token` or the `AWS_SESSION_TOKEN` environment variable.",
+                );
+                result_text
+            }
+            Err(e) => {
+                error!("Failed to assume role with web identity: {:?}", e);
+                let config = self.config();
+                let mut causes = String::from(
+                    "• The storage backend does not serve the STS query API on its endpoint\n\
+                     • The backend has no OIDC provider configured, or the web identity token \
+                     is expired, malformed, or not issued by it\n\
+                     • The backend refused the session policy: RustFS takes Version \
+                     \"2012-10-17\" only and needs Effect and Resource in every statement\n",
+                );
+                if config.endpoint_url.is_none() {
+                    causes.push_str(&format!(
+                        "• No --endpoint-url is configured, so the request went to AWS STS \
+                         (sts.{}.amazonaws.com), not to a storage backend\n",
+                        config.region
+                    ));
+                }
+                causes.push_str("• The endpoint is unreachable");
+                format!(
+                    "❌ **Failed to mint temporary credentials from the web identity token**\n\n\
+                     **Error:** {:#}\n\n\
+                     **Possible causes:**\n{causes}",
+                    e
+                )
+            }
+        }
+    }
+
+    #[tool(
         description = "Generate a presigned URL for an S3 object: 'get' URLs grant temporary download access, 'put' URLs grant temporary upload access, without embedding AWS credentials in the client",
         annotations(destructive_hint = false, idempotent_hint = true)
     )]
@@ -4807,6 +5184,128 @@ impl RustfsMcpServer {
                      2. Ensure the region and endpoint configuration are correct\n\
                      3. Use an expires_in_secs value between 1 and 604800",
                     req.bucket_name, req.object_key, e
+                )
+            }
+        }
+    }
+
+    #[tool(
+        description = "Generate a presigned S3 POST policy for browser form uploads: the form action URL and its signed fields (key, policy, x-amz-signature, ...) let a client upload an object directly, without embedding AWS credentials in the client",
+        annotations(destructive_hint = false, idempotent_hint = true)
+    )]
+    pub async fn presigned_post(
+        &self,
+        Parameters(req): Parameters<PresignedPostRequest>,
+    ) -> String {
+        // Clamp to the SigV4 limits as documented in the schema
+        // (1-604800 seconds, 7-day maximum).
+        let expires_in_secs = req.expires_in_secs.clamp(1, 604800);
+
+        info!(
+            "Executing presigned_post tool: s3://{} (expires in {}s)",
+            req.bucket_name, expires_in_secs
+        );
+
+        match crate::s3_client::presigned_post(
+            self.config(),
+            &req.bucket_name,
+            req.key.as_deref(),
+            req.key_prefix.as_deref(),
+            req.content_type.as_deref(),
+            req.content_length_min,
+            req.content_length_max,
+            expires_in_secs,
+        ) {
+            Ok(result) => {
+                let expiry_hint = if result.expires_in_secs % 3600 == 0 {
+                    format!("{} hour(s)", result.expires_in_secs / 3600)
+                } else {
+                    format!("{} minute(s)", result.expires_in_secs / 60)
+                };
+
+                let location = match &result.key_prefix {
+                    Some(prefix) => {
+                        format!(
+                            "s3://{}/{}* (any key under the prefix)",
+                            result.bucket, prefix
+                        )
+                    }
+                    None => format!("s3://{}/{}", result.bucket, result.key),
+                };
+
+                let mut result_text = format!(
+                    "✅ **Presigned POST policy generated!**\n\n\
+                     **S3 Location:** {location}\n\
+                     **Valid Until:** {} ({} seconds, ~{})\n\n\
+                     **Form action:**\n```\n{}\n```\n",
+                    result.expiration, result.expires_in_secs, expiry_hint, result.url
+                );
+
+                // Markdown table cells do not carry a raw pipe, so the
+                // values (base64 aside, caller-chosen keys) are escaped.
+                result_text.push_str("\n**Form fields:**\n\n| Field | Value |\n| --- | --- |\n");
+                for (name, value) in &result.fields {
+                    result_text
+                        .push_str(&format!("| `{name}` | `{}` |\n", value.replace('|', "\\|")));
+                }
+
+                if result.key_prefix.is_some() {
+                    result_text.push_str(&format!(
+                        "\n💡 **Note:** the form's `key` field carries `{}`: the browser expands \
+                         `${{filename}}` to the selected file's name, so every upload lands under \
+                         the prefix.",
+                        result.key
+                    ));
+                }
+
+                // The multipart form posts every field and then the file,
+                // so a ready-to-paste example can name them in order.
+                let mut curl = String::from("curl ");
+                for (name, value) in &result.fields {
+                    curl.push_str(&format!(
+                        "-F {} ",
+                        shell_single_quote(&format!("{name}={value}"))
+                    ));
+                }
+                curl.push_str(&format!(
+                    "-F {} {}",
+                    shell_single_quote("file=@<local-file>"),
+                    shell_single_quote(&result.url)
+                ));
+                result_text.push_str(&format!("\n**Upload example:**\n```\n{curl}\n```"));
+
+                if req.expires_in_secs != expires_in_secs {
+                    result_text.push_str(&format!(
+                        "\n\n💡 **Note:** the requested expiry of {} seconds was clamped to the allowed range of 1-604800 seconds.",
+                        req.expires_in_secs
+                    ));
+                }
+
+                result_text.push_str(
+                    "\n\n⚠️ **Note:** Anyone holding these form fields can upload under this policy until it expires — share it carefully.",
+                );
+
+                info!("presigned_post tool executed successfully");
+                result_text
+            }
+            Err(e) => {
+                error!(
+                    "Failed to generate presigned POST policy for s3://{}: {:?}",
+                    req.bucket_name, e
+                );
+
+                format!(
+                    "❌ **Failed to generate presigned POST policy for S3 bucket '{}'**\n\n\
+                     **Error:** {:#}\n\n\
+                     **Possible causes:**\n\
+                     • key and key_prefix are mutually exclusive: give one exact destination (key) or one destination prefix (key_prefix), and neither may be empty\n\
+                     • expires_in_secs is outside the 1-604800 seconds range\n\
+                     • content_length_min and content_length_max must be provided together, non-negative, with min not exceeding max\n\n\
+                     **Troubleshooting steps:**\n\
+                     1. Provide either key or key_prefix\n\
+                     2. Use an expires_in_secs value between 1 and 604800\n\
+                     3. Provide content_length_min and content_length_max together, with min ≤ max",
+                    req.bucket_name, e
                 )
             }
         }
@@ -8358,11 +8857,26 @@ mod tests {
 
     #[test]
     fn test_tools_that_only_read_are_annotated_read_only() {
-        for name in ["list_buckets", "list_objects", "head_object", "list_parts"] {
+        for name in [
+            "list_buckets",
+            "list_objects",
+            "list_objects_v1",
+            "head_object",
+            "list_parts",
+        ] {
             // Read-only tools carry no destructive or idempotent hint: those
             // are only meaningful for tools that modify their environment.
             assert_eq!(hints(name), (Some(true), None, None), "{name}");
         }
+    }
+
+    #[test]
+    fn test_get_object_torrent_writes_a_local_file_so_it_is_not_read_only() {
+        // The torrent always lands in a caller-chosen local file and can
+        // replace one, like get_object's download mode: the annotations say
+        // so (no read-only hint, destructive+idempotent like get_object),
+        // and the read-only guard refuses the tool instead of a mode.
+        assert_eq!(hints("get_object_torrent"), (None, Some(true), Some(true)));
     }
 
     #[test]
@@ -8552,11 +9066,15 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 116);
+        assert_eq!(router.list_all().len(), 120);
 
-        // The credential-minting tool is not read-only and not idempotent:
+        // The credential-minting tools are not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
         assert_eq!(hints("assume_role"), (None, Some(false), None));
+        assert_eq!(
+            hints("assume_role_with_web_identity"),
+            (None, Some(false), None)
+        );
 
         // The admin reads are annotated read-only; they are additionally
         // gated by --enable-admin (see the guard tests).
@@ -8707,6 +9225,117 @@ mod tests {
     }
 
     #[test]
+    fn test_presigned_post_is_not_annotated_read_only() {
+        // Same reasoning as presigned_url: the tool changes nothing on S3,
+        // but its policy grants upload access until it expires.
+        assert_eq!(hints("presigned_post"), (None, Some(false), Some(true)));
+    }
+
+    /// The presigned POST tool computes everything locally, so the answer
+    /// can be exercised end to end against a loopback endpoint that is
+    /// never contacted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_presigned_post_tool_renders_fields_and_refuses_bad_requests() {
+        let config = Config {
+            access_key_id: Some("test_key".to_string()),
+            secret_access_key: Some("test_secret".to_string()),
+            endpoint_url: Some("http://127.0.0.1:9000".to_string()),
+            force_path_style: true,
+            ..Config::default()
+        };
+        let server = RustfsMcpServer::new(config).await.unwrap();
+
+        let ok = server
+            .presigned_post(Parameters(PresignedPostRequest {
+                bucket_name: "uploads".to_string(),
+                key: Some("docs/report.pdf".to_string()),
+                key_prefix: None,
+                content_type: Some("application/pdf".to_string()),
+                content_length_min: Some(1),
+                content_length_max: Some(100),
+                expires_in_secs: 3600,
+            }))
+            .await;
+        assert!(
+            ok.contains("✅ **Presigned POST policy generated!**"),
+            "{ok}"
+        );
+        assert!(
+            ok.contains("**S3 Location:** s3://uploads/docs/report.pdf"),
+            "{ok}"
+        );
+        assert!(
+            ok.contains("**Form action:**\n```\nhttp://127.0.0.1:9000/uploads\n```"),
+            "{ok}"
+        );
+        assert!(ok.contains("| `policy` | `"), "{ok}");
+        assert!(ok.contains("| `x-amz-signature` | `"), "{ok}");
+        assert!(
+            ok.contains("| `Content-Type` | `application/pdf` |"),
+            "{ok}"
+        );
+        assert!(
+            ok.contains("-F 'Content-Type=application/pdf' -F 'policy="),
+            "{ok}"
+        );
+        assert!(ok.contains("-F 'file=@<local-file>'"), "{ok}");
+        assert!(ok.contains("share it carefully"), "{ok}");
+        assert!(!ok.contains("key_prefix"), "{ok}");
+
+        // Prefix mode explains the ${filename} substitution.
+        let prefix = server
+            .presigned_post(Parameters(PresignedPostRequest {
+                bucket_name: "uploads".to_string(),
+                key: None,
+                key_prefix: Some("incoming/".to_string()),
+                content_type: None,
+                content_length_min: None,
+                content_length_max: None,
+                expires_in_secs: 3600,
+            }))
+            .await;
+        assert!(
+            prefix.contains("**S3 Location:** s3://uploads/incoming/*"),
+            "{prefix}"
+        );
+        assert!(prefix.contains("`incoming/${filename}`"), "{prefix}");
+
+        // The local validations surface as the tool's failure text.
+        let both = server
+            .presigned_post(Parameters(PresignedPostRequest {
+                bucket_name: "uploads".to_string(),
+                key: Some("a".to_string()),
+                key_prefix: Some("b/".to_string()),
+                content_type: None,
+                content_length_min: None,
+                content_length_max: None,
+                expires_in_secs: 3600,
+            }))
+            .await;
+        assert!(
+            both.contains("❌ **Failed to generate presigned POST policy"),
+            "{both}"
+        );
+        assert!(both.contains("mutually exclusive"), "{both}");
+
+        let clamped = server
+            .presigned_post(Parameters(PresignedPostRequest {
+                bucket_name: "uploads".to_string(),
+                key: Some("a".to_string()),
+                key_prefix: None,
+                content_type: None,
+                content_length_min: None,
+                content_length_max: None,
+                expires_in_secs: 999_999_999,
+            }))
+            .await;
+        assert!(
+            clamped.contains("was clamped to the allowed range of 1-604800 seconds"),
+            "{clamped}"
+        );
+    }
+
+    #[test]
     fn test_website_setters_are_annotated_destructive_and_idempotent() {
         // Both calls replace or remove the whole configuration of a bucket,
         // so repeating them converges on the same state.
@@ -8817,6 +9446,7 @@ mod tests {
         assert!(server.get_tool("upload_file").is_none());
         assert!(server.get_tool("delete_bucket").is_none());
         assert!(server.get_tool("presigned_url").is_none());
+        assert!(server.get_tool("presigned_post").is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -10130,5 +10760,311 @@ mod tests {
                 "{part}"
             );
         }
+    }
+
+    /// The legacy listing tool pages on a marker: a truncated page names
+    /// the marker for the next call, and the call sends it on the wire.
+    #[tokio::test]
+    async fn test_list_objects_v1_tool_lists_and_pages_by_marker() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            if request.query("marker") == Some("reports/a.txt") {
+                Answer::ok(
+                    "<ListBucketResult><MaxKeys>2</MaxKeys>\
+                     <IsTruncated>false</IsTruncated>\
+                     <Contents><Key>reports/b.txt</Key><Size>3</Size></Contents>\
+                     </ListBucketResult>",
+                )
+            } else {
+                Answer::ok(
+                    "<ListBucketResult><MaxKeys>2</MaxKeys>\
+                     <IsTruncated>true</IsTruncated><NextMarker>reports/a.txt</NextMarker>\
+                     <Contents><Key>reports/a.txt</Key><Size>2</Size></Contents>\
+                     <CommonPrefixes><Prefix>reports/2026/</Prefix></CommonPrefixes>\
+                     </ListBucketResult>",
+                )
+            }
+        });
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".into()),
+            secret_access_key: Some("secret".into()),
+            endpoint_url: Some(endpoint.endpoint().into()),
+            force_path_style: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let output = server
+            .list_objects_v1(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "bucket_name": "bucket",
+                    "prefix": "reports/",
+                    "delimiter": "/",
+                    "max_keys": 2
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(
+            output.contains("Found 1 object(s) in bucket **bucket**"),
+            "{output}"
+        );
+        assert!(output.contains("(ListObjects V1)"), "{output}");
+        assert!(output.contains("**reports/a.txt**"), "{output}");
+        assert!(output.contains("reports/2026/"), "{output}");
+        assert!(output.contains("marker=\"reports/a.txt\""), "{output}");
+
+        let output = server
+            .list_objects_v1(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "bucket_name": "bucket",
+                    "marker": "reports/a.txt"
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(output.contains("**reports/b.txt**"), "{output}");
+        assert!(!output.contains("marker=\""), "{output}");
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].query("prefix"), Some("reports/"));
+        assert_eq!(requests[0].query("delimiter"), Some("/"));
+        assert_eq!(requests[0].query("max-keys"), Some("2"));
+        assert_eq!(requests[0].query("marker"), None);
+        assert_eq!(requests[1].query("marker"), Some("reports/a.txt"));
+    }
+
+    /// A truncated mixed page without `NextMarker` falls back to the
+    /// lexicographically greatest returned key or prefix — a page of
+    /// `a.txt` and `b/` must resume from `b/`, or the next page repeats
+    /// the whole `b/` subtree.
+    #[tokio::test]
+    async fn test_list_objects_v1_mixed_page_without_next_marker_falls_back_to_the_greatest_entry()
+    {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            if request.query("marker") == Some("b/") {
+                Answer::ok(
+                    "<ListBucketResult><MaxKeys>2</MaxKeys>\
+                     <IsTruncated>false</IsTruncated>\
+                     <Contents><Key>c.txt</Key><Size>3</Size></Contents>\
+                     </ListBucketResult>",
+                )
+            } else {
+                // No NextMarker: the client must derive the marker itself.
+                Answer::ok(
+                    "<ListBucketResult><MaxKeys>2</MaxKeys>\
+                     <IsTruncated>true</IsTruncated>\
+                     <Contents><Key>a.txt</Key><Size>2</Size></Contents>\
+                     <CommonPrefixes><Prefix>b/</Prefix></CommonPrefixes>\
+                     </ListBucketResult>",
+                )
+            }
+        });
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".into()),
+            secret_access_key: Some("secret".into()),
+            endpoint_url: Some(endpoint.endpoint().into()),
+            force_path_style: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let output = server
+            .list_objects_v1(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "bucket_name": "bucket",
+                    "delimiter": "/",
+                    "max_keys": 2
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(output.contains("**a.txt**"), "{output}");
+        assert!(output.contains("📁 b/"), "{output}");
+        // The prefix sorts after the key, so the fallback marker is `b/`.
+        assert!(output.contains("marker=\"b/\""), "{output}");
+
+        // The next call with the derived marker resumes after the `b/`
+        // subtree instead of repeating it.
+        let output = server
+            .list_objects_v1(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "bucket_name": "bucket",
+                    "delimiter": "/",
+                    "marker": "b/"
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(output.contains("**c.txt**"), "{output}");
+        assert!(!output.contains("marker=\""), "{output}");
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].query("marker"), None);
+        assert_eq!(requests[1].query("marker"), Some("b/"));
+    }
+
+    /// The torrent tool writes the torrent file where the caller asked,
+    /// and names a requested version on the wire.
+    #[tokio::test]
+    async fn test_get_object_torrent_tool_writes_the_local_file() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        const TORRENT_BODY: &str = "d4:infod4:name6:doc.txtee";
+        let endpoint = FakeS3::start(|request| {
+            if request.key == "absent.txt" {
+                Answer::error(404, "NoSuchKey", "The specified key does not exist.")
+            } else {
+                Answer::ok(TORRENT_BODY)
+            }
+        });
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".into()),
+            secret_access_key: Some("secret".into()),
+            endpoint_url: Some(endpoint.endpoint().into()),
+            force_path_style: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("doc.txt.torrent");
+        let output = server
+            .get_object_torrent(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "bucket_name": "bucket",
+                    "object_key": "doc.txt",
+                    "local_path": destination.to_string_lossy()
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(
+            output.contains("**Torrent file fetched successfully!**"),
+            "{output}"
+        );
+        assert!(output.contains("s3://bucket/doc.txt"), "{output}");
+        assert_eq!(
+            std::fs::read(&destination).unwrap(),
+            TORRENT_BODY.as_bytes()
+        );
+
+        let versioned = dir.path().join("versioned.torrent");
+        let output = server
+            .get_object_torrent(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "bucket_name": "bucket",
+                    "object_key": "doc.txt",
+                    "version_id": "version 1",
+                    "local_path": versioned.to_string_lossy()
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(
+            output.contains("the torrent of version `version 1`"),
+            "{output}"
+        );
+        assert_eq!(endpoint.requests()[1].query("versionId"), Some("version 1"));
+
+        let output = server
+            .get_object_torrent(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "bucket_name": "bucket",
+                    "object_key": "absent.txt",
+                    "local_path": dir.path().join("absent.torrent").to_string_lossy()
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(
+            output.contains("**Failed to fetch the torrent file from S3**"),
+            "{output}"
+        );
+        assert!(output.contains("NoSuchKey"), "{output}");
+    }
+
+    /// `head_object` reports the checksums of a version when the read asks
+    /// for them (`checksum_mode`), and asks with the mode header.
+    #[tokio::test]
+    async fn test_head_object_tool_reports_checksums_when_asked() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            if request.header("x-amz-checksum-mode") == Some("ENABLED") {
+                Answer::with_headers(
+                    200,
+                    "",
+                    vec![
+                        ("etag", "\"checksummed\""),
+                        ("x-amz-checksum-crc32", "zzZZ1w=="),
+                        (
+                            "x-amz-checksum-sha256",
+                            "zqI91Lh+iwDRn7nMqu+T6XNTxzU+IHDzuvBa6zmV3/Q=",
+                        ),
+                        ("x-amz-checksum-type", "COMPOSITE"),
+                    ],
+                )
+            } else {
+                Answer::with_headers(200, "", vec![("etag", "\"plain\"")])
+            }
+        });
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".into()),
+            secret_access_key: Some("secret".into()),
+            endpoint_url: Some(endpoint.endpoint().into()),
+            force_path_style: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let output = server
+            .head_object(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "bucket_name": "bucket",
+                    "object_key": "doc.txt",
+                    "checksum_mode": true
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(output.contains("**Checksums:**"), "{output}");
+        assert!(output.contains("• CRC32: `zzZZ1w==`"), "{output}");
+        assert!(
+            output.contains("• SHA256: `zqI91Lh+iwDRn7nMqu+T6XNTxzU+IHDzuvBa6zmV3/Q=`"),
+            "{output}"
+        );
+        assert!(output.contains("• Type: COMPOSITE"), "{output}");
+
+        let output = server
+            .head_object(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "bucket_name": "bucket",
+                    "object_key": "doc.txt"
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(!output.contains("Checksums:"), "{output}");
+
+        assert_eq!(endpoint.requests().len(), 2);
+        assert_eq!(
+            endpoint.requests()[0].header("x-amz-checksum-mode"),
+            Some("ENABLED")
+        );
+        assert!(
+            endpoint.requests()[1]
+                .header("x-amz-checksum-mode")
+                .is_none()
+        );
     }
 }
