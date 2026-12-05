@@ -3604,3 +3604,55 @@ pub struct AdminSetTargetRequest {
     )]
     pub key_values: std::collections::BTreeMap<String, String>,
 }
+
+/// Request payload naming one site-replication repair operation.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminSiteReplicationRepairStatusRequest {
+    #[schemars(
+        description = "Operation ID (a UUID) of the repair to look up, as supplied to execute"
+    )]
+    pub operation_id: String,
+}
+
+/// Request payload for one site-replication resync operation against a peer.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminSiteReplicationResyncRequest {
+    #[schemars(
+        description = "Deployment ID of the peer site to resynchronize against (see admin_site_replication_info); resyncing to this site itself is refused"
+    )]
+    pub deployment_id: String,
+    #[schemars(
+        description = "Resync operation: 'start' resynchronizes every bucket of this site to the peer, 'cancel' stops an active resync, 'status' reports the current resync"
+    )]
+    pub operation: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Opaque nextContinuationToken from the previous resync status page (status only)"
+    )]
+    pub continuation_token: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Maximum bucket outcomes per status page (1–1000; server default: 100)"
+    )]
+    pub limit: Option<u16>,
+}
+
+/// Request payload for the site-replication repair workflow.
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AdminSiteReplicationRepairRequest {
+    #[schemars(
+        description = "'dry-run' plans the repair and reports a preflight token without changing anything, or 'execute' repairs the metadata after a dry-run"
+    )]
+    pub mode: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Preflight token from the dry-run answer (required for 'execute'; not accepted by 'dry-run')"
+    )]
+    pub preflight_token: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Caller-generated UUID required for execute. Keep it for admin_site_replication_repair_status if the response is lost; omit for dry-run"
+    )]
+    pub operation_id: Option<String>,
+}

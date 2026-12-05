@@ -1,4 +1,4 @@
-# RustFS MCP Server — Complete Tools Reference (160 Tools)
+# RustFS MCP Server — Complete Tools Reference (166 Tools)
 
 <p>
   <a href="../README.md">← Back to README (English)</a> ·
@@ -12,7 +12,7 @@
   <a href="./i18n/README.ar.md">العربية</a>
 </p>
 
-This reference documents all **160 tools** (84 S3-compatible, 76 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
+This reference documents all **166 tools** (84 S3-compatible, 82 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
 
 ## MCP Tool Safety Annotations
 
@@ -44,6 +44,7 @@ On top of the annotations, the server enforces its own guardrails at every call:
 - **[Admin IAM (RustFS, behind --enable-admin)](#admin-iam-rustfs-behind---enable-admin)** (26): [`admin_list_users`](#admin_list_users), [`admin_get_user`](#admin_get_user), [`admin_add_user`](#admin_add_user), [`admin_delete_user`](#admin_delete_user), [`admin_set_user_status`](#admin_set_user_status), [`admin_set_user_secret_key`](#admin_set_user_secret_key), [`admin_set_user_policy`](#admin_set_user_policy), [`admin_list_groups`](#admin_list_groups), [`admin_get_group`](#admin_get_group), [`admin_update_group_members`](#admin_update_group_members), [`admin_set_group_status`](#admin_set_group_status), [`admin_remove_group`](#admin_remove_group), [`admin_list_policies`](#admin_list_policies), [`admin_get_policy`](#admin_get_policy), [`admin_add_policy`](#admin_add_policy), [`admin_delete_policy`](#admin_delete_policy), [`admin_add_service_account`](#admin_add_service_account), [`admin_update_service_account`](#admin_update_service_account), [`admin_list_service_accounts`](#admin_list_service_accounts), [`admin_get_service_account`](#admin_get_service_account), [`admin_delete_service_account`](#admin_delete_service_account), [`admin_temporary_account_info`](#admin_temporary_account_info), [`admin_get_access_key`](#admin_get_access_key), [`admin_list_access_keys_bulk`](#admin_list_access_keys_bulk), [`admin_export_iam`](#admin_export_iam), [`admin_import_iam`](#admin_import_iam)
 - **[Admin Bucket Management (RustFS, behind --enable-admin)](#admin-bucket-management-rustfs-behind---enable-admin)** (8): [`admin_get_bucket_quota`](#admin_get_bucket_quota), [`admin_set_bucket_quota`](#admin_set_bucket_quota), [`admin_delete_bucket_quota`](#admin_delete_bucket_quota), [`admin_bucket_quota_stats`](#admin_bucket_quota_stats), [`admin_list_remote_targets`](#admin_list_remote_targets), [`admin_list_notification_targets`](#admin_list_notification_targets), [`admin_list_notification_arns`](#admin_list_notification_arns), [`admin_list_tiers`](#admin_list_tiers)
 - **[Admin Remote Tiers & Targets (RustFS, behind --enable-admin)](#admin-remote-tiers--targets-rustfs-behind---enable-admin)** (13): [`admin_add_tier`](#admin_add_tier), [`admin_remove_tier`](#admin_remove_tier), [`admin_tier_stats`](#admin_tier_stats), [`admin_set_remote_target`](#admin_set_remote_target), [`admin_remove_remote_target`](#admin_remove_remote_target), [`admin_replication_metrics`](#admin_replication_metrics), [`admin_replication_diff`](#admin_replication_diff), [`admin_replication_mrf`](#admin_replication_mrf), [`admin_set_notification_target`](#admin_set_notification_target), [`admin_remove_notification_target`](#admin_remove_notification_target), [`admin_list_audit_targets`](#admin_list_audit_targets), [`admin_set_audit_target`](#admin_set_audit_target), [`admin_remove_audit_target`](#admin_remove_audit_target)
+- **[Admin Site Replication (RustFS, behind --enable-admin)](#admin-site-replication-rustfs-behind---enable-admin)** (6): [`admin_site_replication_info`](#admin_site_replication_info), [`admin_site_replication_status`](#admin_site_replication_status), [`admin_site_replication_metainfo`](#admin_site_replication_metainfo), [`admin_site_replication_repair_status`](#admin_site_replication_repair_status), [`admin_site_replication_resync`](#admin_site_replication_resync), [`admin_site_replication_repair`](#admin_site_replication_repair)
 - **[Admin Config (RustFS, behind --enable-admin)](#admin-config-rustfs-behind---enable-admin)** (8): [`admin_get_config_kv`](#admin_get_config_kv), [`admin_set_config_kv`](#admin_set_config_kv), [`admin_delete_config_kv`](#admin_delete_config_kv), [`admin_help_config_kv`](#admin_help_config_kv), [`admin_list_config_history`](#admin_list_config_history), [`admin_clear_config_history`](#admin_clear_config_history), [`admin_restore_config_history`](#admin_restore_config_history), [`admin_set_config`](#admin_set_config)
 - **[Admin KMS (RustFS, behind --enable-admin)](#admin-kms-rustfs-behind---enable-admin)** (15): [`admin_kms_status`](#admin_kms_status), [`admin_kms_describe_key`](#admin_kms_describe_key), [`admin_kms_key_status`](#admin_kms_key_status), [`admin_list_kms_keys`](#admin_list_kms_keys), [`admin_get_kms_key`](#admin_get_kms_key), [`admin_kms_create_key`](#admin_kms_create_key), [`admin_kms_generate_data_key`](#admin_kms_generate_data_key), [`admin_kms_delete_key`](#admin_kms_delete_key), [`admin_kms_cancel_key_deletion`](#admin_kms_cancel_key_deletion), [`admin_kms_enable_key`](#admin_kms_enable_key), [`admin_kms_disable_key`](#admin_kms_disable_key), [`admin_kms_rotate_key`](#admin_kms_rotate_key), [`admin_kms_tag_key`](#admin_kms_tag_key), [`admin_kms_untag_key`](#admin_kms_untag_key), [`admin_kms_update_key_description`](#admin_kms_update_key_description)
 
@@ -1906,3 +1907,60 @@ Remove an audit target instance, so the server stops shipping audit logs to it. 
 
 - `target_type` (string): One of the `audit_*` types
 - `target_name` (string): Name of the target instance
+
+---
+
+## Admin Site Replication (RustFS, behind --enable-admin)
+
+Six tools query and recover the site replication of this site — the multi-site replication that mirrors buckets, IAM policies, users, groups, and ILM expiry rules between RustFS deployments. Like the other admin tools they are hidden and refused without `--enable-admin`, need admin-grade credentials and the `--endpoint-url` of the RustFS listener, and render the raw JSON alongside the curated fields. The resync and repair tools act across the whole site, so a server configured with `--allowed-buckets` hides and refuses both. The configuration and topology changes (`add`/`remove`/`edit`/`join`, peer operations, service-account rotation, and the like) are deliberately not exposed.
+
+### `admin_site_replication_info`
+
+Show the site replication configuration of this site: whether replication is enabled, this site's name, every peer site with its deployment ID and endpoint, the replication service account, and any lifecycle operation still pending (a pending removal, for instance, makes the site refuse peer operations).
+
+**Parameters:** none
+
+### `admin_site_replication_status`
+
+Show the replication status of this site against every peer: reachability, per-site metadata summaries, peer errors, and replication statistics.
+
+**Parameters:** none
+
+### `admin_site_replication_metainfo`
+
+Show the metadata the replication state carries for this site: the replicated buckets, IAM policies, users, groups, and ILM expiry rules.
+
+**Parameters:** none
+
+### `admin_site_replication_repair_status`
+
+Report the progress of one site replication repair operation, named by the operation ID supplied when calling `execute`.
+
+**Parameters:**
+
+- `operation_id` (string): Operation ID (a UUID) of the repair to look up
+
+### `admin_site_replication_resync`
+
+Run one resync operation against a peer site.
+
+**WARNING: `start` resynchronizes every bucket of this site into the peer — a large, repeated data transfer over the network.**
+
+**Parameters:**
+
+- `deployment_id` (string): Deployment ID of the peer site (see `admin_site_replication_info`); resyncing to this site itself is refused
+- `operation` (string): One of `start` (resynchronize every bucket of this site into the peer), `cancel` (stop an active resync), or `status` (report the current resync)
+- `continuation_token` (string, optional): `nextContinuationToken` from the previous status page
+- `limit` (integer, optional): Maximum bucket outcomes for `status`, from 1 to 1000 (default 100)
+
+The answer reports the resync state and per-bucket outcomes. If it returns a continuation token, pass it to another `status` call for the same peer. A resync is refused while another one is already active on the peer.
+
+### `admin_site_replication_repair`
+
+Repair the site replication metadata of this site in two steps: call once with mode `dry-run`, which plans the repair without changing anything and answers a `preflightToken`; then call again with mode `execute`, that token, and a caller-generated operation UUID to apply the plan. If execution times out, use the same UUID with `admin_site_replication_repair_status` to check progress before retrying. Extra request fields are rejected.
+
+**Parameters:**
+
+- `mode` (string): `dry-run` (plan and receive a preflight token) or `execute` (apply the repair)
+- `preflight_token` (string, optional): Token from the dry-run answer; required for `execute`, refused by `dry-run`
+- `operation_id` (string, optional): Caller-generated UUID, required for `execute` and refused by `dry-run`
