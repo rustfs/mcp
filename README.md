@@ -119,7 +119,7 @@ Pull the official multi-architecture image from Docker Hub (`linux/amd64` and `l
 ```bash
 docker pull rustfs/mcp:latest
 # Or pin a specific release tag:
-docker pull rustfs/mcp:0.9.3
+docker pull rustfs/mcp:0.9.4
 ```
 
 If you want your assistant to upload local files (`upload_file`, `upload_part`) or save downloads (`get_object` in `download` mode) from inside the container, bind-mount a host directory:

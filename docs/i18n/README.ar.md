@@ -5,7 +5,7 @@
 # خادم RustFS MCP
 
 <p align="center">
-  <strong>إدارة متكاملة لتخزين الكائنات المتوافق مع S3 لمساعدي الذكاء الاصطناعي — 108 أداة MCP في ملف تنفيذي واحد مكتوب بلغة Rust</strong>
+  <strong>إدارة متكاملة لتخزين الكائنات المتوافق مع S3 لمساعدي الذكاء الاصطناعي — 217 أداة MCP في ملف تنفيذي واحد مكتوب بلغة Rust</strong>
 </p>
 
 <p align="center" dir="ltr">
@@ -20,7 +20,7 @@
 
 <p align="center">
   <a href="https://docs.rustfs.com/">📖 التوثيق الرسمي</a> ·
-  <a href="../tools.md">🛠️ المرجع الكامل لـ 108 أداة</a> ·
+  <a href="../tools.md">🛠️ المرجع الكامل لـ 217 أداة</a> ·
   <a href="https://github.com/rustfs/mcp/issues">🐛 الإبلاغ عن الأخطاء</a> ·
   <a href="https://github.com/rustfs/rustfs/discussions">💬 النقاشات</a>
 </p>
@@ -113,11 +113,11 @@ cargo install rustfs-mcp
 
 ## 🎯 لماذا تختار RustFS MCP؟
 
-تتوقف معظم خوادم S3 MCP عند العمليات الأساسية مثل `list` و`get` و`put` و`delete`. أما **RustFS MCP Server** فيمنح وكلاء الذكاء الاصطناعي إدارة وتشغيلًا حقيقيين لـ S3 في بيئات الإنتاج — **108 أداة موزعة على 21 مجالًا** — داخل ملف تنفيذي واحد آمن للذاكرة بلغة Rust، ومُختبَر على **RustFS** و**AWS S3** و**MinIO**.
+تتوقف معظم خوادم S3 MCP عند العمليات الأساسية مثل `list` و`get` و`put` و`delete`. أما **RustFS MCP Server** فيمنح وكلاء الذكاء الاصطناعي إدارة وتشغيلًا حقيقيين لـ S3 في بيئات الإنتاج — **217 أداة موزعة على 28 مجالًا** — داخل ملف تنفيذي واحد آمن للذاكرة بلغة Rust، ومُختبَر على **RustFS** و**AWS S3** و**MinIO**.
 
 | الميزة | خوادم S3 MCP التقليدية | خادم RustFS MCP |
 | --- | --- | --- |
-| **تغطية عمليات S3** | 5–10 أدوات أساسية (`list`, `get`, `put`, `delete`) | **108 أداة**: حظر الوصول العام وحالة السياسة (Public Access Block & Policy Status)، ضوابط ملكية الحاوية (Ownership Controls)، تسريع النقل (Transfer Acceleration)، استعادة Glacier وS3 Select، دورة الحياة (Lifecycle)، النسخ المتماثل بين الحاويات (Replication)، قفل الكائنات Object Lock (WORM وLegal Hold)، الرفع متعدد الأجزاء و`upload_part_copy` على الخادم، إدارة الإصدارات، التشفير (SSE-S3/KMS/DSSE)، سياسات الحاويات وقوائم ACL المُتحقَّق منها بإعادة القراءة، CORS، إشعارات الأحداث، سجلات الوصول، استضافة المواقع الثابتة، الوسوم، الدفع من قِبل الطالب، الروابط الموقَّعة مسبقًا، الكتابة الشرطية والقراءة الجزئية، بيانات اعتماد مؤقتة عبر STS `assume_role`، أدوات واجهة إدارة RustFS (يتطلب `--enable-admin`) |
+| **تغطية عمليات S3** | 5–10 أدوات أساسية (`list`, `get`, `put`, `delete`) | **217 أداة**: حظر الوصول العام وحالة السياسة (Public Access Block & Policy Status)، ضوابط ملكية الحاوية (Ownership Controls)، تسريع النقل (Transfer Acceleration)، استعادة Glacier وS3 Select، دورة الحياة (Lifecycle)، النسخ المتماثل بين الحاويات (Replication)، قفل الكائنات Object Lock (WORM وLegal Hold)، الرفع متعدد الأجزاء و`upload_part_copy` على الخادم، إدارة الإصدارات، التشفير (SSE-S3/KMS/DSSE)، سياسات الحاويات وقوائم ACL المُتحقَّق منها بإعادة القراءة، CORS، إشعارات الأحداث، سجلات الوصول، استضافة المواقع الثابتة، الوسوم، الدفع من قِبل الطالب، الروابط الموقَّعة مسبقًا، الكتابة الشرطية والقراءة الجزئية، بيانات اعتماد مؤقتة عبر STS `assume_role`، أدوات واجهة إدارة RustFS (يتطلب `--enable-admin`) |
 | **أمان وكلاء الذكاء الاصطناعي** | تلميحات أمان محدودة أو معدومة | **تعليقات MCP التوضيحية الكاملة** (`readOnlyHint`, `destructiveHint`, `idempotentHint`)، وضع `--read-only` على الخادم وقائمة السماح `--allowed-buckets`، ودعم رمز الجلسة المؤقت STS `--session-token`، والتحقق المحلي قبل التعديل، إعادة القراءة للتحقق من ACL وحذف النسخ المتماثل، وتمرير سلسلة أسباب أخطاء SDK بالكامل (`{:#}`) |
 | **التوافق عبر الخلفيات** | غالبًا مقتصر على AWS أو تحليل هش للأخطاء | سلوك موحَّد عبر **RustFS** و**AWS S3** و**MinIO** مع معالجة دقيقة للفروقات (حالات عدم تهيئة Object Lock وحظر الوصول العام وضوابط الملكية، بقاء قواعد النسخ المتماثل للموقع في RustFS، كشف قوائم ACL غير المطبَّقة، المسح عبر PUT فارغ) |
 | **النشر ووقت التشغيل** | بيئة Python/Node وشجرة اعتماديات كبيرة | ملف تنفيذي أصلي واحد بلغة **Rust** + أرشيفات إصدار جاهزة (`cargo-binstall`) + صورة Docker رسمية متعددة المعماريات (`linux/amd64`, `linux/arm64`)، دعم اختياري لـ Linux `io_uring`، ورخصة **Apache-2.0** |
@@ -135,7 +135,7 @@ cargo install rustfs-mcp
 ```bash
 docker pull rustfs/mcp:latest
 # أو ثبّت إصدارًا محددًا:
-docker pull rustfs/mcp:0.9.3
+docker pull rustfs/mcp:0.9.4
 ```
 
 </div>
@@ -367,9 +367,9 @@ claude mcp add rustfs \
 
 ---
 
-## 🛠️ أدوات S3 المدعومة (108 أداة)
+## 🛠️ أدوات S3 المدعومة (217 أداة)
 
-تتضمن كل أداة تعليقات أمان MCP (`readOnlyHint`, `destructiveHint`, `idempotentHint`) لمساعدة العملاء على تحديد العمليات التي تستدعي تأكيد المستخدم. للاطلاع على جميع المعلمات والتحذيرات وسلوك الخلفيات (RustFS / AWS S3 / MinIO) لكامل الأدوات الـ 108، راجع **[`docs/tools.md`](../tools.md)**.
+تتضمن كل أداة تعليقات أمان MCP (`readOnlyHint`, `destructiveHint`, `idempotentHint`) لمساعدة العملاء على تحديد العمليات التي تستدعي تأكيد المستخدم. للاطلاع على جميع المعلمات والتحذيرات وسلوك الخلفيات (RustFS / AWS S3 / MinIO) لكامل الأدوات الـ 217، راجع **[`docs/tools.md`](../tools.md)**.
 
 | المجال | العدد | الأدوات |
 | --- | :---: | --- |
@@ -394,6 +394,13 @@ claude mcp add rustfs \
 | **[الإدارة (RustFS، يتطلب --enable-admin)](../tools.md#admin-rustfs-behind---enable-admin)** | 6 | `admin_server_info`, `admin_storage_info`, `admin_cluster_usage`, `admin_runtime_capabilities`, `admin_bucket_usage`, `admin_account_info` |
 | **[إدارة IAM (RustFS، يتطلب --enable-admin)](../tools.md#admin-iam-rustfs-behind---enable-admin)** | 14 | `admin_list_users`, `admin_get_user`, `admin_add_user`, `admin_delete_user`, `admin_set_user_policy`, `admin_list_groups`, `admin_get_group`, `admin_list_policies`, `admin_get_policy`, `admin_add_policy`, `admin_delete_policy`, `admin_add_service_account`, `admin_list_service_accounts`, `admin_delete_service_account` |
 | **[إدارة الحاويات (RustFS، يتطلب --enable-admin)](../tools.md#admin-bucket-management-rustfs-behind---enable-admin)** | 8 | `admin_get_bucket_quota`, `admin_set_bucket_quota`, `admin_delete_bucket_quota`, `admin_bucket_quota_stats`, `admin_list_tiers`, `admin_list_remote_targets`, `admin_list_notification_targets`, `admin_list_notification_arns` |
+| **[عمليات الحاويات (RustFS، يتطلب --enable-admin)](../tools.md#admin-bucket-operations-rustfs-behind---enable-admin)** | 16 | `admin_export_bucket_metadata`, `admin_import_bucket_metadata`, `admin_recover_orphaned_bucket`, `admin_bucket_durability`, `admin_get_bucket_etag`, `admin_set_bucket_etag`, `admin_delete_bucket_etag`, `admin_on_demand_migrate`, `admin_on_demand_migration_status`, `admin_on_demand_backfill`, `admin_integrity_readiness`, `admin_integrity_inventory`, `admin_integrity_job_create`, `admin_integrity_job_status`, `admin_integrity_job_control`, `admin_get_hourly_lifecycle` |
+| **[عمليات الإدارة: heal وإعادة التوازن والمجموعات (RustFS، يتطلب --enable-admin)](../tools.md#admin-ops--heal-rebalance--pools-rustfs-behind---enable-admin)** | 15 | `admin_heal`, `admin_background_heal_status`, `admin_heal_mrf`, `admin_heal_mrf_responsibilities`, `admin_heal_replacement_recovery_status`, `admin_rebalance_start`, `admin_rebalance_status`, `admin_rebalance_stop`, `admin_pools_list`, `admin_pools_status`, `admin_pools_maintenance_status`, `admin_pools_maintenance_enter`, `admin_pools_maintenance_exit`, `admin_pools_config_check`, `admin_pools_preflight` |
+| **[الطبقات والأهداف البعيدة (RustFS، يتطلب --enable-admin)](../tools.md#admin-remote-tiers--targets-rustfs-behind---enable-admin)** | 13 | `admin_add_tier`, `admin_remove_tier`, `admin_tier_stats`, `admin_set_remote_target`, `admin_remove_remote_target`, `admin_replication_metrics`, `admin_replication_diff`, `admin_replication_mrf`, `admin_set_notification_target`, `admin_remove_notification_target`, `admin_list_audit_targets`, `admin_set_audit_target`, `admin_remove_audit_target` |
+| **[نسخ الموقع المتماثل (RustFS، يتطلب --enable-admin)](../tools.md#admin-site-replication-rustfs-behind---enable-admin)** | 6 | `admin_site_replication_info`, `admin_site_replication_status`, `admin_site_replication_metainfo`, `admin_site_replication_repair_status`, `admin_site_replication_resync`, `admin_site_replication_repair` |
+| **[إدارة التهيئة (RustFS، يتطلب --enable-admin)](../tools.md#admin-config-rustfs-behind---enable-admin)** | 8 | `admin_get_config_kv`, `admin_set_config_kv`, `admin_delete_config_kv`, `admin_help_config_kv`, `admin_list_config_history`, `admin_clear_config_history`, `admin_restore_config_history`, `admin_set_config` |
+| **[مفاتيح KMS (RustFS، يتطلب --enable-admin)](../tools.md#admin-kms-rustfs-behind---enable-admin)** | 15 | `admin_kms_status`, `admin_kms_describe_key`, `admin_kms_key_status`, `admin_list_kms_keys`, `admin_get_kms_key`, `admin_kms_create_key`, `admin_kms_generate_data_key`, `admin_kms_delete_key`, `admin_kms_cancel_key_deletion`, `admin_kms_enable_key`, `admin_kms_disable_key`, `admin_kms_rotate_key`, `admin_kms_tag_key`, `admin_kms_untag_key`, `admin_kms_update_key_description` |
+| **[التشخيص والإضافات والوظائف الدفعية (RustFS، يتطلب --enable-admin)](../tools.md#admin-diagnostics-plugins--batch-jobs-rustfs-behind---enable-admin)** | 20 | `admin_get_cluster_snapshot`, `admin_start_batch_job`, `admin_list_batch_jobs`, `admin_get_batch_job_status`, `admin_get_batch_job_definition`, `admin_cancel_batch_job`, `admin_get_module_switches`, `admin_set_module_switches`, `admin_get_extensions_catalog`, `admin_get_plugins_catalog`, `admin_list_plugin_instances`, `admin_add_plugin_instance`, `admin_remove_plugin_instance`, `admin_get_gateway_key_inventory`, `admin_inspect_archive`, `admin_get_health_info`, `admin_get_object_data_cache`, `admin_flush_object_data_cache`, `admin_get_tls_debug`, `admin_list_tls_certificates` |
 
 ---
 
@@ -409,7 +416,7 @@ rustfs-mcp/
 │   ├── config.rs                  # إدارة الإعدادات ورمز STS وخيارات CLI/متغيرات البيئة لضوابط الحماية
 │   ├── admin_client.rs             # عميل واجهة إدارة RustFS (نقل عبر HTTPS، موقّع بـ SigV4)
 │   ├── server/                    # طبقة بروتوكول MCP
-│   │   ├── mod.rs                 # تسجيل الأدوات (rmcp tool_router) ومعالجات الأدوات الـ 108
+│   │   ├── mod.rs                 # تسجيل الأدوات (rmcp tool_router) ومعالجات الأدوات الـ 217
 │   │   ├── guard.rs               # فرض --read-only و--allowed-buckets في وقت التشغيل
 │   │   ├── requests.rs            # هياكل طلبات الأدوات (مخططات JSON)
 │   │   ├── read_mode.rs           # معالجة وضع القراءة لـ get_object
@@ -449,7 +456,7 @@ rustfs-mcp/
 │       ├── website/               # إعدادات المواقع الثابتة
 │       └── …                      # وحدات العمليات الفردية (get_object, restore_object, select_object_content, …)
 ├── docs/
-│   ├── tools.md                   # المرجع الكامل لمعلمات الأدوات الـ 108
+│   ├── tools.md                   # المرجع الكامل لمعلمات الأدوات الـ 217
 │   └── i18n/                      # ملفات README وأدلة الاستخدام متعددة اللغات (8 لغات)
 ├── Dockerfile                     # ملف Dockerfile متعدد المراحل في الجذر (يدعم io-uring اختياريًا)
 └── Cargo.toml                     # بيانات الحزمة والميزات وإعداد cargo-binstall
