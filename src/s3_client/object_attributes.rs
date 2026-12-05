@@ -24,7 +24,7 @@ use super::S3Client;
 const MAX_PARTS_PER_PAGE: i32 = 1000;
 
 /// A checksum the object was stored with.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Checksum {
     /// Algorithm, e.g. `CRC32`, `CRC64NVME`, `SHA256`, or `SHA512`.
     pub algorithm: String,

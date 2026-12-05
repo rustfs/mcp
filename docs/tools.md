@@ -128,13 +128,13 @@ Retrieve an object from S3 with two operation modes: read content directly or do
 - `mode` (string, optional): Operation mode - "read" (default) returns content directly, "download" saves to local file
 - `local_path` (string, optional): Local file path (required when mode is "download")
 - `max_content_size` (number, optional): Maximum content size in bytes for read mode (default: 1MB, at most 100MB). A larger object fails with a size error instead of flooding the caller; download mode takes objects of any size
-- `response_content_type` (string, optional): Override the `Content-Type` this read answers with, without modifying the object (read mode)
-- `response_content_language` (string, optional): Override the `Content-Language` this read answers with (read mode)
-- `response_expires` (string, optional): Override the `Expires` header this read answers with (read mode)
-- `response_cache_control` (string, optional): Override the `Cache-Control` this read answers with (read mode)
-- `response_content_disposition` (string, optional): Override the `Content-Disposition` this read answers with, e.g. `attachment; filename=x` (read mode)
-- `response_content_encoding` (string, optional): Override the `Content-Encoding` this read answers with (read mode)
-- `checksum_mode` (boolean, optional): Ask the storage backend to report the checksum the object was stored with (read mode; default false)
+- `response_content_type` (string, optional): Override the GET response `Content-Type` without modifying the object
+- `response_content_language` (string, optional): Override the GET response `Content-Language`
+- `response_expires` (string, optional): Override the GET response `Expires` header using ISO 8601 or an HTTP date
+- `response_cache_control` (string, optional): Override the GET response `Cache-Control`
+- `response_content_disposition` (string, optional): Override the GET response `Content-Disposition`
+- `response_content_encoding` (string, optional): Override the GET response `Content-Encoding`
+- `checksum_mode` (boolean, optional): Request the stored checksum so the SDK can verify the response when supported (both modes, default false)
 - `sse_customer_algorithm` (string, optional): `AES256` (exact spelling); goes together with `sse_customer_key` (both modes; half-specified pairs and non-`AES256` algorithms fail locally)
 - `sse_customer_key` (string, optional): The base64-encoded 32-byte key an SSE-C-encrypted object was written with; the key's MD5 is computed locally and a bad key fails before the request (both modes)
 
@@ -393,7 +393,7 @@ Upload one part of a multipart upload by copying an existing object server-side,
 
 ### `list_parts`
 
-List the parts uploaded so far for a multipart upload, including each part's ETag for complete_multipart_upload.
+List the parts uploaded so far, including each part's ETag and checksum when the backend reports one.
 
 **Parameters:**
 
@@ -423,7 +423,7 @@ Assemble the uploaded parts into the final object. Parts are sorted by part numb
 - `bucket_name` (string): Target S3 bucket
 - `object_key` (string): S3 object key of the final object
 - `upload_id` (string): Upload ID from initiate_multipart_upload
-- `parts` (array): Part number + ETag pairs collected from upload_part / list_parts
+- `parts` (array): Objects with `part_number` and `etag`, plus an optional `checksum` object containing `algorithm` and the Base64 `value` returned by `upload_part`, `upload_part_copy`, or `list_parts`. Include the checksum of each part for an Amazon S3 composite-checksum upload.
 
 ### `abort_multipart_upload`
 

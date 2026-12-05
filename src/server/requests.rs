@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::s3_client::PresignMethod;
+use crate::s3_client::{GetObjectOptions, PresignMethod};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -651,29 +651,29 @@ pub struct GetObjectRequest {
     pub max_content_size: usize,
     #[serde(default)]
     #[schemars(
-        description = "Override the Content-Type the read answers with, without modifying the object (read mode)"
+        description = "Override the GET response Content-Type without modifying the object"
     )]
     pub response_content_type: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Override the Content-Language the read answers with (read mode)")]
+    #[schemars(description = "Override the GET response Content-Language")]
     pub response_content_language: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Override the Expires header the read answers with (read mode)")]
+    #[schemars(description = "Override the GET response Expires header (ISO 8601 or HTTP date)")]
     pub response_expires: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Override the Cache-Control the read answers with (read mode)")]
+    #[schemars(description = "Override the GET response Cache-Control")]
     pub response_cache_control: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Override the Content-Disposition the read answers with, e.g. attachment; filename=x (read mode)"
+        description = "Override the GET response Content-Disposition, e.g. attachment; filename=x"
     )]
     pub response_content_disposition: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Override the Content-Encoding the read answers with (read mode)")]
+    #[schemars(description = "Override the GET response Content-Encoding")]
     pub response_content_encoding: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Ask the storage backend to report the checksum the object was stored with (read mode)"
+        description = "Ask the storage backend to return the object checksum for the SDK to verify when supported (both modes)"
     )]
     pub checksum_mode: bool,
     #[serde(default)]
@@ -686,6 +686,31 @@ pub struct GetObjectRequest {
         description = "SSE-C customer key: the base64-encoded 32-byte key the object was written with; the key's MD5 is computed locally and a bad key fails before the request (both modes)"
     )]
     pub sse_customer_key: Option<String>,
+}
+
+impl GetObjectRequest {
+    pub(super) fn take_s3_options(&mut self) -> GetObjectOptions {
+        GetObjectOptions {
+            version_id: self.version_id.take(),
+            // Both modes display the requested range in their result.
+            range: self.range.clone(),
+            if_modified_since: self.if_modified_since.take(),
+            if_unmodified_since: self.if_unmodified_since.take(),
+            if_match: self.if_match.take(),
+            if_none_match: self.if_none_match.take(),
+            max_content_size: Some(self.max_content_size),
+            response_content_type: self.response_content_type.take(),
+            response_content_language: self.response_content_language.take(),
+            response_expires: self.response_expires.take(),
+            response_cache_control: self.response_cache_control.take(),
+            response_content_disposition: self.response_content_disposition.take(),
+            response_content_encoding: self.response_content_encoding.take(),
+            checksum_mode: self.checksum_mode,
+            sse_customer_algorithm: self.sse_customer_algorithm.take(),
+            sse_customer_key: self.sse_customer_key.take(),
+            sse_customer_key_md5: None,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq)]
@@ -1409,6 +1434,18 @@ pub struct CompletedPartInput {
     pub etag: String,
 }
 
+/// MCP input for a completed part with an optional backend checksum.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct CompletedPartWithChecksum {
+    #[serde(flatten)]
+    pub part: CompletedPartInput,
+    #[serde(default)]
+    #[schemars(
+        description = "Algorithm and Base64 checksum value returned by upload_part or upload_part_copy"
+    )]
+    pub checksum: Option<crate::s3_client::Checksum>,
+}
+
 /// Request payload for uploading one multipart part from a local file.
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct UploadPartRequest {
@@ -1433,7 +1470,7 @@ pub struct UploadPartRequest {
 
 /// Request payload for completing a multipart upload.
 #[derive(Serialize, Deserialize, JsonSchema)]
-pub struct CompleteMultipartUploadRequest {
+pub struct CompleteMultipartUploadRequest<P = CompletedPartInput> {
     #[schemars(description = "Name of the S3 bucket")]
     pub bucket_name: String,
     #[schemars(description = "S3 object key of the final object")]
@@ -1443,7 +1480,7 @@ pub struct CompleteMultipartUploadRequest {
     #[schemars(
         description = "Parts to assemble, in any order (sorted by part number automatically)"
     )]
-    pub parts: Vec<CompletedPartInput>,
+    pub parts: Vec<P>,
 }
 
 /// Request payload for aborting a multipart upload.

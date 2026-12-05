@@ -14,6 +14,7 @@
 
 use anyhow::{Context, Result};
 use aws_sdk_s3::operation::put_object::builders::PutObjectFluentBuilder;
+use aws_sdk_s3::primitives::{DateTime, DateTimeFormat};
 use base64::Engine as _;
 use md5::Digest;
 
@@ -21,7 +22,7 @@ use super::types::UploadFileOptions;
 
 /// Validate an SSE-C customer key and return its MD5, base64-encoded: the
 /// key has to decode to the 32 bytes AES-256 uses.
-pub(crate) fn compute_sse_customer_key_md5(key: &str) -> Result<String> {
+fn compute_sse_customer_key_md5(key: &str) -> Result<String> {
     let raw = base64::engine::general_purpose::STANDARD
         .decode(key)
         .context("sse_customer_key must be a base64-encoded 32-byte key")?;
@@ -86,6 +87,19 @@ pub(super) fn validate_checksum_algorithm(algorithm: &str) -> Result<()> {
     Ok(())
 }
 
+/// One checksum is negotiated for a multipart upload. Use the value S3 returned.
+pub(super) fn part_checksum(values: [Option<String>; 5]) -> Option<super::Checksum> {
+    CHECKSUM_ALGORITHMS
+        .into_iter()
+        .zip(values)
+        .find_map(|(algorithm, value)| {
+            value.map(|value| super::Checksum {
+                algorithm: algorithm.into(),
+                value,
+            })
+        })
+}
+
 /// Validate upload options locally before sending a request to S3.
 ///
 /// These are the combinations the backends answer with `InvalidArgument`,
@@ -93,7 +107,7 @@ pub(super) fn validate_checksum_algorithm(algorithm: &str) -> Result<()> {
 /// applies with `aws:kms` or `aws:kms:dsse`, a request names either the
 /// server-managed encryption or a customer-provided key (never both), the
 /// SSE-C and Object Lock pairs go together, and the dates have to parse.
-pub(super) fn validate_upload_options(options: &mut UploadFileOptions) -> Result<()> {
+pub(super) fn validate_upload_options(options: &mut UploadFileOptions) -> Result<UploadDates> {
     if let Some(encryption) = &options.server_side_encryption
         && !SERVER_SIDE_ENCRYPTION.contains(&encryption.as_str())
     {
@@ -145,11 +159,11 @@ pub(super) fn validate_upload_options(options: &mut UploadFileOptions) -> Result
     // Object Lock headers: the mode and the retain-until date only work as
     // a pair, and only on a lock-enabled bucket. Whether the date lies in
     // the future is the backend's call: it decides with its own clock.
-    match (
+    let retain_until = match (
         options.object_lock_mode.as_deref(),
         options.object_lock_retain_until_date.as_deref(),
     ) {
-        (None, None) => {}
+        (None, None) => None,
         (Some(mode), Some(date)) => {
             if mode != "GOVERNANCE" && mode != "COMPLIANCE" {
                 anyhow::bail!(
@@ -157,7 +171,7 @@ pub(super) fn validate_upload_options(options: &mut UploadFileOptions) -> Result
                      or \"COMPLIANCE\""
                 );
             }
-            parse_amz_date(date).context("Invalid object_lock_retain_until_date")?;
+            Some(parse_amz_date(date).context("Invalid object_lock_retain_until_date")?)
         }
         (mode, date) => {
             anyhow::bail!(
@@ -165,7 +179,7 @@ pub(super) fn validate_upload_options(options: &mut UploadFileOptions) -> Result
                  mode={mode:?}, date={date:?}"
             );
         }
-    }
+    };
 
     if let Some(status) = &options.object_lock_legal_hold_status
         && status != "ON"
@@ -176,26 +190,32 @@ pub(super) fn validate_upload_options(options: &mut UploadFileOptions) -> Result
         );
     }
 
-    if let Some(expires) = &options.expires {
-        parse_amz_date(expires).context("Invalid expires")?;
-    }
+    let expires = options
+        .expires
+        .as_deref()
+        .map(parse_amz_date)
+        .transpose()
+        .context("Invalid expires")?;
+    Ok(UploadDates {
+        retain_until,
+        expires,
+    })
+}
 
-    Ok(())
+/// Parsed dates can be transferred directly to PUT or multipart creation.
+#[derive(Debug)]
+pub(super) struct UploadDates {
+    pub retain_until: Option<DateTime>,
+    pub expires: Option<DateTime>,
 }
 
 /// Parse a timestamp the way the tools take their dates, on writes and on
 /// reads alike: ISO 8601 (`Z` or a numeric offset), then the RFC 7231
 /// HTTP-date format S3 spells its headers in.
-pub(super) fn parse_amz_date(value: &str) -> Result<aws_sdk_s3::primitives::DateTime> {
-    let formats = [
-        aws_sdk_s3::primitives::DateTimeFormat::DateTime,
-        aws_sdk_s3::primitives::DateTimeFormat::DateTimeWithOffset,
-        aws_sdk_s3::primitives::DateTimeFormat::HttpDate,
-    ];
-    formats
-        .iter()
-        .find_map(|format| aws_sdk_s3::primitives::DateTime::from_str(value, *format).ok())
-        .ok_or_else(|| {
+pub(super) fn parse_amz_date(value: &str) -> Result<DateTime> {
+    DateTime::from_str(value, DateTimeFormat::DateTimeWithOffset)
+        .or_else(|_| DateTime::from_str(value, DateTimeFormat::HttpDate))
+        .map_err(|_| {
             anyhow::anyhow!(
                 "invalid date '{value}': expected an ISO 8601 timestamp (e.g. \
                  2030-01-01T00:00:00Z or 2030-01-01T08:00:00+08:00) or an HTTP date (e.g. \
@@ -210,6 +230,7 @@ pub(super) fn parse_amz_date(value: &str) -> Result<aws_sdk_s3::primitives::Date
 pub(super) fn apply_put_object_options(
     mut request: PutObjectFluentBuilder,
     options: &UploadFileOptions,
+    dates: UploadDates,
 ) -> PutObjectFluentBuilder {
     if let Some(storage_class) = &options.storage_class {
         request = request.storage_class(storage_class.as_str().into());
@@ -275,15 +296,6 @@ pub(super) fn apply_put_object_options(
     if let Some(mode) = &options.object_lock_mode {
         request = request.object_lock_mode(mode.as_str().into());
     }
-    // The dates are already validated (validate_upload_options ran first),
-    // so an unparseable value here would have failed before the request.
-    if let Some(parsed) = options
-        .object_lock_retain_until_date
-        .as_deref()
-        .and_then(|date| parse_amz_date(date).ok())
-    {
-        request = request.object_lock_retain_until_date(parsed);
-    }
     if let Some(status) = &options.object_lock_legal_hold_status {
         request = request.object_lock_legal_hold_status(status.as_str().into());
     }
@@ -291,15 +303,9 @@ pub(super) fn apply_put_object_options(
     if let Some(redirect) = &options.website_redirect_location {
         request = request.website_redirect_location(redirect);
     }
-    if let Some(parsed) = options
-        .expires
-        .as_deref()
-        .and_then(|expires| parse_amz_date(expires).ok())
-    {
-        request = request.expires(parsed);
-    }
-
     request
+        .set_object_lock_retain_until_date(dates.retain_until)
+        .set_expires(dates.expires)
 }
 
 #[cfg(test)]
@@ -338,15 +344,16 @@ mod backend_tests {
         let endpoint = FakeS3::start(|_| OK);
         let client = S3Client::for_endpoint(endpoint.endpoint());
 
-        let options = UploadFileOptions {
+        let mut options = UploadFileOptions {
             server_side_encryption: Some("aws:kms".to_string()),
             ssekms_key_id: Some("key-123".to_string()),
             tagging: Some("tier=critical".to_string()),
             if_none_match: Some("*".to_string()),
             ..UploadFileOptions::default()
         };
+        let dates = validate_upload_options(&mut options).unwrap();
         let request = client.client.put_object().bucket("bucket").key("doc.txt");
-        let request = apply_put_object_options(request, &options);
+        let request = apply_put_object_options(request, &options, dates);
         request.send().await.unwrap();
 
         let requests = endpoint.requests();
@@ -363,12 +370,13 @@ mod backend_tests {
         assert_eq!(requests[0].header("if-none-match"), Some("*"));
 
         // An if-match write sends its header as well.
-        let options = UploadFileOptions {
+        let mut options = UploadFileOptions {
             if_match: Some("\"etag-1\"".to_string()),
             ..UploadFileOptions::default()
         };
+        let dates = validate_upload_options(&mut options).unwrap();
         let request = client.client.put_object().bucket("bucket").key("doc.txt");
-        let request = apply_put_object_options(request, &options);
+        let request = apply_put_object_options(request, &options, dates);
         request.send().await.unwrap();
         let requests = endpoint.requests();
         assert_eq!(requests[1].header("if-match"), Some("\"etag-1\""));
@@ -570,10 +578,10 @@ mod data_path_tests {
             expires: Some("Sat, 05 Jan 2030 00:00:00 GMT".to_string()),
             ..UploadFileOptions::default()
         };
-        validate_upload_options(&mut options).unwrap();
+        let dates = validate_upload_options(&mut options).unwrap();
 
         let request = client.client.put_object().bucket("bucket").key("doc.txt");
-        let request = apply_put_object_options(request, &options);
+        let request = apply_put_object_options(request, &options, dates);
         request.send().await.unwrap();
 
         let headers = &endpoint.requests()[0];

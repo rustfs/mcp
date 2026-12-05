@@ -13,12 +13,10 @@
 // limitations under the License.
 
 use anyhow::{Context, Result};
-use aws_sdk_s3::primitives::ByteStream;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
 use tracing::info;
 
-use super::S3Client;
+use super::{Checksum, S3Client};
 
 /// Result payload for a single multipart part upload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +73,28 @@ impl S3Client {
         part_number: i32,
         options: UploadPartOptions,
     ) -> Result<UploadedPart> {
+        self.upload_part_with_checksum(
+            local_path,
+            bucket_name,
+            object_key,
+            upload_id,
+            part_number,
+            options,
+        )
+        .await
+        .map(|(part, _)| part)
+    }
+
+    /// Upload a part and return the checksum S3 returned for completion.
+    pub async fn upload_part_with_checksum(
+        &self,
+        local_path: &str,
+        bucket_name: &str,
+        object_key: &str,
+        upload_id: &str,
+        part_number: i32,
+        options: UploadPartOptions,
+    ) -> Result<(UploadedPart, Option<Checksum>)> {
         info!(
             "Uploading part {} for multipart upload '{}': '{}' -> s3://{}/{}",
             part_number, upload_id, local_path, bucket_name, object_key
@@ -85,29 +105,7 @@ impl S3Client {
             super::upload_options::validate_checksum_algorithm(algorithm)?;
         }
 
-        let path = Path::new(local_path);
-        let canonical_path = path
-            .canonicalize()
-            .context(format!("Failed to resolve file path: {local_path}"))?;
-
-        if !canonical_path.exists() {
-            anyhow::bail!("File does not exist: {local_path}");
-        }
-
-        if !canonical_path.is_file() {
-            anyhow::bail!("Path is not a file: {local_path}");
-        }
-
-        let size = tokio::fs::metadata(&canonical_path)
-            .await
-            .context(format!("Failed to read file metadata: {local_path}"))?
-            .len();
-
-        // Stream the part from disk instead of buffering it in memory:
-        // valid multipart parts can be several GiB each.
-        let byte_stream = ByteStream::from_path(&canonical_path)
-            .await
-            .context(format!("Failed to open file for streaming: {local_path}"))?;
+        let (_, byte_stream, size) = super::upload_file::open_upload_stream(local_path).await?;
 
         let mut request = self
             .client
@@ -116,7 +114,7 @@ impl S3Client {
             .key(object_key)
             .upload_id(upload_id)
             .part_number(part_number)
-            .content_length(size as i64)
+            .content_length(size)
             .body(byte_stream);
         // The SDK computes the checksum of the streamed part while it sends.
         if let Some(algorithm) = &options.checksum_algorithm {
@@ -128,20 +126,29 @@ impl S3Client {
         ))?;
 
         let etag = response
-            .e_tag()
-            .context("S3 did not return an ETag for the uploaded part")?
-            .to_string();
+            .e_tag
+            .context("S3 did not return an ETag for the uploaded part")?;
+        let checksum = super::upload_options::part_checksum([
+            response.checksum_crc32,
+            response.checksum_crc32_c,
+            response.checksum_sha1,
+            response.checksum_sha256,
+            response.checksum_crc64_nvme,
+        ]);
 
         info!(
             "Part {} uploaded successfully ({} bytes, ETag {})",
             part_number, size, etag
         );
 
-        Ok(UploadedPart {
-            part_number,
-            etag,
-            size,
-        })
+        Ok((
+            UploadedPart {
+                part_number,
+                etag,
+                size: size as u64,
+            },
+            checksum,
+        ))
     }
 }
 
