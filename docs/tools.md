@@ -1,4 +1,4 @@
-# RustFS MCP Server — Complete Tools Reference (117 Tools)
+# RustFS MCP Server — Complete Tools Reference (116 Tools)
 
 <p>
   <a href="../README.md">← Back to README (English)</a> ·
@@ -12,7 +12,7 @@
   <a href="./i18n/README.ar.md">العربية</a>
 </p>
 
-This reference documents all **117 tools** (80 S3-compatible, 37 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
+This reference documents all **116 tools** (80 S3-compatible, 36 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
 
 ## MCP Tool Safety Annotations
 
@@ -41,7 +41,7 @@ Every tool carries MCP tool annotations that clients can use to decide which cal
 - **[Admin (RustFS, behind --enable-admin)](#admin-rustfs-behind---enable-admin)** (6): [`admin_server_info`](#admin_server_info), [`admin_storage_info`](#admin_storage_info), [`admin_cluster_usage`](#admin_cluster_usage), [`admin_runtime_capabilities`](#admin_runtime_capabilities), [`admin_bucket_usage`](#admin_bucket_usage), [`admin_account_info`](#admin_account_info)
 - **[Admin IAM (RustFS, behind --enable-admin)](#admin-iam-rustfs-behind---enable-admin)** (14): [`admin_list_users`](#admin_list_users), [`admin_get_user`](#admin_get_user), [`admin_add_user`](#admin_add_user), [`admin_delete_user`](#admin_delete_user), [`admin_set_user_policy`](#admin_set_user_policy), [`admin_list_groups`](#admin_list_groups), [`admin_get_group`](#admin_get_group), [`admin_list_policies`](#admin_list_policies), [`admin_get_policy`](#admin_get_policy), [`admin_add_policy`](#admin_add_policy), [`admin_delete_policy`](#admin_delete_policy), [`admin_add_service_account`](#admin_add_service_account), [`admin_list_service_accounts`](#admin_list_service_accounts), [`admin_delete_service_account`](#admin_delete_service_account)
 - **[Admin Bucket Management (RustFS, behind --enable-admin)](#admin-bucket-management-rustfs-behind---enable-admin)** (8): [`admin_get_bucket_quota`](#admin_get_bucket_quota), [`admin_set_bucket_quota`](#admin_set_bucket_quota), [`admin_delete_bucket_quota`](#admin_delete_bucket_quota), [`admin_bucket_quota_stats`](#admin_bucket_quota_stats), [`admin_list_remote_targets`](#admin_list_remote_targets), [`admin_list_notification_targets`](#admin_list_notification_targets), [`admin_list_notification_arns`](#admin_list_notification_arns), [`admin_list_tiers`](#admin_list_tiers)
-- **[Admin Config (RustFS, behind --enable-admin)](#admin-config-rustfs-behind---enable-admin)** (9): [`admin_get_config_kv`](#admin_get_config_kv), [`admin_set_config_kv`](#admin_set_config_kv), [`admin_delete_config_kv`](#admin_delete_config_kv), [`admin_help_config_kv`](#admin_help_config_kv), [`admin_list_config_history`](#admin_list_config_history), [`admin_clear_config_history`](#admin_clear_config_history), [`admin_restore_config_history`](#admin_restore_config_history), [`admin_get_config`](#admin_get_config), [`admin_set_config`](#admin_set_config)
+- **[Admin Config (RustFS, behind --enable-admin)](#admin-config-rustfs-behind---enable-admin)** (8): [`admin_get_config_kv`](#admin_get_config_kv), [`admin_set_config_kv`](#admin_set_config_kv), [`admin_delete_config_kv`](#admin_delete_config_kv), [`admin_help_config_kv`](#admin_help_config_kv), [`admin_list_config_history`](#admin_list_config_history), [`admin_clear_config_history`](#admin_clear_config_history), [`admin_restore_config_history`](#admin_restore_config_history), [`admin_set_config`](#admin_set_config)
 
 ---
 
@@ -1371,7 +1371,7 @@ Read the current config entries of one subsystem, optionally of one named target
 
 ### `admin_set_config_kv`
 
-Set one or more entries of a subsystem (the entries replace same-named existing ones). The tool sends a single config line built from `subsystem`, the optional `target`, and the `settings` pairs, quoted and escaped the way the server parses them; unknown subsystems or keys are refused by the server. Dynamic subsystems apply at once; the configuration as it was is kept as a history entry `admin_restore_config_history` can roll back to.
+Set one or more entries of a server config subsystem (and optionally one named target). The change is one directive line on the wire — `subsystem[:target] key="value" ...` — and dynamic subsystems apply at once; the previous configuration is kept as a history entry `admin_restore_config_history` can roll back to. The subsystem, target, and keys are single words: whitespace, quotes, backslashes, `=`, and control characters are refused locally, because any of them could turn one entry into another directive line; a value carries no control characters either (its quotes and backslashes are escaped the way the server's own renderer escapes them).
 
 **Parameters:**
 
@@ -1422,12 +1422,6 @@ Restore the server configuration from one history snapshot: the ENTIRE current c
 **Parameters:**
 
 - `restore_id` (string): `RestoreID` of the history entry to restore (from `admin_list_config_history`)
-
-### `admin_get_config`
-
-Export the whole server configuration as config lines (one subsystem per line), sensitive values masked as `*redacted*` by the server. The route takes no filters; read a single subsystem with `admin_get_config_kv` instead. This is the text `admin_set_config` imports back.
-
-**Parameters:** none
 
 ### `admin_set_config`
 
