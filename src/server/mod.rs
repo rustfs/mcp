@@ -7598,6 +7598,382 @@ impl RustfsMcpServer {
         }
         text
     }
+
+    #[tool(
+        description = "Admin: show the site replication configuration of this site (enabled, site name, peer sites with their deployment IDs, service account, pending lifecycle operations). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_site_replication_info(&self) -> String {
+        let value = match self
+            .admin_get("/rustfs/admin/v3/site-replication/info")
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to read the site replication info", e),
+        };
+        let sites = value
+            .get("sites")
+            .and_then(|v| v.as_array())
+            .map(|sites| {
+                let mut lines = String::new();
+                for site in sites {
+                    let name = site.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+                    let deployment = site
+                        .get("deploymentID")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("?");
+                    let endpoint = site.get("endpoint").and_then(|v| v.as_str()).unwrap_or("?");
+                    lines.push_str(&format!("• {name} ({deployment}) — {endpoint}\n"));
+                }
+                lines
+            })
+            .unwrap_or_default();
+        let fields = vec![
+            (
+                "Enabled",
+                value
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .map(|enabled| enabled.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Site Name",
+                value
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Sites",
+                value
+                    .get("sites")
+                    .and_then(|v| v.as_array())
+                    .map(|sites| sites.len().to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "API Version",
+                value
+                    .get("apiVersion")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+        ];
+        let mut text = Self::admin_json_answer("Site replication info retrieved!", fields, &value);
+        if !sites.is_empty() {
+            text.push_str(&format!("\n**Peers:**\n{sites}"));
+        }
+        let pending = value.get("pendingOperation");
+        if pending.is_some_and(|v| !v.is_null()) {
+            text.push_str(
+                "\n⚠️ **Note:** A lifecycle operation is still pending — while it is, this site \
+                 may refuse peer operations. Check the raw JSON for what it is.\n",
+            );
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: show the site replication status of this site against every peer (reachability, per-site metadata summaries, peer errors, replication statistics). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_site_replication_status(&self) -> String {
+        let value = match self
+            .admin_get("/rustfs/admin/v3/site-replication/status")
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to read the site replication status", e),
+        };
+        let fields = vec![
+            (
+                "Enabled",
+                value
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .map(|enabled| enabled.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Sites",
+                value
+                    .get("Sites")
+                    .and_then(|v| v.as_object())
+                    .map(|sites| sites.len().to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Peer Errors",
+                value
+                    .get("PeerErrors")
+                    .and_then(|v| v.as_object())
+                    .map(|errors| errors.len().to_string())
+                    .unwrap_or_else(|| "0".into()),
+            ),
+            (
+                "Pending Operation",
+                if value.get("PendingOperation").is_some_and(|v| !v.is_null()) {
+                    "yes".to_string()
+                } else {
+                    "none".to_string()
+                },
+            ),
+        ];
+        Self::admin_json_answer("Site replication status retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: show the metadata the site replication state carries for this site (replicated buckets, IAM policies, users, groups, ILM expiry rules). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_site_replication_metainfo(&self) -> String {
+        let value = match self
+            .admin_get("/rustfs/admin/v3/site-replication/metainfo")
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to read the site replication metainfo", e),
+        };
+        let fields = vec![
+            (
+                "Deployment ID",
+                value
+                    .get("deploymentID")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            ("Buckets", policy_count(&value["buckets"])),
+            ("Policies", policy_count(&value["policies"])),
+            ("Users", policy_count(&value["userInfoMap"])),
+            ("Groups", policy_count(&value["groupDescMap"])),
+        ];
+        Self::admin_json_answer("Site replication metainfo retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: report the progress of one site replication repair operation (state, per-site task outcomes) named by the operation ID a dry-run or execute answer carried. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_site_replication_repair_status(
+        &self,
+        Parameters(req): Parameters<AdminSiteReplicationRepairStatusRequest>,
+    ) -> String {
+        let operation_id = req.operation_id.trim();
+        if operation_id.is_empty() {
+            return "❌ **Missing operation ID**\n\n\
+                 Pass the operation ID (a UUID) a dry-run or execute answer reported."
+                .to_string();
+        }
+        let path = format!(
+            "/rustfs/admin/v3/site-replication/repair/status?operation-id={}",
+            urlencoding::encode(operation_id)
+        );
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to read the repair status of operation '{operation_id}'"),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Operation ID", operation_id.to_string()),
+            (
+                "Status",
+                value
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Mode",
+                value
+                    .get("mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+        ];
+        Self::admin_json_answer("Site replication repair status retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: run one site replication resync operation against a peer site: 'start' resynchronizes every bucket of this site into the peer (large, repeated data transfer), 'cancel' stops an active resync, 'status' reports the current one. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true)
+    )]
+    pub async fn admin_site_replication_resync(
+        &self,
+        Parameters(req): Parameters<AdminSiteReplicationResyncRequest>,
+    ) -> String {
+        let deployment_id = req.deployment_id.trim();
+        if deployment_id.is_empty() {
+            return "❌ **Missing deployment ID**\n\n\
+                 Pass the deployment ID of the peer site (see admin_site_replication_info)."
+                .to_string();
+        }
+        let operation = req.operation.trim();
+        if !matches!(operation, "start" | "cancel" | "status") {
+            return format!(
+                "❌ **Unsupported resync operation '{operation}'**\n\n\
+                 The operation is one of 'start', 'cancel', or 'status'."
+            );
+        }
+        let path = format!("/rustfs/admin/v3/site-replication/resync/op?operation={operation}");
+        // The route reads a peer record from the body; it addresses the peer
+        // by its deployment ID and ignores the rest, so the ID is all that
+        // is sent. The peer names a remote site, so no bucket allowlist
+        // applies here.
+        let body = serde_json::json!({ "deploymentID": deployment_id });
+        let value = match self.admin_put(&path, &body).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to run the resync operation '{operation}' against peer \
+                         '{deployment_id}'"
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Peer", deployment_id.to_string()),
+            (
+                "Operation",
+                value
+                    .get("op")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(operation)
+                    .to_string(),
+            ),
+            (
+                "State",
+                value
+                    .get("state")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Status",
+                value
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Resync ID",
+                value
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Failed Buckets",
+                value
+                    .get("failedBuckets")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "0".into()),
+            ),
+        ];
+        let mut text = Self::admin_json_answer("Site resync operation answered!", fields, &value);
+        if operation == "start" {
+            text.push_str(
+                "\nℹ️ **Note:** The resync copies every bucket of this site into the peer in the \
+                 background. Watch it with operation 'status'; running it again while one is \
+                 active is refused.\n",
+            );
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: repair the site replication metadata of this site. Start with mode 'dry-run' (plans the repair and answers a preflight token), then repeat with mode 'execute' and that token to apply it. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true)
+    )]
+    pub async fn admin_site_replication_repair(
+        &self,
+        Parameters(req): Parameters<AdminSiteReplicationRepairRequest>,
+    ) -> String {
+        let mode = req.mode.trim();
+        if !matches!(mode, "dry-run" | "execute") {
+            return format!(
+                "❌ **Unsupported repair mode '{mode}'**\n\n\
+                 The mode is 'dry-run' or 'execute'."
+            );
+        }
+        let preflight_token = req
+            .preflight_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|token| !token.is_empty());
+        let operation_id = req
+            .operation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        if mode == "dry-run" && (preflight_token.is_some() || operation_id.is_some()) {
+            return "❌ **A dry-run takes no preflight token or operation ID**\n\n\
+                 Call it with mode 'dry-run' alone; then run 'execute' with the token it answers."
+                .to_string();
+        }
+        let mut body = serde_json::json!({ "mode": mode });
+        if mode == "execute" {
+            let Some(token) = preflight_token else {
+                return "❌ **Execute needs a preflight token**\n\n\
+                     Run a 'dry-run' first and pass the 'preflightToken' it answers."
+                    .to_string();
+            };
+            body["preflightToken"] = serde_json::Value::String(token.to_string());
+            if let Some(operation_id) = operation_id {
+                body["operationId"] = serde_json::Value::String(operation_id.to_string());
+            }
+        }
+        let value = match self
+            .admin_put("/rustfs/admin/v3/site-replication/repair", &body)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to run the site replication repair ({mode})"),
+                    e,
+                );
+            }
+        };
+        let mut fields = vec![("Mode", mode.to_string())];
+        if let Some(operation_id) = operation_id {
+            fields.push(("Operation ID", operation_id.to_string()));
+        }
+        if let Some(status) = value
+            .get("status")
+            .or_else(|| value.get("Status"))
+            .and_then(|v| v.as_str())
+        {
+            fields.push(("Status", status.to_string()));
+        }
+        if let Some(token) = value.get("preflightToken").and_then(|v| v.as_str()) {
+            fields.push(("Preflight Token", token.to_string()));
+        }
+        let mut text = Self::admin_json_answer("Site replication repair answered!", fields, &value);
+        if mode == "dry-run" {
+            text.push_str(
+                "\nℹ️ **Note:** Nothing was changed yet. Run this tool again with mode \
+                 'execute' and this 'preflightToken' to apply the plan; the execute answer \
+                 names an operation ID whose progress admin_site_replication_repair_status \
+                 reports.\n",
+            );
+        }
+        text
+    }
 }
 
 /// The number of entries a list answer carries, for the summary line.
@@ -8025,7 +8401,7 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 108);
+        assert_eq!(router.list_all().len(), 114);
 
         // The credential-minting tool is not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
@@ -8053,6 +8429,10 @@ mod tests {
             "admin_list_notification_targets",
             "admin_list_notification_arns",
             "admin_list_tiers",
+            "admin_site_replication_info",
+            "admin_site_replication_status",
+            "admin_site_replication_metainfo",
+            "admin_site_replication_repair_status",
         ] {
             assert_eq!(hints(name), (Some(true), None, None), "{name}");
         }
@@ -8596,6 +8976,276 @@ mod tests {
             endpoint.requests()[0].target,
             "/rustfs/admin/v3/quota/probe.bucket-1"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_site_replication_reads_reach_their_routes() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| match request.target.as_str() {
+            "/rustfs/admin/v3/site-replication/info" => Answer::ok(
+                r#"{"enabled":true,"name":"site-a","apiVersion":"v4","sites":[
+                    {"name":"site-b","deploymentID":"22222222-2222-2222-2222-222222222222","endpoint":"https://peer.example.com"}],
+                    "pendingOperation":{"type":"remove"}}"#,
+            ),
+            "/rustfs/admin/v3/site-replication/status" => Answer::ok(
+                r#"{"enabled":true,"Sites":{"11111111-1111-1111-1111-111111111111":{},"22222222-2222-2222-2222-222222222222":{}},"PeerErrors":{}}"#,
+            ),
+            "/rustfs/admin/v3/site-replication/metainfo" => Answer::ok(
+                r#"{"deploymentID":"11111111-1111-1111-1111-111111111111","buckets":{"a":{},"b":{}},"policies":{},"userInfoMap":{},"groupDescMap":{}}"#,
+            ),
+            "/rustfs/admin/v3/site-replication/repair/status?operation-id=11111111-1111-1111-1111-111111111111" => {
+                Answer::ok(r#"{"status":"Success","mode":"execute"}"#)
+            }
+            _ => unreachable!("unexpected site replication request"),
+        });
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".to_string()),
+            secret_access_key: Some("secret".to_string()),
+            endpoint_url: Some(endpoint.endpoint().to_string()),
+            enable_admin: true,
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+
+        let info = server.admin_site_replication_info().await;
+        assert!(info.contains("Site replication info retrieved!"), "{info}");
+        assert!(info.contains("**Enabled:** true"), "{info}");
+        assert!(info.contains("**Site Name:** site-a"), "{info}");
+        assert!(
+            info.contains("site-b (22222222-2222-2222-2222-222222222222)"),
+            "{info}"
+        );
+        // A pending lifecycle operation is called out, not silently shown.
+        assert!(
+            info.contains("lifecycle operation is still pending"),
+            "{info}"
+        );
+
+        let status = server.admin_site_replication_status().await;
+        assert!(
+            status.contains("Site replication status retrieved!"),
+            "{status}"
+        );
+        assert!(status.contains("**Sites:** 2"), "{status}");
+        assert!(status.contains("**Peer Errors:** 0"), "{status}");
+        assert!(status.contains("**Pending Operation:** none"), "{status}");
+
+        let metainfo = server.admin_site_replication_metainfo().await;
+        assert!(
+            metainfo.contains("Site replication metainfo retrieved!"),
+            "{metainfo}"
+        );
+        assert!(
+            metainfo.contains("**Deployment ID:** 11111111-1111-1111-1111-111111111111"),
+            "{metainfo}"
+        );
+        assert!(metainfo.contains("**Buckets:** 2"), "{metainfo}");
+        assert!(metainfo.contains("**Users:** 0"), "{metainfo}");
+
+        let repair_status = server
+            .admin_site_replication_repair_status(Parameters(
+                AdminSiteReplicationRepairStatusRequest {
+                    operation_id: "11111111-1111-1111-1111-111111111111".to_string(),
+                },
+            ))
+            .await;
+        assert!(
+            repair_status.contains("Site replication repair status retrieved!"),
+            "{repair_status}"
+        );
+        assert!(
+            repair_status.contains("**Status:** Success"),
+            "{repair_status}"
+        );
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 4, "one GET per read");
+        assert_eq!(requests[0].target, "/rustfs/admin/v3/site-replication/info");
+        assert_eq!(
+            requests[1].target,
+            "/rustfs/admin/v3/site-replication/status"
+        );
+        assert_eq!(
+            requests[2].target,
+            "/rustfs/admin/v3/site-replication/metainfo"
+        );
+        assert_eq!(
+            requests[3].target,
+            "/rustfs/admin/v3/site-replication/repair/status?operation-id=11111111-1111-1111-1111-111111111111"
+        );
+
+        // A blank operation ID is refused before anything is sent.
+        let refused = server
+            .admin_site_replication_repair_status(Parameters(
+                AdminSiteReplicationRepairStatusRequest {
+                    operation_id: "  ".to_string(),
+                },
+            ))
+            .await;
+        assert!(refused.contains("Missing operation ID"), "{refused}");
+        assert_eq!(endpoint.requests().len(), 4, "nothing extra was sent");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_site_replication_resync_sends_operation_and_peer() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            assert_eq!(request.method, "PUT", "{request:?}");
+            assert_eq!(
+                request.target,
+                "/rustfs/admin/v3/site-replication/resync/op?operation=start"
+            );
+            Answer::ok(
+                r#"{"op":"start","id":"33333333-3333-3333-3333-333333333333","status":"success","state":"pending","failedBuckets":0}"#,
+            )
+        });
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".to_string()),
+            secret_access_key: Some("secret".to_string()),
+            endpoint_url: Some(endpoint.endpoint().to_string()),
+            enable_admin: true,
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+
+        let output = server
+            .admin_site_replication_resync(Parameters(AdminSiteReplicationResyncRequest {
+                deployment_id: "22222222-2222-2222-2222-222222222222".to_string(),
+                operation: "start".to_string(),
+            }))
+            .await;
+        assert!(
+            output.contains("Site resync operation answered!"),
+            "{output}"
+        );
+        assert!(output.contains("**State:** pending"), "{output}");
+        assert_eq!(endpoint.requests().len(), 1);
+        // The route reads the peer from the body by its deployment ID.
+        assert_eq!(
+            endpoint.requests()[0].body_text(),
+            r#"{"deploymentID":"22222222-2222-2222-2222-222222222222"}"#
+        );
+
+        // Refusals happen before anything is signed or sent.
+        for (deployment_id, operation) in [
+            (" ", "start"),
+            ("22222222-2222-2222-2222-222222222222", "restart"),
+            ("22222222-2222-2222-2222-222222222222", ""),
+        ] {
+            let refused = server
+                .admin_site_replication_resync(Parameters(AdminSiteReplicationResyncRequest {
+                    deployment_id: deployment_id.to_string(),
+                    operation: operation.to_string(),
+                }))
+                .await;
+            assert!(
+                refused.starts_with("❌ **"),
+                "{operation} / {deployment_id}: {refused}"
+            );
+        }
+        assert_eq!(endpoint.requests().len(), 1, "nothing extra was sent");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_site_replication_repair_dry_run_then_execute() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            assert_eq!(request.method, "PUT", "{request:?}");
+            assert_eq!(request.target, "/rustfs/admin/v3/site-replication/repair");
+            let body: serde_json::Value =
+                serde_json::from_str(&request.body_text()).expect("the repair body is JSON");
+            match body["mode"].as_str() {
+                Some("dry-run") => {
+                    assert_eq!(body, serde_json::json!({ "mode": "dry-run" }));
+                    Answer::ok(
+                        r#"{"mode":"dry-run","status":"planned","preflightToken":"token-43-characters-long-aaaaaaaaaaaaaaaaaaaaa"}"#,
+                    )
+                }
+                Some("execute") => {
+                    assert_eq!(
+                        body,
+                        serde_json::json!({
+                            "mode": "execute",
+                            "preflightToken": "token-43-characters-long-aaaaaaaaaaaaaaaaaaaaa",
+                            "operationId": "44444444-4444-4444-4444-444444444444",
+                        })
+                    );
+                    Answer::ok(r#"{"status":"Partial"}"#)
+                }
+                other => unreachable!("unexpected repair mode {other:?}"),
+            }
+        });
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".to_string()),
+            secret_access_key: Some("secret".to_string()),
+            endpoint_url: Some(endpoint.endpoint().to_string()),
+            enable_admin: true,
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+
+        let dry_run = server
+            .admin_site_replication_repair(Parameters(AdminSiteReplicationRepairRequest {
+                mode: "dry-run".to_string(),
+                preflight_token: None,
+                operation_id: None,
+            }))
+            .await;
+        assert!(
+            dry_run.contains("Site replication repair answered!"),
+            "{dry_run}"
+        );
+        assert!(dry_run.contains("**Status:** planned"), "{dry_run}");
+        assert!(dry_run.contains("Nothing was changed yet"), "{dry_run}");
+
+        let execute = server
+            .admin_site_replication_repair(Parameters(AdminSiteReplicationRepairRequest {
+                mode: "execute".to_string(),
+                preflight_token: Some(
+                    " token-43-characters-long-aaaaaaaaaaaaaaaaaaaaa ".to_string(),
+                ),
+                operation_id: Some("44444444-4444-4444-4444-444444444444".to_string()),
+            }))
+            .await;
+        assert!(execute.contains("**Status:** Partial"), "{execute}");
+
+        // Refusals happen before anything is signed or sent.
+        for (mode, preflight_token, operation_id, expected) in [
+            ("resume", None, None, "Unsupported repair mode"),
+            ("execute", None, None, "Execute needs a preflight token"),
+            (
+                "execute",
+                Some("  "),
+                None,
+                "Execute needs a preflight token",
+            ),
+            ("dry-run", Some("token"), None, "takes no preflight token"),
+            (
+                "dry-run",
+                None,
+                Some("44444444-4444-4444-4444-444444444444"),
+                "takes no preflight token",
+            ),
+        ] {
+            let refused = server
+                .admin_site_replication_repair(Parameters(AdminSiteReplicationRepairRequest {
+                    mode: mode.to_string(),
+                    preflight_token: preflight_token.map(str::to_string),
+                    operation_id: operation_id.map(str::to_string),
+                }))
+                .await;
+            assert!(
+                refused.contains(expected),
+                "{mode}: expected {expected} in {refused}"
+            );
+        }
+        assert_eq!(endpoint.requests().len(), 2, "nothing extra was sent");
     }
 
     #[tokio::test(flavor = "multi_thread")]

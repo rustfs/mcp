@@ -12,7 +12,7 @@
   <a href="./i18n/README.ar.md">العربية</a>
 </p>
 
-This reference documents all **108 tools** (80 S3-compatible, 28 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
+This reference documents all **114 tools** (80 S3-compatible, 34 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
 
 ## MCP Tool Safety Annotations
 
@@ -41,6 +41,7 @@ Every tool carries MCP tool annotations that clients can use to decide which cal
 - **[Admin (RustFS, behind --enable-admin)](#admin-rustfs-behind---enable-admin)** (6): [`admin_server_info`](#admin_server_info), [`admin_storage_info`](#admin_storage_info), [`admin_cluster_usage`](#admin_cluster_usage), [`admin_runtime_capabilities`](#admin_runtime_capabilities), [`admin_bucket_usage`](#admin_bucket_usage), [`admin_account_info`](#admin_account_info)
 - **[Admin IAM (RustFS, behind --enable-admin)](#admin-iam-rustfs-behind---enable-admin)** (14): [`admin_list_users`](#admin_list_users), [`admin_get_user`](#admin_get_user), [`admin_add_user`](#admin_add_user), [`admin_delete_user`](#admin_delete_user), [`admin_set_user_policy`](#admin_set_user_policy), [`admin_list_groups`](#admin_list_groups), [`admin_get_group`](#admin_get_group), [`admin_list_policies`](#admin_list_policies), [`admin_get_policy`](#admin_get_policy), [`admin_add_policy`](#admin_add_policy), [`admin_delete_policy`](#admin_delete_policy), [`admin_add_service_account`](#admin_add_service_account), [`admin_list_service_accounts`](#admin_list_service_accounts), [`admin_delete_service_account`](#admin_delete_service_account)
 - **[Admin Bucket Management (RustFS, behind --enable-admin)](#admin-bucket-management-rustfs-behind---enable-admin)** (8): [`admin_get_bucket_quota`](#admin_get_bucket_quota), [`admin_set_bucket_quota`](#admin_set_bucket_quota), [`admin_delete_bucket_quota`](#admin_delete_bucket_quota), [`admin_bucket_quota_stats`](#admin_bucket_quota_stats), [`admin_list_remote_targets`](#admin_list_remote_targets), [`admin_list_notification_targets`](#admin_list_notification_targets), [`admin_list_notification_arns`](#admin_list_notification_arns), [`admin_list_tiers`](#admin_list_tiers)
+- **[Admin Site Replication (RustFS, behind --enable-admin)](#admin-site-replication-rustfs-behind---enable-admin)** (6): [`admin_site_replication_info`](#admin_site_replication_info), [`admin_site_replication_status`](#admin_site_replication_status), [`admin_site_replication_metainfo`](#admin_site_replication_metainfo), [`admin_site_replication_repair_status`](#admin_site_replication_repair_status), [`admin_site_replication_resync`](#admin_site_replication_resync), [`admin_site_replication_repair`](#admin_site_replication_repair)
 
 ---
 
@@ -1121,7 +1122,7 @@ The session policy is checked before anything is sent. RustFS takes `Version` `2
 
 ## Admin (RustFS, behind --enable-admin)
 
-The admin tools talk to the RustFS admin API, a RustFS-only JSON surface served on the same listener as S3 under `/rustfs/admin/...`. The tools require `--enable-admin` and admin-grade credentials. Requests use SigV4 with the S3 credentials, including the session token when present, and RustFS authorizes them with admin IAM actions. The twenty-eight tools split into nineteen that read — server, cluster, and storage identity, IAM listings and lookups, service-account listings, bucket usage and quota reads, and the tier, remote-target, and notification listings — and nine that change something: users and their policies, policies, service accounts, and bucket quotas. Under `--read-only` only the nineteen reads are served.
+The admin tools talk to the RustFS admin API, a RustFS-only JSON surface served on the same listener as S3 under `/rustfs/admin/...`. The tools require `--enable-admin` and admin-grade credentials. Requests use SigV4 with the S3 credentials, including the session token when present, and RustFS authorizes them with admin IAM actions. The thirty-four tools split into twenty-three that read — server, cluster, and storage identity, IAM listings and lookups, service-account listings, bucket usage and quota reads, the tier, remote-target, and notification listings, and the site-replication queries — and eleven that change something: users and their policies, policies, service accounts, bucket quotas, and the site-replication resync and repair. Under `--read-only` only the twenty-three reads are served.
 
 Set `--endpoint-url` to the HTTP or HTTPS listener. When it includes a path prefix, the client signs the complete path it sends. Use the listener root for a proxy that strips prefixes before RustFS verifies the signature. For HTTPS, use the system trust store or set `SSL_CERT_FILE` to the PEM bundle for your private CA. The request and response body share a 60-second transport deadline. Each answer includes curated fields and up to 64 KiB of raw JSON, with a notice when the JSON is truncated.
 
@@ -1351,3 +1352,56 @@ List the ARNs of the notification targets, for use in `put_bucket_notification` 
 List the remote storage tiers configured on the server that lifecycle `Transition` rules move cold objects to (S3, MinIO, GCS, Azure, ...).
 
 **Parameters:** none
+
+## Admin Site Replication (RustFS, behind --enable-admin)
+
+Six tools query and recover the site replication of this site — the multi-site replication that mirrors buckets, IAM policies, users, groups, and ILM expiry rules between RustFS deployments. Like the other admin tools they are hidden and refused without `--enable-admin`, need admin-grade credentials and the `--endpoint-url` of the RustFS listener, and render the raw JSON alongside the curated fields. The tools address remote sites by their deployment ID; no bucket allowlist applies, since the peers and their replicated buckets are the remote topology, not buckets this server gates. The configuration and topology changes (`add`/`remove`/`edit`/`join`, peer operations, service-account rotation, and the like) are deliberately not exposed.
+
+### `admin_site_replication_info`
+
+Show the site replication configuration of this site: whether replication is enabled, this site's name, every peer site with its deployment ID and endpoint, the replication service account, and any lifecycle operation still pending (a pending removal, for instance, makes the site refuse peer operations).
+
+**Parameters:** none
+
+### `admin_site_replication_status`
+
+Show the replication status of this site against every peer: reachability, per-site metadata summaries, peer errors, and replication statistics.
+
+**Parameters:** none
+
+### `admin_site_replication_metainfo`
+
+Show the metadata the replication state carries for this site: the replicated buckets, IAM policies, users, groups, and ILM expiry rules.
+
+**Parameters:** none
+
+### `admin_site_replication_repair_status`
+
+Report the progress of one site replication repair operation, named by the operation ID a `dry-run` or `execute` answer carried.
+
+**Parameters:**
+
+- `operation_id` (string): Operation ID (a UUID) of the repair to look up
+
+### `admin_site_replication_resync`
+
+Run one resync operation against a peer site.
+
+**WARNING: `start` resynchronizes every bucket of this site into the peer — a large, repeated data transfer over the network.**
+
+**Parameters:**
+
+- `deployment_id` (string): Deployment ID of the peer site (see `admin_site_replication_info`); resyncing to this site itself is refused
+- `operation` (string): One of `start` (resynchronize every bucket of this site into the peer), `cancel` (stop an active resync), or `status` (report the current resync)
+
+The answer reports the resync state and per-bucket outcomes. A resync is refused while another one is already active on the peer.
+
+### `admin_site_replication_repair`
+
+Repair the site replication metadata of this site in two steps: call once with mode `dry-run`, which plans the repair without changing anything and answers a `preflightToken`; then call again with mode `execute` and that token to apply the plan. The execute answer names an operation ID whose progress `admin_site_replication_repair_status` reports.
+
+**Parameters:**
+
+- `mode` (string): `dry-run` (plan and receive a preflight token) or `execute` (apply the repair)
+- `preflight_token` (string, optional): Token from the dry-run answer; required for `execute`, refused by `dry-run`
+- `operation_id` (string, optional): UUID naming the execute operation, for a later `admin_site_replication_repair_status` lookup; `execute` only

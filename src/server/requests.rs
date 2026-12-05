@@ -2819,3 +2819,44 @@ pub struct AdminSetBucketQuotaRequest {
     )]
     pub quota: i64,
 }
+
+/// Request payload naming one site-replication repair operation.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminSiteReplicationRepairStatusRequest {
+    #[schemars(
+        description = "Operation ID (a UUID) of the repair to look up, as a dry-run or execute answer reported"
+    )]
+    pub operation_id: String,
+}
+
+/// Request payload for one site-replication resync operation against a peer.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminSiteReplicationResyncRequest {
+    #[schemars(
+        description = "Deployment ID of the peer site to resynchronize against (see admin_site_replication_info); resyncing to this site itself is refused"
+    )]
+    pub deployment_id: String,
+    #[schemars(
+        description = "Resync operation: 'start' resynchronizes every bucket of this site to the peer, 'cancel' stops an active resync, 'status' reports the current resync"
+    )]
+    pub operation: String,
+}
+
+/// Request payload for the site-replication repair workflow.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminSiteReplicationRepairRequest {
+    #[schemars(
+        description = "'dry-run' plans the repair and reports a preflight token without changing anything, or 'execute' repairs the metadata after a dry-run"
+    )]
+    pub mode: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Preflight token from the dry-run answer (required for 'execute'; not accepted by 'dry-run')"
+    )]
+    pub preflight_token: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional UUID naming the execute operation, for a later admin_site_replication_repair_status lookup (execute only)"
+    )]
+    pub operation_id: Option<String>,
+}

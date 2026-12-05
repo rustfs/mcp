@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Added
+
+- Six site replication admin tools behind `--enable-admin` for a new total of 114 tools. Four read the replication state of this site against its peers — `admin_site_replication_info` (configuration, peers, pending operations), `admin_site_replication_status` (per-peer reachability, summaries, and errors), `admin_site_replication_metainfo` (replicated buckets, policies, users, groups, ILM expiry rules), and `admin_site_replication_repair_status` (progress of one repair operation) — and two recover it: `admin_site_replication_resync` starts, cancels, or reports a full resync of every bucket into a peer site, and `admin_site_replication_repair` plans a metadata repair as a `dry-run` and applies it on `execute` with the preflight token that dry run answered. Configuration and topology changes (site add/remove/edit/join, peer operations, service-account rotation) stay out of the surface. Peers are addressed by deployment ID; no bucket allowlist applies, the replicated buckets being the remote topology. Under `--read-only` only the four reads are served
+
 ### Dependencies
 
 - Widen the direct `http` requirement to `1.6`, the version the AWS SDK stack already resolves to; `cargo update` and `cargo upgrade` report every other dependency current, and the lockfile is unchanged
