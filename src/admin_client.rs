@@ -360,6 +360,18 @@ impl AdminClient {
         self.request("DELETE", path_and_query, Vec::new()).await
     }
 
+    /// DELETE an admin path with a JSON body and parse the JSON answer.
+    ///
+    /// The KMS key-deletion route carries its whole request in the body: an
+    /// immediate deletion asked for in a URL would end up in shell history
+    /// and proxy logs, which is exactly why the route moved it out of the
+    /// query string.
+    pub async fn delete_json_with_body(&self, path_and_query: &str, body: &Value) -> Result<Value> {
+        let payload =
+            serde_json::to_vec(body).context("Failed to encode the admin request body")?;
+        self.request("DELETE", path_and_query, payload).await
+    }
+
     /// GET an admin path and decode the answer as UTF-8 text: the config
     /// routes answer `text/plain` directive lines rather than JSON.
     pub async fn get_text(&self, path_and_query: &str) -> Result<String> {
@@ -743,6 +755,31 @@ mod tests {
         assert_eq!(requests[0].method, "POST");
         assert_eq!(requests[0].target, "/rustfs/admin/v3/example");
         assert_eq!(requests[0].body_text(), body.to_string());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_delete_with_body_sends_and_signs_the_body() {
+        let endpoint = FakeS3::start(|_| Answer::ok(r#"{"success":true}"#));
+        let client = client(endpoint.endpoint(), None);
+        let body = serde_json::json!({ "key_id": "key-a", "force_immediate": true, "confirm_key_id": "key-a" });
+
+        let value = client
+            .delete_json_with_body("/rustfs/admin/v3/kms/keys/delete", &body)
+            .await
+            .expect("the DELETE answer parses");
+
+        assert_eq!(value["success"], true);
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert_eq!(request.method, "DELETE");
+        assert_eq!(request.target, "/rustfs/admin/v3/kms/keys/delete");
+        assert_eq!(request.body_text(), body.to_string());
+        // The signature covers the body that was sent.
+        assert_eq!(
+            request.header("x-amz-content-sha256"),
+            Some(sha256_hex(body.to_string().as_bytes()).as_str())
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

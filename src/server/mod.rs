@@ -6848,6 +6848,24 @@ impl RustfsMcpServer {
         admin.put_json(path, body).await
     }
 
+    async fn admin_post(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> anyhow::Result<serde_json::Value> {
+        let admin = self.admin()?;
+        admin.post_json(path, body).await
+    }
+
+    async fn admin_delete_with_body(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> anyhow::Result<serde_json::Value> {
+        let admin = self.admin()?;
+        admin.delete_json_with_body(path, body).await
+    }
+
     /// Render one admin read: the curated fields, then the raw JSON the
     /// backend answered with, so the caller can read anything the summary
     /// leaves out. A larger answer is cut at [`MAX_ADMIN_RAW_JSON_BYTES`]
@@ -6923,6 +6941,21 @@ impl RustfsMcpServer {
         match value.get(name) {
             Some(number) if !number.is_null() => number.to_string(),
             _ => unset.to_string(),
+        }
+    }
+
+    /// A boolean the backend reports, said in the words the tool's answer
+    /// uses, or what to say when it was not reported at all.
+    fn admin_bool_word(
+        value: &serde_json::Value,
+        name: &str,
+        when_true: &str,
+        when_false: &str,
+    ) -> String {
+        match value.get(name).and_then(|v| v.as_bool()) {
+            Some(true) => when_true.to_string(),
+            Some(false) => when_false.to_string(),
+            None => "?".to_string(),
         }
     }
 
@@ -9408,6 +9441,815 @@ impl RustfsMcpServer {
         );
         text
     }
+    #[tool(
+        description = "Admin: show the KMS service status (backend type and health, cache stats, default key ID, backend capabilities, per-node configuration fingerprints). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_kms_status(&self) -> String {
+        let value = match self.admin_get("/rustfs/admin/v3/kms/status").await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to read the KMS service status", e),
+        };
+        let cache_stats = match value.get("cache_stats") {
+            Some(stats) if !stats.is_null() => format!(
+                "{} hits, {} misses, {} entries, {} evictions",
+                Self::admin_number(stats, "hit_count", "?"),
+                Self::admin_number(stats, "miss_count", "?"),
+                Self::admin_number(stats, "entry_count", "?"),
+                Self::admin_number(stats, "eviction_count", "?"),
+            ),
+            _ => "no cache statistics reported".to_string(),
+        };
+        let fields = vec![
+            (
+                "Backend",
+                value
+                    .get("backend_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Status",
+                value
+                    .get("backend_status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Cache",
+                Self::admin_bool_word(&value, "cache_enabled", "enabled", "disabled"),
+            ),
+            (
+                "Default Key ID",
+                value
+                    .get("default_key_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("none")
+                    .to_string(),
+            ),
+            ("Cache Stats", cache_stats),
+            (
+                "Cluster Configuration",
+                match value.pointer("/cluster_config/consistent") {
+                    Some(true_value) if true_value.as_bool() == Some(true) => {
+                        "consistent across nodes".to_string()
+                    }
+                    Some(_) => "divergent across nodes".to_string(),
+                    None => "?".to_string(),
+                },
+            ),
+        ];
+        Self::admin_json_answer("KMS status retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: describe one KMS key (state, usage, description, creation and deletion dates, tags). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_kms_describe_key(
+        &self,
+        Parameters(req): Parameters<AdminKmsKeyIdRequest>,
+    ) -> String {
+        let path = format!(
+            "/rustfs/admin/v3/kms/describe-key?keyId={}",
+            urlencoding::encode(&req.key_id)
+        );
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to describe the KMS key '{}'", req.key_id),
+                    e,
+                );
+            }
+        };
+        let fields = Self::kms_key_metadata_fields(&req.key_id, value.get("key_metadata"));
+        Self::admin_json_answer("KMS key described!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: show one KMS key's status (enabled, disabled, or pending deletion, with its usage and dates) - the health check for a single key. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_kms_key_status(
+        &self,
+        Parameters(req): Parameters<AdminKmsKeyIdRequest>,
+    ) -> String {
+        let path = format!(
+            "/rustfs/admin/v3/kms/key/status?keyId={}",
+            urlencoding::encode(&req.key_id)
+        );
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to read the status of the KMS key '{}'", req.key_id),
+                    e,
+                );
+            }
+        };
+        let fields = Self::kms_key_metadata_fields(&req.key_id, value.get("key_metadata"));
+        Self::admin_json_answer("KMS key status retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: list the KMS keys with their status, usage, and version, optionally filtered by status or usage and paged - a truncated page carries a next_marker to resume from. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_list_kms_keys(
+        &self,
+        Parameters(req): Parameters<AdminKmsListKeysRequest>,
+    ) -> String {
+        let status = match req.status.as_deref() {
+            Some(value) => match kms_filter("status", value, &KMS_KEY_STATUS_FILTERS) {
+                Ok(status) => Some(status),
+                Err(message) => {
+                    return Self::admin_error(
+                        "Invalid KMS key status filter",
+                        anyhow::anyhow!(message),
+                    );
+                }
+            },
+            None => None,
+        };
+        let usage = match req.usage.as_deref() {
+            Some(value) => match kms_filter("usage", value, &KMS_KEY_USAGE_FILTERS) {
+                Ok(usage) => Some(usage),
+                Err(message) => {
+                    return Self::admin_error(
+                        "Invalid KMS key usage filter",
+                        anyhow::anyhow!(message),
+                    );
+                }
+            },
+            None => None,
+        };
+
+        let mut query = Vec::new();
+        if let Some(limit) = req.limit {
+            query.push(format!("limit={limit}"));
+        }
+        if let Some(marker) = req.marker.as_deref().filter(|marker| !marker.is_empty()) {
+            query.push(format!("marker={}", urlencoding::encode(marker)));
+        }
+        if let Some(status) = status {
+            query.push(format!("status={status}"));
+        }
+        if let Some(usage) = usage {
+            query.push(format!("usage={usage}"));
+        }
+        let path = if query.is_empty() {
+            "/rustfs/admin/v3/kms/keys".to_string()
+        } else {
+            format!("/rustfs/admin/v3/kms/keys?{}", query.join("&"))
+        };
+
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to list the KMS keys", e),
+        };
+
+        let mut lines = String::new();
+        if let Some(keys) = value.get("keys").and_then(|v| v.as_array()) {
+            for key in keys {
+                let id = key.get("key_id").and_then(|v| v.as_str()).unwrap_or("?");
+                let status = key.get("status").and_then(|v| v.as_str()).unwrap_or("?");
+                let usage = key.get("usage").and_then(|v| v.as_str()).unwrap_or("?");
+                let version = Self::admin_number(key, "version", "?");
+                lines.push_str(&format!("• {id}: {status}, {usage}, version {version}\n"));
+            }
+        }
+        let fields = vec![
+            (
+                "Keys",
+                value
+                    .get("keys")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len().to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Truncated",
+                Self::admin_bool_word(
+                    &value,
+                    "truncated",
+                    "yes (page again with next_marker)",
+                    "no",
+                ),
+            ),
+            (
+                "Next Marker",
+                value
+                    .get("next_marker")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("none")
+                    .to_string(),
+            ),
+        ];
+        let mut text = Self::admin_json_answer("KMS keys listed!", fields, &value);
+        if !lines.is_empty() {
+            text.push_str(&format!("\n**Keys:**\n{lines}"));
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: read one KMS key's full metadata by ID, optionally with the configuration that still points at it (bucket default encryption settings, service default key) so a deletion's blast radius can be inspected without scheduling one. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_get_kms_key(
+        &self,
+        Parameters(req): Parameters<AdminKmsGetKeyRequest>,
+    ) -> String {
+        let mut path = format!(
+            "/rustfs/admin/v3/kms/keys/{}",
+            urlencoding::encode(&req.key_id)
+        );
+        if req.include_impact.unwrap_or(false) {
+            path.push_str("?impact=true");
+        }
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to read the KMS key '{}'", req.key_id),
+                    e,
+                );
+            }
+        };
+        let mut fields = Self::kms_key_metadata_fields(&req.key_id, value.get("key_metadata"));
+        fields.push((
+            "Configuration Impact",
+            match value.get("impact") {
+                Some(impact) if !impact.is_null() => format!(
+                    "{} reference(s) found, completeness: {} - see the raw JSON below",
+                    impact
+                        .get("references")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.len())
+                        .unwrap_or(0),
+                    impact
+                        .get("completeness")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("?"),
+                ),
+                _ => "not collected (pass include_impact=true to collect it)".to_string(),
+            },
+        ));
+        Self::admin_json_answer("KMS key retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: create a KMS key with an optional name, usage (EncryptDecrypt or SignVerify), description, and tags; the response carries the key ID every other admin_kms_* tool refers to. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = false)
+    )]
+    pub async fn admin_kms_create_key(
+        &self,
+        Parameters(req): Parameters<AdminKmsCreateKeyRequest>,
+    ) -> String {
+        let key_usage = match req.key_usage.as_deref() {
+            Some(value) => match kms_filter("key_usage", value, &KMS_KEY_USAGE_FILTERS) {
+                Ok(usage) => usage,
+                Err(message) => {
+                    return Self::admin_error("Invalid KMS key usage", anyhow::anyhow!(message));
+                }
+            },
+            None => "EncryptDecrypt".to_string(),
+        };
+        let mut tags = req.tags.unwrap_or_default();
+        if let Some(name) = &req.name {
+            match tags.get("name") {
+                // The backend refuses a create whose two names disagree;
+                // catching it here keeps the refusal before any request.
+                Some(existing) if existing != name => {
+                    return format!(
+                        "❌ **Conflicting key names**\n\n\
+                         The `name` argument ('{name}') and the `name` tag ('{existing}') \
+                         differ - agree them and try again.\n"
+                    );
+                }
+                _ => {
+                    tags.insert("name".to_string(), name.clone());
+                }
+            }
+        }
+        let body = serde_json::json!({
+            "key_usage": key_usage,
+            "description": req.description,
+            "tags": tags,
+        });
+        let value = match self
+            .admin_post("/rustfs/admin/v3/kms/create-key", &body)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to create the KMS key", e),
+        };
+        let fields = vec![
+            (
+                "Key ID",
+                value
+                    .get("key_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            ("Key Usage", key_usage),
+            (
+                "Description",
+                req.description.as_deref().unwrap_or("none").to_string(),
+            ),
+            (
+                "Name",
+                req.name
+                    .as_deref()
+                    .unwrap_or("none (random ID only)")
+                    .to_string(),
+            ),
+        ];
+        let mut text = Self::admin_json_answer("KMS key created!", fields, &value);
+        text.push_str(
+            "\nℹ️ **Note:** Store the key ID: bucket default encryption, SSE-KMS writes, \
+             and the other admin_kms_* tools refer to the key by it. A repeat call creates \
+             a different key, it does not update this one.\n",
+        );
+        text
+    }
+
+    #[tool(
+        description = "Admin: derive a data encryption key from a KMS key (specs: Aes256, Aes128, ChaCha20) and receive its plaintext - for diagnosis of envelope-encryption setups only. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = false)
+    )]
+    pub async fn admin_kms_generate_data_key(
+        &self,
+        Parameters(req): Parameters<AdminKmsGenerateDataKeyRequest>,
+    ) -> String {
+        let key_spec = match kms_filter("key_spec", &req.key_spec, &KMS_KEY_SPEC_FILTERS) {
+            Ok(key_spec) => key_spec,
+            Err(message) => {
+                return Self::admin_error("Invalid KMS key spec", anyhow::anyhow!(message));
+            }
+        };
+        let body = serde_json::json!({
+            "key_id": req.key_id,
+            "key_spec": key_spec,
+            "encryption_context": req.encryption_context,
+        });
+        let value = match self
+            .admin_post("/rustfs/admin/v3/kms/generate-data-key", &body)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to generate a data key under the KMS key '{}'",
+                        req.key_id
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            (
+                "Key ID",
+                value
+                    .get("key_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&req.key_id)
+                    .to_string(),
+            ),
+            ("Key Spec", key_spec),
+            (
+                "Plaintext Data Key (base64)",
+                value
+                    .get("plaintext_key")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Ciphertext Blob (base64)",
+                value
+                    .get("ciphertext_blob")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+        ];
+        let mut text = Self::admin_json_answer("Data key generated!", fields, &value);
+        text.push_str(
+            "\n⚠️ **WARNING:** The plaintext data key above decrypts everything it encrypts. \
+             It is carried in this answer, so it survives in the MCP conversation, its logs, \
+             and any transcript that records it - encrypt your data with it in memory and \
+             discard it, store only the ciphertext blob next to the data, and never send the \
+             plaintext key anywhere the ciphertext itself travels. This tool relays the key \
+             in memory only; it writes nothing to disk.\n",
+        );
+        text
+    }
+
+    #[tool(
+        description = "Admin: schedule KMS key deletion by default (cancellable during the waiting window). Immediate deletion requires an already pending deletion, server-side opt-in (RUSTFS_KMS_ALLOW_IMMEDIATE_DELETION=true), no remaining configuration references, and confirm_key_id matching key_id exactly. It permanently destroys the key material. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_kms_delete_key(
+        &self,
+        Parameters(req): Parameters<AdminKmsDeleteKeyRequest>,
+    ) -> String {
+        let force_immediate = req.force_immediate.unwrap_or(false);
+        if force_immediate && req.confirm_key_id.as_deref() != Some(req.key_id.as_str()) {
+            return format!(
+                "❌ **Immediate deletion needs an exact confirmation**\n\n\
+                 Set confirm_key_id to the key's ID ('{}') to confirm destroying its key \
+                 material now - every object encrypted under it becomes undecryptable, and \
+                 nothing brings the material back. Omit force_immediate to schedule the \
+                 deletion instead.\n",
+                req.key_id
+            );
+        }
+        let body = serde_json::json!({
+            "key_id": req.key_id,
+            "pending_window_in_days": req.pending_window_in_days,
+            "force_immediate": force_immediate.then_some(true),
+            "confirm_key_id": force_immediate.then(|| req.confirm_key_id.clone()),
+        });
+        let value = match self
+            .admin_delete_with_body("/rustfs/admin/v3/kms/keys/delete", &body)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to delete the KMS key '{}'", req.key_id),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            (
+                "Key ID",
+                value
+                    .get("key_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&req.key_id)
+                    .to_string(),
+            ),
+            (
+                "Outcome",
+                value
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Deletion Date",
+                value
+                    .get("deletion_date")
+                    .filter(|v| !v.is_null())
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| {
+                        if force_immediate {
+                            "immediate".to_string()
+                        } else {
+                            "none yet".to_string()
+                        }
+                    }),
+            ),
+            (
+                "References Still Pointing At The Key",
+                Self::kms_impact_summary(&value),
+            ),
+        ];
+        let mut text = Self::admin_json_answer("KMS key deletion processed!", fields, &value);
+        if force_immediate {
+            text.push_str(
+                "\n⚠️ **WARNING:** The key material was destroyed immediately: every object \
+                 encrypted under this key is now permanently undecryptable.\n",
+            );
+        } else {
+            text.push_str(
+                "\nℹ️ **Note:** The deletion is scheduled, not done: the key stays unusable \
+                 for new encryption but the material is only destroyed once the waiting \
+                 window ends. admin_kms_cancel_key_deletion brings it back until then - \
+                 and the references listed above keep the deletion worker from destroying \
+                 the material while they remain.\n",
+            );
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: cancel the scheduled deletion of a KMS key, restoring it to active use before its waiting window ends. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_kms_cancel_key_deletion(
+        &self,
+        Parameters(req): Parameters<AdminKmsKeyIdRequest>,
+    ) -> String {
+        self.kms_key_state_write(
+            "/rustfs/admin/v3/kms/keys/cancel-deletion",
+            "KMS key deletion cancelled!",
+            "Failed to cancel the deletion of the KMS key",
+            &req.key_id,
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Admin: enable a disabled KMS key so new encryption can use it again. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_kms_enable_key(
+        &self,
+        Parameters(req): Parameters<AdminKmsKeyIdRequest>,
+    ) -> String {
+        self.kms_key_state_write(
+            "/rustfs/admin/v3/kms/keys/enable",
+            "KMS key enabled!",
+            "Failed to enable the KMS key",
+            &req.key_id,
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Admin: disable a KMS key so new encryption cannot use it; existing data stays decryptable. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_kms_disable_key(
+        &self,
+        Parameters(req): Parameters<AdminKmsKeyIdRequest>,
+    ) -> String {
+        self.kms_key_state_write(
+            "/rustfs/admin/v3/kms/keys/disable",
+            "KMS key disabled!",
+            "Failed to disable the KMS key",
+            &req.key_id,
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Admin: rotate a KMS key. Each successful call advances the key version, so retries can rotate it again. Backends without rotation support refuse the request (the local backend cannot rotate). Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = false)
+    )]
+    pub async fn admin_kms_rotate_key(
+        &self,
+        Parameters(req): Parameters<AdminKmsKeyIdRequest>,
+    ) -> String {
+        self.kms_key_state_write(
+            "/rustfs/admin/v3/kms/keys/rotate",
+            "KMS key rotated!",
+            "Failed to rotate the KMS key",
+            &req.key_id,
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Admin: add or overwrite tags on a KMS key; tags outside the call are left untouched, and the reserved `name` tag cannot be rewritten. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_kms_tag_key(
+        &self,
+        Parameters(req): Parameters<AdminKmsTagKeyRequest>,
+    ) -> String {
+        let body = serde_json::json!({ "key_id": req.key_id, "tags": req.tags });
+        let value = match self
+            .admin_post("/rustfs/admin/v3/kms/keys/tag", &body)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to tag the KMS key '{}'", req.key_id),
+                    e,
+                );
+            }
+        };
+        let mut lines = String::new();
+        // The BTreeMap iterates in key order, so the listing is stable.
+        for (key, tag_value) in &req.tags {
+            lines.push_str(&format!("• {key} = {tag_value}\n"));
+        }
+        let fields = vec![
+            (
+                "Key ID",
+                value
+                    .get("key_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&req.key_id)
+                    .to_string(),
+            ),
+            ("Tags Set", req.tags.len().to_string()),
+        ];
+        let mut text = Self::admin_json_answer("KMS key tags updated!", fields, &value);
+        if !lines.is_empty() {
+            text.push_str(&format!("\n**Tags:**\n{lines}"));
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: remove tags from a KMS key by their keys; keys that are not set are ignored, and the reserved `name` tag cannot be removed. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_kms_untag_key(
+        &self,
+        Parameters(req): Parameters<AdminKmsUntagKeyRequest>,
+    ) -> String {
+        let body = serde_json::json!({ "key_id": req.key_id, "tag_keys": req.tag_keys });
+        let value = match self
+            .admin_post("/rustfs/admin/v3/kms/keys/untag", &body)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to remove tags from the KMS key '{}'", req.key_id),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            (
+                "Key ID",
+                value
+                    .get("key_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&req.key_id)
+                    .to_string(),
+            ),
+            ("Tag Keys Removed", req.tag_keys.join(", ")),
+        ];
+        Self::admin_json_answer("KMS key tags removed!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: replace a KMS key's description; an empty description clears the stored one. This changes only the label, never the key's material or state. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_kms_update_key_description(
+        &self,
+        Parameters(req): Parameters<AdminKmsUpdateKeyDescriptionRequest>,
+    ) -> String {
+        let body = serde_json::json!({ "key_id": req.key_id, "description": req.description });
+        let value = match self
+            .admin_post("/rustfs/admin/v3/kms/keys/update-description", &body)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to update the description of the KMS key '{}'",
+                        req.key_id
+                    ),
+                    e,
+                );
+            }
+        };
+        let mut fields = vec![
+            (
+                "Key ID",
+                value
+                    .get("key_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&req.key_id)
+                    .to_string(),
+            ),
+            (
+                "Description",
+                if req.description.is_empty() {
+                    "cleared".to_string()
+                } else {
+                    req.description.clone()
+                },
+            ),
+        ];
+        if let Some(metadata) = value.get("key_metadata").filter(|m| !m.is_null()) {
+            fields.push((
+                "State",
+                metadata
+                    .get("key_state")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ));
+        }
+        Self::admin_json_answer("KMS key description updated!", fields, &value)
+    }
+
+    /// POST one `{key_id}` body to a key-state route and render the common
+    /// `{success, message, key_id, key_metadata}` answer: cancel-deletion,
+    /// enable, disable, and rotate differ only in their route and wording.
+    async fn kms_key_state_write(
+        &self,
+        path: &str,
+        title: &str,
+        error_label: &str,
+        key_id: &str,
+    ) -> String {
+        let body = serde_json::json!({ "key_id": key_id });
+        let value = match self.admin_post(path, &body).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(&format!("{error_label} '{key_id}'"), e);
+            }
+        };
+        let mut fields = vec![
+            (
+                "Key ID",
+                value
+                    .get("key_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(key_id)
+                    .to_string(),
+            ),
+            (
+                "Outcome",
+                value
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+        ];
+        if let Some(metadata) = value.get("key_metadata").filter(|m| !m.is_null()) {
+            fields.push((
+                "State",
+                metadata
+                    .get("key_state")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ));
+        }
+        Self::admin_json_answer(title, fields, &value)
+    }
+
+    /// The curated fields of a KMS `key_metadata` object: the state, usage,
+    /// description, and dates the lifecycle tools change or report.
+    fn kms_key_metadata_fields(
+        key_id: &str,
+        metadata: Option<&serde_json::Value>,
+    ) -> Vec<(&'static str, String)> {
+        let Some(metadata) = metadata.filter(|m| !m.is_null()) else {
+            return vec![
+                ("Key ID", key_id.to_string()),
+                ("Metadata", "not reported".to_string()),
+            ];
+        };
+        let text = |name: &str, unset: &str| -> String {
+            metadata
+                .get(name)
+                .map(|value| {
+                    value
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| value.to_string())
+                })
+                .unwrap_or_else(|| unset.to_string())
+        };
+        vec![
+            (
+                "Key ID",
+                metadata
+                    .get("key_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(key_id)
+                    .to_string(),
+            ),
+            ("State", text("key_state", "?")),
+            ("Usage", text("key_usage", "?")),
+            ("Description", text("description", "none")),
+            ("Created At", text("creation_date", "?")),
+            ("Deletion Date", text("deletion_date", "none")),
+            ("Origin", text("origin", "?")),
+        ]
+    }
+
+    /// How many configuration references a delete or describe answer
+    /// reported, and how far the collection could be trusted.
+    fn kms_impact_summary(value: &serde_json::Value) -> String {
+        match value.get("impact") {
+            Some(impact) if !impact.is_null() => format!(
+                "{} reference(s), completeness: {}",
+                impact
+                    .get("references")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0),
+                impact
+                    .get("completeness")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?"),
+            ),
+            _ => "not reported".to_string(),
+        }
+    }
 }
 
 /// Whether one config component — a subsystem, a target, or a key — is
@@ -9449,6 +10291,46 @@ fn users_count(value: &serde_json::Value) -> String {
         .as_object()
         .map(|o| o.len().to_string())
         .unwrap_or_else(|| "?".into())
+}
+
+/// Status values a KMS key listing's `status` filter may name, spelled as
+/// the answers spell them.
+const KMS_KEY_STATUS_FILTERS: [&str; 4] = ["Active", "Disabled", "PendingDeletion", "Deleted"];
+
+/// Usage values a KMS key listing's `usage` filter and a create call's
+/// `key_usage` may name.
+const KMS_KEY_USAGE_FILTERS: [&str; 2] = ["EncryptDecrypt", "SignVerify"];
+
+/// Data key specifications `admin_kms_generate_data_key` accepts.
+const KMS_KEY_SPEC_FILTERS: [&str; 3] = ["Aes256", "Aes128", "ChaCha20"];
+
+/// Fold a filter value the way the admin API does before comparing: casing
+/// and the `_`/`-` separators its spellings never carry do not change which
+/// value a caller means (`AES_256` and `Aes256` name the same spec).
+fn kms_canonical(value: &str) -> String {
+    value
+        .chars()
+        .filter(|character| !matches!(character, '_' | '-'))
+        .map(|character| character.to_ascii_lowercase())
+        .collect()
+}
+
+/// Read one KMS call's enum-like string against the spellings the backend
+/// accepts, and name the accepted spelling to send. A value that names none
+/// is refused before a request is signed - the backend would answer an
+/// opaque "invalid JSON" for it.
+fn kms_filter(name: &str, value: &str, accepted: &[&str]) -> Result<String, String> {
+    let wanted = kms_canonical(value);
+    accepted
+        .iter()
+        .find(|spelling| kms_canonical(spelling) == wanted)
+        .map(|spelling| (*spelling).to_string())
+        .ok_or_else(|| {
+            format!(
+                "invalid value for '{name}': expected one of {}, got '{value}'",
+                accepted.join(", ")
+            )
+        })
 }
 
 /// The number of groups a list answer carries.
@@ -9883,7 +10765,7 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 132);
+        assert_eq!(router.list_all().len(), 147);
 
         // The credential-minting tools are not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
@@ -9919,6 +10801,11 @@ mod tests {
             "admin_list_notification_targets",
             "admin_list_notification_arns",
             "admin_list_tiers",
+            "admin_kms_status",
+            "admin_kms_describe_key",
+            "admin_kms_key_status",
+            "admin_list_kms_keys",
+            "admin_get_kms_key",
             "admin_get_config_kv",
             "admin_help_config_kv",
             "admin_list_config_history",
@@ -10625,6 +11512,99 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    #[test]
+    fn test_admin_kms_rotation_is_not_idempotent() {
+        assert_eq!(
+            hints("admin_kms_rotate_key"),
+            (None, Some(true), Some(false))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_kms_delete_key_requires_exact_confirmation() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|_| {
+            Answer::ok(r#"{"success":true,"key_id":"key-a","message":"key deleted"}"#)
+        });
+        let server = admin_server(&endpoint).await;
+
+        for request in [
+            serde_json::json!({"key_id": "key-a", "force_immediate": true}),
+            serde_json::json!({
+                "key_id": "key-a",
+                "force_immediate": true,
+                "confirm_key_id": "key-b",
+            }),
+        ] {
+            let output = server
+                .admin_kms_delete_key(Parameters(serde_json::from_value(request).unwrap()))
+                .await;
+            assert!(
+                output.contains("Immediate deletion needs an exact confirmation"),
+                "{output}"
+            );
+            assert!(endpoint.requests().is_empty(), "refusal must stay local");
+        }
+
+        let output = server
+            .admin_kms_delete_key(Parameters(AdminKmsDeleteKeyRequest {
+                key_id: "key-a".into(),
+                pending_window_in_days: None,
+                force_immediate: Some(true),
+                confirm_key_id: Some("key-a".into()),
+            }))
+            .await;
+        assert!(output.contains("key deleted"), "{output}");
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "DELETE");
+        assert_eq!(requests[0].target, "/rustfs/admin/v3/kms/keys/delete");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&requests[0].body).unwrap(),
+            serde_json::json!({
+                "key_id": "key-a",
+                "pending_window_in_days": null,
+                "force_immediate": true,
+                "confirm_key_id": "key-a",
+            })
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_kms_delete_key_schedules_deletion_by_default() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|_| {
+            Answer::ok(
+                r#"{"success":true,"key_id":"key-a","message":"scheduled",
+                     "deletion_date":"2026-12-20T00:00:00Z"}"#,
+            )
+        });
+        let server = admin_server(&endpoint).await;
+        let request = serde_json::from_value(serde_json::json!({
+            "key_id": "key-a",
+            "pending_window_in_days": 14,
+        }))
+        .unwrap();
+        let output = server.admin_kms_delete_key(Parameters(request)).await;
+        assert!(output.contains("**Outcome:** scheduled"), "{output}");
+        assert!(output.contains("2026-12-20T00:00:00Z"), "{output}");
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "DELETE");
+        assert_eq!(requests[0].target, "/rustfs/admin/v3/kms/keys/delete");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&requests[0].body).unwrap(),
+            serde_json::json!({
+                "key_id": "key-a",
+                "pending_window_in_days": 14,
+                "force_immediate": null,
+                "confirm_key_id": null,
+            })
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

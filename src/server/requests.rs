@@ -3257,3 +3257,139 @@ pub struct AdminSetConfigRequest {
     )]
     pub config: String,
 }
+
+/// Request payload naming one KMS key by its ID or ARN.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminKmsKeyIdRequest {
+    #[schemars(
+        description = "ID or ARN of the KMS key, e.g. as admin_list_kms_keys or admin_kms_create_key reported it"
+    )]
+    pub key_id: String,
+}
+
+/// Request payload for reading one KMS key's metadata.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminKmsGetKeyRequest {
+    #[schemars(description = "ID or ARN of the KMS key")]
+    pub key_id: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Also collect the configuration that still points at the key (bucket default encryption settings, service default key) so the blast radius of a deletion can be read off (default: false)"
+    )]
+    pub include_impact: Option<bool>,
+}
+
+/// Request payload for listing KMS keys.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminKmsListKeysRequest {
+    #[serde(default)]
+    #[schemars(
+        description = "Optional page size; the backend applies its own default and cap when omitted"
+    )]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional marker to resume a listing from the next_marker of a truncated page"
+    )]
+    pub marker: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional status filter: Active, Disabled, PendingDeletion, or Deleted"
+    )]
+    pub status: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional usage filter: EncryptDecrypt or SignVerify")]
+    pub usage: Option<String>,
+}
+
+/// Request payload for creating a KMS key.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminKmsCreateKeyRequest {
+    #[serde(default)]
+    #[schemars(
+        description = "Optional name for the key, stored as its reserved `name` tag; a random ID is generated when omitted"
+    )]
+    pub name: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "What the key may be used for: EncryptDecrypt (default) or SignVerify"
+    )]
+    pub key_usage: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional description of the key")]
+    pub description: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional tags as a JSON object of key/value pairs; a `name` entry must agree with `name`"
+    )]
+    pub tags: Option<std::collections::BTreeMap<String, String>>,
+}
+
+/// Request payload for deriving a data encryption key from a KMS key.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminKmsGenerateDataKeyRequest {
+    #[schemars(description = "ID or ARN of the KMS key to derive the data key from")]
+    pub key_id: String,
+    #[schemars(
+        description = "Data key specification: Aes256 (32 bytes), Aes128 (16 bytes), or ChaCha20 (32 bytes)"
+    )]
+    pub key_spec: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional encryption context as a JSON object of key/value pairs, cryptographically bound to the ciphertext"
+    )]
+    pub encryption_context: Option<std::collections::BTreeMap<String, String>>,
+}
+
+/// Request payload for deleting (scheduling the deletion of) a KMS key.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminKmsDeleteKeyRequest {
+    #[schemars(description = "ID or ARN of the KMS key to delete")]
+    pub key_id: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional waiting window in days before the key material is destroyed (the backend applies its default when omitted)"
+    )]
+    pub pending_window_in_days: Option<u32>,
+    #[serde(default)]
+    #[schemars(
+        description = "Permanently destroy a key already pending deletion. Requires RUSTFS_KMS_ALLOW_IMMEDIATE_DELETION=true on the server, no remaining configuration references, and confirm_key_id matching key_id exactly"
+    )]
+    pub force_immediate: Option<bool>,
+    #[serde(default)]
+    #[schemars(
+        description = "Echo of key_id, required when force_immediate is true; the backend refuses an immediate deletion whose echo does not match"
+    )]
+    pub confirm_key_id: Option<String>,
+}
+
+/// Request payload for replacing a KMS key's description.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminKmsUpdateKeyDescriptionRequest {
+    #[schemars(description = "ID or ARN of the KMS key")]
+    pub key_id: String,
+    #[schemars(description = "New description; an empty string clears the stored one")]
+    pub description: String,
+}
+
+/// Request payload for adding or overwriting KMS key tags.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminKmsTagKeyRequest {
+    #[schemars(description = "ID or ARN of the KMS key")]
+    pub key_id: String,
+    #[schemars(
+        description = "Tags to add or overwrite as a JSON object of key/value pairs; tags outside it are left untouched, and the reserved `name` tag cannot be rewritten"
+    )]
+    pub tags: std::collections::BTreeMap<String, String>,
+}
+
+/// Request payload for removing KMS key tags.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminKmsUntagKeyRequest {
+    #[schemars(description = "ID or ARN of the KMS key")]
+    pub key_id: String,
+    #[schemars(
+        description = "Tag keys to remove; keys that are not set are ignored, and the reserved `name` tag cannot be removed"
+    )]
+    pub tag_keys: Vec<String>,
+}
