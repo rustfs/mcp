@@ -1,4 +1,4 @@
-# RustFS MCP Server — Complete Tools Reference (108 Tools)
+# RustFS MCP Server — Complete Tools Reference (123 Tools)
 
 <p>
   <a href="../README.md">← Back to README (English)</a> ·
@@ -12,7 +12,7 @@
   <a href="./i18n/README.ar.md">العربية</a>
 </p>
 
-This reference documents all **108 tools** (80 S3-compatible, 28 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
+This reference documents all **123 tools** (80 S3-compatible, 43 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
 
 ## MCP Tool Safety Annotations
 
@@ -41,6 +41,7 @@ Every tool carries MCP tool annotations that clients can use to decide which cal
 - **[Admin (RustFS, behind --enable-admin)](#admin-rustfs-behind---enable-admin)** (6): [`admin_server_info`](#admin_server_info), [`admin_storage_info`](#admin_storage_info), [`admin_cluster_usage`](#admin_cluster_usage), [`admin_runtime_capabilities`](#admin_runtime_capabilities), [`admin_bucket_usage`](#admin_bucket_usage), [`admin_account_info`](#admin_account_info)
 - **[Admin IAM (RustFS, behind --enable-admin)](#admin-iam-rustfs-behind---enable-admin)** (14): [`admin_list_users`](#admin_list_users), [`admin_get_user`](#admin_get_user), [`admin_add_user`](#admin_add_user), [`admin_delete_user`](#admin_delete_user), [`admin_set_user_policy`](#admin_set_user_policy), [`admin_list_groups`](#admin_list_groups), [`admin_get_group`](#admin_get_group), [`admin_list_policies`](#admin_list_policies), [`admin_get_policy`](#admin_get_policy), [`admin_add_policy`](#admin_add_policy), [`admin_delete_policy`](#admin_delete_policy), [`admin_add_service_account`](#admin_add_service_account), [`admin_list_service_accounts`](#admin_list_service_accounts), [`admin_delete_service_account`](#admin_delete_service_account)
 - **[Admin Bucket Management (RustFS, behind --enable-admin)](#admin-bucket-management-rustfs-behind---enable-admin)** (8): [`admin_get_bucket_quota`](#admin_get_bucket_quota), [`admin_set_bucket_quota`](#admin_set_bucket_quota), [`admin_delete_bucket_quota`](#admin_delete_bucket_quota), [`admin_bucket_quota_stats`](#admin_bucket_quota_stats), [`admin_list_remote_targets`](#admin_list_remote_targets), [`admin_list_notification_targets`](#admin_list_notification_targets), [`admin_list_notification_arns`](#admin_list_notification_arns), [`admin_list_tiers`](#admin_list_tiers)
+- **[Admin KMS (RustFS, behind --enable-admin)](#admin-kms-rustfs-behind---enable-admin)** (15): [`admin_kms_status`](#admin_kms_status), [`admin_kms_describe_key`](#admin_kms_describe_key), [`admin_kms_key_status`](#admin_kms_key_status), [`admin_list_kms_keys`](#admin_list_kms_keys), [`admin_get_kms_key`](#admin_get_kms_key), [`admin_kms_create_key`](#admin_kms_create_key), [`admin_kms_generate_data_key`](#admin_kms_generate_data_key), [`admin_kms_delete_key`](#admin_kms_delete_key), [`admin_kms_cancel_key_deletion`](#admin_kms_cancel_key_deletion), [`admin_kms_enable_key`](#admin_kms_enable_key), [`admin_kms_disable_key`](#admin_kms_disable_key), [`admin_kms_rotate_key`](#admin_kms_rotate_key), [`admin_kms_tag_key`](#admin_kms_tag_key), [`admin_kms_untag_key`](#admin_kms_untag_key), [`admin_kms_update_key_description`](#admin_kms_update_key_description)
 
 ---
 
@@ -1121,7 +1122,7 @@ The session policy is checked before anything is sent. RustFS takes `Version` `2
 
 ## Admin (RustFS, behind --enable-admin)
 
-The admin tools talk to the RustFS admin API, a RustFS-only JSON surface served on the same listener as S3 under `/rustfs/admin/...`. The tools require `--enable-admin` and admin-grade credentials. Requests use SigV4 with the S3 credentials, including the session token when present, and RustFS authorizes them with admin IAM actions. The twenty-eight tools split into nineteen that read — server, cluster, and storage identity, IAM listings and lookups, service-account listings, bucket usage and quota reads, and the tier, remote-target, and notification listings — and nine that change something: users and their policies, policies, service accounts, and bucket quotas. Under `--read-only` only the nineteen reads are served.
+The admin tools talk to the RustFS admin API, a RustFS-only JSON surface served on the same listener as S3 under `/rustfs/admin/...`. The tools require `--enable-admin` and admin-grade credentials. Requests use SigV4 with the S3 credentials, including the session token when present, and RustFS authorizes them with admin IAM actions. The forty-three tools split into twenty-four that read — server, cluster, and storage identity, IAM listings and lookups, service-account listings, bucket usage and quota reads, the tier, remote-target, and notification listings, and the KMS service and key reads — and nineteen that change something: users and their policies, policies, service accounts, bucket quotas, and the KMS key lifecycle, tagging, and data-key operations. Under `--read-only` only the twenty-four reads are served.
 
 Set `--endpoint-url` to the HTTP or HTTPS listener. When it includes a path prefix, the client signs the complete path it sends. Use the listener root for a proxy that strips prefixes before RustFS verifies the signature. For HTTPS, use the system trust store or set `SSL_CERT_FILE` to the PEM bundle for your private CA. The request and response body share a 60-second transport deadline. Each answer includes curated fields and up to 64 KiB of raw JSON, with a notice when the JSON is truncated.
 
@@ -1351,3 +1352,147 @@ List the ARNs of the notification targets, for use in `put_bucket_notification` 
 List the remote storage tiers configured on the server that lifecycle `Transition` rules move cold objects to (S3, MinIO, GCS, Azure, ...).
 
 **Parameters:** none
+---
+
+## Admin KMS (RustFS, behind --enable-admin)
+
+Fifteen tools manage KMS keys through the RustFS admin API: the service status, key reads, and the key lifecycle (create, enable, disable, rotate, delete, cancel a deletion), tagging, and data-key derivation. Like the other admin tools they are hidden and refused without `--enable-admin`, need admin-grade credentials and the `--endpoint-url` of the RustFS listener, and render the raw JSON alongside the curated fields. Five read and ten change something; under `--read-only` only the reads are served. Filter values (`status`, `usage`, `key_usage`, `key_spec`) are checked against the spellings the backend accepts before a request is signed.
+
+The service-level KMS operations — `backup`, `restore`, `rekey`, `configure`, `start`/`stop`, `reconfigure`, `reload`, `clear-cache`, `config`, and `service-status` — are deliberately not exposed: they are cluster maintenance, not key management.
+
+### `admin_kms_status`
+
+Show the KMS service status: backend type and health, cache statistics, default key ID, backend capabilities, and the per-node configuration fingerprints (a node that missed a configuration change reads as divergent).
+
+**Parameters:** none
+
+### `admin_kms_describe_key`
+
+Describe one KMS key: state, usage, description, creation and deletion dates, and tags.
+
+**Parameters:**
+
+- `key_id` (string): ID or ARN of the KMS key
+
+### `admin_kms_key_status`
+
+Show one KMS key's status — enabled, disabled, or pending deletion, with its usage and dates. The health check for a single key.
+
+**Parameters:**
+
+- `key_id` (string): ID or ARN of the KMS key
+
+### `admin_list_kms_keys`
+
+List the KMS keys with their status, usage, and version, optionally filtered and paged. A truncated page carries a `next_marker` to resume from; the backend applies its own page cap.
+
+**Parameters:**
+
+- `limit` (number, optional): Page size
+- `marker` (string, optional): Resume a listing from the `next_marker` of a truncated page
+- `status` (string, optional): Filter by status: `Active`, `Disabled`, `PendingDeletion`, or `Deleted`
+- `usage` (string, optional): Filter by usage: `EncryptDecrypt` or `SignVerify`
+
+### `admin_get_kms_key`
+
+Read one KMS key's full metadata by ID, optionally with the configuration that still points at it (bucket default encryption settings, the service default key), so a deletion's blast radius can be inspected without scheduling one first.
+
+**Parameters:**
+
+- `key_id` (string): ID or ARN of the KMS key
+- `include_impact` (boolean, optional): Also collect the references to the key (default false)
+
+### `admin_kms_create_key`
+
+Create a KMS key with an optional name, usage, description, and tags; the response carries the key ID every other admin KMS tool refers to. A repeat call creates a different key, it does not update the first one.
+
+**Parameters:**
+
+- `name` (string, optional): Name for the key, stored as its reserved `name` tag; a random ID is generated when omitted
+- `key_usage` (string, optional): `EncryptDecrypt` (default) or `SignVerify`
+- `description` (string, optional): Description of the key
+- `tags` (object, optional): Tags as a JSON object of key/value pairs; a `name` entry must agree with `name`
+
+### `admin_kms_generate_data_key`
+
+Derive a data encryption key from a KMS key and receive its plaintext and its KMS-encrypted form (both base64). For diagnosing envelope-encryption setups — applications should derive data keys through the SDK, not through an MCP tool call.
+
+**Parameters:**
+
+- `key_id` (string): ID or ARN of the KMS key to derive the data key from
+- `key_spec` (string): `Aes256` (32 bytes), `Aes128` (16 bytes), or `ChaCha20` (32 bytes)
+- `encryption_context` (object, optional): Encryption context as a JSON object of key/value pairs, cryptographically bound to the ciphertext
+
+**WARNING: The answer carries the plaintext data key — it survives in the MCP conversation, its logs, and any transcript that records it. Encrypt with it in memory and discard it; store only the ciphertext blob. The tool holds it in memory only and writes nothing to disk!**
+
+### `admin_kms_delete_key`
+
+Delete a KMS key. By default the deletion is scheduled: the key stops serving new encryption and the material is destroyed once the waiting window ends — `admin_kms_cancel_key_deletion` brings it back until then. With `force_immediate` (which needs `confirm_key_id` set to the key's ID) the material is destroyed on the spot. The answer reports the configuration that still points at the key, and the deletion worker refuses to destroy the material while any of those references remain.
+
+**Parameters:**
+
+- `key_id` (string): ID or ARN of the KMS key to delete
+- `pending_window_in_days` (number, optional): Waiting window in days before the material is destroyed (the backend applies its default when omitted)
+- `force_immediate` (boolean, optional): Destroy the key material now instead of scheduling (default false)
+- `confirm_key_id` (string, optional): Echo of `key_id`, required when `force_immediate` is true
+
+**WARNING: With force_immediate, every object encrypted under the key becomes permanently undecryptable — nothing brings the material back!**
+
+### `admin_kms_cancel_key_deletion`
+
+Cancel the scheduled deletion of a KMS key, restoring it to active use before its waiting window ends.
+
+**Parameters:**
+
+- `key_id` (string): ID or ARN of the KMS key
+
+### `admin_kms_enable_key`
+
+Enable a disabled KMS key so new encryption can use it again.
+
+**Parameters:**
+
+- `key_id` (string): ID or ARN of the KMS key
+
+### `admin_kms_disable_key`
+
+Disable a KMS key so new encryption cannot use it; existing data stays decryptable.
+
+**Parameters:**
+
+- `key_id` (string): ID or ARN of the KMS key
+
+### `admin_kms_rotate_key`
+
+Rotate a KMS key to a new version of its material. Backends without rotation support refuse the request (the local backend cannot rotate).
+
+**Parameters:**
+
+- `key_id` (string): ID or ARN of the KMS key
+
+### `admin_kms_tag_key`
+
+Add or overwrite tags on a KMS key; tags outside the call are left untouched, and the reserved `name` tag cannot be rewritten.
+
+**Parameters:**
+
+- `key_id` (string): ID or ARN of the KMS key
+- `tags` (object): Tags to add or overwrite as a JSON object of key/value pairs
+
+### `admin_kms_untag_key`
+
+Remove tags from a KMS key by their keys; keys that are not set are ignored, and the reserved `name` tag cannot be removed.
+
+**Parameters:**
+
+- `key_id` (string): ID or ARN of the KMS key
+- `tag_keys` (array of strings): Tag keys to remove
+
+### `admin_kms_update_key_description`
+
+Replace a KMS key's description; an empty description clears the stored one. This changes only the label, never the key's material or state.
+
+**Parameters:**
+
+- `key_id` (string): ID or ARN of the KMS key
+- `description` (string): New description; an empty string clears the stored one

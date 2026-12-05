@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Added
+
+- Admin KMS tools behind `--enable-admin` (15, for a total of 123 tools): `admin_kms_status`, `admin_kms_describe_key`, `admin_kms_key_status`, `admin_list_kms_keys`, `admin_get_kms_key` read the service status and the keys; `admin_kms_create_key`, `admin_kms_generate_data_key`, `admin_kms_delete_key`, `admin_kms_cancel_key_deletion`, `admin_kms_enable_key`, `admin_kms_disable_key`, `admin_kms_rotate_key`, `admin_kms_tag_key`, `admin_kms_untag_key`, and `admin_kms_update_key_description` manage them. Five read and ten change something; under `--read-only` only the reads are served. `admin_kms_generate_data_key` answers with the plaintext data key and says so in the tool description and the answer (it is relayed in memory only, never written to disk); `admin_kms_delete_key` schedules a deletion by default and refuses an immediate deletion without `confirm_key_id` echoing the key ID; `admin_get_kms_key` and `admin_kms_delete_key` report the configuration that still points at the key; enum-like values (`key_spec`, `key_usage`, the list filters) are checked against the backend's spellings before a request is signed. Service-level KMS operations (backup, restore, rekey, configure, start/stop, reload, clear-cache, config, service-status) are deliberately not exposed — they are cluster maintenance, not key management
+
 ### Dependencies
 
 - Widen the direct `http` requirement to `1.6`, the version the AWS SDK stack already resolves to; `cargo update` and `cargo upgrade` report every other dependency current, and the lockfile is unchanged
