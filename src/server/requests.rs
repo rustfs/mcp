@@ -2700,6 +2700,10 @@ fn default_sts_duration() -> i32 {
     3600
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Request payload for the admin per-prefix usage read.
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct AdminBucketUsageRequest {
@@ -2818,4 +2822,186 @@ pub struct AdminSetBucketQuotaRequest {
         description = "Hard quota in bytes, e.g. 1073741824 for 1 GiB; writes past it answer a quota-exceeded error"
     )]
     pub quota: i64,
+}
+
+/// The scan depth of an admin heal.
+#[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminHealScanMode {
+    /// Verify object metadata and repair missing or stale shards without
+    /// reading every byte of every object (the backend's default).
+    #[serde(rename = "normal")]
+    Normal,
+    /// Read and hash every byte of every object, so bit rot is found even
+    /// when the metadata looks healthy; much slower.
+    #[serde(rename = "deep")]
+    Deep,
+}
+
+/// Request payload for starting an admin heal. Without a bucket the heal
+/// targets the whole cluster, which then needs `recursive` (or a pool/set
+/// pair) — the backend refuses a root heal without a scope.
+#[derive(Serialize, Deserialize, JsonSchema, Clone)]
+pub struct AdminHealRequest {
+    #[serde(default)]
+    #[schemars(
+        description = "Bucket to heal; omit to heal the whole cluster (that requires recursive=true, or both pool and set)"
+    )]
+    pub bucket_name: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional object prefix under the bucket to scope the heal to")]
+    pub prefix: Option<String>,
+    #[serde(default = "default_true")]
+    #[schemars(
+        description = "Report what would be repaired without writing anything (default true). Set false to let the scan apply repairs"
+    )]
+    pub dry_run: bool,
+    #[serde(default)]
+    #[schemars(
+        description = "Descend into nested prefixes instead of healing the top level only; required (in effect) for a bucket heal without a prefix and for a cluster heal"
+    )]
+    pub recursive: bool,
+    #[serde(default)]
+    #[schemars(description = "Remove objects that cannot be repaired at all (default false)")]
+    pub remove: bool,
+    #[serde(default)]
+    #[schemars(
+        description = "Recreate missing shards instead of only repairing damaged ones (default false)"
+    )]
+    pub recreate: bool,
+    #[serde(default)]
+    #[schemars(description = "Scan depth: normal (default) or deep")]
+    pub scan_mode: Option<AdminHealScanMode>,
+    #[serde(default)]
+    #[schemars(
+        description = "Adjust parity shards to the current storage class layout while healing (default false)"
+    )]
+    pub update_parity: bool,
+    #[serde(default)]
+    #[schemars(
+        description = "Start a new scan even when an overlapping heal is already running (default false; the backend may still merge or refuse)"
+    )]
+    pub force_start: bool,
+    #[serde(default)]
+    #[schemars(
+        description = "Index of one pool to heal (cluster heal without a bucket; must come with set)"
+    )]
+    pub pool: Option<u32>,
+    #[serde(default)]
+    #[schemars(
+        description = "Index of one erasure set to heal (cluster heal without a bucket; must come with pool)"
+    )]
+    pub set: Option<u32>,
+}
+
+/// Request payload paging an MRF admin listing.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminHealMrfRequest {
+    #[serde(default)]
+    #[schemars(
+        description = "Cursor from the previous page's next_cursor; omit for the first page"
+    )]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Page cap: nodes per page for the cluster summary (max 32), entries per page for the legacy responsibilities (max 256)"
+    )]
+    pub limit: Option<u32>,
+}
+
+/// Request payload querying the status of one storage pool.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminPoolStatusRequest {
+    #[serde(default)]
+    #[schemars(description = "Pool to query: its endpoint name or index; omit for every pool")]
+    pub pool: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Interpret pool as a zero-based index instead of an endpoint name (default false)"
+    )]
+    pub by_id: bool,
+}
+
+/// The topology change a pool maintenance or preflight call prepares for.
+#[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminTopologyReloadMode {
+    /// Add or replace pools in place.
+    #[serde(rename = "expand")]
+    Expand,
+    /// Retire pools and move their data away.
+    #[serde(rename = "decommission")]
+    Decommission,
+}
+
+/// Request payload for putting the cluster into pool maintenance mode.
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminPoolMaintenanceEnterRequest {
+    #[schemars(
+        description = "Topology change the maintenance window prepares for: expand or decommission"
+    )]
+    pub mode: AdminTopologyReloadMode,
+    #[serde(default)]
+    #[schemars(description = "Why maintenance is entered, recorded in the maintenance status")]
+    pub reason: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Server-side path of a candidate environment config file to evaluate"
+    )]
+    pub config_file_path: Option<String>,
+}
+
+/// Request payload for leaving pool maintenance mode.
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminPoolMaintenanceExitRequest {
+    #[serde(default)]
+    #[schemars(
+        description = "Apply the pending topology on exit (default true); false only releases the window"
+    )]
+    pub apply: Option<bool>,
+    #[serde(default)]
+    #[schemars(
+        description = "Exit even when preflight checks still report blockers (default false)"
+    )]
+    pub force: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Override the topology change recorded on entry")]
+    pub mode: Option<AdminTopologyReloadMode>,
+    #[serde(default)]
+    #[schemars(
+        description = "Candidate endpoint/volume list to apply, e.g. [\"http://server{1...4}/disk{1...4}\"]"
+    )]
+    pub volumes: Option<Vec<String>>,
+    #[serde(default)]
+    #[schemars(
+        description = "Candidate endpoint/volume specification string to apply, e.g. http://server{1...4}/disk{1...4}"
+    )]
+    pub volumes_spec: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Server-side path of a candidate environment config file to apply")]
+    pub config_file_path: Option<String>,
+}
+
+/// Request payload for the read-only pool config check and reload preflight
+/// reports: what a topology with these volumes would look like, and whether
+/// the cluster could apply it right now.
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminPoolConfigCheckRequest {
+    #[serde(default)]
+    #[schemars(description = "Topology change to check against: expand or decommission")]
+    pub mode: Option<AdminTopologyReloadMode>,
+    #[serde(default)]
+    #[schemars(
+        description = "Candidate endpoint/volume list to evaluate instead of the running config"
+    )]
+    pub volumes: Option<Vec<String>>,
+    #[serde(default)]
+    #[schemars(description = "Candidate endpoint/volume specification string to evaluate")]
+    pub volumes_spec: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Server-side path of a candidate environment config file to evaluate"
+    )]
+    pub config_file_path: Option<String>,
 }

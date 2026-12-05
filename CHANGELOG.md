@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Added
+
+- Fifteen RustFS admin operations tools behind `--enable-admin` for a total of 123 tools, covering the heal, rebalance, and pool surfaces (each verified against the upstream handlers' routes, methods, and parameter parsing):
+  - Heal: `admin_heal` (starts an erasure heal scan, a dry run by default, scoped to a bucket/prefix or — explicitly — the whole cluster), and the reads `admin_background_heal_status`, `admin_heal_mrf` (cluster MRF summary), `admin_heal_mrf_responsibilities` (legacy responsibility listing), `admin_heal_replacement_recovery_status`
+  - Rebalance: `admin_rebalance_start`, `admin_rebalance_stop` (writes) and `admin_rebalance_status`
+  - Pools: the reads `admin_pools_list`, `admin_pools_status`, `admin_pools_maintenance_status`, `admin_pools_config_check`, `admin_pools_preflight`, and the writes `admin_pools_maintenance_enter`, `admin_pools_maintenance_exit`
+  - Ten of the fifteen read and five change cluster state; under `--read-only` only the reads are served. Deliberately not exposed: the decommission start/cancel/clear flow, the service stop/restart/freeze actions, per-task heal status queries and cancels, and the MRF responsibility refresh/recheck/risk-accept actions
+
 ### Dependencies
 
 - Widen the direct `http` requirement to `1.6`, the version the AWS SDK stack already resolves to; `cargo update` and `cargo upgrade` report every other dependency current, and the lockfile is unchanged
