@@ -3,7 +3,7 @@
 # RustFS MCP Server
 
 <p align="center">
-  <strong>AI 어시스턴트를 위한 풀스택 S3 오브젝트 스토리지 관리·운영 서버 — 단일 Rust 바이너리에 79개 MCP 도구 탑재</strong>
+  <strong>AI 어시스턴트를 위한 풀스택 S3 오브젝트 스토리지 관리·운영 서버 — 단일 Rust 바이너리에 108개 MCP 도구 탑재</strong>
 </p>
 
 <p align="center">
@@ -18,7 +18,7 @@
 
 <p align="center">
   <a href="https://docs.rustfs.com/">📖 공식 문서</a> ·
-  <a href="../tools.md">🛠️ 79개 도구 전체 레퍼런스</a> ·
+  <a href="../tools.md">🛠️ 108개 도구 전체 레퍼런스</a> ·
   <a href="https://github.com/rustfs/mcp/issues">🐛 버그 제보</a> ·
   <a href="https://github.com/rustfs/rustfs/discussions">💬 커뮤니티 토론</a>
 </p>
@@ -99,11 +99,11 @@ cargo install rustfs-mcp
 
 ## 🎯 왜 RustFS MCP인가요?
 
-대부분의 S3 MCP 서버는 단순한 `list` / `get` / `put` / `delete` 수준에 머물러 있습니다. **RustFS MCP Server**는 AI 에이전트가 실제 운영 환경의 S3 관리 및 데이터 작업을 수행할 수 있도록 **17개 영역, 총 79개 도구**를 메모리 안전한 단일 Rust 바이너리로 제공하며, **RustFS**, **AWS S3**, **MinIO** 백엔드 전반에서 검증되었습니다.
+대부분의 S3 MCP 서버는 단순한 `list` / `get` / `put` / `delete` 수준에 머물러 있습니다. **RustFS MCP Server**는 AI 에이전트가 실제 운영 환경의 S3 관리 및 데이터 작업을 수행할 수 있도록 **21개 영역, 총 108개 도구**를 메모리 안전한 단일 Rust 바이너리로 제공하며, **RustFS**, **AWS S3**, **MinIO** 백엔드 전반에서 검증되었습니다.
 
 | 비교 항목 | 일반 S3 MCP 서버 | RustFS MCP Server |
 | --- | --- | --- |
-| **S3 지원 범위** | 5~10개의 기본 CRUD 도구(`list`, `get`, `put`, `delete`) | **79개 프로덕션 도구**: 퍼블릭 액세스 차단 및 정책 상태(Public Access Block & Policy Status), 버킷 소유권 제어(Ownership Controls), 전송 가속화(Transfer Acceleration), Glacier 복원 및 S3 Select, 수명 주기(Lifecycle), 버킷 간 복제(Replication), Object Lock(WORM 보존 및 법적 보존), 멀티파트 업로드 및 서버 측 `upload_part_copy`, 버전 관리, 서버 측 암호화(SSE-S3/KMS/DSSE), 버킷 정책 및 재조회 검증 ACL, CORS, 이벤트 알림, 액세스 로그, 정적 웹사이트, 태깅, 요청자 지불(Request Payment), 프리사인드 URL, 조건부 쓰기 및 범위 읽기 |
+| **S3 지원 범위** | 5~10개의 기본 CRUD 도구(`list`, `get`, `put`, `delete`) | **108개 프로덕션 도구**: 퍼블릭 액세스 차단 및 정책 상태(Public Access Block & Policy Status), 버킷 소유권 제어(Ownership Controls), 전송 가속화(Transfer Acceleration), Glacier 복원 및 S3 Select, 수명 주기(Lifecycle), 버킷 간 복제(Replication), Object Lock(WORM 보존 및 법적 보존), 멀티파트 업로드 및 서버 측 `upload_part_copy`, 버전 관리, 서버 측 암호화(SSE-S3/KMS/DSSE), 버킷 정책 및 재조회 검증 ACL, CORS, 이벤트 알림, 액세스 로그, 정적 웹사이트, 태깅, 요청자 지불(Request Payment), 프리사인드 URL, 조건부 쓰기 및 범위 읽기, STS `assume_role` 임시 자격 증명, RustFS 관리 API 도구(`--enable-admin` 필요) |
 | **AI 에이전트 안전장치** | 클라이언트 안전 힌트가 거의 없음 | 모든 도구에 **MCP 어노테이션**(`readOnlyHint`, `destructiveHint`, `idempotentHint`) 제공, 서버 측 `--read-only` 모드 및 `--allowed-buckets` 허용 목록, 임시 STS `--session-token` 지원, 변경 전 로컬 규칙 검증, ACL 및 복제 삭제 재조회 확인, 전체 SDK 오류 원인 체인(`{:#}`) 전달 |
 | **멀티 백엔드 호환성** | AWS 전용이거나 오류 파싱이 불안정함 | **RustFS**, **AWS S3**, **MinIO** 간 동작 차이를 정규화(Object Lock / 퍼블릭 액세스 차단 / 버킷 소유권 제어 미설정 상태 통일, RustFS 사이트 복제 규칙 보존 감지, 미적용 ACL 판별, 빈 PUT 초기화) |
 | **배포 및 런타임** | Python/Node 런타임 및 복잡한 의존성 트리 | 단일 네이티브 **Rust** 바이너리 + 사전 빌드 릴리스 아카이브(`cargo-binstall`) + 공식 멀티 아키텍처 Docker 이미지(`linux/amd64`, `linux/arm64`), 선택적 Linux `io_uring`, **Apache-2.0** 라이선스 |
@@ -119,7 +119,7 @@ Docker Hub에서 공식 멀티 아키텍처 이미지(`linux/amd64`, `linux/arm6
 ```bash
 docker pull rustfs/mcp:latest
 # 또는 특정 릴리스 버전 고정:
-docker pull rustfs/mcp:0.9.2
+docker pull rustfs/mcp:0.9.3
 ```
 
 컨테이너 안에서 로컬 파일을 업로드(`upload_file`, `upload_part`)하거나 로컬로 다운로드(`get_object`의 `download` 모드)하려면 호스트 디렉터리를 볼륨 마운트하세요:
@@ -297,8 +297,9 @@ claude mcp add rustfs \
 | `--endpoint-url` | `AWS_ENDPOINT_URL` | 아니오 | AWS S3 기본값 | 사용자 지정 S3 엔드포인트 URL (RustFS, MinIO, LocalStack 등) |
 | `--force-path-style` | — | 아니오 | `false` (커스텀 엔드포인트 시 자동 활성) | Path-Style S3 주소 지정 강제 |
 | `--read-only` | `RUSTFS_MCP_READ_ONLY` | 아니오 | `false` | 모든 변경 도구를 숨기고 차단(`get_object`의 `download` 모드 포함); 읽기·목록·S3 Select 호출만 제공 |
-| `--allowed-buckets` | `RUSTFS_MCP_ALLOWED_BUCKETS` | 아니오 | 모든 버킷 | 도구 인자, 복제 대상, `list_buckets` 출력에 적용되는 쉼표 구분 버킷 허용 목록 |
-| `--log-level` | `RUST_LOG` | 아니오 | `rustfs_mcp_server=info` | 로그 필터 (MCP `stdout`을 방해하지 않도록 `stderr`로 출력) |
+| `--allowed-buckets` | `RUSTFS_MCP_ALLOWED_BUCKETS` | 아니오 | 모든 버킷 | 도구 인자, 복제 대상, `list_buckets` 출력에 적용되는 쉼표 구분 버킷 허용 목록. 허용 목록이 설정되면 `assume_role`, `admin_add_service_account`, `admin_add_user`가 숨겨지고 호출도 차단됩니다. |
+| `--enable-admin` | `RUSTFS_MCP_ENABLE_ADMIN` | 아니오 | `false` | `--endpoint-url`이 가리키는 엔드포인트로 RustFS 관리 API 도구(`admin_*`)를 제공. 관리자 등급 자격 증명이 필요하며 기본적으로 숨겨져 있음 |
+| `--log-level` | `RUST_LOG` | 아니오 | `rustfs_mcp=info` | 로그 필터 (MCP `stdout`을 방해하지 않도록 `stderr`로 출력) |
 
 ### 추천 프롬프트 예시
 
@@ -318,9 +319,9 @@ claude mcp add rustfs \
 
 ---
 
-## 🛠️ 지원하는 S3 도구 (총 79개)
+## 🛠️ 지원하는 S3 도구 (총 108개)
 
-모든 도구는 MCP 안전 어노테이션(`readOnlyHint`, `destructiveHint`, `idempotentHint`)을 포함하여 클라이언트가 사용자 확인 여부를 자동으로 판단할 수 있습니다. 79개 도구의 전체 파라미터, 경고 및 RustFS / AWS S3 / MinIO 백엔드별 동작 세부 사항은 **[`docs/tools.md`](../tools.md)**를 참조하세요.
+모든 도구는 MCP 안전 어노테이션(`readOnlyHint`, `destructiveHint`, `idempotentHint`)을 포함하여 클라이언트가 사용자 확인 여부를 자동으로 판단할 수 있습니다. 108개 도구의 전체 파라미터, 경고 및 RustFS / AWS S3 / MinIO 백엔드별 동작 세부 사항은 **[`docs/tools.md`](../tools.md)**를 참조하세요.
 
 | 영역 | 개수 | 도구 |
 | --- | :---: | --- |
@@ -341,6 +342,10 @@ claude mcp add rustfs \
 | **[요청자 지불 (Request Payment)](../tools.md#request-payment)** | 2 | `get_bucket_request_payment`, `put_bucket_request_payment` |
 | **[전송 가속화](../tools.md#transfer-acceleration)** | 2 | `get_bucket_accelerate_configuration`, `put_bucket_accelerate_configuration` |
 | **[버킷 소유권 제어](../tools.md#bucket-ownership-controls)** | 3 | `get_bucket_ownership_controls`, `put_bucket_ownership_controls`, `delete_bucket_ownership_controls` |
+| **[임시 자격 증명(STS)](../tools.md#temporary-credentials-sts)** | 1 | `assume_role` |
+| **[관리(RustFS, --enable-admin 필요)](../tools.md#admin-rustfs-behind---enable-admin)** | 6 | `admin_server_info`, `admin_storage_info`, `admin_cluster_usage`, `admin_runtime_capabilities`, `admin_bucket_usage`, `admin_account_info` |
+| **[관리 IAM(RustFS, --enable-admin 필요)](../tools.md#admin-iam-rustfs-behind---enable-admin)** | 14 | `admin_list_users`, `admin_get_user`, `admin_add_user`, `admin_delete_user`, `admin_set_user_policy`, `admin_list_groups`, `admin_get_group`, `admin_list_policies`, `admin_get_policy`, `admin_add_policy`, `admin_delete_policy`, `admin_add_service_account`, `admin_list_service_accounts`, `admin_delete_service_account` |
+| **[버킷 관리(RustFS, --enable-admin 필요)](../tools.md#admin-bucket-management-rustfs-behind---enable-admin)** | 8 | `admin_get_bucket_quota`, `admin_set_bucket_quota`, `admin_delete_bucket_quota`, `admin_bucket_quota_stats`, `admin_list_tiers`, `admin_list_remote_targets`, `admin_list_notification_targets`, `admin_list_notification_arns` |
 
 ---
 
@@ -352,8 +357,9 @@ rustfs-mcp/
 │   ├── main.rs                    # 진입점, CLI 파싱 및 stdio MCP 서버 시작
 │   ├── lib.rs                     # 라이브러리 익스포트 및 공개 API
 │   ├── config.rs                  # 설정 관리, STS 토큰 및 안전장치 CLI/환경 변수 옵션
+│   ├── admin_client.rs             # RustFS 관리 API 클라이언트(HTTPS 전송, SigV4 서명)
 │   ├── server/                    # MCP 프로토콜 계층
-│   │   ├── mod.rs                 # 도구 등록(rmcp tool_router) 및 79개 도구 핸들러
+│   │   ├── mod.rs                 # 도구 등록(rmcp tool_router) 및 108개 도구 핸들러
 │   │   ├── guard.rs               # 런타임 --read-only 및 --allowed-buckets 강제 적용
 │   │   ├── requests.rs            # 도구 요청 페이로드 타입 (JSON 스키마)
 │   │   ├── read_mode.rs           # get_object 읽기 모드 처리
@@ -373,6 +379,8 @@ rustfs-mcp/
 │   └── s3_client/                 # S3 계층: 작업/도메인별 모듈 분리
 │       ├── mod.rs                 # 클라이언트 생성(STS 세션 토큰 포함) 및 작업 재익스포트
 │       ├── fake_s3.rs             # 테스트 전용: 인프로세스 모의 S3 엔드포인트
+│       ├── copy_source.rs         # copy_object와 upload_part_copy가 공유하는 x-amz-copy-source 헤더 빌더
+│       ├── sts.rs                 # STS AssumeRole 임시 자격 증명
 │       ├── accelerate/            # 버킷 전송 가속화 설정
 │       ├── acl/                   # 버킷·객체 ACL (재조회 검증 포함)
 │       ├── bucket_admin/          # head_bucket, 리전, 정책, 정책 상태, 요청자 지불
@@ -391,7 +399,7 @@ rustfs-mcp/
 │       ├── website/               # 정적 웹사이트 설정
 │       └── …                      # 개별 작업 파일 (get_object, restore_object, select_object_content 등)
 ├── docs/
-│   ├── tools.md                   # 전체 79개 도구 상세 파라미터 레퍼런스
+│   ├── tools.md                   # 전체 108개 도구 상세 파라미터 레퍼런스
 │   └── i18n/                      # 다국어 README 및 사용 가이드 (8개 언어)
 ├── Dockerfile                     # 루트 멀티스테이지 Dockerfile (선택적 io-uring)
 └── Cargo.toml                     # 크레이트 메타데이터, 피처 및 cargo-binstall 설정

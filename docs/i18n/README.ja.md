@@ -3,7 +3,7 @@
 # RustFS MCP Server
 
 <p align="center">
-  <strong>AI アシスタント向けの本格的な S3 オブジェクトストレージ管理・操作サーバー — 単一 Rust バイナリに 79 の MCP ツールを搭載</strong>
+  <strong>AI アシスタント向けの本格的な S3 オブジェクトストレージ管理・操作サーバー — 単一 Rust バイナリに 108 の MCP ツールを搭載</strong>
 </p>
 
 <p align="center">
@@ -18,7 +18,7 @@
 
 <p align="center">
   <a href="https://docs.rustfs.com/">📖 ドキュメント</a> ·
-  <a href="../tools.md">🛠️ 全 79 ツール詳細リファレンス</a> ·
+  <a href="../tools.md">🛠️ 全 108 ツール詳細リファレンス</a> ·
   <a href="https://github.com/rustfs/mcp/issues">🐛 バグ報告</a> ·
   <a href="https://github.com/rustfs/rustfs/discussions">💬 ディスカッション</a>
 </p>
@@ -99,11 +99,11 @@ cargo install rustfs-mcp
 
 ## 🎯 なぜ RustFS MCP を選ぶのか？
 
-多くの S3 MCP サーバーは基本的な `list` / `get` / `put` / `delete` のみに留まっています。**RustFS MCP Server** は、本番運用レベルの S3 管理とデータ操作を AI エージェントに提供するために設計されており、**17 分野・全 79 ツール** をメモリ安全な単一 Rust バイナリに集約し、**RustFS**・**AWS S3**・**MinIO** の 3 バックエンドで動作検証済みです。
+多くの S3 MCP サーバーは基本的な `list` / `get` / `put` / `delete` のみに留まっています。**RustFS MCP Server** は、本番運用レベルの S3 管理とデータ操作を AI エージェントに提供するために設計されており、**21 分野・全 108 ツール** をメモリ安全な単一 Rust バイナリに集約し、**RustFS**・**AWS S3**・**MinIO** の 3 バックエンドで動作検証済みです。
 
 | 比較項目 | 一般的な S3 MCP サーバー | RustFS MCP Server |
 | --- | --- | --- |
-| **S3 対応範囲** | 5〜10 個の基本 CRUD ツール（`list`, `get`, `put`, `delete`） | **79 ツール**：パブリックアクセスブロック＆ポリシーステータス、バケット所有権コントロール、転送アクセラレーション、Glacier 復元＆S3 Select、ライフサイクル、バケット間レプリケーション、Object Lock（WORM 保持・リーガルホールド）、マルチパートアップロード＆サーバー側 `upload_part_copy`、バージョニング、暗号化（SSE-S3/KMS/DSSE）、バケットポリシー＆リードバック検証付き ACL、CORS、イベント通知、アクセスログ、静的ウェブサイト、タグ管理、リクエスト元払い、署名付き URL、条件付き書き込み＆範囲読み取り |
+| **S3 対応範囲** | 5〜10 個の基本 CRUD ツール（`list`, `get`, `put`, `delete`） | **108 ツール**：パブリックアクセスブロック＆ポリシーステータス、バケット所有権コントロール、転送アクセラレーション、Glacier 復元＆S3 Select、ライフサイクル、バケット間レプリケーション、Object Lock（WORM 保持・リーガルホールド）、マルチパートアップロード＆サーバー側 `upload_part_copy`、バージョニング、暗号化（SSE-S3/KMS/DSSE）、バケットポリシー＆リードバック検証付き ACL、CORS、イベント通知、アクセスログ、静的ウェブサイト、タグ管理、リクエスト元払い、署名付き URL、条件付き書き込み＆範囲読み取り、STS `assume_role` 一時認証情報、RustFS 管理 API ツール（`--enable-admin` 必須） |
 | **AI エージェント向け安全設計** | クライアントへの安全性ヒントが乏しい | 全ツールに **MCP アノテーション**（`readOnlyHint`, `destructiveHint`, `idempotentHint`）を付与、サーバー側 `--read-only` モードと `--allowed-buckets` 許可リスト、一時的な STS `--session-token` サポート、変更前のローカル検証、ACL・レプリケーション削除後のリードバック確認、完全な SDK エラー原因チェーン（`{:#}`）を返却 |
 | **マルチバックエンド互換** | AWS 専用またはエラー解析が不安定 | **RustFS**・**AWS S3**・**MinIO** 間の仕様差を吸収（Object Lock／パブリックアクセスブロック／所有権コントロール未設定時の統一挙動、RustFS サイトレプリケーションの残存検出、ACL 非適用サーバーの検知、空 PUT による設定クリア） |
 | **配布とランタイム** | Python/Node 実行環境と依存パッケージ群 | 単一ネイティブ **Rust** バイナリ＋ビルド済みリリースアーカイブ（`cargo-binstall`）＋公開済みマルチアーキテクチャ Docker イメージ（`linux/amd64`, `linux/arm64`）、オプションの Linux `io_uring`、**Apache-2.0** ライセンス |
@@ -119,7 +119,7 @@ Docker Hub からマルチアーキテクチャ公式イメージ（`linux/amd64
 ```bash
 docker pull rustfs/mcp:latest
 # バージョンを固定する場合：
-docker pull rustfs/mcp:0.9.2
+docker pull rustfs/mcp:0.9.3
 ```
 
 コンテナ内からローカルファイルをアップロード（`upload_file`, `upload_part`）したり、ローカルにダウンロード保存（`get_object` の `download` モード）したい場合は、ホストディレクトリをマウントしてください：
@@ -297,8 +297,9 @@ claude mcp add rustfs \
 | `--endpoint-url` | `AWS_ENDPOINT_URL` | いいえ | AWS S3 標準 | カスタム S3 エンドポイント URL（RustFS、MinIO、LocalStack など） |
 | `--force-path-style` | — | いいえ | `false`（カスタムエンドポイント時は自動有効） | パススタイル S3 アドレッシングを強制 |
 | `--read-only` | `RUSTFS_MCP_READ_ONLY` | いいえ | `false` | 変更系ツールをすべて隠蔽・ブロック（`get_object` の `download` モードを含む）。読み取り・一覧・S3 Select のみを提供 |
-| `--allowed-buckets` | `RUSTFS_MCP_ALLOWED_BUCKETS` | いいえ | すべてのバケット | ツール引数・レプリケーション先・`list_buckets` 出力に適用されるカンマ区切りのバケット許可リスト |
-| `--log-level` | `RUST_LOG` | いいえ | `rustfs_mcp_server=info` | ログレベル（MCP `stdout` を汚さないよう `stderr` に出力） |
+| `--allowed-buckets` | `RUSTFS_MCP_ALLOWED_BUCKETS` | いいえ | すべてのバケット | ツール引数・レプリケーション先・`list_buckets` 出力に適用されるカンマ区切りのバケット許可リスト。許可リストを設定すると、`assume_role`、`admin_add_service_account`、`admin_add_user` は非表示になり、呼び出しも拒否されます。 |
+| `--enable-admin` | `RUSTFS_MCP_ENABLE_ADMIN` | いいえ | `false` | RustFS 管理 API ツール（`admin_*`）を `--endpoint-url` で指定したエンドポイントで提供。管理者レベルの資格情報が必要で、既定では非表示 |
+| `--log-level` | `RUST_LOG` | いいえ | `rustfs_mcp=info` | ログレベル（MCP `stdout` を汚さないよう `stderr` に出力） |
 
 ### プロンプト活用例
 
@@ -318,9 +319,9 @@ claude mcp add rustfs \
 
 ---
 
-## 🛠️ 対応 S3 ツール一覧（全 79 ツール）
+## 🛠️ 対応 S3 ツール一覧（全 108 ツール）
 
-すべてのツールに MCP アノテーション（`readOnlyHint`, `destructiveHint`, `idempotentHint`）が付与されており、クライアントが確認ダイアログ要否を自動判定できます。全 79 ツールの詳細なパラメータ・警告・RustFS / AWS S3 / MinIO 間の挙動差については **[`docs/tools.md`](../tools.md)** をご覧ください。
+すべてのツールに MCP アノテーション（`readOnlyHint`, `destructiveHint`, `idempotentHint`）が付与されており、クライアントが確認ダイアログ要否を自動判定できます。全 108 ツールの詳細なパラメータ・警告・RustFS / AWS S3 / MinIO 間の挙動差については **[`docs/tools.md`](../tools.md)** をご覧ください。
 
 | カテゴリ | 数 | ツール一覧 |
 | --- | :---: | --- |
@@ -341,6 +342,10 @@ claude mcp add rustfs \
 | **[リクエスト元払い（Request Payment）](../tools.md#request-payment)** | 2 | `get_bucket_request_payment`, `put_bucket_request_payment` |
 | **[転送アクセラレーション](../tools.md#transfer-acceleration)** | 2 | `get_bucket_accelerate_configuration`, `put_bucket_accelerate_configuration` |
 | **[バケット所有権コントロール](../tools.md#bucket-ownership-controls)** | 3 | `get_bucket_ownership_controls`, `put_bucket_ownership_controls`, `delete_bucket_ownership_controls` |
+| **[一時認証情報（STS）](../tools.md#temporary-credentials-sts)** | 1 | `assume_role` |
+| **[管理（RustFS、--enable-admin 必須）](../tools.md#admin-rustfs-behind---enable-admin)** | 6 | `admin_server_info`, `admin_storage_info`, `admin_cluster_usage`, `admin_runtime_capabilities`, `admin_bucket_usage`, `admin_account_info` |
+| **[管理 IAM（RustFS、--enable-admin 必須）](../tools.md#admin-iam-rustfs-behind---enable-admin)** | 14 | `admin_list_users`, `admin_get_user`, `admin_add_user`, `admin_delete_user`, `admin_set_user_policy`, `admin_list_groups`, `admin_get_group`, `admin_list_policies`, `admin_get_policy`, `admin_add_policy`, `admin_delete_policy`, `admin_add_service_account`, `admin_list_service_accounts`, `admin_delete_service_account` |
+| **[バケット管理（RustFS、--enable-admin 必須）](../tools.md#admin-bucket-management-rustfs-behind---enable-admin)** | 8 | `admin_get_bucket_quota`, `admin_set_bucket_quota`, `admin_delete_bucket_quota`, `admin_bucket_quota_stats`, `admin_list_tiers`, `admin_list_remote_targets`, `admin_list_notification_targets`, `admin_list_notification_arns` |
 
 ---
 
@@ -352,8 +357,9 @@ rustfs-mcp/
 │   ├── main.rs                    # エントリーポイント、CLI 解析、stdio MCP サーバー起動
 │   ├── lib.rs                     # ライブラリエクスポートと公開 API
 │   ├── config.rs                  # 設定管理、STS トークン、ガードレール用 CLI・環境変数オプション
+│   ├── admin_client.rs             # RustFS 管理 API クライアント（HTTPS 対応トランスポート、SigV4 署名）
 │   ├── server/                    # MCP プロトコル層
-│   │   ├── mod.rs                 # ツール登録（rmcp tool_router）と 79 ツールハンドラ
+│   │   ├── mod.rs                 # ツール登録（rmcp tool_router）と 108 ツールハンドラ
 │   │   ├── guard.rs               # 実行時の --read-only と --allowed-buckets 強制
 │   │   ├── requests.rs            # ツールリクエスト型定義（JSON スキーマ）
 │   │   ├── read_mode.rs           # get_object 読み込みモード処理
@@ -373,6 +379,8 @@ rustfs-mcp/
 │   └── s3_client/                 # S3 クライアント層（操作・ドメイン別モジュール）
 │       ├── mod.rs                 # クライアント構築（STS セッショントークン含む）と操作の再エクスポート
 │       ├── fake_s3.rs             # テスト専用：インプロセス S3 モックエンドポイント
+│       ├── copy_source.rs         # copy_object と upload_part_copy 共通の x-amz-copy-source ヘッダ構築
+│       ├── sts.rs                 # STS AssumeRole 一時認証情報
 │       ├── accelerate/            # バケット転送アクセラレーション設定
 │       ├── acl/                   # バケット・オブジェクト ACL（リードバック検証付き）
 │       ├── bucket_admin/          # head_bucket、リージョン、ポリシー、ポリシーステータス、リクエスト元払い
@@ -391,7 +399,7 @@ rustfs-mcp/
 │       ├── website/               # 静的ウェブサイト設定
 │       └── …                      # 個別操作ファイル（get_object, restore_object, select_object_content 等）
 ├── docs/
-│   ├── tools.md                   # 全 79 ツールの完全パラメータリファレンス
+│   ├── tools.md                   # 全 108 ツールの完全パラメータリファレンス
 │   └── i18n/                      # 多言語 README・利用ガイド（8 言語）
 ├── Dockerfile                     # ルート配置マルチステージ Dockerfile（io-uring 対応）
 └── Cargo.toml                     # クレートメタデータ、Feature、cargo-binstall 設定

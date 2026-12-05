@@ -1253,6 +1253,8 @@ Delete a canned policy. Attached identities lose its permissions.
 
 Create a service account (access key) for a user, optionally narrowed by an inline session policy. The credentials are shown only here, at creation.
 
+This tool is unavailable with `--allowed-buckets` because service account credentials can be used outside the MCP server.
+
 **Parameters:**
 
 - `target_user` (string, optional): User the account is created for (default: the calling admin)
