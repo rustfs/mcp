@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Added
+
+- `--denied-tools` (`RUSTFS_MCP_DENIED_TOOLS`): a comma-separated list of tool names the server hides from `tools/list` and refuses on call, so a read-write server can turn individual tools off (e.g. every admin write: `admin_add_user,admin_delete_user,admin_set_user_policy,admin_add_policy,admin_delete_policy,admin_add_service_account,admin_delete_service_account,admin_set_bucket_quota,admin_delete_bucket_quota`). Entries are trimmed, empty ones are dropped, duplicates are removed, and the names keep their case (tool names are snake_case); a name that matches no registered tool is silently ignored. The list applies on top of the existing guardrails — `--read-only` and `--denied-tools` union (either one that hits hides and refuses a tool), the `--enable-admin` gate and the `--allowed-buckets` rules are unchanged — and a refused call fails with an error naming the tool and the option
+
 ### Dependencies
 
 - Widen the direct `http` requirement to `1.6`, the version the AWS SDK stack already resolves to; `cargo update` and `cargo upgrade` report every other dependency current, and the lockfile is unchanged

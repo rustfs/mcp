@@ -128,6 +128,15 @@ pub struct Config {
         help = "Comma-separated bucket names the tools may touch (e.g. prod-data,dr-assets); every tool call naming another bucket is refused, and credential management tools (assume_role, admin_add_service_account, admin_add_user) are disabled"
     )]
     pub allowed_buckets: Vec<String>,
+
+    /// Hide and refuse these tools by name
+    #[arg(
+        long = "denied-tools",
+        env = "RUSTFS_MCP_DENIED_TOOLS",
+        value_delimiter = ',',
+        help = "Comma-separated tool names to hide from the tool list and refuse on call (e.g. admin_add_user,presigned_url); unknown names are ignored, and the list applies on top of --read-only"
+    )]
+    pub denied_tools: Vec<String>,
 }
 
 impl Config {
@@ -188,6 +197,20 @@ impl Config {
         buckets
     }
 
+    /// Return the normalized denied-tool list with whitespace trimmed, empty
+    /// entries dropped, and duplicates removed while preserving order. The
+    /// names keep their case: tool names are snake_case.
+    pub fn normalized_denied_tools(&self) -> Vec<String> {
+        let mut tools = Vec::new();
+        for entry in &self.denied_tools {
+            let trimmed = entry.trim();
+            if !trimmed.is_empty() && !tools.iter().any(|existing| existing == trimmed) {
+                tools.push(trimmed.to_string());
+            }
+        }
+        tools
+    }
+
     /// Log a redacted configuration summary.
     pub fn log_configuration(&self) {
         let access_key_display = self
@@ -238,6 +261,13 @@ impl Config {
             }
         );
         info!("  Allowed Buckets: {}", allowed_buckets_display);
+        let denied_tools = self.normalized_denied_tools();
+        let denied_tools_display = if denied_tools.is_empty() {
+            "None".to_string()
+        } else {
+            denied_tools.join(", ")
+        };
+        info!("  Denied Tools: {}", denied_tools_display);
         info!("  Log Level: {}", self.log_level);
     }
 }
@@ -255,6 +285,7 @@ impl Default for Config {
             read_only: false,
             enable_admin: false,
             allowed_buckets: Vec::new(),
+            denied_tools: Vec::new(),
         }
     }
 }
@@ -319,6 +350,7 @@ mod tests {
         assert!(config.session_token.is_none());
         assert!(!config.read_only);
         assert!(config.allowed_buckets.is_empty());
+        assert!(config.denied_tools.is_empty());
     }
 
     #[test]
@@ -351,6 +383,82 @@ mod tests {
         };
         assert_eq!(blank_token.normalized_session_token(), None);
         assert!(blank_token.normalized_allowed_buckets().is_empty());
+    }
+
+    #[test]
+    fn test_config_denied_tools_parsing_and_normalization() {
+        let config = Config::try_parse_from([
+            "rustfs-mcp",
+            "--access-key-id",
+            "AKIAEXAMPLE",
+            "--secret-access-key",
+            "SECRETEXAMPLE",
+            "--denied-tools",
+            " delete_object , , admin_delete_user, delete_object ",
+        ])
+        .unwrap();
+
+        // Whitespace is trimmed, empty entries are dropped, duplicates are
+        // removed, and the names keep their case (tool names are snake_case).
+        assert_eq!(
+            config.normalized_denied_tools(),
+            vec!["delete_object".to_string(), "admin_delete_user".to_string()]
+        );
+
+        let blank = Config {
+            denied_tools: vec![" ".to_string(), String::new()],
+            ..Config::default()
+        };
+        assert!(blank.normalized_denied_tools().is_empty());
+    }
+
+    /// `--denied-tools` also reads `RUSTFS_MCP_DENIED_TOOLS`, and the command
+    /// line takes precedence over it. The variable name belongs to this test:
+    /// no other test in this binary asserts on `denied_tools`, so the window
+    /// in which the process environment holds the value cannot fail them.
+    #[test]
+    fn test_config_denied_tools_env_variable() {
+        #[allow(unsafe_code)] // the standard library guards setenv in this edition
+        unsafe {
+            std::env::set_var(
+                "RUSTFS_MCP_DENIED_TOOLS",
+                " delete_object ,, admin_delete_user, delete_object ",
+            );
+        }
+
+        let from_env = Config::try_parse_from([
+            "rustfs-mcp",
+            "--access-key-id",
+            "AKIAEXAMPLE",
+            "--secret-access-key",
+            "SECRETEXAMPLE",
+        ])
+        .unwrap();
+        assert_eq!(
+            from_env.normalized_denied_tools(),
+            vec!["delete_object".to_string(), "admin_delete_user".to_string()]
+        );
+
+        // The command line overrides the environment.
+        let from_cli = Config::try_parse_from([
+            "rustfs-mcp",
+            "--access-key-id",
+            "AKIAEXAMPLE",
+            "--secret-access-key",
+            "SECRETEXAMPLE",
+            "--denied-tools",
+            "presigned_url",
+        ])
+        .unwrap();
+        assert_eq!(
+            from_cli.normalized_denied_tools(),
+            vec!["presigned_url".to_string()]
+        );
+
+        #[allow(unsafe_code)] // the standard library guards setenv in this edition
+        unsafe {
+            std::env::remove_var("RUSTFS_MCP_DENIED_TOOLS");
+        }
     }
 
     /// The default log filter names this crate's target. It used to name

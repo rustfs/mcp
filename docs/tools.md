@@ -18,6 +18,8 @@ This reference documents all **108 tools** (80 S3-compatible, 28 admin) exposed 
 
 Every tool carries MCP tool annotations that clients can use to decide which calls need confirmation. Tools that only read (`list_*`, `head_*`, `get_*`) set `readOnlyHint`. Tools that overwrite or delete data set `destructiveHint`, and tools that can be repeated safely set `idempotentHint`. Upload, copy, and delete tools do not claim idempotency: with bucket versioning enabled, a repeated call adds another object version or delete marker. `get_object` is deliberately not marked read-only because its `download` mode writes to the local file system.
 
+On top of the annotations, the server enforces its own guardrails at every call: `--read-only` hides and refuses everything that changes the storage, `--allowed-buckets` hides the credential tools and holds every bucket argument to its list, and `--denied-tools` hides and refuses the named tools individually (for turning single tools, such as the admin writes, off in a read-write server). A tool that any of these hides disappears from `tools/list` and `tools/get`, and a call to one fails with an error naming the tool and the option to drop.
+
 ## Categories
 
 - **[Bucket Management & Inspection](#bucket-management--inspection)** (5): [`list_buckets`](#list_buckets), [`create_bucket`](#create_bucket), [`delete_bucket`](#delete_bucket), [`head_bucket`](#head_bucket), [`get_bucket_location`](#get_bucket_location)
