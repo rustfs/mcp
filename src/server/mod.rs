@@ -2245,14 +2245,20 @@ impl RustfsMcpServer {
 
                 if result.is_truncated {
                     // A V1 page continues from a marker, not a token: the
-                    // backend's NextMarker, or the last returned key or
-                    // prefix when it sends none (which it only does with a
-                    // delimiter).
-                    let next_marker = result
-                        .next_marker
-                        .clone()
-                        .or_else(|| result.objects.last().map(|obj| obj.key.clone()))
-                        .or_else(|| result.common_prefixes.last().cloned());
+                    // backend's NextMarker, or — when it sends none, which
+                    // it only does with a delimiter — the lexicographically
+                    // greatest returned key or prefix. The greatest one is
+                    // the only entry a marker can resume after: a mixed
+                    // page of `a.txt` and `b/` repeats `b/` if the fallback
+                    // settled for `a.txt`.
+                    let last_key = result.objects.last().map(|obj| obj.key.as_str());
+                    let last_prefix = result.common_prefixes.last().map(String::as_str);
+                    let fallback = [last_key, last_prefix]
+                        .into_iter()
+                        .flatten()
+                        .max()
+                        .map(str::to_string);
+                    let next_marker = result.next_marker.clone().or(fallback);
                     result_text.push_str("**Note:** Results are truncated. ");
                     match next_marker {
                         Some(marker) => result_text.push_str(&format!(
@@ -3204,8 +3210,8 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Fetch the BitTorrent file of an S3 object (GetObjectTorrent) and write it to a local path. The torrent file lets a BitTorrent client fetch the object's data from the storage backend's seeders and peers; it contains no object data itself",
-        annotations(read_only_hint = true)
+        description = "Fetch the BitTorrent file of an S3 object (GetObjectTorrent) and write it to a local path. The torrent file lets a BitTorrent client fetch the object's data from the storage backend's seeders and peers; it contains no object data itself. Not read-only: the tool writes a local file and replaces an existing one, so a server started with --read-only refuses it",
+        annotations(destructive_hint = true, idempotent_hint = true)
     )]
     pub async fn get_object_torrent(
         &self,
@@ -8216,7 +8222,6 @@ mod tests {
             "list_buckets",
             "list_objects",
             "list_objects_v1",
-            "get_object_torrent",
             "head_object",
             "list_parts",
         ] {
@@ -8224,6 +8229,15 @@ mod tests {
             // are only meaningful for tools that modify their environment.
             assert_eq!(hints(name), (Some(true), None, None), "{name}");
         }
+    }
+
+    #[test]
+    fn test_get_object_torrent_writes_a_local_file_so_it_is_not_read_only() {
+        // The torrent always lands in a caller-chosen local file and can
+        // replace one, like get_object's download mode: the annotations say
+        // so (no read-only hint, destructive+idempotent like get_object),
+        // and the read-only guard refuses the tool instead of a mode.
+        assert_eq!(hints("get_object_torrent"), (None, Some(true), Some(true)));
     }
 
     #[test]
@@ -9648,6 +9662,80 @@ mod tests {
         assert_eq!(requests[0].query("max-keys"), Some("2"));
         assert_eq!(requests[0].query("marker"), None);
         assert_eq!(requests[1].query("marker"), Some("reports/a.txt"));
+    }
+
+    /// A truncated mixed page without `NextMarker` falls back to the
+    /// lexicographically greatest returned key or prefix — a page of
+    /// `a.txt` and `b/` must resume from `b/`, or the next page repeats
+    /// the whole `b/` subtree.
+    #[tokio::test]
+    async fn test_list_objects_v1_mixed_page_without_next_marker_falls_back_to_the_greatest_entry()
+    {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            if request.query("marker") == Some("b/") {
+                Answer::ok(
+                    "<ListBucketResult><MaxKeys>2</MaxKeys>\
+                     <IsTruncated>false</IsTruncated>\
+                     <Contents><Key>c.txt</Key><Size>3</Size></Contents>\
+                     </ListBucketResult>",
+                )
+            } else {
+                // No NextMarker: the client must derive the marker itself.
+                Answer::ok(
+                    "<ListBucketResult><MaxKeys>2</MaxKeys>\
+                     <IsTruncated>true</IsTruncated>\
+                     <Contents><Key>a.txt</Key><Size>2</Size></Contents>\
+                     <CommonPrefixes><Prefix>b/</Prefix></CommonPrefixes>\
+                     </ListBucketResult>",
+                )
+            }
+        });
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".into()),
+            secret_access_key: Some("secret".into()),
+            endpoint_url: Some(endpoint.endpoint().into()),
+            force_path_style: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let output = server
+            .list_objects_v1(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "bucket_name": "bucket",
+                    "delimiter": "/",
+                    "max_keys": 2
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(output.contains("**a.txt**"), "{output}");
+        assert!(output.contains("📁 b/"), "{output}");
+        // The prefix sorts after the key, so the fallback marker is `b/`.
+        assert!(output.contains("marker=\"b/\""), "{output}");
+
+        // The next call with the derived marker resumes after the `b/`
+        // subtree instead of repeating it.
+        let output = server
+            .list_objects_v1(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "bucket_name": "bucket",
+                    "delimiter": "/",
+                    "marker": "b/"
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(output.contains("**c.txt**"), "{output}");
+        assert!(!output.contains("marker=\""), "{output}");
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].query("marker"), None);
+        assert_eq!(requests[1].query("marker"), Some("b/"));
     }
 
     /// The torrent tool writes the torrent file where the caller asked,

@@ -639,12 +639,12 @@ pub struct GetObjectRequest {
     pub version_id: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Optional part number (1-10000) to read one part of a multipart object instead of the whole object; the range applies to the part (both modes); anything outside 1-10000 fails locally"
+        description = "Optional part number (1-10000) to read one part of a multipart object instead of the whole object (both modes); mutually exclusive with range; anything outside 1-10000 fails locally"
     )]
     pub part_number: Option<i32>,
     #[serde(default)]
     #[schemars(
-        description = "Optional byte range to read - one range per request: 'bytes=0-1023', 'bytes=1024-' (to the end), or 'bytes=-1024' (the last 1024 bytes); partial read, supported in both modes"
+        description = "Optional byte range to read - one range per request: 'bytes=0-1023', 'bytes=1024-' (to the end), or 'bytes=-1024' (the last 1024 bytes); partial read, supported in both modes; mutually exclusive with part_number"
     )]
     pub range: Option<String>,
     #[serde(default)]

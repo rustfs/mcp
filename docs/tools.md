@@ -16,7 +16,7 @@ This reference documents all **111 tools** (83 S3-compatible, 28 admin) exposed 
 
 ## MCP Tool Safety Annotations
 
-Every tool carries MCP tool annotations that clients can use to decide which calls need confirmation. Tools that only read (`list_*`, `head_*`, `get_*`) set `readOnlyHint`. Tools that overwrite or delete data set `destructiveHint`, and tools that can be repeated safely set `idempotentHint`. Upload, copy, and delete tools do not claim idempotency: with bucket versioning enabled, a repeated call adds another object version or delete marker. `get_object` is deliberately not marked read-only because its `download` mode writes to the local file system. `get_object_torrent` is marked read-only: it writes only the local torrent file and leaves the storage untouched.
+Every tool carries MCP tool annotations that clients can use to decide which calls need confirmation. Tools that only read (`list_*`, `head_*`, `get_*`) set `readOnlyHint`. Tools that overwrite or delete data set `destructiveHint`, and tools that can be repeated safely set `idempotentHint`. Upload, copy, and delete tools do not claim idempotency: with bucket versioning enabled, a repeated call adds another object version or delete marker. `get_object` is deliberately not marked read-only because its `download` mode writes to the local file system. `get_object_torrent` is not marked read-only for the same reason: it writes a caller-chosen local file and can replace an existing one, so a server started with `--read-only` refuses it.
 
 ## Categories
 
@@ -138,8 +138,8 @@ Download mode streams to a temporary file next to the destination and replaces t
 - `bucket_name` (string): Source S3 bucket
 - `object_key` (string): S3 object key
 - `version_id` (string, optional): Version ID for versioned objects
-- `part_number` (number, optional): Part number (1-10000; anything else fails locally) to read one part of a multipart object instead of the whole object; the `range` applies to the part (both modes)
-- `range` (string, optional): One byte range to read — `bytes=0-1023`, `bytes=1024-` (to the end), or `bytes=-1024` (the last 1024 bytes); partial read in both modes. Anything else (no `bytes=`, several ranges, a last byte before the first) fails locally
+- `part_number` (number, optional): Part number (1-10000; anything else fails locally) to read one part of a multipart object instead of the whole object (both modes). Mutually exclusive with `range`: a part read cannot also carry a byte range, and the combination is refused locally before anything is sent
+- `range` (string, optional): One byte range to read — `bytes=0-1023`, `bytes=1024-` (to the end), or `bytes=-1024` (the last 1024 bytes); partial read in both modes; mutually exclusive with `part_number`. Anything else (no `bytes=`, several ranges, a last byte before the first) fails locally
 - `if_match` (string, optional): ETag or wildcard; succeeds only if the object's ETag matches (both modes)
 - `if_none_match` (string, optional): ETag or wildcard; succeeds only if the object's ETag differs (both modes)
 - `if_modified_since` (string, optional): Timestamp — ISO 8601 (`2030-01-05T00:00:00Z`) or the HTTP date the listings report as `Last Modified` (`Sat, 05 Jan 2030 00:00:00 GMT`), so a listed timestamp can be echoed back as it is; succeeds only if the object was modified after this time (both modes). A failed condition is reported as "not modified" rather than as a bare error
@@ -159,7 +159,7 @@ Download mode streams to a temporary file next to the destination and replaces t
 
 ### `get_object_torrent`
 
-Fetch the BitTorrent file of an S3 object (GetObjectTorrent) and write it to a local path. The torrent file carries the metadata a BitTorrent client needs to fetch the object's data from the storage backend's seeders and peers; it contains no object data itself. Like download mode, the file is staged next to the destination and only published once the body has been read completely.
+Fetch the BitTorrent file of an S3 object (GetObjectTorrent) and write it to a local path. The torrent file carries the metadata a BitTorrent client needs to fetch the object's data from the storage backend's seeders and peers; it contains no object data itself. Like download mode, the file is staged next to the destination and only published once the body has been read completely. The tool replaces an existing file at `local_path` and is therefore not read-only: a server started with `--read-only` refuses it, and the annotations warn that it overwrites.
 
 **Parameters:**
 

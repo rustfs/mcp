@@ -156,6 +156,17 @@ impl S3Client {
         )?;
         if let Some(range) = &options.range {
             validate_range_header(range)?;
+            // The backend answers a part read with a byte range with
+            // `400 InvalidArgument` instead of applying the range inside
+            // the part, so the combination is refused before anything is
+            // sent: pick the part, or pick the byte range, not both.
+            if options.part_number.is_some() {
+                anyhow::bail!(
+                    "range and part_number are mutually exclusive: a part read cannot also \
+                     carry a byte range; send part_number to read one part, or range to read \
+                     a byte range of the whole object"
+                );
+            }
         }
         if let Some(part_number) = options.part_number {
             // Anything outside the range is a typo the backend answers with
@@ -402,6 +413,54 @@ mod part_number_tests {
         assert!(
             endpoint.requests().is_empty(),
             "no request may leave for a bad part number"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_part_number_with_a_range_is_refused_in_both_modes() {
+        let endpoint = FakeS3::start(|_| Answer::ok("hello"));
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        let memory_error = client
+            .get_object(
+                "bucket",
+                "big.bin",
+                GetObjectOptions {
+                    part_number: Some(2),
+                    range: Some("bytes=0-1023".to_string()),
+                    ..GetObjectOptions::default()
+                },
+            )
+            .await
+            .expect_err("a part read cannot also carry a byte range")
+            .to_string();
+        assert!(
+            memory_error.contains("range and part_number are mutually exclusive"),
+            "{memory_error}"
+        );
+
+        let download_error = client
+            .download_object_to_file(
+                "bucket",
+                "big.bin",
+                "/tmp/rustfs-mcp-part-range-refused.txt",
+                GetObjectOptions {
+                    part_number: Some(2),
+                    range: Some("bytes=0-1023".to_string()),
+                    ..GetObjectOptions::default()
+                },
+            )
+            .await
+            .expect_err("the download mode refuses the combination too")
+            .to_string();
+        assert!(
+            download_error.contains("range and part_number are mutually exclusive"),
+            "{download_error}"
+        );
+
+        assert!(
+            endpoint.requests().is_empty(),
+            "the refused combination must not reach the backend"
         );
     }
 }

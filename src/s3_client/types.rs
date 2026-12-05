@@ -176,8 +176,11 @@ impl std::fmt::Debug for UploadFileOptions {
 pub struct GetObjectOptions {
     pub version_id: Option<String>,
     /// Read one part of a multipart object (1-10000) instead of the whole
-    /// object; the range applies to the part, not the whole object.
+    /// object; mutually exclusive with `range`, which the backend refuses
+    /// on a part read.
     pub part_number: Option<i32>,
+    /// Byte range of the whole object; mutually exclusive with
+    /// `part_number`.
     pub range: Option<String>,
     pub if_modified_since: Option<String>,
     pub if_unmodified_since: Option<String>,
