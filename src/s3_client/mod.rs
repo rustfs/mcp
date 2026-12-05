@@ -161,6 +161,48 @@ impl S3Client {
     }
 }
 
+/// Reject a part number outside the 1-10000 range S3 numbers parts in:
+/// the tools that name a part — its upload, its copy, its metadata — all
+/// share it.
+pub(super) fn ensure_part_number(part_number: i32) -> Result<()> {
+    if !(1..=10000).contains(&part_number) {
+        anyhow::bail!("part_number must be between 1 and 10000, got {part_number}");
+    }
+    Ok(())
+}
+
+/// The error that replaces a failed conditional read's own error when the
+/// answer says which condition failed: `304` means "not modified" (the read
+/// asked for a change and found none), `412` that a precondition did not
+/// hold. Neither answer carries a body, so the SDK reports a bare unhandled
+/// error; this names the outcome instead. Every other failure returns
+/// `None` and keeps its error.
+///
+/// `resource` names what was read, e.g. `s3://bucket/key`.
+pub(super) fn conditional_read_failure<E>(
+    error: &aws_sdk_s3::error::SdkError<E>,
+    resource: &str,
+) -> Option<anyhow::Error> {
+    let status = match error {
+        aws_sdk_s3::error::SdkError::ServiceError(context) => Some(context.raw().status().as_u16()),
+        aws_sdk_s3::error::SdkError::ResponseError(context) => {
+            Some(context.raw().status().as_u16())
+        }
+        _ => None,
+    };
+    match status {
+        Some(304) => Some(anyhow::anyhow!(
+            "The object is not modified: the conditional read matched (if_none_match or \
+             if_modified_since), so there is nothing new to report for {resource}"
+        )),
+        Some(412) => Some(anyhow::anyhow!(
+            "Precondition failed: a conditional read did not hold (if_match or \
+             if_unmodified_since) for {resource}"
+        )),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 impl S3Client {
     /// A client for the in-process endpoint of [`fake_s3`]: path-style,

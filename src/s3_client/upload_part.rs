@@ -28,11 +28,18 @@ pub struct UploadedPart {
     pub size: u64,
 }
 
+/// Options of one part uploaded from a file.
+#[derive(Debug, Clone, Default)]
+pub struct UploadPartOptions {
+    /// Algorithm the part is checksummed with; the SDK computes the value.
+    /// A multipart upload created with a checksum algorithm only accepts
+    /// parts that carry a checksum of that same algorithm.
+    pub checksum_algorithm: Option<String>,
+}
+
 impl S3Client {
-    /// Upload a local file as a single multipart part.
-    ///
-    /// The whole file is sent as one part identified by `part_number`
-    /// (1-10000). Record the returned ETag for the completion call.
+    /// Upload a local file as a single multipart part, with no checksum of
+    /// its own named.
     pub async fn upload_part_from_file(
         &self,
         local_path: &str,
@@ -41,13 +48,41 @@ impl S3Client {
         upload_id: &str,
         part_number: i32,
     ) -> Result<UploadedPart> {
+        self.upload_part(
+            local_path,
+            bucket_name,
+            object_key,
+            upload_id,
+            part_number,
+            UploadPartOptions::default(),
+        )
+        .await
+    }
+
+    /// Upload a local file as a single multipart part.
+    ///
+    /// The whole file is sent as one part identified by `part_number`
+    /// (1-10000). Record the returned ETag for the completion call. When the
+    /// multipart upload was created with a checksum algorithm, the part needs
+    /// the same one in `options`: S3 requires it, and RustFS answers a part
+    /// without it with an internal error.
+    pub async fn upload_part(
+        &self,
+        local_path: &str,
+        bucket_name: &str,
+        object_key: &str,
+        upload_id: &str,
+        part_number: i32,
+        options: UploadPartOptions,
+    ) -> Result<UploadedPart> {
         info!(
             "Uploading part {} for multipart upload '{}': '{}' -> s3://{}/{}",
             part_number, upload_id, local_path, bucket_name, object_key
         );
 
-        if !(1..=10000).contains(&part_number) {
-            anyhow::bail!("part_number must be between 1 and 10000, got {part_number}");
+        super::ensure_part_number(part_number)?;
+        if let Some(algorithm) = &options.checksum_algorithm {
+            super::upload_options::validate_checksum_algorithm(algorithm)?;
         }
 
         let path = Path::new(local_path);
@@ -74,7 +109,7 @@ impl S3Client {
             .await
             .context(format!("Failed to open file for streaming: {local_path}"))?;
 
-        let response = self
+        let mut request = self
             .client
             .upload_part()
             .bucket(bucket_name)
@@ -82,12 +117,15 @@ impl S3Client {
             .upload_id(upload_id)
             .part_number(part_number)
             .content_length(size as i64)
-            .body(byte_stream)
-            .send()
-            .await
-            .context(format!(
-                "Failed to upload part {part_number} for s3://{bucket_name}/{object_key}"
-            ))?;
+            .body(byte_stream);
+        // The SDK computes the checksum of the streamed part while it sends.
+        if let Some(algorithm) = &options.checksum_algorithm {
+            request = request.checksum_algorithm(algorithm.as_str().into());
+        }
+
+        let response = request.send().await.context(format!(
+            "Failed to upload part {part_number} for s3://{bucket_name}/{object_key}"
+        ))?;
 
         let etag = response
             .e_tag()

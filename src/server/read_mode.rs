@@ -18,8 +18,26 @@ use tracing::{debug, error};
 use super::RustfsMcpServer;
 use super::requests::GetObjectRequest;
 
+/// The largest read into memory the read mode serves, whatever the caller
+/// asks for: the content is buffered in this process and handed to the
+/// caller as text.
+const MAX_READ_BYTES: usize = 100 * 1024 * 1024;
+
 impl RustfsMcpServer {
     pub(super) async fn handle_read_mode(&self, req: GetObjectRequest) -> String {
+        // Reading into memory is for content the caller can take in: an
+        // empty allowance would refuse every object, and an unbounded one
+        // would buffer whatever the bucket holds.
+        if req.max_content_size == 0 || req.max_content_size > MAX_READ_BYTES {
+            return format!(
+                "❌ **Invalid max_content_size: {}**\n\n\
+                 The read mode takes 1 to {MAX_READ_BYTES} bytes (default: 1 MB), and a larger \
+                 object fails instead of flooding the caller. Download mode saves objects of \
+                 any size to a local file.",
+                req.max_content_size
+            );
+        }
+
         let mut options = GetObjectOptions {
             version_id: req.version_id.clone(),
             range: req.range.clone(),
@@ -144,5 +162,89 @@ impl RustfsMcpServer {
                 self.format_error_message(&req, e)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::s3_client::fake_s3::{Answer, FakeS3};
+    use crate::server::GetObjectMode;
+
+    fn read_request(bucket: &str, key: &str, max_content_size: usize) -> GetObjectRequest {
+        GetObjectRequest {
+            bucket_name: bucket.to_string(),
+            object_key: key.to_string(),
+            version_id: None,
+            range: None,
+            if_match: None,
+            if_none_match: None,
+            if_modified_since: None,
+            if_unmodified_since: None,
+            mode: GetObjectMode::Read,
+            local_path: None,
+            max_content_size,
+            response_content_type: None,
+            response_content_language: None,
+            response_expires: None,
+            response_cache_control: None,
+            response_content_disposition: None,
+            response_content_encoding: None,
+            checksum_mode: false,
+            sse_customer_algorithm: None,
+            sse_customer_key: None,
+        }
+    }
+
+    async fn server(endpoint: &FakeS3) -> RustfsMcpServer {
+        let config = Config {
+            access_key_id: Some("test_key".to_string()),
+            secret_access_key: Some("test_secret".to_string()),
+            endpoint_url: Some(endpoint.endpoint().to_string()),
+            force_path_style: true,
+            ..Config::default()
+        };
+        RustfsMcpServer::new(config).await.unwrap()
+    }
+
+    /// A text object comes back as text, with the fields that place it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_read_mode_returns_text_content() {
+        // The endpoint answers with its default `application/xml`, a text type.
+        let endpoint = FakeS3::start(|_| Answer::ok("hello world"));
+        let server = server(&endpoint).await;
+
+        let output = server
+            .handle_read_mode(read_request("bucket", "docs/hello.txt", 1024 * 1024))
+            .await;
+
+        assert!(output.contains("Text file content retrieved!"), "{output}");
+        assert!(output.contains("s3://bucket/docs/hello.txt"), "{output}");
+        assert!(output.contains("hello world"), "{output}");
+        assert_eq!(endpoint.requests().len(), 1);
+    }
+
+    /// An allowance no object can fit in, or one that would buffer the
+    /// whole bucket, is refused before any request leaves.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_read_mode_refuses_an_allowance_out_of_bounds_before_sending() {
+        let endpoint = FakeS3::start(|_| Answer::ok("hello"));
+        let server = server(&endpoint).await;
+
+        for allowance in [0, MAX_READ_BYTES + 1, usize::MAX] {
+            let output = server
+                .handle_read_mode(read_request("bucket", "doc.txt", allowance))
+                .await;
+            assert!(
+                output.starts_with(&format!("❌ **Invalid max_content_size: {allowance}**")),
+                "{output}"
+            );
+            assert!(
+                output.contains("Download mode saves objects of any size"),
+                "{output}"
+            );
+        }
+        assert!(endpoint.requests().is_empty(), "nothing was sent");
     }
 }

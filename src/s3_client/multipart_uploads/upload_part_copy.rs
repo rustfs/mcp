@@ -18,7 +18,7 @@ use aws_sdk_s3::primitives::{DateTime, DateTimeFormat};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
 
-use super::super::S3Client;
+use super::super::{S3Client, ensure_part_number};
 
 /// Inclusive byte range of the source object copied into one part.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,14 +127,6 @@ fn copy_source_header(
     }
 }
 
-/// Reject a part number outside the 1-10000 range S3 accepts.
-fn ensure_part_number(part_number: i32) -> Result<()> {
-    if !(1..=10000).contains(&part_number) {
-        anyhow::bail!("part_number must be between 1 and 10000, got {part_number}");
-    }
-    Ok(())
-}
-
 fn format_timestamp(dt: &DateTime) -> String {
     dt.fmt(DateTimeFormat::DateTime).unwrap()
 }
@@ -161,7 +153,9 @@ fn copied_part(part_number: i32, response: &UploadPartCopyOutput) -> Result<Copi
 impl S3Client {
     /// Upload one part of a multipart upload by copying an existing object
     /// server-side: either the whole object or an inclusive byte `range` of
-    /// it. Record the returned ETag for the completion call.
+    /// it. Record the returned ETag for the completion call. The storage
+    /// computes the checksum of a copied part itself, so a multipart upload
+    /// created with a checksum algorithm needs nothing extra here.
     // Each parameter maps to one header of S3's UploadPartCopy request, so
     // the call keeps them separate instead of hiding them in a struct.
     #[allow(clippy::too_many_arguments)]

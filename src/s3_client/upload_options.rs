@@ -37,12 +37,19 @@ pub(crate) fn compute_sse_customer_key_md5(key: &str) -> Result<String> {
 /// The reads spell SSE-C like the writes do: algorithm and key go together,
 /// the algorithm is `AES256`, and the key has to decode to the 32 bytes
 /// AES-256 uses. Returns the key's base64-encoded MD5 so the request carries
-/// it, or `None` when no SSE-C pair was given.
+/// it, or `None` when no SSE-C pair was given. A `key_md5` without the pair
+/// is refused: the MD5 is derived from the key, so it is not a way around
+/// providing one.
 pub(crate) fn validate_sse_customer_pair(
     algorithm: Option<&str>,
     key: Option<&str>,
+    key_md5: Option<&str>,
 ) -> Result<Option<String>> {
     match (algorithm, key) {
+        (None, None) if key_md5.is_some() => anyhow::bail!(
+            "sse_customer_key_md5 is the MD5 of sse_customer_key and needs the key and \
+             sse_customer_algorithm; omit it and it is computed from the key"
+        ),
         (None, None) => Ok(None),
         (Some(algorithm), Some(key)) => {
             if algorithm != "AES256" {
@@ -63,12 +70,39 @@ pub(crate) fn validate_sse_customer_pair(
 /// The checksum algorithms S3 accepts on a write.
 const CHECKSUM_ALGORITHMS: [&str; 5] = ["CRC32", "CRC32C", "SHA1", "SHA256", "CRC64NVME"];
 
+/// The `x-amz-server-side-encryption` algorithms S3 defines, by their
+/// exact spelling.
+const SERVER_SIDE_ENCRYPTION: [&str; 3] = ["AES256", "aws:kms", "aws:kms:dsse"];
+
+/// Refuse a checksum algorithm S3 does not define, by its exact spelling.
+/// The object and its parts are checksummed with the same set.
+pub(super) fn validate_checksum_algorithm(algorithm: &str) -> Result<()> {
+    if !CHECKSUM_ALGORITHMS.contains(&algorithm) {
+        anyhow::bail!(
+            "Invalid checksum_algorithm '{algorithm}': the checksum is one of CRC32, CRC32C, \
+             SHA1, SHA256, CRC64NVME (exact spelling, case-sensitive)"
+        );
+    }
+    Ok(())
+}
+
 /// Validate upload options locally before sending a request to S3.
 ///
-/// A KMS key ID only applies when server-side encryption is `aws:kms` or
-/// `aws:kms:dsse`; passing one without KMS encryption fails with
-/// `InvalidArgument` on S3.
+/// These are the combinations the backends answer with `InvalidArgument`,
+/// refused here with a message that names the field: a KMS key ID only
+/// applies with `aws:kms` or `aws:kms:dsse`, a request names either the
+/// server-managed encryption or a customer-provided key (never both), the
+/// SSE-C and Object Lock pairs go together, and the dates have to parse.
 pub(super) fn validate_upload_options(options: &mut UploadFileOptions) -> Result<()> {
+    if let Some(encryption) = &options.server_side_encryption
+        && !SERVER_SIDE_ENCRYPTION.contains(&encryption.as_str())
+    {
+        anyhow::bail!(
+            "Invalid server_side_encryption '{encryption}': it is AES256, aws:kms, or \
+             aws:kms:dsse (exact spelling, case-sensitive)"
+        );
+    }
+
     if options.ssekms_key_id.is_some()
         && !matches!(
             options.server_side_encryption.as_deref(),
@@ -80,27 +114,37 @@ pub(super) fn validate_upload_options(options: &mut UploadFileOptions) -> Result
         );
     }
 
-    if let Some(algorithm) = &options.checksum_algorithm
-        && !CHECKSUM_ALGORITHMS.contains(&algorithm.as_str())
-    {
+    // S3 and RustFS refuse a request that names both kinds of encryption.
+    let server_managed =
+        options.server_side_encryption.is_some() || options.ssekms_key_id.is_some();
+    let customer_key = options.sse_customer_algorithm.is_some()
+        || options.sse_customer_key.is_some()
+        || options.sse_customer_key_md5.is_some();
+    if server_managed && customer_key {
         anyhow::bail!(
-            "Invalid checksum_algorithm '{algorithm}': the checksum is one of \
-             CRC32, CRC32C, SHA1, SHA256, CRC64NVME (exact spelling, case-sensitive)"
+            "sse_customer_algorithm and sse_customer_key go alone: a request names either \
+             server_side_encryption (with kms_key_id) or a customer-provided key, not both"
         );
     }
 
-    // SSE-C: the pair and `AES256` spelling are enforced by the shared
-    // helper, and the key's MD5 is computed here, so the caller does not
-    // have to.
+    if let Some(algorithm) = &options.checksum_algorithm {
+        validate_checksum_algorithm(algorithm)?;
+    }
+
+    // SSE-C: the pair, the `AES256` spelling, and the refusal of a lone
+    // MD5 are enforced by the shared helper, and the key's MD5 is computed
+    // here, so the caller does not have to.
     if let Some(key_md5) = validate_sse_customer_pair(
         options.sse_customer_algorithm.as_deref(),
         options.sse_customer_key.as_deref(),
+        options.sse_customer_key_md5.as_deref(),
     )? {
         options.sse_customer_key_md5 = Some(key_md5);
     }
 
     // Object Lock headers: the mode and the retain-until date only work as
-    // a pair, and only on a lock-enabled bucket.
+    // a pair, and only on a lock-enabled bucket. Whether the date lies in
+    // the future is the backend's call: it decides with its own clock.
     match (
         options.object_lock_mode.as_deref(),
         options.object_lock_retain_until_date.as_deref(),
@@ -119,7 +163,7 @@ pub(super) fn validate_upload_options(options: &mut UploadFileOptions) -> Result
             anyhow::bail!(
                 "object_lock_mode and object_lock_retain_until_date go together: got \
                  mode={mode:?}, date={date:?}"
-            )
+            );
         }
     }
 
@@ -132,14 +176,20 @@ pub(super) fn validate_upload_options(options: &mut UploadFileOptions) -> Result
         );
     }
 
+    if let Some(expires) = &options.expires {
+        parse_amz_date(expires).context("Invalid expires")?;
+    }
+
     Ok(())
 }
 
-/// Parse a timestamp the way S3's date headers spell them: ISO 8601 first,
-/// then the RFC 7231 HTTP-date format.
+/// Parse a timestamp the way the tools take their dates, on writes and on
+/// reads alike: ISO 8601 (`Z` or a numeric offset), then the RFC 7231
+/// HTTP-date format S3 spells its headers in.
 pub(super) fn parse_amz_date(value: &str) -> Result<aws_sdk_s3::primitives::DateTime> {
     let formats = [
         aws_sdk_s3::primitives::DateTimeFormat::DateTime,
+        aws_sdk_s3::primitives::DateTimeFormat::DateTimeWithOffset,
         aws_sdk_s3::primitives::DateTimeFormat::HttpDate,
     ];
     formats
@@ -148,7 +198,8 @@ pub(super) fn parse_amz_date(value: &str) -> Result<aws_sdk_s3::primitives::Date
         .ok_or_else(|| {
             anyhow::anyhow!(
                 "invalid date '{value}': expected an ISO 8601 timestamp (e.g. \
-                 2030-01-01T00:00:00Z) or an HTTP date (e.g. Sat, 01 Jan 2030 00:00:00 GMT)"
+                 2030-01-01T00:00:00Z or 2030-01-01T08:00:00+08:00) or an HTTP date (e.g. \
+                 Sat, 05 Jan 2030 00:00:00 GMT)"
             )
         })
 }
@@ -400,6 +451,109 @@ mod data_path_tests {
         assert!(validate_upload_options(&mut valid_lock).is_ok());
     }
 
+    /// The message the validation refuses `options` with, causes included,
+    /// the way the tools print an error.
+    fn refusal(options: &UploadFileOptions) -> String {
+        let error =
+            validate_upload_options(&mut options.clone()).expect_err("the options are refused");
+        format!("{error:#}")
+    }
+
+    #[test]
+    fn test_encryption_kinds_and_a_lone_digest_do_not_mix() {
+        // The server-managed algorithms, by their exact spelling.
+        for encryption in ["AES256", "aws:kms", "aws:kms:dsse"] {
+            let mut options = UploadFileOptions {
+                server_side_encryption: Some(encryption.to_string()),
+                ..Default::default()
+            };
+            assert!(
+                validate_upload_options(&mut options).is_ok(),
+                "{encryption}"
+            );
+        }
+        for encryption in ["aes256", "AES-256", "sse", "banana"] {
+            let options = UploadFileOptions {
+                server_side_encryption: Some(encryption.to_string()),
+                ..Default::default()
+            };
+            let error = refusal(&options);
+            assert!(
+                error.contains(&format!("Invalid server_side_encryption '{encryption}'")),
+                "{error}"
+            );
+        }
+
+        // Server-managed encryption and a customer key never travel together.
+        let mixed = UploadFileOptions {
+            server_side_encryption: Some("AES256".to_string()),
+            sse_customer_algorithm: Some("AES256".to_string()),
+            sse_customer_key: Some(SSE_KEY.to_string()),
+            ..Default::default()
+        };
+        assert!(refusal(&mixed).contains("not both"), "{}", refusal(&mixed));
+        let mixed_kms = UploadFileOptions {
+            server_side_encryption: Some("aws:kms".to_string()),
+            ssekms_key_id: Some("key-123".to_string()),
+            sse_customer_key: Some(SSE_KEY.to_string()),
+            sse_customer_algorithm: Some("AES256".to_string()),
+            ..Default::default()
+        };
+        assert!(refusal(&mixed_kms).contains("not both"));
+
+        // A key MD5 on its own is no encryption: the digest is derived from
+        // the key, on writes as on reads.
+        let lone_digest = UploadFileOptions {
+            sse_customer_key_md5: Some(SSE_KEY_MD5.to_string()),
+            ..Default::default()
+        };
+        let error = refusal(&lone_digest);
+        assert!(
+            error.contains("sse_customer_key_md5 is the MD5 of sse_customer_key"),
+            "{error}"
+        );
+        assert!(validate_sse_customer_pair(None, None, Some(SSE_KEY_MD5)).is_err());
+        assert!(
+            validate_sse_customer_pair(None, None, None)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_dates_parse_in_their_three_spellings_or_refuse_the_options() {
+        for date in [
+            "2030-01-01T00:00:00Z",
+            "2030-01-01T08:00:00+08:00",
+            "Sat, 05 Jan 2030 00:00:00 GMT",
+        ] {
+            assert!(parse_amz_date(date).is_ok(), "{date}");
+            let mut options = UploadFileOptions {
+                expires: Some(date.to_string()),
+                object_lock_mode: Some("GOVERNANCE".to_string()),
+                object_lock_retain_until_date: Some(date.to_string()),
+                ..Default::default()
+            };
+            assert!(validate_upload_options(&mut options).is_ok(), "{date}");
+        }
+
+        // No date at all, a timezone-less one, and a misspelled HTTP date.
+        for date in [
+            "tomorrow",
+            "2030-01-01T00:00:00",
+            "2030-01-01",
+            "Sat, 05 Jan 2030",
+        ] {
+            let options = UploadFileOptions {
+                expires: Some(date.to_string()),
+                ..Default::default()
+            };
+            let error = refusal(&options);
+            assert!(error.contains("Invalid expires"), "{date}: {error}");
+            assert!(error.contains("invalid date"), "{date}: {error}");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn test_data_path_options_travel_as_headers() {
         let endpoint = FakeS3::start(|_| OK);
@@ -413,7 +567,7 @@ mod data_path_tests {
             object_lock_retain_until_date: Some("2030-01-01T00:00:00Z".to_string()),
             object_lock_legal_hold_status: Some("ON".to_string()),
             website_redirect_location: Some("/another-key".to_string()),
-            expires: Some("Sat, 01 Jan 2030 00:00:00 GMT".to_string()),
+            expires: Some("Sat, 05 Jan 2030 00:00:00 GMT".to_string()),
             ..UploadFileOptions::default()
         };
         validate_upload_options(&mut options).unwrap();
