@@ -128,6 +128,15 @@ pub struct Config {
         help = "Comma-separated bucket names the tools may touch (e.g. prod-data,dr-assets); every tool call naming another bucket is refused, and credential management tools (assume_role, admin_add_service_account, admin_add_user) are disabled"
     )]
     pub allowed_buckets: Vec<String>,
+
+    /// Hide and refuse these tools by name
+    #[arg(
+        long = "denied-tools",
+        env = "RUSTFS_MCP_DENIED_TOOLS",
+        value_delimiter = ',',
+        help = "Comma-separated tool names to hide from the tool list and refuse on call (e.g. admin_add_user,presigned_url); unknown names are ignored, and the list applies on top of --read-only"
+    )]
+    pub denied_tools: Vec<String>,
 }
 
 impl Config {
@@ -188,6 +197,20 @@ impl Config {
         buckets
     }
 
+    /// Return the normalized denied-tool list with whitespace trimmed, empty
+    /// entries dropped, and duplicates removed while preserving order. The
+    /// names keep their case: tool names are snake_case.
+    pub fn normalized_denied_tools(&self) -> Vec<String> {
+        let mut tools = Vec::new();
+        for entry in &self.denied_tools {
+            let trimmed = entry.trim();
+            if !trimmed.is_empty() && !tools.iter().any(|existing| existing == trimmed) {
+                tools.push(trimmed.to_string());
+            }
+        }
+        tools
+    }
+
     /// Log a redacted configuration summary.
     pub fn log_configuration(&self) {
         let access_key_display = self
@@ -238,6 +261,13 @@ impl Config {
             }
         );
         info!("  Allowed Buckets: {}", allowed_buckets_display);
+        let denied_tools = self.normalized_denied_tools();
+        let denied_tools_display = if denied_tools.is_empty() {
+            "None".to_string()
+        } else {
+            denied_tools.join(", ")
+        };
+        info!("  Denied Tools: {}", denied_tools_display);
         info!("  Log Level: {}", self.log_level);
     }
 }
@@ -255,6 +285,7 @@ impl Default for Config {
             read_only: false,
             enable_admin: false,
             allowed_buckets: Vec::new(),
+            denied_tools: Vec::new(),
         }
     }
 }
@@ -319,6 +350,7 @@ mod tests {
         assert!(config.session_token.is_none());
         assert!(!config.read_only);
         assert!(config.allowed_buckets.is_empty());
+        assert!(config.denied_tools.is_empty());
     }
 
     #[test]
@@ -351,6 +383,140 @@ mod tests {
         };
         assert_eq!(blank_token.normalized_session_token(), None);
         assert!(blank_token.normalized_allowed_buckets().is_empty());
+    }
+
+    #[test]
+    fn test_config_denied_tools_parsing_and_normalization() {
+        let config = Config::try_parse_from([
+            "rustfs-mcp",
+            "--access-key-id",
+            "AKIAEXAMPLE",
+            "--secret-access-key",
+            "SECRETEXAMPLE",
+            "--denied-tools",
+            " delete_object , , admin_delete_user, delete_object ",
+        ])
+        .unwrap();
+
+        // Whitespace is trimmed, empty entries are dropped, duplicates are
+        // removed, and the names keep their case (tool names are snake_case).
+        assert_eq!(
+            config.normalized_denied_tools(),
+            vec!["delete_object".to_string(), "admin_delete_user".to_string()]
+        );
+
+        let blank = Config {
+            denied_tools: vec![" ".to_string(), String::new()],
+            ..Config::default()
+        };
+        assert!(blank.normalized_denied_tools().is_empty());
+    }
+
+    /// The command line arguments after the harness's `--` separator,
+    /// which libtest passes through to the test process.
+    fn args_after_separator() -> Vec<String> {
+        let mut args = std::env::args().skip_while(|arg| arg != "--");
+        args.next();
+        args.collect()
+    }
+
+    /// `--denied-tools` also reads `RUSTFS_MCP_DENIED_TOOLS`, and the command
+    /// line takes precedence over it. Each assertion runs in a child process
+    /// that inherits the variable through its own environment: `set_var` in
+    /// this shared test process would be an unsafe race against every other
+    /// test reading the environment, native libraries included (the same
+    /// shape the admin client's trust-store test uses). The child's own
+    /// command line travels after `--`, which the harness passes through.
+    #[test]
+    fn test_config_denied_tools_env_variable() {
+        let test_binary = std::env::current_exe().unwrap();
+        for (child, passthrough_args) in [
+            ("config::tests::denied_tools_env_child", Vec::<&str>::new()),
+            (
+                "config::tests::denied_tools_cli_wins_over_env_child",
+                vec!["--denied-tools", "presigned_url"],
+            ),
+        ] {
+            let output = std::process::Command::new(&test_binary)
+                .env(
+                    "RUSTFS_MCP_DENIED_TOOLS",
+                    " delete_object ,, admin_delete_user, delete_object ",
+                )
+                .args(["--exact", child, "--"])
+                .args(&passthrough_args)
+                .output()
+                .expect("run the env parse in a child with its own environment");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            // The harness names its stream by capture mode, so look in both.
+            let reported = format!("{stdout}{stderr}");
+            assert!(
+                output.status.success() && reported.contains("1 passed"),
+                "{child}: {stdout}\n{stderr}"
+            );
+        }
+    }
+
+    /// The child of `test_config_denied_tools_env_variable`: the variable
+    /// arrives through the inherited environment and no CLI list is given.
+    /// The suite also runs this test standalone, where the parent set no
+    /// variable and there is nothing to assert.
+    #[test]
+    fn denied_tools_env_child() {
+        let passthrough: Vec<String> = args_after_separator();
+        assert!(
+            passthrough.is_empty(),
+            "the parent passes no command line to this child: {passthrough:?}"
+        );
+        let Some(list) = std::env::var("RUSTFS_MCP_DENIED_TOOLS").ok() else {
+            return;
+        };
+        assert_eq!(
+            list, " delete_object ,, admin_delete_user, delete_object ",
+            "the parent sets the variable this child parses"
+        );
+        let from_env = Config::try_parse_from([
+            "rustfs-mcp",
+            "--access-key-id",
+            "AKIAEXAMPLE",
+            "--secret-access-key",
+            "SECRETEXAMPLE",
+        ])
+        .unwrap();
+        assert_eq!(
+            from_env.normalized_denied_tools(),
+            vec!["delete_object".to_string(), "admin_delete_user".to_string()]
+        );
+    }
+
+    /// The other child: the CLI list arrives after `--`, so it wins over
+    /// the inherited environment variable.
+    #[test]
+    fn denied_tools_cli_wins_over_env_child() {
+        let passthrough = args_after_separator();
+        if passthrough.is_empty() {
+            // The suite also runs this test standalone without the parent's
+            // command line; nothing to assert there.
+            return;
+        }
+        assert_eq!(
+            passthrough,
+            vec!["--denied-tools", "presigned_url"],
+            "the parent passes the CLI list this child parses"
+        );
+        let mut argv = vec![
+            "rustfs-mcp".to_string(),
+            "--access-key-id".to_string(),
+            "AKIAEXAMPLE".to_string(),
+            "--secret-access-key".to_string(),
+            "SECRETEXAMPLE".to_string(),
+        ];
+        argv.extend(passthrough);
+        let from_cli = Config::try_parse_from(argv).unwrap();
+        assert_eq!(
+            from_cli.normalized_denied_tools(),
+            vec!["presigned_url".to_string()]
+        );
     }
 
     /// The default log filter names this crate's target. It used to name

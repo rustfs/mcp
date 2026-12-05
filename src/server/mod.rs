@@ -133,6 +133,7 @@ impl RustfsMcpServer {
         info!("Creating RustFS MCP Server");
 
         let allowed_buckets = config.normalized_allowed_buckets();
+        let denied_tools = config.normalized_denied_tools();
         if config.read_only {
             info!("Server runs in read-only mode");
         }
@@ -141,6 +142,9 @@ impl RustfsMcpServer {
                 "Server is restricted to buckets: {}",
                 allowed_buckets.join(", ")
             );
+        }
+        if !denied_tools.is_empty() {
+            info!("Server denies tools: {}", denied_tools.join(", "));
         }
 
         let s3_client = S3Client::new(&config).await?;
@@ -151,7 +155,12 @@ impl RustfsMcpServer {
             None
         };
 
-        let guard = guard::ToolGuard::new(config.read_only, config.enable_admin, allowed_buckets);
+        let guard = guard::ToolGuard::new(
+            config.read_only,
+            config.enable_admin,
+            allowed_buckets,
+            denied_tools,
+        );
 
         Ok(Self {
             s3_client,
@@ -8794,9 +8803,9 @@ impl ServerHandler for RustfsMcpServer {
             .cloned()
     }
 
-    /// The guard runs before any tool: in read-only mode only the listing
-    /// and reading tools are served, and every bucket a call names must be
-    /// on the allowlist.
+    /// The guard runs before any tool: a denied tool is refused, in
+    /// read-only mode only the listing and reading tools are served, and
+    /// every bucket a call names must be on the allowlist.
     async fn call_tool(
         &self,
         request: rmcp::model::CallToolRequestParams,
@@ -9447,6 +9456,34 @@ mod tests {
         assert!(server.get_tool("delete_bucket").is_none());
         assert!(server.get_tool("presigned_url").is_none());
         assert!(server.get_tool("presigned_post").is_none());
+    }
+
+    /// `--denied-tools` hides exactly the named tools from `get_tool` (the
+    /// same guard filters `tools/list`) and leaves the rest of the surface
+    /// untouched, including the mutating tools read-write mode serves.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_denied_tools_server_hides_the_named_tools_in_get_tool() {
+        let config = Config {
+            access_key_id: Some("test_key".to_string()),
+            secret_access_key: Some("test_secret".to_string()),
+            endpoint_url: Some("http://127.0.0.1:9000".to_string()),
+            force_path_style: true,
+            enable_admin: true,
+            denied_tools: vec![
+                " delete_bucket ".to_string(),
+                "admin_delete_user".to_string(),
+            ],
+            ..Config::default()
+        };
+
+        let server = RustfsMcpServer::new(config).await.unwrap();
+        assert!(server.get_tool("delete_bucket").is_none());
+        assert!(server.get_tool("admin_delete_user").is_none());
+        // Every other tool stays, whichever gate would or would not apply.
+        assert!(server.get_tool("list_buckets").is_some());
+        assert!(server.get_tool("delete_object").is_some());
+        assert!(server.get_tool("admin_server_info").is_some());
+        assert!(server.get_tool("admin_bucket_usage").is_some());
     }
 
     #[tokio::test(flavor = "multi_thread")]
