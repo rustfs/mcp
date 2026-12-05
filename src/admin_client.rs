@@ -400,6 +400,19 @@ impl AdminClient {
         self.request("POST", path_and_query, Vec::new()).await
     }
 
+    /// POST a plain-text body to an admin path and parse the JSON answer:
+    /// the batch-job route reads the definition as raw text, not as a JSON
+    /// value, so a multi-line YAML definition has to travel byte for byte.
+    pub async fn post_text(&self, path_and_query: &str, body: &str) -> Result<Value> {
+        self.request_with_content_type(
+            "POST",
+            path_and_query,
+            "text/plain; charset=utf-8",
+            body.as_bytes().to_vec(),
+        )
+        .await
+    }
+
     /// DELETE an admin path with a JSON body and parse the JSON answer.
     ///
     /// The KMS key-deletion route carries its whole request in the body: an

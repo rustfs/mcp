@@ -6866,6 +6866,44 @@ impl RustfsMcpServer {
         admin.delete_json_with_body(path, body).await
     }
 
+    /// Whether one plugin instance id can travel as a literal path segment:
+    /// the backend's raw-path router wants the separator colons unencoded, so
+    /// anything carrying whitespace or a slash — which would change the route
+    /// — is refused instead of encoded.
+    fn validate_plugin_instance_id(instance_id: &str) -> Option<String> {
+        if instance_id.is_empty() || instance_id.chars().any(|c| c.is_whitespace() || c == '/') {
+            return Some(format!(
+                "❌ **Invalid plugin instance id '{instance_id}'**\n\n\
+             An instance id is a non-empty path segment of colon-separated parts, \
+             with no whitespace and no slashes: the backend reads the colons \
+             literally and a slash would change the route."
+            ));
+        }
+        None
+    }
+
+    /// Stage a sibling file of `destination` that only its owner can read
+    /// (0600 on Unix): the inspect archive carries sanitized but sensitive
+    /// drive metadata, and a default-umask file would hand it to every local
+    /// user of the directory. Publish the staged file with `persist`, which
+    /// atomically replaces the destination.
+    fn stage_owner_only_file(
+        destination: &std::path::Path,
+    ) -> anyhow::Result<tempfile::NamedTempFile> {
+        let parent = destination
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("rustfs-inspect-").suffix(".archive");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            builder.permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(builder.tempfile_in(parent)?)
+    }
+
     /// Render one admin read: the curated fields, then the raw JSON the
     /// backend answered with, so the caller can read anything the summary
     /// leaves out. A larger answer is cut at [`MAX_ADMIN_RAW_JSON_BYTES`]
@@ -9050,12 +9088,11 @@ impl RustfsMcpServer {
             Err(e) => return Self::admin_error("The admin API is not available", e),
         };
         // The endpoint reads the raw body and looks for the top-level job
-        // type, so the definition travels as one JSON string value.
+        // type, so the definition travels as its original text: wrapping it
+        // in a JSON string would turn a multi-line YAML definition into one
+        // escaped line the line-based parser cannot read.
         let value = match admin
-            .post_json(
-                "/rustfs/admin/v3/start-job",
-                &serde_json::Value::String(req.job_definition),
-            )
+            .post_text("/rustfs/admin/v3/start-job", &req.job_definition)
             .await
         {
             Ok(v) => v,
@@ -9422,15 +9459,17 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminAddPluginInstanceRequest>,
     ) -> String {
+        // The backend's instance-ID parser wants the separators as literal
+        // colons: percent-encoding them makes every valid id fail.
+        if let Some(refusal) = Self::validate_plugin_instance_id(&req.instance_id) {
+            return refusal;
+        }
         let body = serde_json::json!({
             "key_values": req.key_values.iter().map(|kv| {
                 serde_json::json!({ "key": kv.key, "value": kv.value })
             }).collect::<Vec<_>>(),
         });
-        let path = format!(
-            "/rustfs/admin/v4/plugins/instances/{}",
-            urlencoding::encode(&req.instance_id)
-        );
+        let path = format!("/rustfs/admin/v4/plugins/instances/{}", req.instance_id);
         let value = match self.admin_put(&path, &body).await {
             Ok(v) => v,
             Err(e) => {
@@ -9458,10 +9497,7 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminPluginInstanceIdRequest>,
     ) -> String {
-        let path = format!(
-            "/rustfs/admin/v4/plugins/instances/{}",
-            urlencoding::encode(&req.instance_id)
-        );
+        let path = format!("/rustfs/admin/v4/plugins/instances/{}", req.instance_id);
         let admin = match self.admin() {
             Ok(admin) => admin,
             Err(e) => return Self::admin_error("The admin API is not available", e),
@@ -9487,8 +9523,23 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminGatewayKeyInventoryRequest>,
     ) -> String {
+        // The inventory reports stored object keys: on an allowlisted
+        // server an unscoped scan would expose keys of buckets the list
+        // excludes, so it requires one explicitly allowed bucket.
+        let bucket = req
+            .bucket_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty());
+        if bucket.is_none() && self.guard.allowed_buckets().is_some() {
+            return "❌ **Unscoped inventory is disabled on this server**\n\n\
+                 This server runs with `--allowed-buckets`, and an inventory without a \
+                 bucket would report stored keys from buckets outside that list. Name \
+                 one allowed bucket."
+                .to_string();
+        }
         let mut query = Vec::new();
-        if let Some(bucket) = &req.bucket_name {
+        if let Some(bucket) = bucket {
             query.push(format!("bucket={}", urlencoding::encode(bucket)));
         }
         if let Some(max_findings) = req.max_findings {
@@ -9571,19 +9622,26 @@ impl RustfsMcpServer {
             }
         };
         let destination = std::path::PathBuf::from(&req.file_path);
-        let write_result = async {
-            if let Some(parent) = destination.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                tokio::fs::create_dir_all(parent).await?;
-            }
-            tokio::fs::write(&destination, &bytes).await
-        }
-        .await;
-        if let Err(e) = write_result {
+        // The archive lands in an owner-only staged file and is published
+        // atomically once the whole body arrived: a failed write must not
+        // truncate an archive already on disk.
+        let mut staged = match Self::stage_owner_only_file(&destination) {
+            Ok(staged) => staged,
+            Err(e) => return Self::admin_error("Failed to stage the inspect archive", e),
+        };
+        if let Err(e) = std::io::Write::write_all(staged.as_file_mut(), &bytes) {
             return Self::admin_error(
-                &format!("Failed to save the inspect archive to '{}'", req.file_path),
+                &format!("Failed to write the archive to '{}'", req.file_path),
                 anyhow::Error::new(e),
+            );
+        }
+        if let Err(e) = staged.persist(&destination) {
+            return Self::admin_error(
+                &format!(
+                    "Failed to publish the archive to '{}'",
+                    destination.display()
+                ),
+                anyhow::Error::new(e.error),
             );
         }
         let fields = vec![
@@ -9700,6 +9758,25 @@ impl RustfsMcpServer {
             return "❌ **Object flush needs a bucket**\n\n\
                     Flushing one object requires `bucket_name` next to `object`; flush a whole \
                     bucket with `bucket_name` alone, or everything with no arguments."
+                .to_string();
+        }
+        // The backend treats empty query values as absent: `bucket_name: ""`
+        // would flush the whole cache and `object: ""` the whole bucket, so
+        // a supplied empty value is refused instead of silently widened.
+        if req.bucket_name.as_deref() == Some("") || req.object.as_deref() == Some("") {
+            return "❌ **Empty bucket_name or object**\n\n\
+                    An empty value would widen the flush (the backend reads it as absent): \
+                    name a real bucket and object, or omit them to flush everything."
+                .to_string();
+        }
+        // On an allowlisted server an unscoped flush would clear cache
+        // entries of buckets the list excludes; it is refused instead.
+        let unscoped = req.bucket_name.is_none();
+        if unscoped && self.guard.allowed_buckets().is_some() {
+            return "❌ **Unscoped flush is disabled on this server**\n\n\
+                 This server runs with `--allowed-buckets`, and a whole-cache flush would \
+                 clear entries of buckets outside that list. Name one allowed bucket \
+                 (and optionally an object)."
                 .to_string();
         }
         let mut query = Vec::new();
@@ -15070,6 +15147,131 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    /// The reviewed shapes stay local: plugin ids travel with literal
+    /// colons (or are refused), the batch definition travels as raw text,
+    /// and the allowlist gates the unscoped inventory and flush.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_diag_tools_refuse_and_serialize_the_reviewed_shapes() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3, OK};
+        use crate::server::requests::{
+            AdminAddPluginInstanceRequest, AdminFlushObjectDataCacheRequest,
+            AdminGatewayKeyInventoryRequest, AdminPluginKeyValue, AdminStartBatchJobRequest,
+        };
+        use std::sync::Mutex;
+
+        let recorded = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let recorded_for_handler = recorded.clone();
+        let endpoint = FakeS3::start(move |request| {
+            recorded_for_handler.lock().unwrap().push(request.clone());
+            OK
+        });
+        let server = admin_server(&endpoint).await;
+
+        // A plugin id travels as a literal path segment, colons included.
+        let output = server
+            .admin_add_plugin_instance(Parameters(AdminAddPluginInstanceRequest {
+                instance_id: "builtin:webhook:notify:primary".to_string(),
+                key_values: vec![AdminPluginKeyValue {
+                    key: "enable".to_string(),
+                    value: "on".to_string(),
+                }],
+            }))
+            .await;
+        assert!(output.contains("Plugin instance configured!"), "{output}");
+        {
+            let requests = recorded.lock().unwrap();
+            assert_eq!(
+                requests.last().unwrap().target,
+                "/rustfs/admin/v4/plugins/instances/builtin:webhook:notify:primary"
+            );
+        }
+
+        // An id with whitespace or a slash is refused unsigned.
+        for bad in ["has space", "slash/inside"] {
+            let output = server
+                .admin_add_plugin_instance(Parameters(AdminAddPluginInstanceRequest {
+                    instance_id: bad.to_string(),
+                    key_values: Vec::new(),
+                }))
+                .await;
+            assert!(
+                output.contains("Invalid plugin instance id"),
+                "{bad}: {output}"
+            );
+        }
+
+        // The batch definition travels as its original multi-line text,
+        // not as a JSON string.
+        let definition = "replicate:\n  bucket: media\n";
+        let output = server
+            .admin_start_batch_job(Parameters(AdminStartBatchJobRequest {
+                job_definition: definition.to_string(),
+            }))
+            .await;
+        {
+            let requests = recorded.lock().unwrap();
+            let last = requests.last().unwrap();
+            assert_eq!(last.target, "/rustfs/admin/v3/start-job");
+            assert_eq!(last.body_text(), definition);
+        }
+        assert!(!output.is_empty(), "{output}");
+
+        // The unscoped inventory is refused on an allowlisted server.
+        let allowlisted = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".to_string()),
+            secret_access_key: Some("secret".to_string()),
+            endpoint_url: Some(endpoint.endpoint().to_string()),
+            force_path_style: true,
+            enable_admin: true,
+            allowed_buckets: vec!["wave1".to_string()],
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+        let output = allowlisted
+            .admin_get_gateway_key_inventory(Parameters(AdminGatewayKeyInventoryRequest {
+                bucket_name: None,
+                max_findings: None,
+            }))
+            .await;
+        assert!(
+            output.contains("Unscoped inventory is disabled"),
+            "{output}"
+        );
+        assert!(output.contains("--allowed-buckets"), "{output}");
+
+        // The unscoped cache flush is refused on an allowlisted server,
+        // and empty supplied values are refused everywhere.
+        let output = allowlisted
+            .admin_flush_object_data_cache(Parameters(AdminFlushObjectDataCacheRequest {
+                bucket_name: None,
+                object: None,
+            }))
+            .await;
+        assert!(output.contains("Unscoped flush is disabled"), "{output}");
+        for (bucket, object) in [
+            (Some(""), None),
+            (Some("media"), Some("")),
+            (Some(""), Some("")),
+        ] {
+            let output = server
+                .admin_flush_object_data_cache(Parameters(AdminFlushObjectDataCacheRequest {
+                    bucket_name: bucket.map(str::to_string),
+                    object: object.map(str::to_string),
+                }))
+                .await;
+            assert!(output.contains("Empty bucket_name or object"), "{output}");
+        }
+        assert!(
+            recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|r| { !r.target.contains("object-data-cache") }),
+            "refusals send nothing"
+        );
     }
 
     #[test]

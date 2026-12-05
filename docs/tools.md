@@ -1560,7 +1560,7 @@ Under `--read-only` this tool stays served (with `--enable-admin` set). The snap
 
 ### `admin_start_batch_job`
 
-Submit a batch job definition to the MinIO-compatible start-job endpoint.
+Submit a batch job definition to the MinIO-compatible start-job endpoint. The definition travels as its original text (the backend reads the raw body line by line), not wrapped in JSON.
 
 **Parameters:**
 
@@ -1657,7 +1657,7 @@ A truncated page names its `next_marker` in the answer. Secret configuration val
 
 ### `admin_add_plugin_instance`
 
-Create or replace the configuration of one plugin instance (a notification or audit target): the PUT of the MinIO-compatible instance contract. Setting `enable: on` plus the target's fields installs the instance; the runtime picks it up and converges cluster-wide.
+Create or replace the configuration of one plugin instance (a notification or audit target): the PUT of the MinIO-compatible instance contract. Setting `enable: on` plus the target's fields installs the instance; the runtime picks it up and converges cluster-wide. The instance id travels as a literal path segment — the backend reads its separator colons unencoded — and is validated locally: non-empty, no whitespace, no slashes.
 
 **Parameters:**
 
@@ -1682,7 +1682,7 @@ Scan stored object keys for names the S3 gateway would refuse after a migration 
 
 **Parameters:**
 
-- `bucket_name` (string, optional): Restrict the scan to one bucket (default: every bucket)
+- `bucket_name` (string, optional): Restrict the scan to one bucket (default: every bucket). On a server started with `--allowed-buckets`, the unscoped scan is refused — it would report stored keys of buckets outside the list — so name one allowed bucket
 - `max_findings` (integer, optional): Maximum findings to list, 1-10000 (default 1000)
 
 The counts (`keys_scanned`, `refused_keys`, per-rule tallies) stay complete even when the findings list is truncated (`findings_truncated`).
@@ -1714,7 +1714,7 @@ Read the object data cache statistics: mode, disabled flag, entries against the 
 
 ### `admin_flush_object_data_cache`
 
-Flush the object data cache: everything, one bucket, or one object — the remediation for a poisoned cache entry short of a node restart.
+Flush the object data cache: everything, one bucket, or one object — the remediation for a poisoned cache entry short of a node restart. A whole-cache flush is refused on a server started with `--allowed-buckets` — it would clear entries of buckets outside the list — and an empty `bucket_name` or `object` is refused everywhere, because the backend reads an empty value as absent and would widen the flush.
 
 **Parameters:**
 
