@@ -133,6 +133,7 @@ List objects in an S3 bucket with the legacy ListObjects V1 API: optional prefix
 - `delimiter` (string, optional): Character to group keys by (e.g. `/` for directory browsing; matching prefixes are returned as Directories)
 - `max_keys` (number, optional): Maximum keys per page, 1-1000 (default: 1000)
 - `marker` (string, optional): Key to start listing after — the marker of the previous page (default: the start of the listing)
+- `encoding_type` (string, optional): `url` requests URL encoding on the backend. MCP decodes keys, common prefixes, and the returned marker only when the backend declares URL encoding. Use the returned marker with the same encoding option to continue.
 
 The V1 listing pages on a key `marker` instead of the V2 continuation token. A truncated page reports the next marker: the backend's `NextMarker` when it sends one (it only does with a `delimiter`), or the last returned key or prefix otherwise. The V1 answer names every object's owner, which is reported in the listing.
 
@@ -558,6 +559,7 @@ List every version and delete marker of the objects in a bucket, newest first pe
 - `max_keys` (number, optional): Maximum entries (versions + delete markers) per page, 1-1000 (default: 1000)
 - `key_marker` (string, optional): Key marker from a truncated response to fetch the next page
 - `version_id_marker` (string, optional): Version ID marker from a truncated response (used together with `key_marker`)
+- `encoding_type` (string, optional): `url` requests URL encoding on the backend. MCP decodes version and delete-marker keys, common prefixes, and the next key marker only when the backend declares URL encoding. Version IDs and their markers remain unchanged. Use the same encoding option on the next page.
 
 ### `delete_object_versions`
 

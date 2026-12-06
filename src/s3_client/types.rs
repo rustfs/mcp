@@ -69,6 +69,7 @@ pub struct ListObjectsV1Options {
     pub delimiter: Option<String>,
     pub max_keys: Option<i32>,
     pub marker: Option<String>,
+    pub encoding_type: Option<String>,
 }
 
 /// Result payload for `list_objects_v1`. A truncated page continues from
@@ -292,6 +293,7 @@ mod tests {
         assert!(options.delimiter.is_none());
         assert!(options.max_keys.is_none());
         assert!(options.marker.is_none());
+        assert!(options.encoding_type.is_none());
     }
 
     #[test]

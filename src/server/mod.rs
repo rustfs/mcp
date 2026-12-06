@@ -2181,6 +2181,7 @@ impl RustfsMcpServer {
             delimiter: req.delimiter.clone(),
             max_keys,
             marker: req.marker.clone(),
+            encoding_type: req.encoding_type.clone(),
         };
 
         match self
@@ -2452,6 +2453,7 @@ impl RustfsMcpServer {
             max_keys,
             key_marker: req.key_marker.clone(),
             version_id_marker: req.version_id_marker.clone(),
+            encoding_type: req.encoding_type.clone(),
         };
 
         match self
@@ -19915,6 +19917,83 @@ mod tests {
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0].query("marker"), None);
         assert_eq!(requests[1].query("marker"), Some("b/"));
+    }
+
+    /// Percent encoding can change the sort order; compare decoded names.
+    #[tokio::test]
+    async fn test_list_objects_v1_encoded_fallback_compares_decoded_keys_and_prefixes() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            if request.query("marker") == Some("文 +%20/") {
+                Answer::ok(
+                    "<ListBucketResult><MaxKeys>2</MaxKeys>\
+                     <IsTruncated>false</IsTruncated>\
+                     <Contents><Key>c.txt</Key><Size>3</Size></Contents>\
+                     </ListBucketResult>",
+                )
+            } else {
+                // No NextMarker: the client must derive the marker itself.
+                Answer::ok(
+                    "<ListBucketResult><MaxKeys>2</MaxKeys>\
+                     <IsTruncated>true</IsTruncated><EncodingType>url</EncodingType>\
+                     <Contents><Key>a.txt</Key><Size>2</Size></Contents>\
+                     <CommonPrefixes><Prefix>%E6%96%87%20%2B%2520%2F</Prefix></CommonPrefixes>\
+                     </ListBucketResult>",
+                )
+            }
+        });
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".into()),
+            secret_access_key: Some("secret".into()),
+            endpoint_url: Some(endpoint.endpoint().into()),
+            force_path_style: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let output = server
+            .list_objects_v1(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "bucket_name": "bucket",
+                    "delimiter": "/",
+                    "max_keys": 2,
+                    "encoding_type": "url"
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(output.contains("**a.txt**"), "{output}");
+        assert!(output.contains("📁 文 +%20/"), "{output}");
+        // The prefix sorts after the key, so the fallback marker is the decoded prefix.
+        assert!(output.contains("marker=\"文 +%20/\""), "{output}");
+
+        // The next call with the derived marker resumes after the decoded
+        // subtree instead of repeating it.
+        let output = server
+            .list_objects_v1(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "bucket_name": "bucket",
+                    "delimiter": "/",
+                    "marker": "文 +%20/",
+                    "encoding_type": "url"
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(output.contains("**c.txt**"), "{output}");
+        assert!(!output.contains("marker=\""), "{output}");
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].query("marker"), None);
+        assert_eq!(requests[1].query("marker"), Some("文 +%20/"));
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.query("encoding-type") == Some("url"))
+        );
     }
 
     /// The torrent tool writes the torrent file where the caller asked,

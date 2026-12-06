@@ -77,6 +77,11 @@ pub struct ListObjectsV1Request {
         description = "Optional key to start listing after: the marker of the previous page (default: the start of the listing)"
     )]
     pub marker: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional S3 response encoding: url. Names and key pagination markers are decoded when the backend declares URL encoding"
+    )]
+    pub encoding_type: Option<String>,
 }
 
 /// Request payload for listing the accessible buckets.
@@ -507,6 +512,11 @@ pub struct ListObjectVersionsRequest {
         description = "Optional version ID marker from a previous truncated response's next_version_id_marker (used together with key_marker)"
     )]
     pub version_id_marker: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional S3 response encoding: url. Names and key pagination markers are decoded when the backend declares URL encoding"
+    )]
+    pub encoding_type: Option<String>,
 }
 
 /// Request payload for permanently deleting specific object versions.
@@ -1855,7 +1865,8 @@ mod tests {
             "prefix": "reports/",
             "delimiter": "/",
             "max_keys": 10,
-            "marker": "reports/entry-9"
+            "marker": "reports/entry-9",
+            "encoding_type": "url"
         }"#,
         )
         .unwrap();
@@ -1864,6 +1875,7 @@ mod tests {
         assert_eq!(full.delimiter.as_deref(), Some("/"));
         assert_eq!(full.max_keys, Some(10));
         assert_eq!(full.marker.as_deref(), Some("reports/entry-9"));
+        assert_eq!(full.encoding_type.as_deref(), Some("url"));
 
         let minimal: ListObjectsV1Request =
             serde_json::from_str(r#"{"bucket_name": "legacy"}"#).unwrap();
@@ -1871,6 +1883,7 @@ mod tests {
         assert!(minimal.delimiter.is_none());
         assert!(minimal.max_keys.is_none());
         assert!(minimal.marker.is_none());
+        assert!(minimal.encoding_type.is_none());
     }
 
     #[test]
@@ -2372,6 +2385,7 @@ mod tests {
         assert!(minimal.max_keys.is_none());
         assert!(minimal.key_marker.is_none());
         assert!(minimal.version_id_marker.is_none());
+        assert!(minimal.encoding_type.is_none());
 
         let paged: ListObjectVersionsRequest = serde_json::from_str(
             r#"{
@@ -2380,7 +2394,8 @@ mod tests {
             "delimiter": "/",
             "max_keys": 20,
             "key_marker": "logs/a.log",
-            "version_id_marker": "v3"
+            "version_id_marker": "v3",
+            "encoding_type": "url"
         }"#,
         )
         .unwrap();
@@ -2389,6 +2404,7 @@ mod tests {
         assert_eq!(paged.max_keys, Some(20));
         assert_eq!(paged.key_marker, Some("logs/a.log".to_string()));
         assert_eq!(paged.version_id_marker, Some("v3".to_string()));
+        assert_eq!(paged.encoding_type.as_deref(), Some("url"));
 
         let delete: DeleteObjectVersionsRequest = serde_json::from_str(
             r#"{

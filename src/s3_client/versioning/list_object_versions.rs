@@ -18,6 +18,8 @@ use serde::{Deserialize, Serialize};
 use tracing::debug;
 
 use super::super::S3Client;
+use super::super::list_objects::{decode_listed_name, requests_url_encoding};
+use aws_sdk_s3::types::EncodingType;
 
 /// Options for `list_object_versions`.
 #[derive(Debug, Clone, Default)]
@@ -27,6 +29,7 @@ pub struct ListObjectVersionsOptions {
     pub max_keys: Option<i32>,
     pub key_marker: Option<String>,
     pub version_id_marker: Option<String>,
+    pub encoding_type: Option<String>,
 }
 
 /// One entry in an object-versions listing: either a stored version or a
@@ -114,6 +117,10 @@ impl S3Client {
             request = request.delimiter(delimiter);
         }
 
+        if requests_url_encoding(options.encoding_type.as_deref())? {
+            request = request.encoding_type(EncodingType::Url);
+        }
+
         if let Some(max_keys) = options.max_keys {
             request = request.max_keys(max_keys);
         }
@@ -130,6 +137,16 @@ impl S3Client {
             "Failed to list object versions in bucket '{bucket_name}'"
         ))?;
 
+        // Backends may ignore encoding-type; decode only with an explicit echo.
+        let name = |value: &str| {
+            let value = value.to_string();
+            if response.encoding_type() == Some(&EncodingType::Url) {
+                decode_listed_name(value)
+            } else {
+                value
+            }
+        };
+
         // S3 returns versions and delete markers as two parallel lists, each
         // ordered by key with the newest entry first. Collect both, then put
         // them back into one listing.
@@ -137,7 +154,7 @@ impl S3Client {
 
         ordered.extend(response.versions().iter().map(|version| {
             (
-                version.key().unwrap_or("unknown").to_string(),
+                name(version.key().unwrap_or("unknown")),
                 version.last_modified().copied(),
                 EntryBody {
                     version_id: version.version_id().map(|v| v.to_string()),
@@ -152,7 +169,7 @@ impl S3Client {
 
         ordered.extend(response.delete_markers().iter().map(|marker| {
             (
-                marker.key().unwrap_or("unknown").to_string(),
+                name(marker.key().unwrap_or("unknown")),
                 marker.last_modified().copied(),
                 EntryBody {
                     version_id: marker.version_id().map(|v| v.to_string()),
@@ -185,14 +202,14 @@ impl S3Client {
             .common_prefixes()
             .iter()
             .filter_map(|cp| cp.prefix())
-            .map(|p| p.to_string())
+            .map(name)
             .collect();
 
         let result = ListObjectVersionsResult {
             entries,
             common_prefixes,
             is_truncated: response.is_truncated().unwrap_or(false),
-            next_key_marker: response.next_key_marker().map(|m| m.to_string()),
+            next_key_marker: response.next_key_marker().map(name),
             next_version_id_marker: response.next_version_id_marker().map(|m| m.to_string()),
             max_keys: response.max_keys(),
         };
@@ -211,6 +228,102 @@ impl S3Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_versions_url_encoding_preserves_grouping_and_pagination() {
+        const KEY: &str = "文 +%20.txt";
+        const WIRE: &str = "%E6%96%87%20%2B%2520.txt";
+        const ID: &str = "opaque%2B+==";
+        let endpoint = FakeS3::start(|request| {
+            if request.query("key-marker") == Some(KEY)
+                && request.query("version-id-marker") == Some(ID)
+            {
+                return Answer::ok(
+                    "<ListVersionsResult><EncodingType>url</EncodingType><IsTruncated>false</IsTruncated>\
+                     <Version><Key>%E9%BB%91%2Bnext</Key><VersionId>last</VersionId></Version>\
+                     </ListVersionsResult>",
+                );
+            }
+            let echo = if request.bucket == "encoded" {
+                "<EncodingType>url</EncodingType>"
+            } else {
+                ""
+            };
+            Answer::ok(format!(
+                "<ListVersionsResult>{echo}<IsTruncated>true</IsTruncated>\
+                 <NextKeyMarker>{WIRE}</NextKeyMarker><NextVersionIdMarker>{ID}</NextVersionIdMarker>\
+                 <Version><Key>{WIRE}</Key><VersionId>{ID}</VersionId><IsLatest>false</IsLatest></Version>\
+                 <Version><Key>ASCII</Key><VersionId>first</VersionId><IsLatest>true</IsLatest></Version>\
+                 <DeleteMarker><Key>{WIRE}</Key><VersionId>del%2B</VersionId><IsLatest>true</IsLatest></DeleteMarker>\
+                 <CommonPrefixes><Prefix>dir%20%2B%2520%2F</Prefix></CommonPrefixes>\
+                 </ListVersionsResult>"
+            ))
+        });
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+        let options = ListObjectVersionsOptions {
+            encoding_type: Some("url".into()),
+            ..Default::default()
+        };
+        let first = client
+            .list_object_versions("encoded", options.clone())
+            .await
+            .unwrap();
+        assert!(first.is_truncated);
+        assert_eq!(
+            first
+                .entries
+                .iter()
+                .map(|entry| entry.key.as_str())
+                .collect::<Vec<_>>(),
+            ["ASCII", KEY, KEY]
+        );
+        assert!(first.entries[1].is_delete_marker);
+        assert_eq!(first.entries[1].version_id.as_deref(), Some("del%2B"));
+        assert_eq!(first.entries[2].version_id.as_deref(), Some(ID));
+        assert_eq!(first.common_prefixes, ["dir +%20/"]);
+        assert_eq!(first.next_key_marker.as_deref(), Some(KEY));
+        assert_eq!(first.next_version_id_marker.as_deref(), Some(ID));
+
+        let second = client
+            .list_object_versions(
+                "encoded",
+                ListObjectVersionsOptions {
+                    key_marker: first.next_key_marker,
+                    version_id_marker: first.next_version_id_marker,
+                    ..options.clone()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!second.is_truncated);
+        assert_eq!(second.entries[0].key, "黑+next");
+
+        let ignored = client
+            .list_object_versions("ignored", options)
+            .await
+            .unwrap();
+        assert_eq!(ignored.entries[0].key, WIRE);
+        assert_eq!(ignored.common_prefixes, ["dir%20%2B%2520%2F"]);
+        assert_eq!(ignored.next_key_marker.as_deref(), Some(WIRE));
+        client
+            .list_object_versions("ignored", Default::default())
+            .await
+            .unwrap();
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 4);
+        assert!(requests.iter().all(|r| r.has("versions")));
+        assert!(
+            requests[..3]
+                .iter()
+                .all(|r| r.query("encoding-type") == Some("url"))
+        );
+        assert_eq!(requests[1].query("key-marker"), Some(KEY));
+        assert_eq!(requests[1].query("version-id-marker"), Some(ID));
+        assert_eq!(requests[3].query("encoding-type"), None);
+    }
 
     fn timestamp(secs: i64) -> Option<DateTime> {
         Some(DateTime::from_secs(secs))
@@ -237,6 +350,7 @@ mod tests {
         assert!(options.max_keys.is_none());
         assert!(options.key_marker.is_none());
         assert!(options.version_id_marker.is_none());
+        assert!(options.encoding_type.is_none());
     }
 
     #[test]
