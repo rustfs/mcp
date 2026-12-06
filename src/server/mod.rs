@@ -4139,8 +4139,14 @@ impl RustfsMcpServer {
                     ("SHA1", &result.checksum_sha1),
                     ("SHA256", &result.checksum_sha256),
                     ("SHA512", &result.checksum_sha512),
+                    ("MD5", &result.checksum_md5),
+                    ("XXHASH3", &result.checksum_xxhash3),
+                    ("XXHASH64", &result.checksum_xxhash64),
+                    ("XXHASH128", &result.checksum_xxhash128),
                 ];
-                if checksums.iter().any(|(_, value)| value.is_some()) {
+                if checksums.iter().any(|(_, value)| value.is_some())
+                    || result.checksum_type.is_some()
+                {
                     result_text.push_str("\n**Checksums:**\n");
                     for (algorithm, value) in checksums.iter().filter(|(_, value)| value.is_some())
                     {
@@ -6006,8 +6012,7 @@ impl RustfsMcpServer {
                      • Part number is out of the 1-10000 range\n\
                      • Parts must be at least 5 MB each (except the last part)\n\
                      • The multipart upload was created with a checksum algorithm and this part \
-                     named another one or none - RustFS answers such a part with an \
-                     InternalError; pass the upload's algorithm as checksum_algorithm\n\
+                     named another one or none; pass the upload's algorithm as checksum_algorithm\n\
                      • AWS credentials lack permissions to upload\n\n\
                      **Troubleshooting steps:**\n\
                      1. Verify the upload ID with list_parts\n\
@@ -20101,7 +20106,9 @@ mod tests {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
         let endpoint = FakeS3::start(|request| {
-            if request.header("x-amz-checksum-mode") == Some("ENABLED") {
+            if request.key == "type-only.txt" {
+                Answer::with_headers(200, "", vec![("x-amz-checksum-type", "FULL_OBJECT")])
+            } else if request.header("x-amz-checksum-mode") == Some("ENABLED") {
                 Answer::with_headers(
                     200,
                     "",
@@ -20112,6 +20119,10 @@ mod tests {
                             "x-amz-checksum-sha256",
                             "zqI91Lh+iwDRn7nMqu+T6XNTxzU+IHDzuvBa6zmV3/Q=",
                         ),
+                        ("x-amz-checksum-md5", "CY9rzUYh03PK3k6DJie09g=="),
+                        ("x-amz-checksum-xxhash3", "Z2dhYWFhYWE="),
+                        ("x-amz-checksum-xxhash64", "YWFhYWFhYWE="),
+                        ("x-amz-checksum-xxhash128", "YWFhYWFhYWFhYWFhYWFhYQ=="),
                         ("x-amz-checksum-type", "COMPOSITE"),
                     ],
                 )
@@ -20146,6 +20157,16 @@ mod tests {
             "{output}"
         );
         assert!(output.contains("• Type: COMPOSITE"), "{output}");
+        assert!(
+            output.contains("• MD5: `CY9rzUYh03PK3k6DJie09g==`"),
+            "{output}"
+        );
+        assert!(output.contains("• XXHASH3: `Z2dhYWFhYWE=`"), "{output}");
+        assert!(output.contains("• XXHASH64: `YWFhYWFhYWE=`"), "{output}");
+        assert!(
+            output.contains("• XXHASH128: `YWFhYWFhYWFhYWFhYWFhYQ==`"),
+            "{output}"
+        );
 
         let output = server
             .head_object(Parameters(
@@ -20158,7 +20179,26 @@ mod tests {
             .await;
         assert!(!output.contains("Checksums:"), "{output}");
 
-        assert_eq!(endpoint.requests().len(), 2);
+        let output = server
+            .head_object(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "bucket_name": "bucket",
+                    "object_key": "type-only.txt",
+                    "version_id": "v1",
+                    "checksum_mode": true
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(output.contains("• Type: FULL_OBJECT"), "{output}");
+        assert!(
+            !output.contains("• MD5:") && !output.contains("• XXHASH"),
+            "{output}"
+        );
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[2].query("versionId"), Some("v1"));
         assert_eq!(
             endpoint.requests()[0].header("x-amz-checksum-mode"),
             Some("ENABLED")

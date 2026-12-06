@@ -627,6 +627,10 @@ mod tests {
             checksum_sha1: None,
             checksum_sha256: None,
             checksum_sha512: None,
+            checksum_md5: None,
+            checksum_xxhash3: None,
+            checksum_xxhash64: None,
+            checksum_xxhash128: None,
             checksum_type: None,
         };
 
