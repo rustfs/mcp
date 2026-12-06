@@ -12,10 +12,8 @@ impl S3Client {
     /// which RustFS refuses with an error until a notification target is
     /// configured.
     ///
-    /// The clearing write is an empty `put_bucket_notification_configuration`
-    /// request rather than S3's own DELETE operation: S3 treats both alike,
-    /// while some S3-compatible servers have no handler for the DELETE -
-    /// RustFS 1.0.6 answers it by deleting an empty bucket.
+    /// The clearing write is a standard S3 `put_bucket_notification_configuration`
+    /// request with an empty configuration, not a backend-specific DELETE.
     pub async fn delete_bucket_notification(&self, bucket_name: &str) -> Result<bool> {
         info!(
             "Removing the notification configuration of bucket '{}'",

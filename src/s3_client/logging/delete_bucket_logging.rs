@@ -10,10 +10,8 @@ impl S3Client {
     /// logs has nothing to clear, and writing an empty status over it would
     /// only ask the backend to store one.
     ///
-    /// The clearing write is an empty `put_bucket_logging` request rather
-    /// than S3's own DELETE operation: S3 treats both alike, while some
-    /// S3-compatible servers have no handler for the DELETE - RustFS 1.0.6
-    /// answers it by deleting an empty bucket.
+    /// The clearing write is a standard S3 `put_bucket_logging` request with
+    /// an empty logging status, not a backend-specific configuration DELETE.
     pub async fn delete_bucket_logging(&self, bucket_name: &str) -> Result<bool> {
         info!("Disabling access logging of bucket '{}'", bucket_name);
 

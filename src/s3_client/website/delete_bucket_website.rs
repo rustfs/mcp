@@ -6,9 +6,8 @@ use super::super::S3Client;
 impl S3Client {
     /// Delete a bucket's website configuration.
     ///
-    /// Sent as S3's own DELETE operation: unlike the notification and
-    /// logging configurations, storage backends handle it for this resource
-    /// without mistaking it for a bucket deletion.
+    /// S3 provides a dedicated `DeleteBucketWebsite` operation, unlike
+    /// the standard empty PUT used for notification and logging settings.
     pub async fn delete_bucket_website(&self, bucket_name: &str) -> Result<()> {
         info!(
             "Deleting the website configuration of bucket '{}'",
