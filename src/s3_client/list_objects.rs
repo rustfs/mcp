@@ -57,13 +57,7 @@ impl S3Client {
         // `encoding-type=url` makes the backend URL-encode the keys and
         // prefixes of its XML answer - the only way keys with characters
         // XML cannot carry can be listed at all.
-        let request_url_encoding = match options.encoding_type.as_deref().map(str::trim) {
-            None | Some("") => false,
-            Some(encoding) if encoding.eq_ignore_ascii_case("url") => true,
-            Some(other) => anyhow::bail!(
-                "Invalid encoding_type '{other}': it is \"url\" (the default is to omit it)"
-            ),
-        };
+        let request_url_encoding = requests_url_encoding(options.encoding_type.as_deref())?;
         if request_url_encoding {
             request = request.encoding_type(EncodingType::Url);
         }
@@ -140,9 +134,20 @@ impl S3Client {
     }
 }
 
+/// Validate the optional encoding setting shared by S3 listings.
+pub(super) fn requests_url_encoding(encoding: Option<&str>) -> Result<bool> {
+    match encoding.map(str::trim) {
+        None | Some("") => Ok(false),
+        Some(encoding) if encoding.eq_ignore_ascii_case("url") => Ok(true),
+        Some(other) => anyhow::bail!(
+            "Invalid encoding_type '{other}': it is \"url\" (the default is to omit it)"
+        ),
+    }
+}
+
 /// Decode a key or prefix marked as URL-encoded; a name that does
 /// not decode comes back as it is rather than failing the listing.
-fn decode_listed_name(value: String) -> String {
+pub(super) fn decode_listed_name(value: String) -> String {
     match urlencoding::decode(&value) {
         Ok(Cow::Owned(decoded)) => decoded,
         _ => value,

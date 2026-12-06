@@ -1696,6 +1696,11 @@ pub struct ListMultipartUploadsRequest {
         description = "Optional upload ID marker from a previous truncated response's next_upload_id_marker (used together with key_marker)"
     )]
     pub upload_id_marker: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional S3 response encoding: url. Names and the next key marker are decoded when the backend declares URL encoding; upload IDs are unchanged"
+    )]
+    pub encoding_type: Option<String>,
 }
 
 /// Request payload for uploading one multipart part by copying an existing object.
@@ -2745,6 +2750,7 @@ mod tests {
         assert!(minimal.max_uploads.is_none());
         assert!(minimal.key_marker.is_none());
         assert!(minimal.upload_id_marker.is_none());
+        assert!(minimal.encoding_type.is_none());
 
         let full: ListMultipartUploadsRequest = serde_json::from_str(
             r#"{
@@ -2753,7 +2759,8 @@ mod tests {
             "delimiter": "/",
             "max_uploads": 20,
             "key_marker": "videos/b.mp4",
-            "upload_id_marker": "upl-2"
+            "upload_id_marker": "upl-2",
+            "encoding_type": "url"
         }"#,
         )
         .unwrap();
@@ -2763,6 +2770,7 @@ mod tests {
         assert_eq!(full.max_uploads, Some(20));
         assert_eq!(full.key_marker, Some("videos/b.mp4".to_string()));
         assert_eq!(full.upload_id_marker, Some("upl-2".to_string()));
+        assert_eq!(full.encoding_type.as_deref(), Some("url"));
     }
 
     #[test]

@@ -498,6 +498,7 @@ List the in-progress multipart uploads of a bucket — the uploads started with 
 - `max_uploads` (number, optional): Maximum uploads per page, 1-1000 (default: 1000)
 - `key_marker` (string, optional): Key marker from a truncated response to fetch the next page
 - `upload_id_marker` (string, optional): Upload ID marker from a truncated response (used together with `key_marker`)
+- `encoding_type` (string, optional): `url` requests URL encoding for keys with characters XML cannot carry. If the backend declares URL encoding, MCP decodes keys, common prefixes, and the next key marker. Upload IDs and upload ID markers remain unchanged. Reuse the returned markers as shown and keep the same encoding option on the next page.
 
 ### `complete_multipart_upload`
 

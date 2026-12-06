@@ -15,10 +15,12 @@
 use anyhow::{Context, Result};
 use aws_sdk_s3::operation::list_multipart_uploads::ListMultipartUploadsOutput;
 use aws_sdk_s3::primitives::{DateTime, DateTimeFormat};
+use aws_sdk_s3::types::EncodingType;
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
 use super::super::S3Client;
+use super::super::list_objects::{decode_listed_name, requests_url_encoding};
 
 /// Largest page size the S3 ListMultipartUploads API returns.
 const MAX_PAGE_UPLOADS: i32 = 1000;
@@ -28,6 +30,7 @@ const MAX_PAGE_UPLOADS: i32 = 1000;
 pub struct ListMultipartUploadsOptions {
     pub prefix: Option<String>,
     pub delimiter: Option<String>,
+    pub encoding_type: Option<String>,
     pub max_uploads: Option<i32>,
     pub key_marker: Option<String>,
     pub upload_id_marker: Option<String>,
@@ -72,11 +75,21 @@ fn format_timestamp(dt: &DateTime) -> String {
 
 /// Convert one page of S3's listing into the result payload.
 fn to_list_result(response: &ListMultipartUploadsOutput) -> ListMultipartUploadsResult {
+    // Decode only when the endpoint declares URL encoding. A literal %XX
+    // from a backend that ignores the option must remain part of the name.
+    let name = |value: &str| {
+        let value = value.to_string();
+        if response.encoding_type() == Some(&EncodingType::Url) {
+            decode_listed_name(value)
+        } else {
+            value
+        }
+    };
     let uploads = response
         .uploads()
         .iter()
         .map(|upload| MultipartUploadInfo {
-            key: upload.key().unwrap_or("unknown").to_string(),
+            key: name(upload.key().unwrap_or("unknown")),
             upload_id: upload.upload_id().unwrap_or("unknown").to_string(),
             initiated: upload.initiated().map(format_timestamp),
             // Some backends (MinIO) send an empty storage class for an
@@ -93,14 +106,16 @@ fn to_list_result(response: &ListMultipartUploadsOutput) -> ListMultipartUploads
         .common_prefixes()
         .iter()
         .filter_map(|cp| cp.prefix())
-        .map(|p| p.to_string())
+        .map(name)
         .collect();
 
     ListMultipartUploadsResult {
         uploads,
         common_prefixes,
         is_truncated: response.is_truncated().unwrap_or(false),
-        next_key_marker: response.next_key_marker().map(|m| m.to_string()),
+        // The SDK encodes the decoded key marker again when sending the next
+        // request. Upload IDs are opaque and must not be decoded.
+        next_key_marker: response.next_key_marker().map(name),
         next_upload_id_marker: response.next_upload_id_marker().map(|m| m.to_string()),
         max_uploads: response.max_uploads(),
     }
@@ -131,6 +146,10 @@ impl S3Client {
 
         if let Some(delimiter) = options.delimiter {
             request = request.delimiter(delimiter);
+        }
+
+        if requests_url_encoding(options.encoding_type.as_deref())? {
+            request = request.encoding_type(EncodingType::Url);
         }
 
         if let Some(max_uploads) = options.max_uploads {
@@ -165,6 +184,7 @@ impl S3Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::s3_client::fake_s3::{Answer, FakeS3};
     use aws_sdk_s3::types::{CommonPrefix, MultipartUpload, StorageClass};
 
     #[test]
@@ -172,9 +192,108 @@ mod tests {
         let options = ListMultipartUploadsOptions::default();
         assert!(options.prefix.is_none());
         assert!(options.delimiter.is_none());
+        assert!(options.encoding_type.is_none());
         assert!(options.max_uploads.is_none());
         assert!(options.key_marker.is_none());
         assert!(options.upload_id_marker.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_url_encoding_round_trips_pagination_markers() {
+        const KEY: &str = "dir a/+文%20.txt";
+        const WIRE_KEY: &str = "dir%20a%2F%2B%E6%96%87%2520.txt";
+        const UPLOAD_ID: &str = "opaque%2B+==";
+        let endpoint = FakeS3::start(|request| {
+            let xml = if request.bucket == "no-echo" {
+                format!(
+                    "<NextKeyMarker>{WIRE_KEY}</NextKeyMarker>\
+                     <Upload><Key>{WIRE_KEY}</Key><UploadId>{UPLOAD_ID}</UploadId></Upload>\
+                     <CommonPrefixes><Prefix>dir%20a%2F</Prefix></CommonPrefixes>"
+                )
+            } else if request.query("key-marker") == Some(KEY)
+                && request.query("upload-id-marker") == Some(UPLOAD_ID)
+            {
+                "<EncodingType>url</EncodingType><IsTruncated>false</IsTruncated>\
+                 <Upload><Key>next%2B%20key</Key><UploadId>next-id</UploadId></Upload>"
+                    .to_string()
+            } else {
+                format!(
+                    "<EncodingType>url</EncodingType><IsTruncated>true</IsTruncated>\
+                     <NextKeyMarker>{WIRE_KEY}</NextKeyMarker>\
+                     <NextUploadIdMarker>{UPLOAD_ID}</NextUploadIdMarker>\
+                     <Upload><Key>{WIRE_KEY}</Key><UploadId>{UPLOAD_ID}</UploadId></Upload>\
+                     <CommonPrefixes><Prefix>dir%20a%2F</Prefix></CommonPrefixes>"
+                )
+            };
+            Answer::ok(format!(
+                "<ListMultipartUploadsResult>{xml}</ListMultipartUploadsResult>"
+            ))
+        });
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+        let options = ListMultipartUploadsOptions {
+            encoding_type: Some(" URL ".into()),
+            ..Default::default()
+        };
+
+        let first = client
+            .list_multipart_uploads("bucket", options.clone())
+            .await
+            .unwrap();
+        assert!(first.is_truncated);
+        assert_eq!(first.uploads[0].key, KEY);
+        assert_eq!(first.uploads[0].upload_id, UPLOAD_ID);
+        assert_eq!(first.common_prefixes, ["dir a/"]);
+        assert_eq!(first.next_key_marker.as_deref(), Some(KEY));
+        assert_eq!(first.next_upload_id_marker.as_deref(), Some(UPLOAD_ID));
+
+        let second = client
+            .list_multipart_uploads(
+                "bucket",
+                ListMultipartUploadsOptions {
+                    key_marker: first.next_key_marker,
+                    upload_id_marker: first.next_upload_id_marker,
+                    ..options.clone()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!second.is_truncated);
+        assert_eq!(second.uploads[0].key, "next+ key");
+
+        let legacy = client
+            .list_multipart_uploads("no-echo", options)
+            .await
+            .unwrap();
+        assert_eq!(legacy.uploads[0].key, WIRE_KEY);
+        assert_eq!(legacy.common_prefixes, ["dir%20a%2F"]);
+        assert_eq!(legacy.next_key_marker.as_deref(), Some(WIRE_KEY));
+        client
+            .list_multipart_uploads("no-echo", Default::default())
+            .await
+            .unwrap();
+
+        let invalid = client
+            .list_multipart_uploads(
+                "bucket",
+                ListMultipartUploadsOptions {
+                    encoding_type: Some("base64".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(invalid.to_string().contains("Invalid encoding_type"));
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 4);
+        assert!(requests.iter().all(|request| request.has("uploads")));
+        for request in &requests[..3] {
+            assert_eq!(request.query("encoding-type"), Some("url"));
+        }
+        assert_eq!(requests[0].query("key-marker"), None);
+        assert_eq!(requests[1].query("key-marker"), Some(KEY));
+        assert_eq!(requests[1].query("upload-id-marker"), Some(UPLOAD_ID));
+        assert_eq!(requests[3].query("encoding-type"), None);
     }
 
     #[test]
