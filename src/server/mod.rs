@@ -6311,6 +6311,7 @@ impl RustfsMcpServer {
             max_uploads,
             key_marker: req.key_marker.clone(),
             upload_id_marker: req.upload_id_marker.clone(),
+            encoding_type: req.encoding_type.clone(),
         };
 
         match self
