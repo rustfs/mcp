@@ -37,6 +37,9 @@ pub struct Checksum {
 pub struct ObjectPart {
     pub part_number: Option<i32>,
     pub size: Option<i64>,
+    /// Checksum values the storage backend reports for this part.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checksums: Vec<Checksum>,
 }
 
 /// Result payload for reading the attributes of an object version.
@@ -215,6 +218,18 @@ impl S3Client {
                 .extend(object_parts.parts().iter().map(|part| ObjectPart {
                     part_number: part.part_number(),
                     size: part.size(),
+                    checksums: checksums_from_fields([
+                        ("CRC32", part.checksum_crc32()),
+                        ("CRC32C", part.checksum_crc32_c()),
+                        ("CRC64NVME", part.checksum_crc64_nvme()),
+                        ("SHA1", part.checksum_sha1()),
+                        ("SHA256", part.checksum_sha256()),
+                        ("SHA512", part.checksum_sha512()),
+                        ("MD5", part.checksum_md5()),
+                        ("XXHASH64", part.checksum_xxhash64()),
+                        ("XXHASH3", part.checksum_xxhash3()),
+                        ("XXHASH128", part.checksum_xxhash128()),
+                    ]),
                 }));
 
             let next_marker = object_parts
@@ -321,10 +336,15 @@ mod tests {
                 ObjectPart {
                     part_number: Some(1),
                     size: Some(5_242_880),
+                    checksums: vec![Checksum {
+                        algorithm: "SHA256".into(),
+                        value: "cGFydDE=".into(),
+                    }],
                 },
                 ObjectPart {
                     part_number: Some(2),
                     size: Some(9),
+                    checksums: Vec::new(),
                 },
             ],
             total_parts_count: Some(2),
@@ -338,6 +358,11 @@ mod tests {
         assert_eq!(deserialized.checksums, info.checksums);
         assert_eq!(deserialized.checksum_type.as_deref(), Some("COMPOSITE"));
         assert_eq!(deserialized.parts, info.parts);
+        let encoded = serde_json::to_value(&info).unwrap();
+        assert_eq!(encoded["parts"][0]["checksums"][0]["algorithm"], "SHA256");
+        assert!(encoded["parts"][1].get("checksums").is_none());
+        let legacy: ObjectPart = serde_json::from_str(r#"{"part_number":3,"size":18}"#).unwrap();
+        assert!(legacy.checksums.is_empty());
         assert_eq!(deserialized.total_parts_count, Some(2));
     }
 }

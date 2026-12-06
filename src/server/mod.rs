@@ -4500,6 +4500,25 @@ impl RustfsMcpServer {
                             format!("{size} bytes")
                         });
                         result_text.push_str(&format!("• Part {number}: {size}\n"));
+                        for checksum in &part.checksums {
+                            // Some backends repeat the object's composite digest
+                            // in each part's field. A suffixed digest is not a
+                            // Base64 checksum of an individual part.
+                            let note = if result.checksum_type.as_deref() == Some("COMPOSITE")
+                                && checksum.value.rsplit_once('-').is_some_and(|(_, count)| {
+                                    !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit())
+                                })
+                                && result.checksums.contains(checksum)
+                            {
+                                " (backend repeated the object checksum; not a part checksum)"
+                            } else {
+                                ""
+                            };
+                            result_text.push_str(&format!(
+                                "  - {}: `{}`{note}\n",
+                                checksum.algorithm, checksum.value
+                            ));
+                        }
                     }
                 }
 
@@ -15757,14 +15776,14 @@ mod tests {
 
         let endpoint = FakeS3::start(|request| {
             let page = if request.header(MARKER) == Some("1") {
-                "<IsTruncated>false</IsTruncated><Part><PartNumber>2</PartNumber><Size>6</Size></Part>"
+                "<IsTruncated>false</IsTruncated><Part><PartNumber>2</PartNumber><Size>6</Size><ChecksumSHA256>cGFydDI=</ChecksumSHA256><ChecksumXXHASH3>eHhoYXNo</ChecksumXXHASH3><ChecksumCRC32>YWJjZA==-3</ChecksumCRC32></Part><Part><PartNumber>3</PartNumber><Size>4</Size></Part>"
             } else {
-                "<IsTruncated>true</IsTruncated><NextPartNumberMarker>1</NextPartNumberMarker><Part><PartNumber>1</PartNumber><Size>5</Size></Part>"
+                "<IsTruncated>true</IsTruncated><NextPartNumberMarker>1</NextPartNumberMarker><Part><PartNumber>1</PartNumber><Size>5</Size><ChecksumSHA256>cGFydDE=</ChecksumSHA256></Part>"
             };
             Answer::with_headers(
                 200,
                 format!(
-                    "<GetObjectAttributesOutput><ObjectSize>11</ObjectSize><ObjectParts>{page}</ObjectParts></GetObjectAttributesOutput>"
+                    "<GetObjectAttributesOutput><ObjectSize>15</ObjectSize><Checksum><ChecksumCRC32>YWJjZA==-3</ChecksumCRC32><ChecksumType>COMPOSITE</ChecksumType></Checksum><ObjectParts>{page}</ObjectParts></GetObjectAttributesOutput>"
                 ),
                 [("x-amz-version-id", "version-1")],
             )
@@ -15794,8 +15813,16 @@ mod tests {
         assert!(endpoint.requests().is_empty());
 
         let result = server.get_object_attributes(request(KEY)).await;
-        assert!(result.contains("Part 1: 5 bytes"), "{result}");
-        assert!(result.contains("Part 2: 6 bytes"), "{result}");
+        assert!(
+            result.contains("Part 1: 5 bytes\n  - SHA256: `cGFydDE=`"),
+            "{result}"
+        );
+        assert!(
+            result.contains("  - SHA256: `cGFydDI=`\n  - XXHASH3: `eHhoYXNo`"),
+            "{result}"
+        );
+        assert!(result.contains("  - CRC32: `YWJjZA==-3` (backend repeated the object checksum; not a part checksum)"), "{result}");
+        assert!(result.ends_with("• Part 3: 4 bytes\n"), "{result}");
         assert!(!result.contains(KEY), "{result}");
 
         let requests = endpoint.requests();
@@ -15816,6 +15843,7 @@ mod tests {
             );
         }
         assert_eq!(requests[0].header(MARKER), None);
+        assert_eq!(requests[0].query("versionId"), None);
         assert_eq!(requests[1].header(MARKER), Some("1"));
         assert_eq!(requests[1].query("versionId"), Some("version-1"));
     }
