@@ -19,8 +19,8 @@ use tracing::debug;
 use super::super::S3Client;
 
 /// The error code AWS S3 answers with for a bucket without a public access
-/// block configuration (`404 NoSuchPublicAccessBlockConfiguration`). RustFS
-/// answers with the same code under a server-error status, so the read
+/// block configuration (`404 NoSuchPublicAccessBlockConfiguration`). Older
+/// RustFS releases return HTTP 500 with the same code, so the read
 /// matches the code instead of the status; MinIO does not implement the
 /// subresource and answers `NotImplemented`.
 const UNSET_PUBLIC_ACCESS_BLOCK_ERROR_CODE: &str = "NoSuchPublicAccessBlockConfiguration";
@@ -105,8 +105,8 @@ impl S3Client {
     ///
     /// A bucket without a configuration is returned with settings of
     /// `None`. AWS S3 answers a missing configuration with
-    /// `404 NoSuchPublicAccessBlockConfiguration`; RustFS answers with the
-    /// same code under a server-error status, so the read matches the code
+    /// `404 NoSuchPublicAccessBlockConfiguration`, as does updated RustFS.
+    /// The read also accepts the same code with HTTP 500 on older RustFS
     /// and confirms the bucket exists before reporting "not configured".
     /// MinIO answers `NotImplemented` for the subresource.
     pub async fn get_public_access_block(
@@ -306,20 +306,24 @@ mod backend_tests {
             FakeS3::start(
                 |request| match (request.method.as_str(), request.bucket.as_str()) {
                     // A bucket HEAD proves the bucket is there, whatever the read answers.
-                    ("HEAD", "aws" | "rustfs") => OK,
-                    // AWS S3 and MinIO answer a missing configuration with a 404.
-                    ("GET", "aws") => Answer::error(
+                    ("HEAD", "aws" | "rustfs-current" | "rustfs-legacy") => OK,
+                    // AWS S3 and updated RustFS return 404 for an unset configuration.
+                    ("GET", "aws" | "rustfs-current") => Answer::error(
                         404,
                         "NoSuchPublicAccessBlockConfiguration",
                         "The public access block configuration does not exist",
                     ),
-                    // RustFS answers with the same code under a server-error status.
-                    ("GET", "rustfs") => Answer::error(
+                    // Older RustFS returns the same code with HTTP 500.
+                    ("GET", "rustfs-legacy") => Answer::error(
                         500,
                         "NoSuchPublicAccessBlockConfiguration",
                         "Public access block configuration does not exist",
                     ),
-                    // A missing bucket answers with the same code on RustFS.
+                    // Updated RustFS distinguishes a missing bucket from an unset config.
+                    (_, "rustfs-current-absent") => {
+                        Answer::error(404, "NoSuchBucket", "The specified bucket does not exist")
+                    }
+                    // Older RustFS can return the unset code for a missing bucket.
                     (_, "absent") => Answer::error(
                         500,
                         "NoSuchPublicAccessBlockConfiguration",
@@ -330,7 +334,7 @@ mod backend_tests {
             );
         let client = S3Client::for_endpoint(endpoint.endpoint());
 
-        for bucket in ["aws", "rustfs"] {
+        for bucket in ["aws", "rustfs-current", "rustfs-legacy"] {
             let read = client.get_public_access_block(bucket).await.unwrap();
             assert_eq!(
                 read.settings, None,
@@ -350,14 +354,25 @@ mod backend_tests {
              the bucket does not exist or is not accessible"
         );
 
-        // Every unset answer was confirmed with a bucket HEAD first.
+        let error = shown(
+            client
+                .get_public_access_block("rustfs-current-absent")
+                .await
+                .unwrap_err(),
+        );
+        assert!(error.contains("NoSuchBucket"), "{error}");
+
+        // Only the unset configuration code triggers a bucket HEAD.
         let requests = endpoint.requests();
         let heads: Vec<&str> = requests
             .iter()
             .filter(|request| request.method == "HEAD")
             .map(|request| request.bucket.as_str())
             .collect();
-        assert_eq!(heads, vec!["aws", "rustfs", "absent"]);
+        assert_eq!(
+            heads,
+            vec!["aws", "rustfs-current", "rustfs-legacy", "absent"]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

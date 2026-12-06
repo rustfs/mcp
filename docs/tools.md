@@ -378,6 +378,8 @@ Give exactly one destination: `key` pins the object the upload lands at, `key_pr
 
 The answer carries the form action URL (addressed like every other request: buckets of custom endpoints ride on the path, the AWS default uses path style for dotted buckets or when `--force-path-style` is set), the field table (`key`, `Content-Type` when bound, `policy`, `x-amz-algorithm`, `x-amz-credential`, `x-amz-date`, `x-amz-security-token` when configured, `x-amz-signature`), and a curl example with literal `--form-string` values and the file field last. Presigned POST requires HTTPS for remote endpoints and accepts plain HTTP at a loopback IP for local development.
 
+**RustFS compatibility:** RustFS 1.0.6 and 1.0.7 reject browser form uploads signed with temporary STS credentials when the session token is supplied only in the form. MCP already includes `x-amz-security-token` in both the signed policy and the form. Use a RustFS build containing the Gateway fix for STS browser uploads; it is on the 1.1.0 release branch, and no 1.0.x backport is planned. See [RustFS #9730](https://github.com/rustfs/rustfs/issues/9730#issuecomment-7460928597).
+
 **WARNING: Anyone holding these form fields can upload under this policy until it expires — share it carefully!**
 
 ### `delete_object`
@@ -771,7 +773,7 @@ Get whether a bucket's policy grants public access. A bucket without a policy is
 
 Get the public access block configuration of a bucket: the four settings that keep public ACLs and public policies out (`BlockPublicACLs`, `IgnorePublicACLs`, `BlockPublicPolicy`, `RestrictPublicBuckets`).
 
-A bucket without a configuration is reported as "not configured" instead of as a failure, whether the storage backend answers the S3-standard `404 NoSuchPublicAccessBlockConfiguration` (AWS S3) or the same error code under a server-error status (RustFS). MinIO does not implement the subresource and answers `NotImplemented`. The note names the backend that enforces each setting: AWS S3 enforces all four; RustFS enforces the policy-side ones (`BlockPublicPolicy` makes its `put_bucket_policy` answer AccessDenied for a policy that allows public principals, and `RestrictPublicBuckets` makes its authorization deny public access) and only stores the ACL-side ones.
+A bucket without a configuration is reported as "not configured" instead of as a failure, whether the storage backend answers the S3-standard `404 NoSuchPublicAccessBlockConfiguration` (AWS S3 and [updated RustFS](https://github.com/rustfs/rustfs/pull/9844)) or the same error code with HTTP 500 (older RustFS). MCP checks that the bucket is reachable before reporting "not configured"; a missing bucket is still an error. MinIO does not implement the subresource and answers `NotImplemented`. The note names the backend that enforces each setting: AWS S3 enforces all four; RustFS enforces the policy-side ones (`BlockPublicPolicy` makes its `put_bucket_policy` answer AccessDenied for a policy that allows public principals, and `RestrictPublicBuckets` makes its authorization deny public access) and only stores the ACL-side ones.
 
 **Parameters:**
 
@@ -1014,7 +1016,7 @@ Remove every notification rule from a bucket. Object events of the bucket are th
 
 - `bucket_name` (string): Name of the S3 bucket
 
-The current configuration is read first: a bucket that delivers no notifications is reported as such and nothing is sent — some storage backends refuse even an empty notification write (RustFS refuses every notification request until a target is configured on the server). A bucket whose notifications are managed by EventBridge is refused for the same reason as in `get_bucket_notification`: putting rules back over it would disable EventBridge. The configuration is cleared with an empty `put_bucket_notification_configuration` request instead of S3's own DELETE operation, which some S3-compatible servers do not support.
+The current configuration is read first: a bucket that delivers no notifications is reported as such and nothing is sent — some storage backends refuse even an empty notification write (RustFS refuses every notification request until a target is configured on the server). A bucket whose notifications are managed by EventBridge is refused for the same reason as in `get_bucket_notification`: putting rules back over it would disable EventBridge. MCP clears the configuration using the standard [`PutBucketNotificationConfiguration`](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketNotificationConfiguration.html) API with an empty configuration. It does not depend on the [RustFS-specific configuration DELETE](https://github.com/rustfs/rustfs/pull/9931).
 
 ---
 
@@ -1048,7 +1050,7 @@ Disable server access logging for a bucket. Logs that were already written stay 
 
 - `bucket_name` (string): Name of the S3 bucket
 
-The current configuration is read first: a bucket that records no access logs is reported as such and nothing is sent. The configuration is cleared with an empty `put_bucket_logging` request instead of S3's own DELETE operation, which some S3-compatible servers do not support.
+The current configuration is read first: a bucket that records no access logs is reported as such and nothing is sent. MCP disables logging using the standard [`PutBucketLogging`](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketLogging.html) API with an empty logging status. It does not depend on the [RustFS-specific configuration DELETE](https://github.com/rustfs/rustfs/pull/9931).
 
 ---
 
@@ -1194,7 +1196,7 @@ The session policy follows the same rules as for `assume_role` and is checked be
 
 ## Admin (RustFS, behind --enable-admin)
 
-The admin tools talk to the RustFS admin API, a RustFS-only JSON surface served on the same listener as S3 under `/rustfs/admin/...`. The tools require `--enable-admin` and admin-grade credentials. Requests use SigV4 with the S3 credentials, including the session token when present, and RustFS authorizes them with admin IAM actions. The twenty-eight tools split into nineteen that read — server, cluster, and storage identity, IAM listings and lookups, service-account listings, bucket usage and quota reads, and the tier, remote-target, and notification listings — and nine that change something: users and their policies, policies, service accounts, and bucket quotas. Under `--read-only` only the nineteen reads are served.
+The admin tools talk to the RustFS admin API, a RustFS-only JSON surface served on the same listener as S3 under `/rustfs/admin/...`. The tools require `--enable-admin` and admin-grade credentials. Requests use SigV4 with the S3 credentials, including the session token when present, and RustFS authorizes them with admin IAM actions. With `--read-only`, MCP exposes only admin tools it classifies as reads: `admin_get_*`, `admin_list_*`, `admin_help_*`, and other explicitly recognized reads. All other admin tools are hidden and refused. Per-tool denials and bucket scoping still apply.
 
 Set `--endpoint-url` to an HTTPS listener. Plain HTTP is accepted for local development at a loopback IP. When it includes a path prefix, the client signs the complete path it sends. Use the listener root for a proxy that strips prefixes before RustFS verifies the signature. For HTTPS, use the system trust store or set `SSL_CERT_FILE` to the PEM bundle for your private CA. The request and response body share a 60-second transport deadline. Each answer includes curated fields and up to 64 KiB of raw JSON, with a notice when the JSON is truncated.
 
