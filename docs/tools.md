@@ -308,7 +308,7 @@ Get the attributes of an object version without downloading its content: ETag, t
 - `sse_customer_algorithm` (string, optional): `AES256` for an SSE-C object; provide together with `sse_customer_key`
 - `sse_customer_key` (string, optional): The object's base64-encoded 32-byte customer key. The tool computes its MD5 locally and uses the pair on every page. Use an HTTPS endpoint for SSE-C.
 
-Reports the checksums the storage backend recorded for the object (uploads through this server send a CRC32 checksum by default; a `COMPOSITE` value combines the part checksums and validates the whole object) and the part details it reports, with the size of every part. Part details follow S3's pagination markers, so objects with more than 1,000 parts report every part; buckets without them may report none even for multipart objects.
+Reports the checksums the storage backend recorded for the object (uploads through this server send a CRC32 checksum by default; a `COMPOSITE` value combines the part checksums and validates the whole object) and the part details it reports, including each part's size and its own Base64 checksum values when present. These are checksums of a completed object version, not the in-progress upload parts returned by `list_parts`. RustFS 1.0.7 can repeat the object-level composite checksum in each part's field; MCP labels that value rather than presenting it as an independent part checksum. Part details follow S3's pagination markers, so objects with more than 1,000 parts report every part; buckets without them may report none even for multipart objects.
 
 ### `restore_object`
 
