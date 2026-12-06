@@ -972,6 +972,11 @@ pub struct CopyObjectRequest {
     pub destination_key: String,
     #[serde(default)]
     #[schemars(
+        description = "Optional destination checksum algorithm: CRC32, CRC32C, CRC64NVME, MD5, SHA1, SHA256, SHA512, XXHASH3, XXHASH64, or XXHASH128. Omit it to inherit the source checksum when available"
+    )]
+    pub checksum_algorithm: Option<String>,
+    #[serde(default)]
+    #[schemars(
         description = "Optional content type override (applied with REPLACE metadata directive)"
     )]
     pub content_type: Option<String>,
@@ -2327,6 +2332,7 @@ mod tests {
         assert!(request.storage_class.is_none());
         assert!(request.cache_control.is_none());
         assert!(request.source_version_id.is_none());
+        assert!(request.checksum_algorithm.is_none());
 
         let with_overrides: CopyObjectRequest = serde_json::from_str(
             r#"{
@@ -2336,11 +2342,16 @@ mod tests {
             "destination_key": "b.txt",
             "content_type": "text/plain",
             "storage_class": "REDUCED_REDUNDANCY",
-            "cache_control": "max-age=3600"
+            "cache_control": "max-age=3600",
+            "checksum_algorithm": "XXHASH3"
         }"#,
         )
         .unwrap();
         assert_eq!(with_overrides.content_type, Some("text/plain".to_string()));
+        assert_eq!(
+            with_overrides.checksum_algorithm.as_deref(),
+            Some("XXHASH3")
+        );
         assert_eq!(
             with_overrides.storage_class,
             Some("REDUCED_REDUNDANCY".to_string())

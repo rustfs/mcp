@@ -3928,6 +3928,7 @@ impl RustfsMcpServer {
 
         let options = CopyObjectOptions {
             content_type: req.content_type.clone(),
+            checksum_algorithm: req.checksum_algorithm.clone(),
             storage_class: req.storage_class.clone(),
             cache_control: req.cache_control.clone(),
             source_version_id: req.source_version_id.clone(),
@@ -3979,6 +3980,16 @@ impl RustfsMcpServer {
                 }
                 if let Some(ref version_id) = result.version_id {
                     result_text.push_str(&format!("**Version ID:** {version_id}\n"));
+                }
+                if !result.checksums.is_empty() || result.checksum_type.is_some() {
+                    result_text.push_str("**Checksums:**\n");
+                    for checksum in &result.checksums {
+                        result_text
+                            .push_str(&format!("• {}: `{}`\n", checksum.algorithm, checksum.value));
+                    }
+                    if let Some(ref kind) = result.checksum_type {
+                        result_text.push_str(&format!("• Type: {kind}\n"));
+                    }
                 }
                 if let Some(ref content_type) = result.content_type {
                     result_text.push_str(&format!("**Content Type:** {content_type}\n"));
