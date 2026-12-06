@@ -286,7 +286,7 @@ Retrieve metadata (size, ETag, content type, storage class, server-side encrypti
 - `object_key` (string): S3 object key
 - `version_id` (string, optional): Version ID for versioned objects
 - `part_number` (number, optional): Part number (1-10000; anything else fails locally) to read the metadata of one part of a multipart object; the answer reports the part and `parts_count` when the storage backend provides them (AWS S3 does, RustFS does not)
-- `checksum_mode` (boolean, optional): Ask the storage backend to report the checksums the version was stored with (`x-amz-checksum-mode: ENABLED`, default false); the answer lists every reported checksum (CRC32, CRC32C, CRC64NVME, SHA1, SHA256, SHA512 — the Base64 values of the `x-amz-checksum-*` headers) and the `checksum_type` (how part-level checksums combine into the object-level one) when the backend provides them
+- `checksum_mode` (boolean, optional): Ask the storage backend to report the checksums the version was stored with (`x-amz-checksum-mode: ENABLED`, default false); the answer lists every reported checksum (CRC32, CRC32C, CRC64NVME, SHA1, SHA256, SHA512, MD5, XXHASH3, XXHASH64, XXHASH128 — the Base64 values of the `x-amz-checksum-*` headers) and the `checksum_type` (how part-level checksums combine into the object-level one) when the backend provides them
 - `if_match` (string, optional): ETag; succeeds only if the object's ETag matches (`412 PreconditionFailed` otherwise)
 - `if_none_match` (string, optional): ETag or wildcard; succeeds only if the object's ETag differs (`304 Not Modified` on a match)
 - `if_modified_since` (string, optional): Timestamp in ISO 8601 (`2030-01-05T00:00:00Z`) or as the HTTP date the listings report (`Sat, 05 Jan 2030 00:00:00 GMT`); succeeds only if the object was modified after this time (`304` otherwise)
@@ -297,6 +297,8 @@ Retrieve metadata (size, ETag, content type, storage class, server-side encrypti
 ### `get_object_attributes`
 
 Get the attributes of an object version without downloading its content: ETag, the checksums it was stored with, the parts it was assembled from, storage class, and size.
+
+**RustFS 1.0.7:** For copies using `MD5`, `XXHASH3`, `XXHASH64`, or `XXHASH128`, `GetObjectAttributes` can return an empty checksum element even though the checksum is stored. Use `head_object` with `checksum_mode: true` and the same version ID to read it.
 
 **Parameters:**
 
@@ -451,7 +453,7 @@ Upload a local file as a single multipart part (part numbers 1-10000). Each part
 - `object_key` (string): S3 object key of the final object
 - `upload_id` (string): Upload ID from initiate_multipart_upload
 - `part_number` (number): Part number, 1-10000
-- `checksum_algorithm` (string, optional): Checksum algorithm of this part, the tool computing the value while it streams the file: `CRC32`, `CRC32C`, `SHA1`, `SHA256`, or `CRC64NVME` (exact spelling, case-sensitive). Set it to the algorithm `initiate_multipart_upload` named: a multipart upload created with a checksum algorithm only accepts parts carrying one of that algorithm, and RustFS answers a part without it with an `InternalError`. Leave it out for an upload that named none
+- `checksum_algorithm` (string, optional): Checksum algorithm of this part, the tool computing the value while it streams the file: `CRC32`, `CRC32C`, `SHA1`, `SHA256`, or `CRC64NVME` (exact spelling, case-sensitive). Use the algorithm named by `initiate_multipart_upload` on every part. Leave it out for an upload that named none. On RustFS main with [#9953](https://github.com/rustfs/rustfs/pull/9953), a missing or different algorithm returns HTTP 400 `InvalidRequest`, and a digest mismatch returns HTTP 400 `BadDigest`. Older builds can return `InternalError` for a missing checksum
 - `sse_customer_algorithm` (string, optional): `AES256` for the SSE-C destination; provide together with `sse_customer_key`
 - `sse_customer_key` (string, optional): The destination's base64-encoded 32-byte customer key; its MD5 is computed locally
 

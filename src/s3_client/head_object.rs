@@ -76,6 +76,14 @@ pub struct HeadObjectResult {
     pub checksum_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checksum_sha512: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum_md5: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum_xxhash3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum_xxhash64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum_xxhash128: Option<String>,
     /// How part-level checksums combine into the object-level one
     /// (`COMPOSITE` or `FULL_OBJECT`), when the backend reports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -326,6 +334,10 @@ impl S3Client {
             checksum_sha1: response.checksum_sha1().map(str::to_string),
             checksum_sha256: response.checksum_sha256().map(str::to_string),
             checksum_sha512: response.checksum_sha512().map(str::to_string),
+            checksum_md5: response.checksum_md5().map(str::to_string),
+            checksum_xxhash3: response.checksum_xxhash3().map(str::to_string),
+            checksum_xxhash64: response.checksum_xxhash64().map(str::to_string),
+            checksum_xxhash128: response.checksum_xxhash128().map(str::to_string),
             checksum_type: response
                 .checksum_type()
                 .map(|checksum_type| checksum_type.as_str().to_string()),
@@ -378,11 +390,25 @@ mod tests {
             checksum_sha1: None,
             checksum_sha256: Some("zqI91Lh+iwDRn7nMqu+T6XNTxzU+IHDzuvBa6zmV3/Q=".to_string()),
             checksum_sha512: None,
+            checksum_md5: Some("CY9rzUYh03PK3k6DJie09g==".to_string()),
+            checksum_xxhash3: None,
+            checksum_xxhash64: None,
+            checksum_xxhash128: None,
             checksum_type: Some("FULL_OBJECT".to_string()),
         };
 
         let json = serde_json::to_string(&result).unwrap();
         let deserialized: HeadObjectResult = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            deserialized.checksum_md5.as_deref(),
+            Some("CY9rzUYh03PK3k6DJie09g==")
+        );
+        assert!(!json.contains("checksum_xxhash3"));
+        assert!(!json.contains("checksum_xxhash64"));
+        assert!(!json.contains("checksum_xxhash128"));
+        assert!(deserialized.checksum_xxhash3.is_none());
+        assert!(deserialized.checksum_xxhash64.is_none());
+        assert!(deserialized.checksum_xxhash128.is_none());
 
         assert_eq!(deserialized.key, "docs/report.pdf");
         assert_eq!(deserialized.size, Some(2048));
