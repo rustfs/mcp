@@ -252,6 +252,7 @@ Copy an object server-side within the same bucket or across buckets, without dow
 - `source_key` (string): Source S3 object key
 - `destination_bucket` (string): Name of the destination S3 bucket
 - `destination_key` (string): Destination S3 object key
+- `checksum_algorithm` (string, optional): Destination checksum algorithm: `CRC32`, `CRC32C`, `CRC64NVME`, `MD5`, `SHA1`, `SHA256`, `SHA512`, `XXHASH3`, `XXHASH64`, or `XXHASH128` (exact spelling). Omit it to preserve the source checksum when present.
 - `content_type` (string, optional): Content type override (source headers and user metadata are preserved unless overridden)
 - `storage_class` (string, optional): S3 storage class override, which does not affect metadata (RustFS accepts `STANDARD` and `REDUCED_REDUNDANCY` on copies and answers `InvalidStorageClass` for anything else)
 - `cache_control` (string, optional): Cache control header override (source headers and user metadata are preserved unless overridden)
@@ -273,7 +274,7 @@ Copy an object server-side within the same bucket or across buckets, without dow
 - `copy_source_sse_customer_algorithm` (string, optional): Read an SSE-C-encrypted source object: `AES256` (exact spelling); goes together with `copy_source_sse_customer_key` — a source written with a customer key answers `400` without the pair. It can travel with `server_side_encryption`: it decrypts what is read and does not choose how the copy is stored
 - `copy_source_sse_customer_key` (string, optional): The base64-encoded 32-byte key the source object was written with. A copy that overrides metadata reads the source's metadata first, with this key
 
-Copy validates encryption and SSE-C pairs, tag pairs and directives, and conditional timestamps before sending a request. Destination SSE-C requires a customer key by itself. Source SSE-C can be used with server-managed destination encryption.
+The response reports the Base64 checksum values and checksum type (`FULL_OBJECT` or `COMPOSITE`) when the storage backend returns them. The ETag is separate. Copy validates the checksum algorithm, encryption and SSE-C pairs, tag pairs and directives, and conditional timestamps before sending a request. Destination SSE-C requires a customer key by itself. Source SSE-C can be used with server-managed destination encryption.
 
 ### `head_object`
 

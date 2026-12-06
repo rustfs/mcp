@@ -14,6 +14,7 @@
 
 use anyhow::{Context, Result};
 use aws_sdk_s3::primitives::DateTime;
+use aws_sdk_s3::types::{ChecksumAlgorithm, CopyObjectResult};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
 
@@ -21,6 +22,7 @@ use super::HeadObjectOptions;
 use super::S3Client;
 use super::copy_source::copy_source_header;
 use super::head_object::HeadObjectResult;
+use super::object_attributes::{Checksum, checksums_from_fields};
 use super::upload_options::{SseCustomerKey, parse_amz_date, validate_sse_pair};
 
 /// Options for server-side object copy.
@@ -29,6 +31,8 @@ pub struct CopyObjectOptions {
     pub content_type: Option<String>,
     pub storage_class: Option<String>,
     pub cache_control: Option<String>,
+    /// Request a destination checksum algorithm instead of inheriting the source one.
+    pub checksum_algorithm: Option<String>,
     /// Copy this specific version of the source object (the latest one when
     /// unset), e.g. to roll back to an earlier version.
     pub source_version_id: Option<String>,
@@ -75,6 +79,7 @@ impl std::fmt::Debug for CopyObjectOptions {
             .field("content_type", &self.content_type)
             .field("storage_class", &self.storage_class)
             .field("cache_control", &self.cache_control)
+            .field("checksum_algorithm", &self.checksum_algorithm)
             .field("source_version_id", &self.source_version_id)
             .field("metadata", &self.metadata)
             .field("content_disposition", &self.content_disposition)
@@ -120,6 +125,7 @@ struct ValidatedCopy<'a> {
     source: Option<SseCustomerKey<'a>>,
     modified_since: Option<DateTime>,
     unmodified_since: Option<DateTime>,
+    checksum_algorithm: Option<ChecksumAlgorithm>,
 }
 
 /// Validate the copy options that S3 would otherwise refuse on the wire,
@@ -185,7 +191,22 @@ fn validate_copy_options(options: &CopyObjectOptions) -> Result<ValidatedCopy<'_
         );
     }
 
+    let checksum_algorithm = options
+        .checksum_algorithm
+        .as_deref()
+        .map(|algorithm| {
+            if !ChecksumAlgorithm::values().contains(&algorithm) {
+                anyhow::bail!(
+                    "Invalid checksum_algorithm '{algorithm}' for copy_object: expected one of {}",
+                    ChecksumAlgorithm::values().join(", ")
+                );
+            }
+            Ok(ChecksumAlgorithm::from(algorithm))
+        })
+        .transpose()?;
+
     Ok(ValidatedCopy {
+        checksum_algorithm,
         destination,
         source,
         modified_since: options
@@ -213,12 +234,32 @@ pub struct CopyObjectResultData {
     pub etag: Option<String>,
     pub last_modified: Option<String>,
     pub version_id: Option<String>,
+    /// Digests returned by the storage backend, separate from the ETag.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checksums: Vec<Checksum>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum_type: Option<String>,
     pub content_type: Option<String>,
     pub storage_class: Option<String>,
     /// How the copy is encrypted at rest, when the storage backend reports
     /// it (AES256, aws:kms, ...).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_side_encryption: Option<String>,
+}
+
+fn copy_checksums(result: &CopyObjectResult) -> Vec<Checksum> {
+    checksums_from_fields([
+        ("CRC32", result.checksum_crc32()),
+        ("CRC32C", result.checksum_crc32_c()),
+        ("CRC64NVME", result.checksum_crc64_nvme()),
+        ("SHA1", result.checksum_sha1()),
+        ("SHA256", result.checksum_sha256()),
+        ("SHA512", result.checksum_sha512()),
+        ("MD5", result.checksum_md5()),
+        ("XXHASH64", result.checksum_xxhash64()),
+        ("XXHASH3", result.checksum_xxhash3()),
+        ("XXHASH128", result.checksum_xxhash128()),
+    ])
 }
 
 /// Metadata values to apply on a REPLACE copy: overrides win, everything
@@ -295,6 +336,7 @@ impl S3Client {
             .bucket(destination_bucket)
             .key(destination_key)
             .copy_source(copy_source)
+            .set_checksum_algorithm(validated.checksum_algorithm)
             .set_copy_source_if_modified_since(validated.modified_since)
             .set_copy_source_if_unmodified_since(validated.unmodified_since);
 
@@ -427,6 +469,10 @@ impl S3Client {
                     .ok()
             }),
             version_id: response.version_id().map(|v| v.to_string()),
+            checksums: copy_result.map(copy_checksums).unwrap_or_default(),
+            checksum_type: copy_result
+                .and_then(CopyObjectResult::checksum_type)
+                .map(|kind| kind.as_str().to_string()),
             // CopyObjectOutput does not echo these back; report what was applied.
             content_type: effective.as_ref().and_then(|m| m.content_type.clone()),
             storage_class: options.storage_class,
@@ -453,6 +499,98 @@ mod tests {
         assert!(options.storage_class.is_none());
         assert!(options.cache_control.is_none());
         assert!(options.source_version_id.is_none());
+        assert!(options.checksum_algorithm.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_copy_checksum_override_and_reported_values() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            let checksums = match request.key.as_str() {
+                "inherited" => {
+                    "<ChecksumSHA256>c2hhMjU2-2</ChecksumSHA256><ChecksumType>COMPOSITE</ChecksumType>"
+                }
+                "override" => {
+                    "<ChecksumXXHASH3>eHhoYXNo</ChecksumXXHASH3><ChecksumType>FULL_OBJECT</ChecksumType>"
+                }
+                _ => "",
+            };
+            Answer::ok(format!(
+                "<CopyObjectResult><ETag>etag</ETag>{checksums}</CopyObjectResult>"
+            ))
+        });
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        for (key, requested, expected) in [
+            (
+                "inherited",
+                None,
+                Some(("SHA256", "c2hhMjU2-2", "COMPOSITE")),
+            ),
+            (
+                "override",
+                Some("XXHASH3"),
+                Some(("XXHASH3", "eHhoYXNo", "FULL_OBJECT")),
+            ),
+            ("omitted", None, None),
+        ] {
+            let result = client
+                .copy_object(
+                    "source",
+                    "key",
+                    "destination",
+                    key,
+                    CopyObjectOptions {
+                        checksum_algorithm: requested.map(str::to_string),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.etag.as_deref(), Some("etag"));
+            match expected {
+                Some((algorithm, value, kind)) => {
+                    assert_eq!(
+                        result.checksums,
+                        [Checksum {
+                            algorithm: algorithm.into(),
+                            value: value.into()
+                        }]
+                    );
+                    assert_eq!(result.checksum_type.as_deref(), Some(kind));
+                }
+                None => {
+                    assert!(result.checksums.is_empty());
+                    assert!(result.checksum_type.is_none());
+                }
+            }
+        }
+
+        let error = client
+            .copy_object(
+                "source",
+                "key",
+                "destination",
+                "bad",
+                CopyObjectOptions {
+                    checksum_algorithm: Some("SHA3".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Invalid checksum_algorithm"));
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 3);
+        assert!(requests.iter().all(|request| request.method == "PUT"));
+        assert_eq!(requests[0].header("x-amz-checksum-algorithm"), None);
+        assert_eq!(
+            requests[1].header("x-amz-checksum-algorithm"),
+            Some("XXHASH3")
+        );
+        assert_eq!(requests[2].header("x-amz-checksum-algorithm"), None);
     }
 
     #[test]

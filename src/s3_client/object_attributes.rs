@@ -68,7 +68,7 @@ fn checksums_from_sdk(checksum: Option<&aws_sdk_s3::types::Checksum>) -> Vec<Che
     let Some(checksum) = checksum else {
         return Vec::new();
     };
-    [
+    checksums_from_fields([
         ("CRC32", checksum.checksum_crc32()),
         ("CRC32C", checksum.checksum_crc32_c()),
         ("CRC64NVME", checksum.checksum_crc64_nvme()),
@@ -79,15 +79,21 @@ fn checksums_from_sdk(checksum: Option<&aws_sdk_s3::types::Checksum>) -> Vec<Che
         ("XXHASH64", checksum.checksum_xxhash64()),
         ("XXHASH3", checksum.checksum_xxhash3()),
         ("XXHASH128", checksum.checksum_xxhash128()),
-    ]
-    .into_iter()
-    .filter_map(|(algorithm, value)| {
-        value.map(|value| Checksum {
-            algorithm: algorithm.to_string(),
-            value: value.to_string(),
+    ])
+}
+
+pub(super) fn checksums_from_fields<'a>(
+    fields: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+) -> Vec<Checksum> {
+    fields
+        .into_iter()
+        .filter_map(|(algorithm, value)| {
+            value.map(|value| Checksum {
+                algorithm: algorithm.to_string(),
+                value: value.to_string(),
+            })
         })
-    })
-    .collect()
+        .collect()
 }
 
 /// An ETag in the quoted form the other tools report it in. Some storage
