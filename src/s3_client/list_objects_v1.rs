@@ -16,7 +16,9 @@ use anyhow::{Context, Result};
 use tracing::debug;
 
 use super::S3Client;
+use super::list_objects::{decode_listed_name, requests_url_encoding};
 use super::types::{ListObjectsV1Options, ListObjectsV1Result, ObjectInfo};
+use aws_sdk_s3::types::EncodingType;
 
 impl S3Client {
     /// List objects with the legacy ListObjects V1 API, whose truncated
@@ -41,6 +43,10 @@ impl S3Client {
             request = request.delimiter(delimiter);
         }
 
+        if requests_url_encoding(options.encoding_type.as_deref())? {
+            request = request.encoding_type(EncodingType::Url);
+        }
+
         if let Some(max_keys) = options.max_keys {
             request = request.max_keys(max_keys);
         }
@@ -53,6 +59,16 @@ impl S3Client {
             .send()
             .await
             .with_context(|| format!("Failed to list objects in bucket '{bucket_name}'"))?;
+
+        // Backends may ignore encoding-type; decode only with an explicit echo.
+        let name = |value: &str| {
+            let value = value.to_string();
+            if response.encoding_type() == Some(&EncodingType::Url) {
+                decode_listed_name(value)
+            } else {
+                value
+            }
+        };
 
         // V1 answers the owner of every object; it is named the same way
         // the V2 listing names a fetched owner.
@@ -73,7 +89,7 @@ impl S3Client {
                         });
 
                 ObjectInfo {
-                    key: obj.key.clone().unwrap_or_else(|| "unknown".to_string()),
+                    key: name(obj.key().unwrap_or("unknown")),
                     size: obj.size,
                     last_modified,
                     etag: obj.e_tag.clone(),
@@ -89,14 +105,15 @@ impl S3Client {
         let common_prefixes: Vec<String> = response
             .common_prefixes()
             .iter()
-            .filter_map(|cp| cp.prefix.clone())
+            .filter_map(|cp| cp.prefix())
+            .map(name)
             .collect();
 
         let result = ListObjectsV1Result {
             objects,
             common_prefixes,
             is_truncated: response.is_truncated().unwrap_or_default(),
-            next_marker: response.next_marker().map(str::to_string),
+            next_marker: response.next_marker().map(name),
             max_keys: response.max_keys(),
         };
 
@@ -134,6 +151,7 @@ mod tests {
                     delimiter: Some("/".to_string()),
                     max_keys: Some(50),
                     marker: Some("reports/2026/entry-9".to_string()),
+                    encoding_type: None,
                 },
             )
             .await
@@ -145,9 +163,49 @@ mod tests {
         assert_eq!(request.query("delimiter"), Some("/"));
         assert_eq!(request.query("max-keys"), Some("50"));
         assert_eq!(request.query("marker"), Some("reports/2026/entry-9"));
+        assert_eq!(request.query("encoding-type"), None);
         assert!(
             !request.has("continuation-token") && !request.has("list-type"),
             "the legacy listing does not carry V2 query parameters"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_v1_decodes_explicit_next_marker_only_when_declared() {
+        const KEY: &str = "a +文%20";
+        const WIRE: &str = "a%20%2B%E6%96%87%2520";
+        let endpoint = FakeS3::start(|request| {
+            let echo = if request.bucket == "encoded" {
+                "<EncodingType>url</EncodingType>"
+            } else {
+                ""
+            };
+            Answer::ok(format!(
+                "<ListBucketResult>{echo}<IsTruncated>true</IsTruncated>\
+                 <NextMarker>{WIRE}</NextMarker><Contents><Key>{WIRE}</Key><Size>1</Size></Contents>\
+                 </ListBucketResult>"
+            ))
+        });
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+        for (bucket, expected) in [("encoded", KEY), ("ignored", WIRE)] {
+            let page = client
+                .list_objects_v1(
+                    bucket,
+                    ListObjectsV1Options {
+                        encoding_type: Some("url".into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(page.objects[0].key, expected);
+            assert_eq!(page.next_marker.as_deref(), Some(expected));
+        }
+        assert!(
+            endpoint
+                .requests()
+                .iter()
+                .all(|r| r.query("encoding-type") == Some("url"))
         );
     }
 
