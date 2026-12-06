@@ -298,6 +298,8 @@ Retrieve metadata (size, ETag, content type, storage class, server-side encrypti
 
 Get the attributes of an object version without downloading its content: ETag, the checksums it was stored with, the parts it was assembled from, storage class, and size.
 
+**RustFS 1.0.7:** For copies using `MD5`, `XXHASH3`, `XXHASH64`, or `XXHASH128`, `GetObjectAttributes` can return an empty checksum element even though the checksum is stored. Use `head_object` with `checksum_mode: true` and the same version ID to read it.
+
 **Parameters:**
 
 - `bucket_name` (string): Name of the S3 bucket
