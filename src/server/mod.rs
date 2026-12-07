@@ -20214,9 +20214,7 @@ impl RustfsMcpServer {
             }
             params.push(format!("pageSize={size}"));
         }
-        if let Some(token) = page_token
-            && !token.is_empty()
-        {
+        if let Some(token) = page_token {
             params.push(format!("pageToken={}", urlencoding::encode(token)));
         }
         Ok(params)
@@ -32168,6 +32166,19 @@ mod tests {
             endpoint.requests().len(),
             3,
             "no invalid requests were sent"
+        );
+    }
+
+    #[test]
+    fn test_iceberg_first_page_distinguishes_empty_and_absent_tokens() {
+        assert_eq!(
+            RustfsMcpServer::admin_iceberg_pagination_query(Some(""), None).unwrap(),
+            ["pageToken="]
+        );
+        assert!(
+            RustfsMcpServer::admin_iceberg_pagination_query(None, None)
+                .unwrap()
+                .is_empty()
         );
     }
 

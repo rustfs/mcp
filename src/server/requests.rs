@@ -5891,7 +5891,9 @@ pub struct AdminIcebergListNamespacesRequest {
     )]
     pub parent: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Optional next-page-token from a previous list response")]
+    #[schemars(
+        description = "Continuation token from a previous list response. Pass an empty string for the first page with the default page size"
+    )]
     pub page_token: Option<String>,
     #[serde(default)]
     #[schemars(description = "Optional page size (positive integer, max 1000)")]
@@ -5950,7 +5952,9 @@ pub struct AdminIcebergListTablesRequest {
     )]
     pub namespace: String,
     #[serde(default)]
-    #[schemars(description = "Optional next-page-token from a previous list response")]
+    #[schemars(
+        description = "Continuation token from a previous list response. Pass an empty string for the first page with the default page size"
+    )]
     pub page_token: Option<String>,
     #[serde(default)]
     #[schemars(description = "Optional page size (positive integer, max 1000)")]
@@ -6116,7 +6120,9 @@ pub struct AdminIcebergListViewsRequest {
     )]
     pub namespace: String,
     #[serde(default)]
-    #[schemars(description = "Optional next-page-token from a previous list response")]
+    #[schemars(
+        description = "Continuation token from a previous list response. Pass an empty string for the first page with the default page size"
+    )]
     pub page_token: Option<String>,
     #[serde(default)]
     #[schemars(description = "Optional page size (positive integer, max 1000)")]
