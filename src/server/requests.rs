@@ -5706,3 +5706,147 @@ pub struct AdminBuiltinPolicyAssociationRequest {
     #[schemars(description = "Target IAM group name (give either 'user' or 'group', not both)")]
     pub group: Option<String>,
 }
+
+/// Request payload for creating a plugin delegation restriction record.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminCreatePluginDelegationRequest {
+    #[schemars(
+        description = "Deployment identifier the delegation is scoped to (must match RUSTFS_PLUGIN_RUNNER_DEPLOYMENT)"
+    )]
+    pub deployment: String,
+    #[schemars(description = "Name of the S3 input bucket the delegation is scoped to")]
+    pub bucket_name: String,
+    #[schemars(description = "Non-empty input key prefix within bucket_name (no '*' or '?')")]
+    pub input_prefix: String,
+    #[schemars(description = "Non-empty output key prefix (no '*' or '?')")]
+    pub output_prefix: String,
+    #[schemars(
+        description = "Expiration timestamp in Unix seconds (must be in the future and at most 24 hours ahead)"
+    )]
+    pub expires_at_unix_seconds: u64,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional output bucket for v2 cross-bucket delegations (sends version=2 and output_bucket); omit for v1 same-bucket delegations"
+    )]
+    pub destination_bucket: Option<String>,
+}
+
+/// Request payload naming one plugin delegation by ID.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminPluginDelegationIdRequest {
+    #[schemars(
+        description = "Plugin delegation ID (32-character hex identifier returned by admin_create_plugin_delegation)"
+    )]
+    pub delegation_id: String,
+}
+
+/// Request payload for submitting a plugin job under an active delegation.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminSubmitPluginDelegationJobRequest {
+    #[schemars(description = "Plugin delegation ID")]
+    pub delegation_id: String,
+    #[schemars(description = "Plugin instance ID to run the job")]
+    pub instance_id: String,
+    #[schemars(description = "Caller-chosen idempotency key for deduplicating job submissions")]
+    pub idempotency_key: String,
+    #[schemars(
+        description = "Name of the S3 bucket holding the target object (must match the delegation scope)"
+    )]
+    pub bucket_name: String,
+    #[schemars(
+        description = "Object key within bucket_name (must fall under the delegation's input_prefix)"
+    )]
+    pub object_key: String,
+    #[schemars(description = "Explicit object version ID (non-empty, must not be 'null')")]
+    pub version_id: String,
+}
+
+/// Request payload naming one plugin run under a delegation.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminPluginDelegationRunRequest {
+    #[schemars(description = "Plugin delegation ID")]
+    pub delegation_id: String,
+    #[schemars(description = "UUID of the plugin run")]
+    pub run_id: String,
+}
+
+/// Pagination cursor for listing plugin delegation runs.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminPluginDelegationRunCursor {
+    #[schemars(description = "Creation timestamp in Unix microseconds from next_cursor")]
+    pub created_at_unix_micros: i64,
+    #[schemars(description = "UUID of the run from next_cursor")]
+    pub run_id: String,
+}
+
+/// Request payload for paging runs under a plugin delegation.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminPluginDelegationRunsPageRequest {
+    #[schemars(description = "Plugin delegation ID")]
+    pub delegation_id: String,
+    #[serde(default)]
+    #[schemars(description = "Optional page size (1-100; defaults to 50)")]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional pagination cursor returned as next_cursor by a previous page"
+    )]
+    pub cursor: Option<AdminPluginDelegationRunCursor>,
+}
+
+/// Request payload for replaying a plugin run under an active delegation.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminReplayPluginDelegationRunRequest {
+    #[schemars(description = "Plugin delegation ID")]
+    pub delegation_id: String,
+    #[schemars(description = "UUID of the original run to replay")]
+    pub origin_run_id: String,
+    #[schemars(description = "Caller-chosen idempotency key for the replay (1-1024 bytes)")]
+    pub idempotency_key: String,
+    #[schemars(
+        description = "Positive deadline timestamp in Unix microseconds for the replayed run"
+    )]
+    pub deadline_unix_micros: i64,
+}
+
+/// Request payload for creating a tokenized multi-object ZIP download job.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminCreateObjectZipDownloadRequest {
+    #[schemars(description = "Name of the S3 bucket to package objects from")]
+    pub bucket_name: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional base prefix stripped from ZIP entry names; also listed when both objects and prefixes are empty"
+    )]
+    pub prefix: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional list of explicit object keys in bucket_name to include")]
+    pub objects: Option<Vec<String>>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional list of key prefixes in bucket_name to recursively include"
+    )]
+    pub prefixes: Option<Vec<String>>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional filename for the ZIP Content-Disposition header (defaults to download.zip)"
+    )]
+    pub filename: Option<String>,
+}
+
+/// Request payload for downloading a tokenized multi-object ZIP archive to a local file.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminDownloadObjectZipRequest {
+    #[schemars(
+        description = "Download ID from the download_url returned by admin_create_object_zip_download (the segment before .zip)"
+    )]
+    pub download_id: String,
+    #[schemars(
+        description = "Encrypted download token from the token query parameter of download_url"
+    )]
+    pub token: String,
+    #[schemars(
+        description = "Local path where the ZIP archive will be written atomically (replaces an existing file)"
+    )]
+    pub file_path: String,
+}

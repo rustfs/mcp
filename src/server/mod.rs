@@ -19485,6 +19485,659 @@ impl RustfsMcpServer {
         Self::admin_json_answer("Builtin policies detached!", fields, &value)
     }
 
+    /// Validate a delegation ID or ZIP download ID as one safe path segment
+    /// before signing or sending a request.
+    fn admin_safe_id_segment(value: &str, label: &str) -> Result<String, String> {
+        let trimmed = value.trim();
+        if trimmed.is_empty()
+            || matches!(trimmed, "." | "..")
+            || trimmed.contains(['/', '\\', '?', '#', '\0'])
+            || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(format!(
+                "❌ **Invalid {label} '{value}'**\n\n\
+                 It must be one non-empty path segment without slashes, whitespace, control \
+                 characters, '?', '#', or traversal segments."
+            ));
+        }
+        Ok(urlencoding::encode(trimmed).into_owned())
+    }
+
+    #[tool(
+        description = "Admin: create a plugin delegation restriction record scoped to one deployment, input bucket/prefix, output prefix (and optional v2 output bucket), and expiration timestamp. Requires an authenticated non-root IAM user (not root, temporary, or service account). Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = false, idempotent_hint = false)
+    )]
+    pub async fn admin_create_plugin_delegation(
+        &self,
+        Parameters(req): Parameters<AdminCreatePluginDelegationRequest>,
+    ) -> String {
+        if req.deployment.trim().is_empty() {
+            return "❌ **Invalid deployment**\n\nSupply a non-empty deployment identifier."
+                .to_string();
+        }
+        if let Err(refusal) = Self::admin_bucket_segment(&req.bucket_name) {
+            return refusal;
+        }
+        if let Some(output_bucket) = &req.destination_bucket
+            && let Err(refusal) = Self::admin_bucket_segment(output_bucket)
+        {
+            return refusal;
+        }
+        if req.input_prefix.is_empty() || req.output_prefix.is_empty() {
+            return "❌ **Invalid plugin delegation prefixes**\n\n\
+                    Both 'input_prefix' and 'output_prefix' must be non-empty."
+                .to_string();
+        }
+        if req.expires_at_unix_seconds == 0 {
+            return "❌ **Invalid expiration timestamp**\n\n\
+                    Supply a positive Unix timestamp in seconds for 'expires_at_unix_seconds'."
+                .to_string();
+        }
+        let mut body = serde_json::Map::new();
+        if let Some(output_bucket) = &req.destination_bucket {
+            body.insert("version".to_string(), serde_json::json!(2));
+            body.insert(
+                "output_bucket".to_string(),
+                serde_json::json!(output_bucket),
+            );
+        }
+        body.insert("deployment".to_string(), serde_json::json!(req.deployment));
+        body.insert("bucket".to_string(), serde_json::json!(req.bucket_name));
+        body.insert(
+            "input_prefix".to_string(),
+            serde_json::json!(req.input_prefix),
+        );
+        body.insert(
+            "output_prefix".to_string(),
+            serde_json::json!(req.output_prefix),
+        );
+        body.insert(
+            "expires_at_unix_seconds".to_string(),
+            serde_json::json!(req.expires_at_unix_seconds),
+        );
+        let value = match self
+            .admin_post(
+                "/rustfs/admin/v3/plugin-delegations",
+                &serde_json::Value::Object(body),
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error("Failed to create the plugin delegation", e);
+            }
+        };
+        let fields = vec![
+            (
+                "Delegation ID",
+                value
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            ("Deployment", req.deployment.clone()),
+            ("Bucket", req.bucket_name.clone()),
+        ];
+        Self::admin_json_answer("Plugin delegation created!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: fetch one active plugin delegation record by ID (restrictions, revision, owner, and expiration). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_get_plugin_delegation(
+        &self,
+        Parameters(req): Parameters<AdminPluginDelegationIdRequest>,
+    ) -> String {
+        let id = match Self::admin_safe_id_segment(&req.delegation_id, "delegation id") {
+            Ok(id) => id,
+            Err(refusal) => return refusal,
+        };
+        let path = format!("/rustfs/admin/v3/plugin-delegations/{id}");
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to read plugin delegation '{}'", req.delegation_id),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Delegation ID", req.delegation_id.clone()),
+            (
+                "Owner",
+                value
+                    .get("owner_access_key")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+        ];
+        Self::admin_json_answer("Plugin delegation retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: revoke a plugin delegation by ID so it can no longer be used to submit or replay plugin jobs. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_revoke_plugin_delegation(
+        &self,
+        Parameters(req): Parameters<AdminPluginDelegationIdRequest>,
+    ) -> String {
+        let id = match Self::admin_safe_id_segment(&req.delegation_id, "delegation id") {
+            Ok(id) => id,
+            Err(refusal) => return refusal,
+        };
+        let path = format!("/rustfs/admin/v3/plugin-delegations/{id}/revoke");
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.post_empty(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to revoke plugin delegation '{}'", req.delegation_id),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Delegation ID", req.delegation_id.clone()),
+            (
+                "Revoked",
+                value
+                    .get("revoked")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "true".to_string()),
+            ),
+        ];
+        Self::admin_json_answer("Plugin delegation revoked!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: submit a manual plugin job under an active plugin delegation for one versioned object and plugin instance. Returns the run receipt (run_id, pool, deadline). Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = false, idempotent_hint = false)
+    )]
+    pub async fn admin_submit_plugin_delegation_job(
+        &self,
+        Parameters(req): Parameters<AdminSubmitPluginDelegationJobRequest>,
+    ) -> String {
+        let id = match Self::admin_safe_id_segment(&req.delegation_id, "delegation id") {
+            Ok(id) => id,
+            Err(refusal) => return refusal,
+        };
+        if let Err(refusal) = Self::admin_bucket_segment(&req.bucket_name) {
+            return refusal;
+        }
+        if req.instance_id.trim().is_empty() {
+            return "❌ **Invalid instance id**\n\nSupply a non-empty plugin instance ID."
+                .to_string();
+        }
+        if req.idempotency_key.is_empty() || req.idempotency_key.len() > 1024 {
+            return "❌ **Invalid idempotency key**\n\n\
+                    Supply a non-empty idempotency key of up to 1024 bytes."
+                .to_string();
+        }
+        if req.object_key.is_empty() {
+            return "❌ **Invalid object key**\n\nSupply a non-empty object key.".to_string();
+        }
+        if req.version_id.is_empty() || req.version_id == "null" {
+            return "❌ **Invalid version id**\n\n\
+                    Supply an explicit non-empty object version ID (not 'null')."
+                .to_string();
+        }
+        let path = format!("/rustfs/admin/v3/plugin-delegations/{id}/submit");
+        let body = serde_json::json!({
+            "version": 1,
+            "instance_id": req.instance_id,
+            "idempotency_key": req.idempotency_key,
+            "object": {
+                "bucket": req.bucket_name,
+                "key": req.object_key,
+                "version_id": req.version_id,
+            }
+        });
+        let value = match self.admin_post(&path, &body).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to submit plugin job under delegation '{}'",
+                        req.delegation_id
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Delegation ID", req.delegation_id.clone()),
+            ("Instance", req.instance_id.clone()),
+            (
+                "Run ID",
+                value
+                    .get("run_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Pool",
+                value
+                    .get("pool")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+        ];
+        Self::admin_json_answer("Plugin delegation job submitted!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: query the current status, epoch, and result manifest of one plugin run under a delegation. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_query_plugin_delegation_runs(
+        &self,
+        Parameters(req): Parameters<AdminPluginDelegationRunRequest>,
+    ) -> String {
+        let id = match Self::admin_safe_id_segment(&req.delegation_id, "delegation id") {
+            Ok(id) => id,
+            Err(refusal) => return refusal,
+        };
+        if !crate::admin_client::is_uuid_string(&req.run_id) {
+            return format!(
+                "❌ **Invalid run id '{}'**\n\n\
+                 Supply a non-nil UUID, e.g. 7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c.",
+                req.run_id
+            );
+        }
+        let path = format!("/rustfs/admin/v3/plugin-delegations/{id}/runs/query");
+        let body = serde_json::json!({
+            "version": 1,
+            "run_id": req.run_id,
+        });
+        let value = match self.admin_post(&path, &body).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to query run '{}' under delegation '{}'",
+                        req.run_id, req.delegation_id
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Delegation ID", req.delegation_id.clone()),
+            ("Run ID", req.run_id.clone()),
+            (
+                "State",
+                value
+                    .get("state")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+        ];
+        Self::admin_json_answer("Plugin delegation run queried!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: retrieve the state transition event history of one plugin run under a delegation. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_plugin_delegation_runs_history(
+        &self,
+        Parameters(req): Parameters<AdminPluginDelegationRunRequest>,
+    ) -> String {
+        let id = match Self::admin_safe_id_segment(&req.delegation_id, "delegation id") {
+            Ok(id) => id,
+            Err(refusal) => return refusal,
+        };
+        if !crate::admin_client::is_uuid_string(&req.run_id) {
+            return format!(
+                "❌ **Invalid run id '{}'**\n\n\
+                 Supply a non-nil UUID, e.g. 7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c.",
+                req.run_id
+            );
+        }
+        let path = format!("/rustfs/admin/v3/plugin-delegations/{id}/runs/history");
+        let body = serde_json::json!({
+            "version": 1,
+            "run_id": req.run_id,
+        });
+        let value = match self.admin_post(&path, &body).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to read run history '{}' under delegation '{}'",
+                        req.run_id, req.delegation_id
+                    ),
+                    e,
+                );
+            }
+        };
+        let events_count = value
+            .get("events")
+            .and_then(|v| v.as_array())
+            .map(|events| events.len().to_string())
+            .unwrap_or_else(|| "?".to_string());
+        let fields = vec![
+            ("Delegation ID", req.delegation_id.clone()),
+            ("Run ID", req.run_id.clone()),
+            ("Events", events_count),
+        ];
+        Self::admin_json_answer("Plugin delegation run history retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: list a page of plugin runs owned under a delegation (1-100 runs per page, with optional cursor pagination). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_plugin_delegation_runs_page(
+        &self,
+        Parameters(req): Parameters<AdminPluginDelegationRunsPageRequest>,
+    ) -> String {
+        let id = match Self::admin_safe_id_segment(&req.delegation_id, "delegation id") {
+            Ok(id) => id,
+            Err(refusal) => return refusal,
+        };
+        let limit = req.limit.unwrap_or(50);
+        if !(1..=100).contains(&limit) {
+            return format!("❌ **Invalid limit '{limit}'**\n\nLimit must be between 1 and 100.");
+        }
+        let mut body = serde_json::json!({
+            "version": 1,
+            "limit": limit,
+        });
+        if let Some(cursor) = &req.cursor {
+            if !crate::admin_client::is_uuid_string(&cursor.run_id) {
+                return format!(
+                    "❌ **Invalid cursor run id '{}'**\n\n\
+                     Supply a non-nil UUID in cursor.run_id.",
+                    cursor.run_id
+                );
+            }
+            body["cursor"] = serde_json::json!({
+                "created_at_unix_micros": cursor.created_at_unix_micros,
+                "run_id": cursor.run_id,
+            });
+        }
+        let path = format!("/rustfs/admin/v3/plugin-delegations/{id}/runs/page");
+        let value = match self.admin_post(&path, &body).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to page runs under delegation '{}'",
+                        req.delegation_id
+                    ),
+                    e,
+                );
+            }
+        };
+        let runs_count = value
+            .get("runs")
+            .and_then(|v| v.as_array())
+            .map(|runs| runs.len().to_string())
+            .unwrap_or_else(|| "?".to_string());
+        let fields = vec![
+            ("Delegation ID", req.delegation_id.clone()),
+            ("Runs", runs_count),
+            ("Limit", limit.to_string()),
+        ];
+        Self::admin_json_answer("Plugin delegation runs page retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: cancel one plugin run under a delegation. Returns the updated run state and whether cleanup is pending. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_cancel_plugin_delegation_run(
+        &self,
+        Parameters(req): Parameters<AdminPluginDelegationRunRequest>,
+    ) -> String {
+        let id = match Self::admin_safe_id_segment(&req.delegation_id, "delegation id") {
+            Ok(id) => id,
+            Err(refusal) => return refusal,
+        };
+        if !crate::admin_client::is_uuid_string(&req.run_id) {
+            return format!(
+                "❌ **Invalid run id '{}'**\n\n\
+                 Supply a non-nil UUID, e.g. 7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c.",
+                req.run_id
+            );
+        }
+        let path = format!("/rustfs/admin/v3/plugin-delegations/{id}/runs/cancel");
+        let body = serde_json::json!({
+            "version": 1,
+            "run_id": req.run_id,
+        });
+        let value = match self.admin_post(&path, &body).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to cancel run '{}' under delegation '{}'",
+                        req.run_id, req.delegation_id
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Delegation ID", req.delegation_id.clone()),
+            ("Run ID", req.run_id.clone()),
+            (
+                "State",
+                value
+                    .get("state")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+        ];
+        Self::admin_json_answer("Plugin delegation run canceled!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: replay an existing plugin run under an active delegation with a new idempotency key and deadline. Returns the new run receipt. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = false, idempotent_hint = false)
+    )]
+    pub async fn admin_replay_plugin_delegation_run(
+        &self,
+        Parameters(req): Parameters<AdminReplayPluginDelegationRunRequest>,
+    ) -> String {
+        let id = match Self::admin_safe_id_segment(&req.delegation_id, "delegation id") {
+            Ok(id) => id,
+            Err(refusal) => return refusal,
+        };
+        if !crate::admin_client::is_uuid_string(&req.origin_run_id) {
+            return format!(
+                "❌ **Invalid origin run id '{}'**\n\n\
+                 Supply a non-nil UUID, e.g. 7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c.",
+                req.origin_run_id
+            );
+        }
+        if req.idempotency_key.is_empty() || req.idempotency_key.len() > 1024 {
+            return "❌ **Invalid idempotency key**\n\n\
+                    Supply a non-empty idempotency key of up to 1024 bytes."
+                .to_string();
+        }
+        if req.deadline_unix_micros <= 0 {
+            return "❌ **Invalid deadline**\n\n\
+                    Supply a positive Unix timestamp in microseconds for 'deadline_unix_micros'."
+                .to_string();
+        }
+        let path = format!("/rustfs/admin/v3/plugin-delegations/{id}/runs/replay");
+        let body = serde_json::json!({
+            "version": 1,
+            "origin_run_id": req.origin_run_id,
+            "idempotency_key": req.idempotency_key,
+            "deadline_unix_micros": req.deadline_unix_micros,
+        });
+        let value = match self.admin_post(&path, &body).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to replay run '{}' under delegation '{}'",
+                        req.origin_run_id, req.delegation_id
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Delegation ID", req.delegation_id.clone()),
+            ("Origin Run ID", req.origin_run_id.clone()),
+            (
+                "Run ID",
+                value
+                    .get("run_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+        ];
+        Self::admin_json_answer("Plugin delegation run replayed!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: create a short-lived tokenized multi-object ZIP download job for one bucket (by explicit objects, prefixes, or a base prefix). Returns the download_url (with download_id and token) and expires_at for use with admin_download_object_zip. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = false, idempotent_hint = false)
+    )]
+    pub async fn admin_create_object_zip_download(
+        &self,
+        Parameters(req): Parameters<AdminCreateObjectZipDownloadRequest>,
+    ) -> String {
+        if let Err(refusal) = Self::admin_bucket_segment(&req.bucket_name) {
+            return refusal;
+        }
+        let objects = req.objects.unwrap_or_default();
+        let prefixes = req.prefixes.unwrap_or_default();
+        if objects.iter().any(|object| object.is_empty()) {
+            return "❌ **Invalid object list**\n\n'objects' must not contain empty strings."
+                .to_string();
+        }
+        if prefixes.iter().any(|prefix| prefix.is_empty()) {
+            return "❌ **Invalid prefix list**\n\n'prefixes' must not contain empty strings."
+                .to_string();
+        }
+        let has_prefix = req
+            .prefix
+            .as_deref()
+            .is_some_and(|prefix| !prefix.is_empty());
+        if !has_prefix && objects.is_empty() && prefixes.is_empty() {
+            return "❌ **Empty ZIP download selection**\n\n\
+                    Provide at least one of 'prefix', 'objects', or 'prefixes'."
+                .to_string();
+        }
+        let mut body = serde_json::Map::new();
+        body.insert("bucket".to_string(), serde_json::json!(req.bucket_name));
+        if let Some(prefix) = &req.prefix {
+            body.insert("prefix".to_string(), serde_json::json!(prefix));
+        }
+        if !objects.is_empty() {
+            body.insert("objects".to_string(), serde_json::json!(objects));
+        }
+        if !prefixes.is_empty() {
+            body.insert("prefixes".to_string(), serde_json::json!(prefixes));
+        }
+        if let Some(filename) = &req.filename {
+            body.insert("filename".to_string(), serde_json::json!(filename));
+        }
+        let value = match self
+            .admin_post(
+                "/rustfs/admin/v3/object-zip-downloads",
+                &serde_json::Value::Object(body),
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to create the object ZIP download for bucket '{}'",
+                        req.bucket_name
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Bucket", req.bucket_name.clone()),
+            (
+                "Download URL",
+                value
+                    .get("download_url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Expires At",
+                value
+                    .get("expires_at")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+        ];
+        Self::admin_json_answer("Object ZIP download created!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: fetch a tokenized multi-object ZIP archive created by admin_create_object_zip_download and atomically save it to a local file (replaces an existing file). Unavailable with --read-only or --allowed-buckets. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_download_object_zip(
+        &self,
+        Parameters(req): Parameters<AdminDownloadObjectZipRequest>,
+    ) -> String {
+        let id = match Self::admin_safe_id_segment(&req.download_id, "download id") {
+            Ok(id) => id,
+            Err(refusal) => return refusal,
+        };
+        let token = req.token.trim();
+        if token.is_empty() {
+            return "❌ **Invalid download token**\n\n\
+                    Supply the non-empty token from admin_create_object_zip_download."
+                .to_string();
+        }
+        let path = format!(
+            "/rustfs/admin/v3/object-zip-downloads/{id}.zip?token={}",
+            urlencoding::encode(token)
+        );
+        let (destination, size) = match self.save_admin_archive(&path, &req.file_path, None).await {
+            Ok(saved) => saved,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to download object ZIP '{}' to '{}'",
+                        req.download_id, req.file_path
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Download ID", req.download_id.clone()),
+            ("Saved To", destination),
+            ("Size (bytes)", size.to_string()),
+        ];
+        Self::admin_json_answer(
+            "Object ZIP archive downloaded!",
+            fields,
+            &serde_json::Value::Null,
+        )
+    }
+
     /// POST one `{key_id}` body to a key-state route and render the common
     /// `{success, message, key_id, key_metadata}` answer: cancel-deletion,
     /// enable, disable, and rotate differ only in their route and wording.
@@ -20525,7 +21178,7 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 304);
+        assert_eq!(router.list_all().len(), 315);
 
         // The credential-minting tools are not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
@@ -29476,6 +30129,464 @@ mod tests {
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&requests[5].body).unwrap(),
             serde_json::json!({"policies": ["readonly"], "user": "alice"})
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_plugin_delegation_lifecycle_and_validation() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let delegation_id = "0123456789abcdef0123456789abcdef";
+        let endpoint = FakeS3::start(move |request| {
+            match (request.method.as_str(), request.target.as_str()) {
+                ("POST", "/rustfs/admin/v3/plugin-delegations") => Answer::ok(format!(
+                    r#"{{"version":1,"id":"{delegation_id}","revision":"{delegation_id}","owner_access_key":"alice","created_at_unix_seconds":1000,"restrictions":{{"deployment":"prod","bucket":"in-bucket","input_prefix":"in/","output_prefix":"out/","expires_at_unix_seconds":2000}}}}"#
+                )),
+                ("GET", target)
+                    if target == format!("/rustfs/admin/v3/plugin-delegations/{delegation_id}") =>
+                {
+                    Answer::ok(format!(
+                        r#"{{"version":1,"id":"{delegation_id}","revision":"{delegation_id}","owner_access_key":"alice","created_at_unix_seconds":1000,"restrictions":{{"deployment":"prod","bucket":"in-bucket","input_prefix":"in/","output_prefix":"out/","expires_at_unix_seconds":2000}}}}"#
+                    ))
+                }
+                ("POST", target)
+                    if target
+                        == format!(
+                            "/rustfs/admin/v3/plugin-delegations/{delegation_id}/revoke"
+                        ) =>
+                {
+                    Answer::ok(format!(r#"{{"revoked":true,"id":"{delegation_id}"}}"#))
+                }
+                _ => panic!("unexpected request: {} {}", request.method, request.target),
+            }
+        });
+        let server = admin_server(&endpoint).await;
+
+        // v1 create (same bucket, no version or output_bucket field)
+        let out = server
+            .admin_create_plugin_delegation(Parameters(AdminCreatePluginDelegationRequest {
+                deployment: "prod".into(),
+                bucket_name: "in-bucket".into(),
+                input_prefix: "in/".into(),
+                output_prefix: "out/".into(),
+                expires_at_unix_seconds: 2000,
+                destination_bucket: None,
+            }))
+            .await;
+        assert!(out.contains("Plugin delegation created!"), "{out}");
+        assert!(out.contains(delegation_id), "{out}");
+
+        // v2 create (cross-bucket, auto-sets version=2 and output_bucket)
+        let out = server
+            .admin_create_plugin_delegation(Parameters(AdminCreatePluginDelegationRequest {
+                deployment: "prod".into(),
+                bucket_name: "in-bucket".into(),
+                input_prefix: "in/".into(),
+                output_prefix: "out/".into(),
+                expires_at_unix_seconds: 2000,
+                destination_bucket: Some("out-bucket".into()),
+            }))
+            .await;
+        assert!(out.contains("Plugin delegation created!"), "{out}");
+
+        // get
+        let out = server
+            .admin_get_plugin_delegation(Parameters(AdminPluginDelegationIdRequest {
+                delegation_id: delegation_id.into(),
+            }))
+            .await;
+        assert!(out.contains("Plugin delegation retrieved!"), "{out}");
+        assert!(out.contains("alice"), "{out}");
+
+        // revoke
+        let out = server
+            .admin_revoke_plugin_delegation(Parameters(AdminPluginDelegationIdRequest {
+                delegation_id: delegation_id.into(),
+            }))
+            .await;
+        assert!(out.contains("Plugin delegation revoked!"), "{out}");
+        assert!(out.contains("true"), "{out}");
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 4);
+        let v1_body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(
+            v1_body,
+            serde_json::json!({
+                "deployment": "prod",
+                "bucket": "in-bucket",
+                "input_prefix": "in/",
+                "output_prefix": "out/",
+                "expires_at_unix_seconds": 2000,
+            })
+        );
+        let v2_body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+        assert_eq!(
+            v2_body,
+            serde_json::json!({
+                "version": 2,
+                "output_bucket": "out-bucket",
+                "deployment": "prod",
+                "bucket": "in-bucket",
+                "input_prefix": "in/",
+                "output_prefix": "out/",
+                "expires_at_unix_seconds": 2000,
+            })
+        );
+        assert_eq!(requests[2].method, "GET");
+        assert_eq!(requests[3].method, "POST");
+        assert!(requests[3].body.is_empty());
+
+        // Local validation refuses bad IDs without sending any request.
+        for bad_id in [
+            "", "   ", "..", ".", "a/b", "a\\b", "id?x=1", "id#frag", "a b",
+        ] {
+            let err = server
+                .admin_get_plugin_delegation(Parameters(AdminPluginDelegationIdRequest {
+                    delegation_id: bad_id.into(),
+                }))
+                .await;
+            assert!(err.contains("Invalid delegation id"), "{bad_id}: {err}");
+            let err = server
+                .admin_revoke_plugin_delegation(Parameters(AdminPluginDelegationIdRequest {
+                    delegation_id: bad_id.into(),
+                }))
+                .await;
+            assert!(err.contains("Invalid delegation id"), "{bad_id}: {err}");
+        }
+        assert_eq!(
+            endpoint.requests().len(),
+            4,
+            "no invalid requests were sent"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_plugin_delegation_jobs_and_runs() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let delegation_id = "fedcba9876543210fedcba9876543210";
+        let run_id = "11111111-2222-3333-4444-555555555555";
+        let replay_run_id = "66666666-7777-8888-9999-aaaaaaaaaaaa";
+        let endpoint = FakeS3::start(move |request| {
+            assert_eq!(request.method, "POST");
+            if request.target
+                == format!("/rustfs/admin/v3/plugin-delegations/{delegation_id}/submit")
+            {
+                Answer::ok(format!(
+                    r#"{{"version":1,"run_id":"{run_id}","pool":"default","deadline_unix_micros":999000}}"#
+                ))
+            } else if request.target
+                == format!("/rustfs/admin/v3/plugin-delegations/{delegation_id}/runs/query")
+            {
+                Answer::ok(format!(
+                    r#"{{"version":1,"run_id":"{run_id}","state":"succeeded","epoch":2,"result_manifest":{{"ok":true}}}}"#
+                ))
+            } else if request.target
+                == format!("/rustfs/admin/v3/plugin-delegations/{delegation_id}/runs/history")
+            {
+                Answer::ok(format!(
+                    r#"{{"version":1,"run_id":"{run_id}","events":[{{"state":"queued","created_at_unix_micros":10}},{{"state":"succeeded","created_at_unix_micros":20}}],"has_older":false}}"#
+                ))
+            } else if request.target
+                == format!("/rustfs/admin/v3/plugin-delegations/{delegation_id}/runs/page")
+            {
+                Answer::ok(format!(
+                    r#"{{"version":1,"runs":[{{"run_id":"{run_id}","state":"succeeded","epoch":2,"created_at_unix_micros":10}}],"next_cursor":null}}"#
+                ))
+            } else if request.target
+                == format!("/rustfs/admin/v3/plugin-delegations/{delegation_id}/runs/cancel")
+            {
+                Answer::ok(format!(
+                    r#"{{"version":1,"run_id":"{run_id}","state":"canceled","cleanup_pending":false}}"#
+                ))
+            } else if request.target
+                == format!("/rustfs/admin/v3/plugin-delegations/{delegation_id}/runs/replay")
+            {
+                Answer::ok(format!(
+                    r#"{{"version":1,"run_id":"{replay_run_id}","pool":"default","deadline_unix_micros":1234567}}"#
+                ))
+            } else {
+                panic!("unexpected target: {}", request.target);
+            }
+        });
+        let server = admin_server(&endpoint).await;
+
+        let out = server
+            .admin_submit_plugin_delegation_job(Parameters(AdminSubmitPluginDelegationJobRequest {
+                delegation_id: delegation_id.into(),
+                instance_id: "img-thumb".into(),
+                idempotency_key: "req-1".into(),
+                bucket_name: "media".into(),
+                object_key: "in/photo.jpg".into(),
+                version_id: "v1".into(),
+            }))
+            .await;
+        assert!(out.contains("Plugin delegation job submitted!"), "{out}");
+        assert!(out.contains(run_id), "{out}");
+
+        let out = server
+            .admin_query_plugin_delegation_runs(Parameters(AdminPluginDelegationRunRequest {
+                delegation_id: delegation_id.into(),
+                run_id: run_id.into(),
+            }))
+            .await;
+        assert!(out.contains("Plugin delegation run queried!"), "{out}");
+        assert!(out.contains("succeeded"), "{out}");
+
+        let out = server
+            .admin_plugin_delegation_runs_history(Parameters(AdminPluginDelegationRunRequest {
+                delegation_id: delegation_id.into(),
+                run_id: run_id.into(),
+            }))
+            .await;
+        assert!(
+            out.contains("Plugin delegation run history retrieved!"),
+            "{out}"
+        );
+        assert!(out.contains("**Events:** 2"), "{out}");
+
+        let out = server
+            .admin_plugin_delegation_runs_page(Parameters(AdminPluginDelegationRunsPageRequest {
+                delegation_id: delegation_id.into(),
+                limit: Some(25),
+                cursor: Some(AdminPluginDelegationRunCursor {
+                    created_at_unix_micros: 10,
+                    run_id: run_id.into(),
+                }),
+            }))
+            .await;
+        assert!(
+            out.contains("Plugin delegation runs page retrieved!"),
+            "{out}"
+        );
+        assert!(out.contains("**Runs:** 1"), "{out}");
+
+        let out = server
+            .admin_cancel_plugin_delegation_run(Parameters(AdminPluginDelegationRunRequest {
+                delegation_id: delegation_id.into(),
+                run_id: run_id.into(),
+            }))
+            .await;
+        assert!(out.contains("Plugin delegation run canceled!"), "{out}");
+        assert!(out.contains("canceled"), "{out}");
+
+        let out = server
+            .admin_replay_plugin_delegation_run(Parameters(AdminReplayPluginDelegationRunRequest {
+                delegation_id: delegation_id.into(),
+                origin_run_id: run_id.into(),
+                idempotency_key: "retry-1".into(),
+                deadline_unix_micros: 1234567,
+            }))
+            .await;
+        assert!(out.contains("Plugin delegation run replayed!"), "{out}");
+        assert!(out.contains(replay_run_id), "{out}");
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 6);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&requests[0].body).unwrap(),
+            serde_json::json!({
+                "version": 1,
+                "instance_id": "img-thumb",
+                "idempotency_key": "req-1",
+                "object": { "bucket": "media", "key": "in/photo.jpg", "version_id": "v1" }
+            })
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&requests[1].body).unwrap(),
+            serde_json::json!({ "version": 1, "run_id": run_id })
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&requests[2].body).unwrap(),
+            serde_json::json!({ "version": 1, "run_id": run_id })
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&requests[3].body).unwrap(),
+            serde_json::json!({
+                "version": 1,
+                "limit": 25,
+                "cursor": { "created_at_unix_micros": 10, "run_id": run_id }
+            })
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&requests[4].body).unwrap(),
+            serde_json::json!({ "version": 1, "run_id": run_id })
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&requests[5].body).unwrap(),
+            serde_json::json!({
+                "version": 1,
+                "origin_run_id": run_id,
+                "idempotency_key": "retry-1",
+                "deadline_unix_micros": 1234567
+            })
+        );
+
+        // Local validations reject invalid inputs before sending HTTP requests.
+        let err = server
+            .admin_submit_plugin_delegation_job(Parameters(AdminSubmitPluginDelegationJobRequest {
+                delegation_id: delegation_id.into(),
+                instance_id: "img-thumb".into(),
+                idempotency_key: "req-2".into(),
+                bucket_name: "media".into(),
+                object_key: "in/photo.jpg".into(),
+                version_id: "null".into(),
+            }))
+            .await;
+        assert!(err.contains("Invalid version id"), "{err}");
+
+        let err = server
+            .admin_query_plugin_delegation_runs(Parameters(AdminPluginDelegationRunRequest {
+                delegation_id: delegation_id.into(),
+                run_id: "00000000-0000-0000-0000-000000000000".into(),
+            }))
+            .await;
+        assert!(err.contains("Invalid run id"), "{err}");
+
+        let err = server
+            .admin_plugin_delegation_runs_page(Parameters(AdminPluginDelegationRunsPageRequest {
+                delegation_id: delegation_id.into(),
+                limit: Some(101),
+                cursor: None,
+            }))
+            .await;
+        assert!(err.contains("Invalid limit"), "{err}");
+
+        let err = server
+            .admin_replay_plugin_delegation_run(Parameters(AdminReplayPluginDelegationRunRequest {
+                delegation_id: delegation_id.into(),
+                origin_run_id: run_id.into(),
+                idempotency_key: "retry-2".into(),
+                deadline_unix_micros: 0,
+            }))
+            .await;
+        assert!(err.contains("Invalid deadline"), "{err}");
+
+        assert_eq!(
+            endpoint.requests().len(),
+            6,
+            "no invalid requests were sent"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_object_zip_download_create_and_fetch() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let zip_id = "550e8400-e29b-41d4-a716-446655440000";
+        let token = "nonce_part.cipher_part+with/chars";
+        let archive = b"PK\x03\x04fake-zip-payload".to_vec();
+        let endpoint = FakeS3::start({
+            let archive = archive.clone();
+            move |request| match (request.method.as_str(), request.target.as_str()) {
+                ("POST", "/rustfs/admin/v3/object-zip-downloads") => Answer::ok(format!(
+                    r#"{{"download_url":"/rustfs/admin/v3/object-zip-downloads/{zip_id}.zip?token={token}","expires_at":"2026-12-07T15:00:00Z"}}"#
+                )),
+                ("GET", target)
+                    if target.starts_with(&format!(
+                        "/rustfs/admin/v3/object-zip-downloads/{zip_id}.zip?token="
+                    )) =>
+                {
+                    Answer::binary(archive.clone())
+                }
+                ("GET", "/rustfs/admin/v3/object-zip-downloads/missing.zip?token=tok") => {
+                    Answer::error(403, "AccessDenied", "invalid or expired download token")
+                }
+                _ => panic!("unexpected request: {} {}", request.method, request.target),
+            }
+        });
+        let server = admin_server(&endpoint).await;
+
+        let out = server
+            .admin_create_object_zip_download(Parameters(AdminCreateObjectZipDownloadRequest {
+                bucket_name: "photos".into(),
+                prefix: Some("2026/".into()),
+                objects: Some(vec!["2026/a.jpg".into()]),
+                prefixes: Some(vec!["2026/sub/".into()]),
+                filename: Some("trip.zip".into()),
+            }))
+            .await;
+        assert!(out.contains("Object ZIP download created!"), "{out}");
+        assert!(out.contains(zip_id), "{out}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("downloads").join("trip.zip");
+        let out = server
+            .admin_download_object_zip(Parameters(AdminDownloadObjectZipRequest {
+                download_id: zip_id.into(),
+                token: token.into(),
+                file_path: file_path.display().to_string(),
+            }))
+            .await;
+        assert!(out.contains("Object ZIP archive downloaded!"), "{out}");
+        assert_eq!(tokio::fs::read(&file_path).await.unwrap(), archive);
+
+        // Failed download leaves an existing file intact.
+        let err = server
+            .admin_download_object_zip(Parameters(AdminDownloadObjectZipRequest {
+                download_id: "missing".into(),
+                token: "tok".into(),
+                file_path: file_path.display().to_string(),
+            }))
+            .await;
+        assert!(err.contains("Failed to download object ZIP"), "{err}");
+        assert_eq!(tokio::fs::read(&file_path).await.unwrap(), archive);
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&requests[0].body).unwrap(),
+            serde_json::json!({
+                "bucket": "photos",
+                "prefix": "2026/",
+                "objects": ["2026/a.jpg"],
+                "prefixes": ["2026/sub/"],
+                "filename": "trip.zip"
+            })
+        );
+        assert_eq!(
+            requests[1].target,
+            format!(
+                "/rustfs/admin/v3/object-zip-downloads/{zip_id}.zip?token={}",
+                urlencoding::encode(token)
+            )
+        );
+
+        // Local validations reject empty selection and unsafe IDs before sending.
+        let err = server
+            .admin_create_object_zip_download(Parameters(AdminCreateObjectZipDownloadRequest {
+                bucket_name: "photos".into(),
+                prefix: None,
+                objects: None,
+                prefixes: None,
+                filename: None,
+            }))
+            .await;
+        assert!(err.contains("Empty ZIP download selection"), "{err}");
+
+        for bad_id in ["", "..", "a/b", "id?x=1", "id#frag"] {
+            let err = server
+                .admin_download_object_zip(Parameters(AdminDownloadObjectZipRequest {
+                    download_id: bad_id.into(),
+                    token: "tok".into(),
+                    file_path: file_path.display().to_string(),
+                }))
+                .await;
+            assert!(err.contains("Invalid download id"), "{bad_id}: {err}");
+        }
+        let err = server
+            .admin_download_object_zip(Parameters(AdminDownloadObjectZipRequest {
+                download_id: zip_id.into(),
+                token: "   ".into(),
+                file_path: file_path.display().to_string(),
+            }))
+            .await;
+        assert!(err.contains("Invalid download token"), "{err}");
+        assert_eq!(
+            endpoint.requests().len(),
+            3,
+            "no invalid requests were sent"
         );
     }
 }
