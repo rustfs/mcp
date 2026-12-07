@@ -13988,17 +13988,29 @@ impl RustfsMcpServer {
             );
         }
         let path = format!("/rustfs/admin/v3/ilm/recovery/exports/{}", req.export_id);
-        let value = match self.admin_get(&path).await {
-            Ok(v) => v,
-            Err(e) => {
-                return Self::admin_error(
-                    &format!("Failed to fetch ILM recovery export '{}'", req.export_id),
-                    e,
-                );
-            }
-        };
-        let fields = vec![("Export", req.export_id.clone())];
-        Self::admin_json_answer("ILM recovery export retrieved!", fields, &value)
+        let export = async {
+            // RustFS serves the persisted export as a JSON attachment capped at 128 KiB.
+            // Keep the original JSON so the export can be saved and checked as received.
+            let export = self.admin()?.get_text(&path).await?;
+            anyhow::ensure!(
+                export.len() <= 128 * 1024,
+                "The ILM recovery export exceeds 128 KiB"
+            );
+            serde_json::from_str::<serde::de::IgnoredAny>(&export)
+                .context("The ILM recovery export is not valid JSON")?;
+            Ok(export)
+        }
+        .await;
+        match export {
+            Ok(export) => format!(
+                "✅ **ILM recovery export retrieved!**\n\n**Export:** {}\n\n**Raw JSON:**\n```json\n{export}\n```",
+                req.export_id
+            ),
+            Err(e) => Self::admin_error(
+                &format!("Failed to fetch ILM recovery export '{}'", req.export_id),
+                e,
+            ),
+        }
     }
     #[tool(
         description = "Admin: show the remote tier statistics (cluster-wide stored inventory per tier, transitions of the last 24 hours, scanner and node coverage). Needs --enable-admin and admin-grade credentials",
@@ -24554,6 +24566,11 @@ mod tests {
         let record_path_expected = record_path.clone();
         let export_path_expected = export_path.clone();
         let export_id_resp = export_id.clone();
+        let export_json = format!(
+            "{{\"export_id\": \"{export_id}\", \"source_base64\": \"{}\", \"records\": []}}",
+            "YQ".repeat(40 * 1024)
+        );
+        let export_json_response = export_json.clone();
         let endpoint = FakeS3::start(move |request| {
             match (request.method.as_str(), request.target.as_str()) {
                 (
@@ -24566,9 +24583,9 @@ mod tests {
                 ("POST", path) if path == record_path_expected => Answer::ok(format!(
                     r#"{{"export_id":"{export_id_resp}","outcome":"created"}}"#
                 )),
-                ("GET", path) if path == export_path_expected => Answer::ok(format!(
-                    r#"{{"export_id":"{export_id_resp}","records":[]}}"#
-                )),
+                ("GET", path) if path == export_path_expected => {
+                    Answer::ok(export_json_response.clone())
+                }
                 (method, other) => unreachable!("unexpected {method} {other}"),
             }
         });
@@ -24680,5 +24697,12 @@ mod tests {
         );
         assert_eq!(endpoint.requests()[sent + 3].method, "GET");
         assert_eq!(endpoint.requests()[sent + 3].target, export_path);
+        let exported_json = output
+            .split_once("```json\n")
+            .unwrap()
+            .1
+            .strip_suffix("\n```")
+            .unwrap();
+        assert_eq!(exported_json, export_json);
     }
 }
