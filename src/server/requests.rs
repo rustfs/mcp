@@ -4663,7 +4663,9 @@ pub struct AdminSiteReplicationRemoveCapabilitiesRequest {
 #[derive(Serialize, Deserialize, JsonSchema, Clone)]
 pub struct AdminSiteReplicationStatePeer {
     #[serde(default)]
-    #[schemars(description = "Site endpoint URL for a new deployment entry")]
+    #[schemars(
+        description = "Site endpoint URL. Required for a new deployment. Omit to use the current endpoint for an existing deployment"
+    )]
     pub endpoint: String,
     #[serde(default)]
     #[schemars(description = "Human-readable site name for a new deployment entry")]

@@ -16547,7 +16547,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: apply explicit per-peer ILM expiry settings with a newer RFC3339 updated_at timestamp. For an existing deployment, the server updates only replicate_ilm_expiry. Use admin_site_replication_edit for other peer settings. A new deployment entry requires its peer configuration. Requires --enable-admin and admin-grade credentials. Disabled when --allowed-buckets is configured",
+        description = "Admin: apply explicit per-peer ILM expiry settings with a newer RFC3339 updated_at timestamp. For an existing deployment, the server updates only replicate_ilm_expiry. Use admin_site_replication_edit for other peer settings. Omit endpoint for an existing deployment to use its current value. Supply the peer configuration, including endpoint, for a new deployment. Requires --enable-admin and admin-grade credentials. Disabled when --allowed-buckets is configured",
         annotations(destructive_hint = true, idempotent_hint = true)
     )]
     pub async fn admin_site_replication_state_edit(
@@ -16564,6 +16564,24 @@ impl RustfsMcpServer {
             return "❌ **Missing peers**\n\nPass at least one deployment ID -> peer entry in peers."
                 .to_string();
         }
+        let info = if req
+            .peers
+            .values()
+            .any(|peer| peer.endpoint.trim().is_empty())
+        {
+            match self
+                .admin_get("/rustfs/admin/v3/site-replication/info")
+                .await
+            {
+                Ok(info) => info,
+                Err(e) => {
+                    return Self::admin_error("Failed to read current site replication peers", e);
+                }
+            }
+        } else {
+            serde_json::Value::Null
+        };
+        let sites = info.get("sites").and_then(serde_json::Value::as_array);
         let mut wire_peers = serde_json::Map::new();
         for (dep_id, peer) in &req.peers {
             let key = dep_id.trim();
@@ -16581,8 +16599,30 @@ impl RustfsMcpServer {
                     "❌ **Unsupported sync state '{sync}' for peer '{key}'**\n\nUse 'enable' or 'disable'."
                 );
             }
+            let endpoint = peer.endpoint.trim();
+            let endpoint = if endpoint.is_empty() {
+                let Some(endpoint) = sites
+                    .and_then(|sites| {
+                        sites.iter().find(|site| {
+                            site.get("deploymentID").and_then(serde_json::Value::as_str)
+                                == Some(key)
+                        })
+                    })
+                    .and_then(|site| site.get("endpoint"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|endpoint| !endpoint.is_empty())
+                else {
+                    return format!(
+                        "❌ **Missing endpoint for deployment '{key}'**. Supply the endpoint when adding a deployment or use an existing deployment ID from admin_site_replication_info."
+                    );
+                };
+                endpoint
+            } else {
+                endpoint
+            };
             let mut obj = serde_json::json!({
-                "endpoint": peer.endpoint.trim(),
+                "endpoint": endpoint,
                 "name": peer.name.trim(),
                 "deploymentID": if peer.deployment_id.trim().is_empty() { key } else { peer.deployment_id.trim() },
                 "replicate-ilm-expiry": peer.replicate_ilm_expiry,
@@ -23923,6 +23963,85 @@ mod tests {
         let requests = endpoint.requests();
         assert_eq!(requests.len(), 11, "the ILM-only path needs no peer lookup");
         assert_eq!(requests[10].body_text(), "{}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_site_replication_state_edit_resolves_only_known_omitted_endpoints() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            match (request.method.as_str(), request.target.as_str()) {
+                ("GET", "/rustfs/admin/v3/site-replication/info") => Answer::ok(
+                    r#"{"sites":[{"deploymentID":"known","endpoint":"https://site.example.com:9000"}]}"#,
+                ),
+                ("PUT", "/rustfs/admin/v3/site-replication/state/edit") => Answer::ok("{}"),
+                (method, target) => unreachable!("unexpected request {method} {target}"),
+            }
+        });
+        let server = admin_server(&endpoint).await;
+        let params = |peers| {
+            Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "updated_at": "2026-07-22T01:00:00Z",
+                    "peers": peers
+                }))
+                .unwrap(),
+            )
+        };
+
+        let existing = server
+            .admin_site_replication_state_edit(params(serde_json::json!({
+                "known": {"replicate_ilm_expiry": true}
+            })))
+            .await;
+        assert!(
+            existing.contains("Site replication state edit submitted!"),
+            "{existing}"
+        );
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method, "GET");
+        let body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+        assert_eq!(
+            body["peers"]["known"]["endpoint"],
+            "https://site.example.com:9000"
+        );
+
+        let invalid = server
+            .admin_site_replication_state_edit(params(serde_json::json!({
+                "known": {"replicate_ilm_expiry": true},
+                "knwon": {"replicate_ilm_expiry": false}
+            })))
+            .await;
+        assert!(
+            invalid.contains("Missing endpoint for deployment 'knwon'"),
+            "{invalid}"
+        );
+        let requests = endpoint.requests();
+        assert_eq!(
+            requests.len(),
+            3,
+            "a failed lookup must prevent the entire write"
+        );
+        assert_eq!(requests[2].method, "GET");
+
+        let new = server
+            .admin_site_replication_state_edit(params(serde_json::json!({
+                "new": {"endpoint": "https://new.example.com:9000", "replicate_ilm_expiry": false}
+            })))
+            .await;
+        assert!(
+            new.contains("Site replication state edit submitted!"),
+            "{new}"
+        );
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 4, "an explicit endpoint requires no lookup");
+        assert_eq!(requests[3].method, "PUT");
+        let body: serde_json::Value = serde_json::from_slice(&requests[3].body).unwrap();
+        assert_eq!(
+            body["peers"]["new"]["endpoint"],
+            "https://new.example.com:9000"
+        );
     }
 
     #[test]
