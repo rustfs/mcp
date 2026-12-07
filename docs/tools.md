@@ -1182,6 +1182,7 @@ Remove the ownership controls from a bucket, so it falls back to the ownership b
 **Parameters:**
 
 - `bucket_name` (string): Name of the S3 bucket
+
 ---
 
 ## Temporary Credentials (STS)
@@ -1508,6 +1509,7 @@ Import IAM entities from a local `iam-assets.zip` archive (as `admin_export_iam`
 **Parameters:**
 
 - `file_path` (string): Local path of the archive to import
+
 ---
 
 ## Admin Bucket Management (RustFS, behind --enable-admin)
@@ -1847,7 +1849,7 @@ Stop a running pool rebalance. In-flight object moves finish their current step;
 
 ### `admin_pools_list`
 
-List the storage pools with their status, usage fraction, and decommission/rebalance state — the fleet overview the pool tools operate on.
+List the storage pools with their status, usage fraction, and decommission or rebalance state. This report covers the cluster and requires an unrestricted bucket scope.
 
 **Parameters:** none
 
@@ -1855,7 +1857,7 @@ List the storage pools with their status, usage fraction, and decommission/rebal
 
 ### `admin_pools_status`
 
-Show the status of one storage pool: endpoint cmdline, total/current/used size, availability, decommission info, and rebalance state. Query it by endpoint name or, with `by_id: true`, by zero-based index. The status route resolves exactly one pool selector on the backend, so omitting `pool` serves the pools listing instead (`admin_pools_list`'s answer).
+Show one storage pool’s endpoint, total/current/used size, availability, decommission information, and rebalance state. Query by endpoint name or, with `by_id: true`, by zero-based index. Omit `pool` to get the same overview as `admin_pools_list`. This report requires an unrestricted bucket scope.
 
 **Parameters:**
 
@@ -2291,7 +2293,7 @@ Remove an audit target instance, so the server stops shipping audit logs to it. 
 
 ## Admin Site Replication (RustFS, behind --enable-admin)
 
-Six tools query and recover the site replication of this site — the multi-site replication that mirrors buckets, IAM policies, users, groups, and ILM expiry rules between RustFS deployments. Like the other admin tools they are hidden and refused without `--enable-admin`, need admin-grade credentials and the `--endpoint-url` of the RustFS listener, and render the raw JSON alongside the curated fields. The resync and repair tools act across the whole site, so a server configured with `--allowed-buckets` hides and refuses both. The configuration and topology changes (`add`/`remove`/`edit`/`join`, peer operations, service-account rotation, and the like) are deliberately not exposed.
+Use these tools to query and recover site replication, which mirrors buckets, IAM policies, users, groups, and ILM expiry rules between RustFS deployments. Like the other admin tools they are hidden and refused without `--enable-admin`, need admin-grade credentials and the `--endpoint-url` of the RustFS listener, and render the raw JSON alongside the curated fields. The resync and repair tools act across the whole site, so a server configured with `--allowed-buckets` hides and refuses both. See [Admin Cluster Ops Additions](#admin-cluster-ops-additions-14-tools) for topology changes and service-account rotation.
 
 ### `admin_site_replication_info`
 
@@ -2495,6 +2497,7 @@ Show the hourly lifecycle rules of one bucket: per-rule id, status, hours, and p
 **Parameters:**
 
 - `bucket_name` (string): Name of the S3 bucket
+
 ---
 
 ## v0.9.5 Admin Additions (behind `--enable-admin`)
@@ -2507,10 +2510,10 @@ All 125 tools added in `v0.9.5` require `--enable-admin`. See the [MCP parameter
 - `admin_set_bucket_durability` (`PUT /rustfs/admin/v3/bucket-durability/{bucket}`, write, bucket-scoped): Set per-bucket durability mode (`strict`, `file-sync`, `relaxed`, `none`).
 - `admin_delete_bucket_durability` (`DELETE /rustfs/admin/v3/bucket-durability/{bucket}`, write, bucket-scoped): Clear bucket durability override back to cluster default.
 - `admin_put_hourly_lifecycle` (`PUT /rustfs/admin/v4/buckets/{bucket}/lifecycle/hourly`, write, bucket-scoped): Replace hourly lifecycle rules with SigV4-signed `If-Match` revision guard.
-- `admin_get_tier` (`GET /rustfs/admin/v3/tier/{tier}`): Inspect a remote tier and verify connectivity. RustFS writes and removes a temporary object during verification. The current tool is still exposed under `--read-only`.
-- `admin_edit_tier` (`POST /rustfs/admin/v3/tier/{tiername}`, write): Rotate a static access/secret key pair or set base64-encoded GCS service account credentials.
+- `admin_get_tier` (`GET /rustfs/admin/v3/tier/{tier}`, requires an unrestricted, read-write admin session): Inspect a remote tier and verify connectivity. RustFS writes and removes a temporary object during verification.
+- `admin_edit_tier` (`POST /rustfs/admin/v3/tier/{tiername}`, write, requires an unrestricted bucket scope): Rotate a static access/secret key pair or set base64-encoded GCS service account credentials.
 - `admin_tier_deletion_check` (`GET /rustfs/admin/v3/tier/{tier}/deletion-check`, read-only): Check whether a remote tier can be safely deleted.
-- `admin_tier_cleanup_retry` (`POST /rustfs/admin/v3/tier/{tier}/cleanup-retry`, write): Retry failed remote tier cleanup tasks.
+- `admin_tier_cleanup_retry` (`POST /rustfs/admin/v3/tier/{tier}/cleanup-retry`, write, requires an unrestricted bucket scope): Retry failed remote tier cleanup tasks.
 - `admin_tier_clear` (`POST /rustfs/admin/v3/tier/clear`, write, blocked under `--allowed-buckets`): Clear all remote tier configurations (requires `rand` confirmation token).
 - `admin_quota_check` (`POST /rustfs/admin/v3/quota-check/{bucket}`, read-only, bucket-scoped): Dry-run quota admission check for an operation size.
 - `admin_quota_migration` (`POST /rustfs/admin/v3/quota-migration`, write, blocked under `--allowed-buckets`): Trigger cluster quota metadata migration.
@@ -2535,7 +2538,7 @@ All 125 tools added in `v0.9.5` require `--enable-admin`. See the [MCP parameter
 
 ### Admin Cluster Ops Additions (14 Tools)
 
-- **Pool Decommission & Reload:** `admin_pools_decommission_status` (read-only), `admin_pools_decommission_start`, `admin_pools_decommission_cancel`, `admin_pools_decommission_clear`, `admin_pools_reload`
+- **Pool Decommission & Reload:** `admin_pools_decommission_status` (read-only, requires an unrestricted bucket scope), `admin_pools_decommission_start`, `admin_pools_decommission_cancel`, `admin_pools_decommission_clear`, `admin_pools_reload`
 - **Site Replication Topology:** `admin_site_replication_add`, `admin_site_replication_edit`, `admin_site_replication_remove`, `admin_site_replication_remove_capabilities` (read-only), `admin_site_replication_state_edit`, `admin_site_replication_rotate_service_account`
 - **Heal MRF Cluster Responsibilities:** `admin_heal_mrf_cluster_responsibilities` and `admin_heal_mrf_cluster_responsibility_detail` (read-only, require an unrestricted bucket scope), `admin_heal_mrf_cluster_responsibility_action`
 
@@ -2552,7 +2555,7 @@ Transition job status, transaction reconciliation status, and recovery record an
 
 ## Admin OIDC & External IDP (RustFS, behind `--enable-admin`)
 
-- **OIDC:** `admin_list_oidc_providers` (`GET /v3/oidc/providers`, read-only), `admin_get_oidc_config` (`GET /v3/oidc/config`, read-only), `admin_put_oidc_config` (`PUT /v3/oidc/config/{provider_id}`), `admin_delete_oidc_config` (`DELETE /v3/oidc/config/{provider_id}`), `admin_validate_oidc_config` (`POST /v3/oidc/validate`).
+- **OIDC:** `admin_list_oidc_providers` (`GET /v3/oidc/providers`, read-only), `admin_get_oidc_config` (`GET /v3/oidc/config`, read-only), `admin_put_oidc_config` (`PUT /v3/oidc/config/{provider_id}`), `admin_delete_oidc_config` (`DELETE /v3/oidc/config/{provider_id}`), `admin_validate_oidc_config` (`POST /v3/oidc/validate`, unavailable with `--read-only` or `--allowed-buckets`).
 - **External IDP & Token Revocation:** `admin_list_idp_configs` (`GET /v3/idp-config/{idp_type}`, read-only), `admin_get_idp_config` (`GET /v3/idp-config/{idp_type}/{name}`, read-only), `admin_put_idp_config` (`PUT /v3/idp-config/{idp_type}/{name}`), `admin_delete_idp_config` (`DELETE /v3/idp-config/{idp_type}/{name}`), `admin_revoke_tokens` (`POST /v3/revoke-tokens/{user_provider}`).
 - **LDAP Service Accounts & Policy Bindings:** `admin_idp_ldap_add_service_account` (`PUT /v3/idp/ldap/add-service-account`), `admin_idp_ldap_list_access_keys` (`GET /v3/idp/ldap/list-access-keys`, read-only), `admin_idp_ldap_list_policy_entities` (`GET /v3/idp/ldap/policy-entities`, read-only), `admin_idp_ldap_policy_action` (`POST /v3/idp/ldap/policy/{operation}`), `admin_attach_builtin_policy` (`POST /v3/idp/builtin/policy/attach`), `admin_detach_builtin_policy` (`POST /v3/idp/builtin/policy/detach`).
 
@@ -2561,7 +2564,7 @@ Transition job status, transaction reconciliation status, and recovery record an
 ## Admin Account, Permissions & MFA (RustFS, behind `--enable-admin`)
 
 - `admin_is_admin` (`GET /v3/is-admin`, read-only): Check whether the current credentials have administrator privileges.
-- `admin_evaluate_account_permissions` (`POST /v4/account/permissions`, read-only): Evaluate effective IAM permissions for 1–128 action/resource checks.
+- `admin_evaluate_account_permissions` (`POST /v4/account/permissions`, read-only): Evaluate effective IAM permissions for 1–128 action/resource checks. The checks can address resources across buckets, so the tool requires an unrestricted bucket scope.
 - `admin_change_own_password` (`POST /v3/account/password`, write, blocked under `--allowed-buckets`): Rotate the authenticated account password (redacted in `Debug`).
 - `admin_get_account_mfa` (`GET /v3/account/mfa`, read-only): Inspect the caller MFA enrollment status.
 - `admin_get_user_mfa` (`GET /v3/user/mfa`, read-only): Inspect a user MFA status by `access_key`.
@@ -2572,7 +2575,7 @@ Transition job status, transaction reconciliation status, and recovery record an
 ## Admin Plugin Delegations & Object ZIP Downloads (RustFS, behind `--enable-admin`)
 
 - **Plugin Delegations** (require an unrestricted bucket scope): `admin_create_plugin_delegation` (`POST /v3/plugin-delegations`), `admin_get_plugin_delegation` (`GET /v3/plugin-delegations/{id}`, read-only), `admin_revoke_plugin_delegation` (`POST /v3/plugin-delegations/{id}/revoke`), `admin_submit_plugin_delegation_job` (`POST /v3/plugin-delegations/{id}/submit`), `admin_query_plugin_delegation_runs` (`POST /v3/plugin-delegations/{id}/runs/query`, read-only), `admin_plugin_delegation_runs_history` (`POST /v3/plugin-delegations/{id}/runs/history`, read-only), `admin_plugin_delegation_runs_page` (`POST /v3/plugin-delegations/{id}/runs/page`, read-only), `admin_cancel_plugin_delegation_run` (`POST /v3/plugin-delegations/{id}/runs/cancel`), `admin_replay_plugin_delegation_run` (`POST /v3/plugin-delegations/{id}/runs/replay`).
-- **Object ZIP Downloads:** `admin_create_object_zip_download` (`POST /v3/object-zip-downloads`, bucket-scoped), `admin_download_object_zip` (`GET /v3/object-zip-downloads/{id}.zip?token=...`, writes an atomically staged local ZIP file, unavailable with `--read-only` or `--allowed-buckets`).
+- **Object ZIP Downloads:** `admin_create_object_zip_download` (`POST /v3/object-zip-downloads`, bucket-scoped), `admin_download_object_zip` (`GET /v3/object-zip-downloads/{id}.zip?token=...`, checks for an `application/zip` response and saves the ZIP atomically, unavailable with `--read-only` or `--allowed-buckets`).
 
 ---
 
@@ -2639,7 +2642,7 @@ Replace the hourly lifecycle expiration rules of one bucket using optimistic con
 
 #### `admin_get_tier`
 
-Verify connectivity to one remote storage tier and read its configuration.
+Verify connectivity to a remote storage tier and read its configuration. RustFS writes and removes a temporary verification object. This tool requires an unrestricted, read-write admin session.
 
 **Parameters**
 
@@ -2647,7 +2650,7 @@ Verify connectivity to one remote storage tier and read its configuration.
 
 #### `admin_edit_tier`
 
-Rotate or update credentials of an existing remote storage tier (access/secret keys or base64 GCS credentials JSON). Secrets are sent once and never echoed back.
+Rotate or update credentials of an existing remote storage tier using access and secret keys or base64 GCS credentials JSON. Secrets are sent once and never echoed back. This cluster-tier write requires an unrestricted bucket scope.
 
 **Parameters**
 
@@ -2666,7 +2669,7 @@ Run a deletion-safety diagnostic check for one remote storage tier before removi
 
 #### `admin_tier_cleanup_retry`
 
-Trigger a retry of deferred free-version cleanup on one remote storage tier.
+Trigger a retry of deferred free-version cleanup on one remote storage tier. This cluster-tier write requires an unrestricted bucket scope.
 
 **Parameters**
 
@@ -3197,7 +3200,7 @@ Delete a persisted OIDC provider configuration by provider_id (environment-manag
 
 #### `admin_validate_oidc_config`
 
-Validate a candidate OIDC provider configuration by probing its OpenID discovery endpoint without saving changes. Causes the server to make an outbound HTTP request, so it is not served under --read-only.
+Validate an OIDC provider configuration by fetching its OpenID discovery document. The tool performs an outbound HTTP request and requires an unrestricted, read-write admin session.
 
 **Parameters**
 
@@ -3240,7 +3243,7 @@ Read one external identity provider configuration by type ('openid' or 'ldap') a
 
 #### `admin_put_idp_config`
 
-Create or update an external identity provider configuration via the generic MinIO-compatible idp-config route ('openid' or 'ldap'). Note: on RustFS, OpenID provider writes are handled by admin_put_oidc_config and this generic route returns NotImplemented.
+Create or update an external IDP configuration through the generic MinIO-compatible route. RustFS returns `NotImplemented` on this route for both `openid` and `ldap`. Use `admin_put_oidc_config` to write an OIDC provider configuration.
 
 **Parameters**
 
@@ -3250,7 +3253,7 @@ Create or update an external identity provider configuration via the generic Min
 
 #### `admin_delete_idp_config`
 
-Delete an external identity provider configuration via the generic MinIO-compatible idp-config route ('openid' or 'ldap'). Note: on RustFS, OpenID provider deletes are handled by admin_delete_oidc_config and this generic route returns NotImplemented.
+Delete an external IDP configuration through the generic MinIO-compatible route. RustFS returns `NotImplemented` on this route for both `openid` and `ldap`. Use `admin_delete_oidc_config` to remove an OIDC provider configuration.
 
 **Parameters**
 
@@ -3341,7 +3344,9 @@ This tool takes no arguments.
 
 #### `admin_evaluate_account_permissions`
 
-Evaluate effective S3, Admin, or KMS permissions for 1 to 128 advisory caller-bound checks without executing any operation.
+Evaluate effective S3, Admin, or KMS permissions for 1 to 128 advisory caller-bound checks without executing any operation. This tool requires an unrestricted bucket scope.
+
+For `copy_source`, `if_match`, and `if_none_match`, omit the field when the fact is unknown and pass JSON `null` when it is known to be absent. A concrete value is forwarded to the server for evaluation.
 
 **Parameters**
 
@@ -3403,7 +3408,7 @@ Break-glass reset of an IAM user's MFA (two-factor authentication), clearing the
 
 #### `admin_pools_decommission_status`
 
-Show storage pool decommission status for all pools or one pool (by endpoint string or zero-based index when by_id is true).
+Show storage pool decommission status for all pools or one pool by endpoint string or by zero-based index with `by_id: true`. This report requires an unrestricted bucket scope.
 
 **Parameters**
 
@@ -3503,7 +3508,7 @@ Check whether this site (and optionally all local cluster nodes) supports durabl
 
 #### `admin_site_replication_state_edit`
 
-Apply explicit per-peer ILM expiry settings with a newer RFC3339 updated_at timestamp. For an existing deployment, the server updates only replicate_ilm_expiry. Use admin_site_replication_edit for other peer settings. A new deployment entry requires its peer configuration. Disabled when --allowed-buckets is configured.
+Apply per-peer ILM expiry settings with a newer RFC3339 `updated_at` timestamp. For existing deployments, the server updates `replicate_ilm_expiry`. Use `admin_site_replication_edit` for other peer settings. If an existing deployment omits `endpoint`, MCP reads its current endpoint from the site replication info endpoint. Supply an endpoint for each new deployment. This operation requires an unrestricted bucket scope.
 
 **Parameters**
 
@@ -3511,7 +3516,7 @@ Apply explicit per-peer ILM expiry settings with a newer RFC3339 updated_at time
 - `peers.{key}.replicate_ilm_expiry` (required, boolean) — Required ILM expiry replication setting for this deployment
 - `peers.{key}.ca_cert_pem` (optional, string or null) — Custom CA certificate PEM bundle for a new deployment entry
 - `peers.{key}.deployment_id` (optional, string) — Deployment ID (defaults to the map key when omitted) · default `""`
-- `peers.{key}.endpoint` (optional, string) — Site endpoint URL for a new deployment entry · default `""`
+- `peers.{key}.endpoint` (optional, string) — Site endpoint URL. Required for a new deployment. Omit to use the current endpoint for an existing deployment
 - `peers.{key}.name` (optional, string) — Human-readable site name for a new deployment entry · default `""`
 - `peers.{key}.object_naming_mode` (optional, string or null) — Object naming mode for a new deployment entry
 - `peers.{key}.skip_tls_verify` (optional, boolean) — Skip TLS verification for a new deployment entry · default `false`
@@ -3791,7 +3796,7 @@ Create an Iceberg table in a namespace with the given schema and optional locati
 
 #### `admin_iceberg_get_table`
 
-Load an Iceberg table's metadata, config, and storage credentials. Optionally filter snapshots with snapshots='all' or 'refs'.
+Load an Iceberg table's metadata and configuration. Use `snapshots: "all"` or `snapshots: "refs"` to choose which snapshots to include.
 
 **Parameters**
 
@@ -3852,7 +3857,7 @@ Register an existing Iceberg table metadata file into a namespace.
 - `name` (required, string) — Name of the table to register
 - `namespace` (required, string) — Namespace name (single level like 'analytics', or nested levels separated by '.' or '\u001f')
 - `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
-- `overwrite` (optional, boolean or null) — Set true to overwrite an existing table registration (default: false)
+- `overwrite` (optional, boolean or null) — Omit or set `false` when using RustFS. RustFS rejects `true`.
 
 #### `admin_iceberg_list_views`
 
@@ -3922,7 +3927,7 @@ Create or update a branch or tag reference on an Iceberg table pointing to a sna
 - `table` (required, string) — Name of the table
 - `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
 - `commit_id` (optional, string or null) — Optional caller-supplied commit identifier
-- `expected_snapshot_id` (optional, JSON value) — Optional expected current snapshot ID for compare-and-swap (integer or null)
+- `expected_snapshot_id` (optional, integer) — Expected current snapshot ID for compare-and-swap. Omit to skip the snapshot ID condition. To require an absent reference, use `admin_iceberg_commit_table` with an `assert-ref-snapshot-id` requirement and a null `snapshot-id`.
 - `idempotency_key` (optional, string or null) — Optional idempotency key
 - `max_ref_age_ms` (optional, integer or null) — Optional maximum reference age in milliseconds
 - `max_snapshot_age_ms` (optional, integer or null) — Optional maximum snapshot age in milliseconds on a branch
@@ -3940,7 +3945,7 @@ Delete a branch or tag reference from an Iceberg table.
 - `table` (required, string) — Name of the table
 - `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
 - `commit_id` (optional, string or null) — Optional caller-supplied commit identifier
-- `expected_snapshot_id` (optional, JSON value) — Optional expected current snapshot ID for compare-and-swap (integer or null)
+- `expected_snapshot_id` (optional, integer) — Expected current snapshot ID for compare-and-swap. Omit to skip the snapshot ID condition.
 - `force` (optional, boolean or null) — Optional force flag (default: false)
 - `idempotency_key` (optional, string or null) — Optional idempotency key
 - `writer` (optional, string or null) — Optional writer identifier

@@ -39,15 +39,20 @@ This release adds **125 new RustFS Admin and Iceberg / S3 Tables REST Catalog to
   - Heal MRF cluster responsibilities: `admin_heal_mrf_cluster_responsibilities`, `admin_heal_mrf_cluster_responsibility_detail`, `admin_heal_mrf_cluster_responsibility_action`
 - **Admin Plugin Delegations & Object ZIP Downloads (11 tools, #143):**
   - Plugin delegations: `admin_create_plugin_delegation`, `admin_get_plugin_delegation`, `admin_revoke_plugin_delegation`, `admin_submit_plugin_delegation_job`, `admin_query_plugin_delegation_runs`, `admin_plugin_delegation_runs_history`, `admin_plugin_delegation_runs_page`, `admin_cancel_plugin_delegation_run`, `admin_replay_plugin_delegation_run`
-  - Object ZIP downloads: `admin_create_object_zip_download`, `admin_download_object_zip` (atomically staged local ZIP archive download, refused under `--read-only`)
+  - Object ZIP downloads: `admin_create_object_zip_download`, `admin_download_object_zip` (atomically staged local ZIP archive download that requires an unrestricted, read-write admin session)
 - **Admin Iceberg / S3 Tables REST Catalog (27 tools, #144):**
   - Config & warehouses: `admin_iceberg_get_config`, `admin_iceberg_get_warehouse`, `admin_iceberg_create_warehouse`, `admin_iceberg_delete_warehouse`
   - Namespaces: `admin_iceberg_list_namespaces`, `admin_iceberg_create_namespace`, `admin_iceberg_get_namespace`, `admin_iceberg_update_namespace_properties`, `admin_iceberg_delete_namespace`
   - Tables & views: `admin_iceberg_list_tables`, `admin_iceberg_create_table`, `admin_iceberg_get_table`, `admin_iceberg_commit_table`, `admin_iceberg_delete_table`, `admin_iceberg_rename_table`, `admin_iceberg_register_table`, `admin_iceberg_list_views`, `admin_iceberg_create_view`, `admin_iceberg_get_view`, `admin_iceberg_delete_view`
   - Refs, metadata & maintenance: `admin_iceberg_list_table_refs`, `admin_iceberg_put_table_ref`, `admin_iceberg_delete_table_ref`, `admin_iceberg_get_table_metadata_location`, `admin_iceberg_get_table_maintenance_config`, `admin_iceberg_put_table_maintenance_config`, `admin_iceberg_get_table_diagnostics`
 
+### Changed
+
+- In the Rust library, exhaustive literals for `CopyObjectOptions`, `ListObjectsV1Options`, `ListObjectVersionsOptions`, and `ListMultipartUploadsOptions` must cover new checksum or encoding fields. Use `..Default::default()` when the new option fields can stay unset. Exhaustive literals for `CopyObjectResultData`, `UploadResult`, `CompletedMultipartResult`, and `HeadObjectResult` must also initialize the new checksum receipt fields.
+
 ### Fixed
 
+- Update `serde_json` to `1.0.157` for RUSTSEC-2026-0649 and RUSTSEC-2026-0650. ([#147](https://github.com/rustfs/mcp/pull/147))
 - `get_object_attributes` reports per-part checksums when provided and labels repeated object-level composite checksums on RustFS 1.0.7. It rejects inconsistent part markers, missing continuation data, and conflicting version IDs. ([#129](https://github.com/rustfs/mcp/pull/129), [#130](https://github.com/rustfs/mcp/pull/130))
 
 ### Documentation
