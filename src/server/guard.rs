@@ -212,6 +212,11 @@ impl ToolGuard {
                 | "admin_site_replication_status"
                 | "admin_list_notification_subscriptions"
                 | "admin_top_locks"
+                | "admin_ilm_transition_job_status"
+                | "admin_ilm_transition_reconcile_status"
+                | "admin_ilm_list_recovery_records"
+                | "admin_ilm_get_recovery_record"
+                | "admin_ilm_get_recovery_export"
         ) {
             Some("the site-wide response can include metadata for buckets outside the allowlist.")
         } else if matches!(
@@ -1058,6 +1063,11 @@ mod tests {
             "admin_ilm_transition_job_cancel",
             "admin_ilm_transition_reconcile",
             "admin_ilm_action_recovery_record",
+            "admin_ilm_transition_job_status",
+            "admin_ilm_transition_reconcile_status",
+            "admin_ilm_list_recovery_records",
+            "admin_ilm_get_recovery_record",
+            "admin_ilm_get_recovery_export",
         ] {
             let tool = router.get(name).unwrap();
             let call = request(name, None);
@@ -1475,7 +1485,6 @@ mod tests {
                 readonly.check_request(&request(name, None)).is_ok(),
                 "{name}"
             );
-            assert!(restricted.is_tool_visible(tool), "{name}");
         }
 
         for name in [

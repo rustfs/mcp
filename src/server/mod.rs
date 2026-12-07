@@ -13548,10 +13548,11 @@ impl RustfsMcpServer {
                 req.version_id
             );
         }
+        let version_id = req.version_id.to_ascii_lowercase();
         let path = format!(
             "/rustfs/admin/v3/ilm/transition/state/reconcile?bucket={bucket}&object={}&versionId={}",
             urlencoding::encode(&req.object_key),
-            urlencoding::encode(&req.version_id)
+            version_id
         );
         let value = match self.admin_get(&path).await {
             Ok(v) => v,
@@ -13568,7 +13569,7 @@ impl RustfsMcpServer {
         let fields = vec![
             ("Bucket", req.bucket_name.clone()),
             ("Object", req.object_key.clone()),
-            ("Version", req.version_id.clone()),
+            ("Version", version_id),
             (
                 "Outcome",
                 value
@@ -13619,17 +13620,18 @@ impl RustfsMcpServer {
                  Provide the `reconciliation_digest` returned by `admin_ilm_transition_state_reconcile_status`."
                 .to_string();
         }
+        let version_id = req.version_id.to_ascii_lowercase();
         let path = format!(
             "/rustfs/admin/v3/ilm/transition/state/reconcile?bucket={bucket}&object={}&versionId={}",
             urlencoding::encode(&req.object_key),
-            urlencoding::encode(&req.version_id)
+            version_id
         );
         let body = serde_json::json!({
             "confirm": true,
             "selector": {
                 "bucket": req.bucket_name,
                 "object": req.object_key,
-                "version_id": req.version_id,
+                "version_id": version_id,
             },
             "source": req.source,
             "original_sets": req.original_sets,
@@ -13651,7 +13653,7 @@ impl RustfsMcpServer {
         let fields = vec![
             ("Bucket", req.bucket_name.clone()),
             ("Object", req.object_key.clone()),
-            ("Version", req.version_id.clone()),
+            ("Version", version_id),
             (
                 "Outcome",
                 value
@@ -24383,7 +24385,7 @@ mod tests {
         const TX_ID: &str = "11111111-2222-3333-4444-555555555555";
         let tx_path = format!("/rustfs/admin/v3/ilm/transition/reconcile/{TX_ID}");
         let tx_path_expected = tx_path.clone();
-        let state_path = "/rustfs/admin/v3/ilm/transition/state/reconcile?bucket=prod-data&object=logs%2F2026%20report&versionId=null";
+        let state_path = "/rustfs/admin/v3/ilm/transition/state/reconcile?bucket=prod-data&object=logs%2F2026%20report&versionId=a1b2c3d4-e5f6-4012-8abc-1234567890ab";
         let endpoint = FakeS3::start(move |request| {
             match (request.method.as_str(), request.target.as_str()) {
                 ("GET", path) if path == tx_path_expected => {
@@ -24498,7 +24500,7 @@ mod tests {
                 AdminIlmTransitionStateReconcileStatusRequest {
                     bucket_name: "prod-data".to_string(),
                     object_key: "logs/2026 report".to_string(),
-                    version_id: "null".to_string(),
+                    version_id: "A1b2C3d4-E5F6-4012-8AbC-1234567890AB".to_string(),
                 },
             ))
             .await;
@@ -24513,7 +24515,7 @@ mod tests {
                 AdminIlmTransitionStateReconcileRequest {
                     bucket_name: "prod-data".to_string(),
                     object_key: "logs/2026 report".to_string(),
-                    version_id: "null".to_string(),
+                    version_id: "A1b2C3d4-E5F6-4012-8AbC-1234567890AB".to_string(),
                     confirm: true,
                     source: BTreeMap::from([("tier".to_string(), serde_json::json!("WARM"))]),
                     original_sets: vec![serde_json::json!({"pool_index": 0})],
@@ -24533,7 +24535,10 @@ mod tests {
         assert_eq!(parsed["confirm"], true);
         assert_eq!(parsed["selector"]["bucket"], "prod-data");
         assert_eq!(parsed["selector"]["object"], "logs/2026 report");
-        assert_eq!(parsed["selector"]["version_id"], "null");
+        assert_eq!(
+            parsed["selector"]["version_id"],
+            "a1b2c3d4-e5f6-4012-8abc-1234567890ab"
+        );
         assert_eq!(parsed["reconciliation_digest"], "digest-1");
     }
 
