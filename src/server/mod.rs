@@ -6543,11 +6543,17 @@ impl RustfsMcpServer {
     )]
     async fn upload_part_copy_sse_tool(
         &self,
-        Parameters(MultipartSseRequest {
-            request: req,
-            sse_customer_algorithm,
-            sse_customer_key,
-        }): Parameters<MultipartSseRequest<UploadPartCopyRequest>>,
+        Parameters(MultipartToolRequest {
+            multipart:
+                MultipartSseRequest {
+                    request: req,
+                    sse_customer_algorithm,
+                    sse_customer_key,
+                },
+            extra: source,
+        }): Parameters<
+            MultipartToolRequest<UploadPartCopyRequest, MultipartCopySourceInput>,
+        >,
     ) -> String {
         info!(
             "Executing upload_part_copy tool: part {} from s3://{}/{} -> s3://{}/{}",
@@ -6591,7 +6597,7 @@ impl RustfsMcpServer {
 
         match self
             .s3_client
-            .upload_part_copy_with_encryption(
+            .upload_part_copy_conditionally(
                 &req.bucket_name,
                 &req.object_key,
                 &req.upload_id,
@@ -6606,6 +6612,12 @@ impl RustfsMcpServer {
                     sse_customer_algorithm.as_deref(),
                     sse_customer_key.as_deref(),
                 ),
+                crate::s3_client::PartCopySourceConditions {
+                    if_match: source.copy_source_if_match.as_deref(),
+                    if_none_match: source.copy_source_if_none_match.as_deref(),
+                    modified_since: source.copy_source_if_modified_since.as_deref(),
+                    unmodified_since: source.copy_source_if_unmodified_since.as_deref(),
+                },
             )
             .await
         {
@@ -19510,6 +19522,17 @@ mod tests {
             let required = tool.input_schema["required"].as_array().unwrap();
             assert!(required.contains(&json!("bucket_name")), "{name}");
             assert!(!properties.contains_key("request"), "{name}");
+            if name == "upload_part_copy" {
+                for field in [
+                    "copy_source_if_match",
+                    "copy_source_if_none_match",
+                    "copy_source_if_modified_since",
+                    "copy_source_if_unmodified_since",
+                ] {
+                    assert!(properties.contains_key(field), "{field}");
+                    assert!(!required.contains(&json!(field)), "{field}");
+                }
+            }
             for field in ["sse_customer_algorithm", "sse_customer_key"] {
                 assert!(properties.contains_key(field), "{name}: {field}");
                 assert!(!required.contains(&json!(field)), "{name}: {field}");
@@ -19533,6 +19556,20 @@ mod tests {
         assert!(invalid.contains("sse_customer_key") && !invalid.contains("malformed-key"));
         assert!(endpoint.requests().is_empty());
 
+        for field in [
+            "copy_source_if_modified_since",
+            "copy_source_if_unmodified_since",
+        ] {
+            let mut input = make(json!({
+                "part_number": 1, "source_bucket": "bucket", "source_key": "source",
+            }));
+            input[field] = json!("yesterday");
+            let failed = server
+                .upload_part_copy_sse_tool(Parameters(serde_json::from_value(input).unwrap()))
+                .await;
+            assert!(failed.contains(&format!("Invalid {field}")), "{failed}");
+            assert!(endpoint.requests().is_empty());
+        }
         let init = server
             .initiate_multipart_upload_sse_tool(Parameters(
                 serde_json::from_value(make(json!({}))).unwrap(),
@@ -19541,6 +19578,10 @@ mod tests {
         assert!(init.contains("Multipart upload initiated"), "{init}");
         let copy = server.upload_part_copy_sse_tool(Parameters(serde_json::from_value(make(json!({
             "part_number":1, "source_bucket":"bucket", "source_key":"source",
+            "source_version_id":"v1", "range":"0-5242879",
+            "copy_source_if_match":"\"etag\"", "copy_source_if_none_match":"\"other\"",
+            "copy_source_if_modified_since":"2000-01-01T00:00:00Z",
+            "copy_source_if_unmodified_since":"Sat, 05 Jan 2030 00:00:00 GMT",
             "copy_source_sse_customer_algorithm":"AES256", "copy_source_sse_customer_key":SOURCE_KEY
         }))).unwrap())).await;
         assert!(copy.contains("server-side copy"), "{copy}");
@@ -19583,6 +19624,22 @@ mod tests {
             requests[1].header("x-amz-copy-source-server-side-encryption-customer-key"),
             Some(SOURCE_KEY)
         );
+        for (name, value) in [
+            ("x-amz-copy-source", "bucket/source?versionId=v1"),
+            ("x-amz-copy-source-range", "bytes=0-5242879"),
+            ("x-amz-copy-source-if-match", "\"etag\""),
+            ("x-amz-copy-source-if-none-match", "\"other\""),
+            (
+                "x-amz-copy-source-if-modified-since",
+                "Sat, 01 Jan 2000 00:00:00 GMT",
+            ),
+            (
+                "x-amz-copy-source-if-unmodified-since",
+                "Sat, 05 Jan 2030 00:00:00 GMT",
+            ),
+        ] {
+            assert_eq!(requests[1].header(name), Some(value), "{name}");
+        }
         assert_eq!(requests[4].query("part-number-marker"), Some("1"));
         for request in &requests {
             assert_eq!(

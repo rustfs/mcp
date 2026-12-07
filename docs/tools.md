@@ -476,10 +476,16 @@ Upload one part of a multipart upload by copying an existing object server-side.
 - `source_key` (string): Key of the source object to copy
 - `source_version_id` (string, optional): Version ID of the source object; copies that specific version instead of the latest one
 - `range` (string, optional): Byte range of the source object to copy as `"<start>-<end>"` (zero-based, inclusive byte offsets, e.g. `0-5242879` for the first 5 MB); omit it to copy the whole source object
+- `copy_source_if_match` (string, optional): Copy only if the selected source ETag matches
+- `copy_source_if_none_match` (string, optional): Copy only if the selected source ETag differs
+- `copy_source_if_modified_since` (string, optional): Copy only if the selected source was modified after this ISO 8601 or HTTP date
+- `copy_source_if_unmodified_since` (string, optional): Copy only if the selected source was not modified after this ISO 8601 or HTTP date
 - `copy_source_sse_customer_algorithm` (string, optional): Read an SSE-C-encrypted source object: `AES256` (exact spelling); goes together with `copy_source_sse_customer_key`
 - `copy_source_sse_customer_key` (string, optional): The base64-encoded 32-byte key the source object was written with; a source under a customer key answers `400` without the pair, and a half-specified pair fails locally
 - `sse_customer_algorithm` (string, optional): `AES256` for the SSE-C destination; provide together with `sse_customer_key`
 - `sse_customer_key` (string, optional): The destination's base64-encoded 32-byte customer key; its MD5 is computed locally
+
+Use the same `source_version_id` on every part when versioning is available, or reuse the original ETag with `copy_source_if_match` to detect an ETag change. These conditions apply to the source, not the destination. If the source condition fails, stop instead of combining parts from different revisions. The backend decides how combined conditions are evaluated.
 
 ### `list_parts`
 

@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
 
 use super::super::copy_source::copy_source_header;
-use super::super::upload_options::validate_sse_pair;
+use super::super::upload_options::{parse_amz_date, validate_sse_pair};
 use super::super::{Checksum, S3Client, ensure_part_number, upload_options::part_checksum};
 
 /// Inclusive byte range of the source object copied into one part.
@@ -122,6 +122,15 @@ fn copied_part(part_number: i32, response: &UploadPartCopyOutput) -> Result<Copi
             .and_then(|result| result.last_modified())
             .map(format_timestamp),
     })
+}
+
+/// Conditions evaluated against the selected source revision by S3.
+#[derive(Default)]
+pub(crate) struct PartCopySourceConditions<'a> {
+    pub(crate) if_match: Option<&'a str>,
+    pub(crate) if_none_match: Option<&'a str>,
+    pub(crate) modified_since: Option<&'a str>,
+    pub(crate) unmodified_since: Option<&'a str>,
 }
 
 impl S3Client {
@@ -235,6 +244,40 @@ impl S3Client {
         copy_source_sse_customer_key: Option<&str>,
         destination_sse: (Option<&str>, Option<&str>),
     ) -> Result<(CopiedPart, Option<Checksum>)> {
+        self.upload_part_copy_conditionally(
+            bucket_name,
+            object_key,
+            upload_id,
+            part_number,
+            source_bucket,
+            source_key,
+            source_version_id,
+            range,
+            copy_source_sse_customer_algorithm,
+            copy_source_sse_customer_key,
+            destination_sse,
+            PartCopySourceConditions::default(),
+        )
+        .await
+    }
+
+    /// Copy a part with source conditions on the same request as version, range and SSE-C.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn upload_part_copy_conditionally(
+        &self,
+        bucket_name: &str,
+        object_key: &str,
+        upload_id: &str,
+        part_number: i32,
+        source_bucket: &str,
+        source_key: &str,
+        source_version_id: Option<&str>,
+        range: Option<CopyRange>,
+        copy_source_sse_customer_algorithm: Option<&str>,
+        copy_source_sse_customer_key: Option<&str>,
+        destination_sse: (Option<&str>, Option<&str>),
+        conditions: PartCopySourceConditions<'_>,
+    ) -> Result<(CopiedPart, Option<Checksum>)> {
         info!(
             "Copying part {} for multipart upload '{}': s3://{}/{} -> s3://{}/{}",
             part_number, upload_id, source_bucket, source_key, bucket_name, object_key
@@ -252,9 +295,23 @@ impl S3Client {
         if source_encryption.is_some() || destination_sse.is_some() {
             self.ensure_multipart_sse_transport()?;
         }
+        let modified_since = conditions
+            .modified_since
+            .map(parse_amz_date)
+            .transpose()
+            .context("Invalid copy_source_if_modified_since")?;
+        let unmodified_since = conditions
+            .unmodified_since
+            .map(parse_amz_date)
+            .transpose()
+            .context("Invalid copy_source_if_unmodified_since")?;
         let mut request = self
             .client
             .upload_part_copy()
+            .set_copy_source_if_match(conditions.if_match.map(str::to_owned))
+            .set_copy_source_if_none_match(conditions.if_none_match.map(str::to_owned))
+            .set_copy_source_if_modified_since(modified_since)
+            .set_copy_source_if_unmodified_since(unmodified_since)
             .bucket(bucket_name)
             .key(object_key)
             .upload_id(upload_id)
@@ -282,9 +339,16 @@ impl S3Client {
         }
 
         debug!("Executing S3 upload_part_copy request");
-        let response = request.send().await.context(format!(
-            "Failed to copy part {part_number} for s3://{bucket_name}/{object_key} from s3://{source_bucket}/{source_key}"
-        ))?;
+        let response = request.send().await.map_err(|error| {
+            let source = format!("s3://{source_bucket}/{source_key}");
+            let status = error.raw_response().map(|response| response.status().as_u16());
+            let context = if status == Some(412) {
+                format!("Source precondition failed (HTTP 412) for {source}. Verify the source ETag or version before copying more parts")
+            } else {
+                format!("Failed to copy part {part_number} for s3://{bucket_name}/{object_key} from {source}")
+            };
+            anyhow::Error::new(error).context(context)
+        })?;
 
         let mut result = copied_part(part_number, &response)?;
         // A successful inclusive-range copy has a known size without a HEAD request.
