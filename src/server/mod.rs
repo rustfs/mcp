@@ -13260,7 +13260,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: rotate or update credentials of an existing remote storage tier (access/secret keys, AWS IAM role, Azure Service Principal, or base64 GCS credentials JSON). Secrets are sent once and never echoed back. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: rotate or update credentials of an existing remote storage tier (access/secret keys or base64 GCS credentials JSON). Secrets are sent once and never echoed back. Needs --enable-admin and admin-grade credentials",
         annotations(destructive_hint = true, idempotent_hint = true)
     )]
     pub async fn admin_edit_tier(
@@ -13271,87 +13271,31 @@ impl RustfsMcpServer {
             Ok(tier) => tier,
             Err(refusal) => return refusal,
         };
-        let any_azure = req.azure_tenant_id.is_some()
-            || req.azure_client_id.is_some()
-            || req.azure_client_secret.is_some();
-        if any_azure
-            && (req
-                .azure_tenant_id
-                .as_deref()
-                .unwrap_or("")
-                .trim()
-                .is_empty()
-                || req
-                    .azure_client_id
-                    .as_deref()
-                    .unwrap_or("")
-                    .trim()
-                    .is_empty()
-                || req
-                    .azure_client_secret
-                    .as_deref()
-                    .unwrap_or("")
-                    .trim()
-                    .is_empty())
-        {
-            return "❌ **Incomplete Azure Service Principal credentials**\n\n\
-                    Provide all three of `azure_tenant_id`, `azure_client_id`, and `azure_client_secret` together."
-                .to_string();
-        }
-        let mut body = serde_json::Map::new();
-        let mut updated_fields = Vec::new();
-        if let Some(access) = req.access_key.as_deref().filter(|s| !s.is_empty()) {
-            body.insert("access".to_string(), serde_json::json!(access));
-            updated_fields.push("access_key");
-        }
-        if let Some(secret) = req.secret_key.as_deref().filter(|s| !s.is_empty()) {
-            body.insert("secret".to_string(), serde_json::json!(secret));
-            updated_fields.push("secret_key");
-        }
-        if let Some(aws_role) = req.aws_role {
-            body.insert("awsrole".to_string(), serde_json::json!(aws_role));
-            updated_fields.push("aws_role");
-        }
-        if let Some(token_file) = req
-            .aws_role_web_identity_token_file
+        let access = req
+            .access_key
             .as_deref()
-            .filter(|s| !s.is_empty())
-        {
-            body.insert(
-                "awsroleWebIdentity".to_string(),
-                serde_json::json!(token_file),
-            );
-            updated_fields.push("aws_role_web_identity_token_file");
-        }
-        if let Some(arn) = req.aws_role_arn.as_deref().filter(|s| !s.is_empty()) {
-            body.insert("awsroleARN".to_string(), serde_json::json!(arn));
-            updated_fields.push("aws_role_arn");
-        }
-        if any_azure {
-            body.insert(
-                "azSP".to_string(),
-                serde_json::json!({
-                    "TenantID": req.azure_tenant_id.as_deref().unwrap_or(""),
-                    "ClientID": req.azure_client_id.as_deref().unwrap_or(""),
-                    "ClientSecret": req.azure_client_secret.as_deref().unwrap_or(""),
-                }),
-            );
-            updated_fields.push("azure_service_principal");
-        }
-        if let Some(creds) = req.creds_json_base64.as_deref().filter(|s| !s.is_empty()) {
-            body.insert("creds".to_string(), serde_json::json!(creds));
-            updated_fields.push("creds_json_base64");
-        }
-        if body.is_empty() {
-            return "❌ **No tier credentials provided**\n\n\
-                    Provide at least one credential field (such as access_key/secret_key, aws_role, Azure Service Principal, or creds_json_base64)."
-                .to_string();
-        }
+            .filter(|value| !value.trim().is_empty());
+        let secret = req
+            .secret_key
+            .as_deref()
+            .filter(|value| !value.trim().is_empty());
+        let creds = req
+            .creds_json_base64
+            .as_deref()
+            .filter(|value| !value.trim().is_empty());
+
+        let (body, updated_fields) = match (access, secret, creds) {
+            (Some(access), Some(secret), None) => (
+                serde_json::json!({ "access": access, "secret": secret }),
+                "access_key, secret_key",
+            ),
+            (None, None, Some(creds)) => (serde_json::json!({ "creds": creds }), "creds_json_base64"),
+            (Some(_), Some(_), Some(_)) => return "❌ **Conflicting tier credentials**. Provide either a static key pair or GCS credentials.".to_string(),
+            (None, None, None) => return "❌ **No tier credentials provided**. Provide a static key pair or GCS credentials.".to_string(),
+            _ => return "❌ **Incomplete tier credentials**. Provide both `access_key` and `secret_key` together.".to_string(),
+        };
         let path = format!("/rustfs/admin/v3/tier/{tier}");
-        let value = match self
-            .admin_post(&path, &serde_json::Value::Object(body))
-            .await
-        {
+        let value = match self.admin_post(&path, &body).await {
             Ok(v) => v,
             Err(e) => {
                 return Self::admin_error(
@@ -13362,7 +13306,7 @@ impl RustfsMcpServer {
         };
         let fields = vec![
             ("Tier", req.tier_name.clone()),
-            ("Updated Fields", updated_fields.join(", ")),
+            ("Updated Fields", updated_fields.to_string()),
         ];
         let mut text = Self::admin_json_answer("Remote tier credentials updated!", fields, &value);
         text.push_str(
@@ -22637,43 +22581,25 @@ mod tests {
             "{get_out}"
         );
 
-        // Validation: empty edit_tier and partial Azure SP are refused locally.
-        let empty_edit = server
-            .admin_edit_tier(Parameters(AdminEditTierRequest {
-                tier_name: "COLD-S3".into(),
-                access_key: None,
-                secret_key: None,
-                aws_role: None,
-                aws_role_web_identity_token_file: None,
-                aws_role_arn: None,
-                azure_tenant_id: None,
-                azure_client_id: None,
-                azure_client_secret: None,
-                creds_json_base64: None,
-            }))
-            .await;
-        assert!(
-            empty_edit.contains("No tier credentials provided"),
-            "{empty_edit}"
-        );
-
-        let partial_az = server
-            .admin_edit_tier(Parameters(AdminEditTierRequest {
-                tier_name: "COLD-S3".into(),
-                access_key: None,
-                secret_key: None,
-                aws_role: None,
-                aws_role_web_identity_token_file: None,
-                aws_role_arn: None,
-                azure_tenant_id: Some("tenant".into()),
-                azure_client_id: None,
-                azure_client_secret: None,
-                creds_json_base64: None,
-            }))
-            .await;
-        assert!(
-            partial_az.contains("Incomplete Azure Service Principal"),
-            "{partial_az}"
+        for (access_key, secret_key, expected) in [
+            (None, None, "No tier credentials provided"),
+            (Some("access".into()), None, "Incomplete tier credentials"),
+            (None, Some("secret".into()), "Incomplete tier credentials"),
+        ] {
+            let output = server
+                .admin_edit_tier(Parameters(AdminEditTierRequest {
+                    tier_name: "COLD-S3".into(),
+                    access_key,
+                    secret_key,
+                    creds_json_base64: None,
+                }))
+                .await;
+            assert!(output.contains(expected), "{output}");
+        }
+        assert_eq!(
+            endpoint.requests().len(),
+            1,
+            "invalid edits must stay local"
         );
 
         let edit_out = server
@@ -22681,12 +22607,6 @@ mod tests {
                 tier_name: "COLD-S3".into(),
                 access_key: Some("AKIA-NEW".into()),
                 secret_key: Some("SUPER-SECRET-TIER-KEY".into()),
-                aws_role: None,
-                aws_role_web_identity_token_file: None,
-                aws_role_arn: None,
-                azure_tenant_id: None,
-                azure_client_id: None,
-                azure_client_secret: None,
                 creds_json_base64: None,
             }))
             .await;

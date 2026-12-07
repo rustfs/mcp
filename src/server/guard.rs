@@ -202,6 +202,7 @@ impl ToolGuard {
             "admin_site_replication_metainfo"
                 | "admin_site_replication_status"
                 | "admin_list_notification_subscriptions"
+                | "admin_top_locks"
         ) {
             Some("the site-wide response can include metadata for buckets outside the allowlist.")
         } else if matches!(
@@ -1312,6 +1313,7 @@ mod tests {
             "admin_publish_tls_certificate",
             "admin_force_unlock",
             "admin_list_notification_subscriptions",
+            "admin_top_locks",
         ] {
             let tool = router.get(tool_name).expect(tool_name);
             assert!(

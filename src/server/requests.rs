@@ -4414,30 +4414,6 @@ pub struct AdminEditTierRequest {
     )]
     pub secret_key: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Enable AWS IAM role / STS authentication for an S3 tier")]
-    pub aws_role: Option<bool>,
-    #[serde(default)]
-    #[schemars(description = "Web identity token file path for AWS IAM role authentication")]
-    pub aws_role_web_identity_token_file: Option<String>,
-    #[serde(default)]
-    #[schemars(description = "AWS IAM role ARN for STS authentication")]
-    pub aws_role_arn: Option<String>,
-    #[serde(default)]
-    #[schemars(
-        description = "Azure Service Principal TenantID (must be paired with azure_client_id and azure_client_secret)"
-    )]
-    pub azure_tenant_id: Option<String>,
-    #[serde(default)]
-    #[schemars(
-        description = "Azure Service Principal ClientID (must be paired with azure_tenant_id and azure_client_secret)"
-    )]
-    pub azure_client_id: Option<String>,
-    #[serde(default)]
-    #[schemars(
-        description = "Azure Service Principal ClientSecret (sent once and never echoed back)"
-    )]
-    pub azure_client_secret: Option<String>,
-    #[serde(default)]
     #[schemars(
         description = "Base64-encoded GCS service account JSON credentials (sent once and never echoed back)"
     )]
