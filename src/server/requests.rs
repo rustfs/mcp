@@ -1526,6 +1526,41 @@ impl<R> From<R> for MultipartSseRequest<R> {
     }
 }
 
+/// Tool-only options are flattened so legacy public request structs keep
+/// their existing fields and callers can still construct them by literal.
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct MultipartToolRequest<R, E> {
+    #[serde(flatten)]
+    pub(crate) multipart: MultipartSseRequest<R>,
+    #[serde(flatten)]
+    pub(crate) extra: E,
+}
+
+impl<R, E: Default> From<R> for MultipartToolRequest<R, E> {
+    fn from(request: R) -> Self {
+        Self {
+            multipart: request.into(),
+            extra: E::default(),
+        }
+    }
+}
+
+#[derive(Default, Deserialize, JsonSchema)]
+pub(crate) struct MultipartInitChecksumInput {
+    #[schemars(
+        description = "Checksum type (FULL_OBJECT or COMPOSITE) used with the explicit checksum_algorithm. FULL_OBJECT supports CRC32, CRC32C and CRC64NVME; CRC64NVME does not support COMPOSITE."
+    )]
+    pub(crate) checksum_type: Option<String>,
+}
+
+#[derive(Default, Deserialize, JsonSchema)]
+pub(crate) struct MultipartCompleteChecksumInput {
+    #[schemars(
+        description = "Expected checksum of the entire assembled object, with algorithm (CRC32, CRC32C or CRC64NVME) and standard Base64 value. Use only for an upload initiated with FULL_OBJECT and the same algorithm. Not a per-part checksum."
+    )]
+    pub(crate) expected_checksum: Option<crate::s3_client::Checksum>,
+}
+
 /// Request payload for initiating a multipart upload.
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct InitiateMultipartUploadRequest {

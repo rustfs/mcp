@@ -438,6 +438,7 @@ Start a multipart upload for a large file and get an upload ID for the subsequen
 - `content_encoding` (string, optional): Content encoding header of the final object (e.g. `gzip`)
 - `content_language` (string, optional): Content language header of the final object (e.g. `en-US`)
 - `checksum_algorithm` (string, optional): One of `CRC32`, `CRC32C`, `SHA1`, `SHA256`, or `CRC64NVME` (case-sensitive). Pass the same algorithm to each `upload_part` call. The backend computes the checksum for `upload_part_copy`. Record each returned checksum with its part number and ETag, then include it as `checksum` in `complete_multipart_upload` for composite-checksum uploads such as `SHA256` on Amazon S3.
+- `checksum_type` (string, optional): `FULL_OBJECT` with CRC32, CRC32C, or CRC64NVME; `COMPOSITE` with CRC32, CRC32C, SHA1, or SHA256. Set `checksum_algorithm` explicitly when using this option. Omit the type to keep the backend's default
 - `object_lock_mode` (string, optional): Retention stored with the completed version, `GOVERNANCE` or `COMPLIANCE`; pairs with `object_lock_retain_until_date` and needs a bucket with Object Lock enabled — the answer spells out that completing the upload locks the version
 - `object_lock_retain_until_date` (string, optional): ISO 8601 or HTTP-date moment until which the version stays retained (requires `object_lock_mode`; the storage refuses a moment in the past)
 - `object_lock_legal_hold_status` (string, optional): Legal hold stored with the completed version, `ON` or `OFF`
@@ -520,6 +521,7 @@ The receipt includes the assembled object's checksum values and checksum type wh
 - `object_key` (string): S3 object key of the final object
 - `upload_id` (string): Upload ID from initiate_multipart_upload
 - `parts` (array): Objects with `part_number` and `etag`, plus an optional `checksum` object containing `algorithm` and the Base64 `value` returned by `upload_part`, `upload_part_copy`, or `list_parts`. Include the checksum of each part for an Amazon S3 composite-checksum upload.
+- `expected_checksum` (object, optional): The independently computed checksum of the assembled bytes, with `algorithm` (CRC32, CRC32C, or CRC64NVME) and standard Base64 `value` (4 bytes for CRC32/CRC32C, 8 for CRC64NVME before encoding). Use it only with an upload started as `FULL_OBJECT` with the same algorithm. Do not reuse a part checksum or append a part-count suffix. A backend that supports full-object checksum validation checks this value before committing the object. RustFS 1.0.7 can return HTTP 500 `InternalError` rather than `BadDigest` on a mismatch; verify the expected digest before retrying
 - `sse_customer_algorithm` (string, optional): `AES256` for the SSE-C destination; provide together with `sse_customer_key`
 - `sse_customer_key` (string, optional): The destination's base64-encoded 32-byte customer key; its MD5 is computed locally
 

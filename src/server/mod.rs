@@ -5844,11 +5844,17 @@ impl RustfsMcpServer {
     )]
     async fn initiate_multipart_upload_sse_tool(
         &self,
-        Parameters(MultipartSseRequest {
-            request: req,
-            sse_customer_algorithm,
-            sse_customer_key,
-        }): Parameters<MultipartSseRequest<InitiateMultipartUploadRequest>>,
+        Parameters(MultipartToolRequest {
+            multipart:
+                MultipartSseRequest {
+                    request: req,
+                    sse_customer_algorithm,
+                    sse_customer_key,
+                },
+            extra: MultipartInitChecksumInput { checksum_type },
+        }): Parameters<
+            MultipartToolRequest<InitiateMultipartUploadRequest, MultipartInitChecksumInput>,
+        >,
     ) -> String {
         info!(
             "Executing initiate_multipart_upload tool: s3://{}/{}",
@@ -5879,7 +5885,12 @@ impl RustfsMcpServer {
 
         match self
             .s3_client
-            .initiate_multipart_upload(&req.bucket_name, &req.object_key, options)
+            .initiate_multipart_upload_with_checksum_type(
+                &req.bucket_name,
+                &req.object_key,
+                options,
+                checksum_type.as_deref(),
+            )
             .await
         {
             Ok(result) => {
@@ -5919,6 +5930,10 @@ impl RustfsMcpServer {
                          Record the Base64 checksum returned with each part's ETag. For composite-checksum \
                          uploads, pass the algorithm and value as `checksum` on each part in complete_multipart_upload."
                     ));
+                }
+
+                if checksum_type.as_deref() == Some("FULL_OBJECT") {
+                    result_text.push_str("\n\n**Full-object checksum:** To verify the assembled bytes on completion, pass the independently computed Base64 CRC and the same algorithm as `expected_checksum`.");
                 }
 
                 info!("initiate_multipart_upload tool executed successfully");
@@ -6077,6 +6092,7 @@ impl RustfsMcpServer {
                 .into_iter()
                 .map(|part| (part.part_number, part.etag, None)),
             (None, None),
+            None,
         )
         .await
     }
@@ -6097,12 +6113,19 @@ impl RustfsMcpServer {
     )]
     async fn complete_multipart_upload_sse_tool(
         &self,
-        Parameters(MultipartSseRequest {
-            request: mut req,
-            sse_customer_algorithm,
-            sse_customer_key,
+        Parameters(MultipartToolRequest {
+            multipart:
+                MultipartSseRequest {
+                    request: mut req,
+                    sse_customer_algorithm,
+                    sse_customer_key,
+                },
+            extra: MultipartCompleteChecksumInput { expected_checksum },
         }): Parameters<
-            MultipartSseRequest<CompleteMultipartUploadRequest<CompletedPartWithChecksum>>,
+            MultipartToolRequest<
+                CompleteMultipartUploadRequest<CompletedPartWithChecksum>,
+                MultipartCompleteChecksumInput,
+            >,
         >,
     ) -> String {
         req.parts.sort_unstable_by_key(|part| part.part.part_number);
@@ -6117,6 +6140,7 @@ impl RustfsMcpServer {
                 sse_customer_algorithm.as_deref(),
                 sse_customer_key.as_deref(),
             ),
+            expected_checksum.as_ref(),
         )
         .await
     }
@@ -6128,6 +6152,7 @@ impl RustfsMcpServer {
         upload_id: &str,
         parts: impl ExactSizeIterator<Item = (i32, String, Option<crate::s3_client::Checksum>)> + Send,
         sse: (Option<&str>, Option<&str>),
+        expected_checksum: Option<&crate::s3_client::Checksum>,
     ) -> String {
         let part_count = parts.len();
         info!(
@@ -6141,7 +6166,14 @@ impl RustfsMcpServer {
 
         match self
             .s3_client
-            .complete_sorted_multipart_parts(bucket_name, object_key, upload_id, parts, sse)
+            .complete_sorted_multipart_parts(
+                bucket_name,
+                object_key,
+                upload_id,
+                parts,
+                sse,
+                expected_checksum,
+            )
             .await
         {
             Ok(result) => {
@@ -19809,6 +19841,133 @@ mod tests {
             requests[3].header("x-amz-copy-source-server-side-encryption-customer-key"),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn test_multipart_full_object_checksum_tool_arguments() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+        use serde_json::json;
+
+        let endpoint = FakeS3::start(|request| {
+            assert_eq!(request.method, "POST");
+            if request.has("uploads") {
+                Answer::ok(
+                    "<InitiateMultipartUploadResult><UploadId>u1</UploadId></InitiateMultipartUploadResult>",
+                )
+            } else {
+                Answer::ok(
+                    "<CompleteMultipartUploadResult><ETag>completed</ETag></CompleteMultipartUploadResult>",
+                )
+            }
+        });
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".into()),
+            secret_access_key: Some("secret".into()),
+            endpoint_url: Some(endpoint.endpoint().to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        for (kind, algorithm) in [
+            ("FULL_OBJECT", None),
+            ("FULL_OBJECT", Some("SHA256")),
+            ("COMPOSITE", Some("CRC64NVME")),
+            ("UNKNOWN", Some("CRC32")),
+        ] {
+            let output = server
+                .initiate_multipart_upload_sse_tool(Parameters(
+                    serde_json::from_value(json!({
+                        "bucket_name": "bucket", "object_key": "key",
+                        "checksum_type": kind, "checksum_algorithm": algorithm,
+                    }))
+                    .unwrap(),
+                ))
+                .await;
+            assert!(
+                output.contains("checksum_type") && output.contains("Failed"),
+                "{output}"
+            );
+        }
+        let completion = |algorithm, value| {
+            json!({
+                "bucket_name": "bucket", "object_key": "key", "upload_id": "u1",
+                "parts": [{"part_number":1, "etag":"part", "checksum":{"algorithm":algorithm, "value":value}}],
+                "expected_checksum":{"algorithm":algorithm,"value":value},
+            })
+        };
+        for (algorithm, value) in [
+            ("SHA256", "AAAAAA=="),
+            ("CRC32", "!"),
+            ("CRC64NVME", "AAAAAA=="),
+            ("CRC32C", "AAAAAA==-2"),
+        ] {
+            let output = server
+                .complete_multipart_upload_sse_tool(Parameters(
+                    serde_json::from_value(completion(algorithm, value)).unwrap(),
+                ))
+                .await;
+            assert!(
+                output.contains("expected_checksum") && output.contains("Failed"),
+                "{output}"
+            );
+        }
+        assert!(endpoint.requests().is_empty());
+
+        let output = server
+            .initiate_multipart_upload_sse_tool(Parameters(
+                serde_json::from_value(json!({
+                    "bucket_name": "bucket", "object_key": "key",
+                    "checksum_type": "FULL_OBJECT", "checksum_algorithm": "CRC32C",
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(
+            output.contains("Multipart upload initiated") && output.contains("expected_checksum"),
+            "{output}"
+        );
+        for (algorithm, header, value) in [
+            ("CRC32", "x-amz-checksum-crc32", "AAAAAA=="),
+            ("CRC32C", "x-amz-checksum-crc32c", "AQIDBA=="),
+            ("CRC64NVME", "x-amz-checksum-crc64nvme", "AQIDBAUGBwg="),
+        ] {
+            let mut input = completion(algorithm, value);
+            input["parts"][0]["checksum"]["value"] = json!("different-part-value");
+            let output = server
+                .complete_multipart_upload_sse_tool(Parameters(
+                    serde_json::from_value(input).unwrap(),
+                ))
+                .await;
+            assert!(output.contains("Multipart upload completed"), "{output}");
+            let requests = endpoint.requests();
+            let request = requests.last().unwrap();
+            assert_eq!(request.header("x-amz-checksum-type"), Some("FULL_OBJECT"));
+            assert_eq!(request.header(header), Some(value));
+            assert!(request.body_text().contains("different-part-value"));
+            assert!(!request.body_text().contains(value));
+        }
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(
+            requests[0].header("x-amz-checksum-type"),
+            Some("FULL_OBJECT")
+        );
+        assert_eq!(
+            requests[0].header("x-amz-checksum-algorithm"),
+            Some("CRC32C")
+        );
+
+        for (name, field) in [
+            ("initiate_multipart_upload", "checksum_type"),
+            ("complete_multipart_upload", "expected_checksum"),
+        ] {
+            let tool = server.tool_router.get(name).unwrap();
+            assert!(
+                tool.input_schema["properties"].get(field).is_some(),
+                "{name}: {field}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use anyhow::{Context, Result};
+use aws_sdk_s3::types::ChecksumType;
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
@@ -41,7 +42,19 @@ impl S3Client {
         &self,
         bucket_name: &str,
         object_key: &str,
+        options: UploadFileOptions,
+    ) -> Result<MultipartInitResult> {
+        self.initiate_multipart_upload_with_checksum_type(bucket_name, object_key, options, None)
+            .await
+    }
+
+    /// Initiate with an optional explicit FULL_OBJECT or COMPOSITE checksum type.
+    pub async fn initiate_multipart_upload_with_checksum_type(
+        &self,
+        bucket_name: &str,
+        object_key: &str,
         mut options: UploadFileOptions,
+        checksum_type: Option<&str>,
     ) -> Result<MultipartInitResult> {
         info!(
             "Initiating multipart upload: s3://{}/{}",
@@ -49,6 +62,15 @@ impl S3Client {
         );
 
         let dates = validate_upload_options(&mut options)?;
+        let checksum_type = checksum_type
+            .map(|kind| match (kind, options.checksum_algorithm.as_deref()) {
+                ("FULL_OBJECT", Some("CRC32" | "CRC32C" | "CRC64NVME")) => Ok(ChecksumType::FullObject),
+                ("FULL_OBJECT", _) => anyhow::bail!("checksum_type FULL_OBJECT requires checksum_algorithm CRC32, CRC32C or CRC64NVME"),
+                ("COMPOSITE", Some("CRC32" | "CRC32C" | "SHA1" | "SHA256")) => Ok(ChecksumType::Composite),
+                ("COMPOSITE", _) => anyhow::bail!("checksum_type COMPOSITE requires checksum_algorithm CRC32, CRC32C, SHA1 or SHA256"),
+                _ => anyhow::bail!("Invalid checksum_type: expected FULL_OBJECT or COMPOSITE"),
+            })
+            .transpose()?;
         if options.sse_customer_key.is_some() {
             self.ensure_multipart_sse_transport()?;
         }
@@ -60,6 +82,7 @@ impl S3Client {
         let mut request = self
             .client
             .create_multipart_upload()
+            .set_checksum_type(checksum_type)
             .bucket(bucket_name)
             .key(object_key);
 
