@@ -11580,6 +11580,30 @@ impl RustfsMcpServer {
                 );
             }
         };
+        let state = value
+            .get("nodes")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|nodes| {
+                nodes.iter().find(|node| {
+                    node.get("nodeId").and_then(serde_json::Value::as_str) == Some(node_id)
+                })
+            })
+            .and_then(|node| node.get("state"))
+            .and_then(serde_json::Value::as_str);
+        if state != Some("ok") {
+            let outcome = if state == Some("error") {
+                "Cluster MRF responsibility action failed"
+            } else {
+                "Cluster MRF responsibility action outcome unconfirmed"
+            };
+            return Self::admin_error(
+                outcome,
+                anyhow::anyhow!(
+                    "Target node {node_id} reported {}. Response: {value}",
+                    state.unwrap_or("no state"),
+                ),
+            );
+        }
         let fields = vec![
             ("Node ID", node_id.to_string()),
             ("Responsibility ID", responsibility_id.to_string()),
@@ -12301,7 +12325,7 @@ impl RustfsMcpServer {
             (
                 "Topology generation",
                 value
-                    .get("topologyGeneration")
+                    .get("newGeneration")
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "?".into()),
             ),
@@ -16198,7 +16222,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: edit a site-replication peer's endpoint, name, sync state, bandwidth limit, TLS settings, or cluster-wide ILM expiry replication flag. Omitting skip_tls_verify or ca_cert_pem preserves the peer's existing TLS settings. Requires --enable-admin and admin-grade credentials. Disabled when --allowed-buckets is configured",
+        description = "Admin: edit an existing site's replication settings by deployment_id or current endpoint. Reads the current peer before applying the supplied changes. To change the endpoint, identify the peer by deployment_id. For a cluster-wide ILM expiry toggle alone, omit all peer fields. Requires --enable-admin and admin-grade credentials. Disabled when --allowed-buckets is configured",
         annotations(destructive_hint = true, idempotent_hint = true)
     )]
     pub async fn admin_site_replication_edit(
@@ -16222,27 +16246,56 @@ impl RustfsMcpServer {
         {
             return format!("❌ **Unsupported sync state '{sync}'**\n\nUse 'enable' or 'disable'.");
         }
-        if deployment_id.is_none()
-            && name.is_none()
-            && endpoint.is_none()
-            && req.ilm_expiry_replication.is_none()
-        {
-            return "❌ **Missing target peer or setting**\n\n\
-                 Provide deployment_id, endpoint, or name to identify a peer, or set ilm_expiry_replication."
-                .to_string();
-        }
-        let mut body = serde_json::json!({});
-        if let Some(deployment_id) = deployment_id {
-            body["deploymentID"] = serde_json::Value::String(deployment_id.to_string());
-        }
+        let object_naming_mode = req.object_naming_mode.as_deref().map(str::trim);
+        let has_peer_fields = name.is_some()
+            || sync.is_some()
+            || req.default_bandwidth_limit.is_some()
+            || object_naming_mode.is_some()
+            || req.skip_tls_verify.is_some()
+            || req.ca_cert_pem.is_some();
+        let mut body = if deployment_id.is_some() || endpoint.is_some() {
+            let info = match self
+                .admin_get("/rustfs/admin/v3/site-replication/info")
+                .await
+            {
+                Ok(value) => value,
+                Err(e) => {
+                    return Self::admin_error(
+                        "Failed to read the current site replication peer",
+                        e,
+                    );
+                }
+            };
+            let site = info
+                .get("sites")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|sites| {
+                    sites.iter().find(|site| match deployment_id {
+                        Some(id) => {
+                            site.get("deploymentID").and_then(serde_json::Value::as_str) == Some(id)
+                        }
+                        None => {
+                            site.get("endpoint").and_then(serde_json::Value::as_str) == endpoint
+                        }
+                    })
+                });
+            match site {
+                Some(site) if site.get("endpoint").and_then(serde_json::Value::as_str).is_some_and(|url| !url.trim().is_empty()) => site.clone(),
+                _ => return "❌ **Site replication peer not found**. Use a deployment ID or current endpoint from admin_site_replication_info.".into(),
+            }
+        } else if req.ilm_expiry_replication.is_some() && !has_peer_fields {
+            serde_json::json!({})
+        } else {
+            return "❌ **Missing target peer or setting**. Provide deployment_id or the current endpoint, or set ilm_expiry_replication alone.".into();
+        };
         if let Some(name) = name {
-            body["name"] = serde_json::Value::String(name.to_string());
+            body["name"] = serde_json::json!(name);
         }
         if let Some(endpoint) = endpoint {
-            body["endpoint"] = serde_json::Value::String(endpoint.to_string());
+            body["endpoint"] = serde_json::json!(endpoint);
         }
         if let Some(sync) = sync {
-            body["sync"] = serde_json::Value::String(sync.to_string());
+            body["sync"] = serde_json::json!(sync);
         }
         if let Some(limit) = req.default_bandwidth_limit {
             body["defaultbandwidth"] = serde_json::json!({
@@ -16250,21 +16303,14 @@ impl RustfsMcpServer {
                 "set": true,
             });
         }
-        if let Some(mode) = req
-            .object_naming_mode
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
-            body["objectNamingMode"] = serde_json::Value::String(mode.to_string());
+        if let Some(mode) = object_naming_mode {
+            body["objectNamingMode"] = serde_json::json!(mode);
         }
-        // Only emit TLS fields when explicitly provided so the server preserves
-        // existing TLS configuration via PeerTlsFieldPresence.
         if let Some(skip_tls_verify) = req.skip_tls_verify {
-            body["skipTlsVerify"] = serde_json::Value::Bool(skip_tls_verify);
+            body["skipTlsVerify"] = serde_json::json!(skip_tls_verify);
         }
-        if let Some(ca_cert_pem) = &req.ca_cert_pem {
-            body["caCertPem"] = serde_json::Value::String(ca_cert_pem.clone());
+        if let Some(ca_cert_pem) = req.ca_cert_pem {
+            body["caCertPem"] = serde_json::json!(ca_cert_pem);
         }
         let path = match req.ilm_expiry_replication {
             Some(true) => "/rustfs/admin/v3/site-replication/edit?enableILMExpiryReplication=true",
@@ -16501,7 +16547,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: directly update the site-replication state peers map with a newer RFC3339 updated_at timestamp. Requires --enable-admin and admin-grade credentials. Disabled when --allowed-buckets is configured",
+        description = "Admin: apply explicit per-peer ILM expiry settings with a newer RFC3339 updated_at timestamp. For an existing deployment, the server updates only replicate_ilm_expiry. Use admin_site_replication_edit for other peer settings. A new deployment entry requires its peer configuration. Requires --enable-admin and admin-grade credentials. Disabled when --allowed-buckets is configured",
         annotations(destructive_hint = true, idempotent_hint = true)
     )]
     pub async fn admin_site_replication_state_edit(
@@ -16576,12 +16622,12 @@ impl RustfsMcpServer {
             ("Peers", req.peers.len().to_string()),
             ("Updated At", updated_at.to_string()),
         ];
-        Self::admin_json_answer("Site replication state updated!", fields, &value)
+        Self::admin_json_answer("Site replication state edit submitted!", fields, &value)
     }
 
     #[tool(
-        description = "Admin: rotate the internal site-replicator service account secret locally and push the new credentials to every remote peer (idempotent; re-run if a peer was unreachable and status was 'Partial'). Requires --enable-admin and admin-grade credentials. Disabled when --allowed-buckets is configured",
-        annotations(destructive_hint = true, idempotent_hint = true)
+        description = "Admin: rotate the internal site-replicator service account secret locally and push the new credentials to every remote peer (a retry resumes a partial rotation; another call after completion starts a new rotation). Requires --enable-admin and admin-grade credentials. Disabled when --allowed-buckets is configured",
+        annotations(destructive_hint = true, idempotent_hint = false)
     )]
     pub async fn admin_site_replication_rotate_service_account(&self) -> String {
         let value = match self
@@ -23440,7 +23486,7 @@ mod tests {
                     ("POST", "/rustfs/admin/v3/pools/cancel?pool=1&by-id=true") => OK,
                     ("POST", "/rustfs/admin/v3/pools/clear?pool=http%3A%2F%2Fs1%2Fd1") => OK,
                     ("POST", "/rustfs/admin/v3/pools/reload") => {
-                        Answer::ok(r#"{"reloaded":true,"topologyGeneration":3}"#)
+                        Answer::ok(r#"{"reloaded":true,"newGeneration":3}"#)
                     }
                     (method, target) => unreachable!("unexpected pool request {method} {target}"),
                 },
@@ -23578,6 +23624,9 @@ mod tests {
                         r#"{"success":true,"status":"Requested sites were configured for replication successfully."}"#,
                     )
                 }
+                ("GET", "/rustfs/admin/v3/site-replication/info") => Answer::ok(
+                    r#"{"sites":[{"deploymentID":"dep-b","endpoint":"https://site-b.example.com:9000","name":"site-b","sync":"disable","defaultbandwidth":{"bandwidthLimitPerBucket":2097152,"set":true,"updatedAt":"2026-07-01T00:00:00Z"},"replicate-ilm-expiry":true,"objectNamingMode":"strict","skipTlsVerify":false,"caCertPem":"configured-ca"}]}"#,
+                ),
                 (
                     "PUT",
                     "/rustfs/admin/v3/site-replication/edit?enableILMExpiryReplication=true",
@@ -23638,7 +23687,7 @@ mod tests {
                 name: Some("site-b-new".into()),
                 endpoint: None,
                 sync: Some("enable".into()),
-                default_bandwidth_limit: Some(1048576),
+                default_bandwidth_limit: None,
                 object_naming_mode: None,
                 skip_tls_verify: None,
                 ca_cert_pem: None,
@@ -23735,7 +23784,7 @@ mod tests {
             }))
             .await;
         assert!(
-            state_edit.contains("Site replication state updated!"),
+            state_edit.contains("Site replication state edit submitted!"),
             "{state_edit}"
         );
 
@@ -23747,30 +23796,41 @@ mod tests {
         assert!(rotated.contains("**Status:** Success"), "{rotated}");
 
         let requests = endpoint.requests();
-        assert_eq!(requests.len(), 9);
+        assert_eq!(requests.len(), 10);
         let add_body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
         assert_eq!(add_body[0]["endpoints"], "https://site-b.example.com:9000");
         assert_eq!(add_body[0]["accessKey"], "ak-b");
         assert_eq!(add_body[0]["secretKey"], "sk-b");
         assert_eq!(add_body[0]["skipTlsVerify"], true);
 
-        // Omitted TLS fields must not be emitted on edit so PeerTlsFieldPresence preserves them.
-        let edit_body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+        // A name/sync edit keeps the endpoint and unrelated fields from the current peer.
+        let edit_body: serde_json::Value = serde_json::from_slice(&requests[2].body).unwrap();
         assert_eq!(edit_body["deploymentID"], "dep-b");
         assert_eq!(
             edit_body["defaultbandwidth"]["bandwidthLimitPerBucket"],
-            1048576
+            2097152
         );
         assert_eq!(edit_body["defaultbandwidth"]["set"], true);
-        assert!(edit_body.get("skipTlsVerify").is_none());
-        assert!(edit_body.get("caCertPem").is_none());
+        assert_eq!(edit_body["endpoint"], "https://site-b.example.com:9000");
+        assert_eq!(edit_body["sync"], "enable");
+        assert_eq!(
+            edit_body["defaultbandwidth"]["updatedAt"],
+            "2026-07-01T00:00:00Z"
+        );
+        assert_eq!(edit_body["objectNamingMode"], "strict");
+        assert_eq!(edit_body["replicate-ilm-expiry"], true);
+        assert_eq!(edit_body["skipTlsVerify"], false);
+        assert_eq!(edit_body["caCertPem"], "configured-ca");
+        assert!(
+            serde_json::from_value::<AdminSiteReplicationStatePeer>(serde_json::json!({})).is_err()
+        );
 
-        let state_body: serde_json::Value = serde_json::from_slice(&requests[7].body).unwrap();
+        let state_body: serde_json::Value = serde_json::from_slice(&requests[8].body).unwrap();
         assert_eq!(state_body["updatedAt"], "2026-07-22T01:00:00Z");
         assert_eq!(state_body["peers"]["dep-b"]["deploymentID"], "dep-b");
         assert_eq!(state_body["peers"]["dep-b"]["replicate-ilm-expiry"], true);
 
-        assert!(requests[8].body.is_empty());
+        assert!(requests[9].body.is_empty());
 
         // Validation refusals happen before anything is sent.
         assert!(
@@ -23848,7 +23908,21 @@ mod tests {
                 .await
                 .contains("Missing peers")
         );
-        assert_eq!(endpoint.requests().len(), 9, "nothing extra was sent");
+        assert_eq!(endpoint.requests().len(), 10, "nothing extra was sent");
+
+        let ilm_only = server
+            .admin_site_replication_edit(Parameters(
+                serde_json::from_value(serde_json::json!({"ilm_expiry_replication": true}))
+                    .unwrap(),
+            ))
+            .await;
+        assert!(
+            ilm_only.contains("Site replication peer edited!"),
+            "{ilm_only}"
+        );
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 11, "the ILM-only path needs no peer lookup");
+        assert_eq!(requests[10].body_text(), "{}");
     }
 
     #[test]
@@ -23936,9 +24010,16 @@ mod tests {
                     r#"{"expectedNodes":2,"pageComplete":true,"nodes":[{"nodeId":"node-a","state":"ok"}]}"#,
                 ),
                 ("POST", "/rustfs/admin/v4/heal/mrf/cluster/responsibilities/actions") => {
-                    Answer::ok(
-                        r#"{"expectedNodes":2,"pageComplete":true,"nodes":[{"nodeId":"node-a","state":"ok"}]}"#,
-                    )
+                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                    let node = body["nodeId"].as_str().unwrap();
+                    let state = match node {
+                        "node-error" => "error",
+                        "node-timeout" => "timed_out",
+                        _ => "ok",
+                    };
+                    Answer::ok(serde_json::json!({
+                        "expectedNodes":2, "pageComplete":state == "ok", "nodes":[{"nodeId":node,"state":state}],
+                    }).to_string())
                 }
                 (method, target) => unreachable!("unexpected MRF request {method} {target}"),
             }
@@ -24102,6 +24183,23 @@ mod tests {
                 .contains("Risk-acknowledgment fields are not accepted")
         );
         assert_eq!(endpoint.requests().len(), 4, "nothing extra was sent");
+        for (node, expected) in [
+            ("node-error", "Cluster MRF responsibility action failed"),
+            (
+                "node-timeout",
+                "Cluster MRF responsibility action outcome unconfirmed",
+            ),
+        ] {
+            let request = serde_json::from_value(serde_json::json!({
+                "node_id": node, "action": "refresh", "responsibility_id": resp_id,
+            }))
+            .unwrap();
+            let result = server
+                .admin_heal_mrf_cluster_responsibility_action(Parameters(request))
+                .await;
+            assert!(result.contains(expected), "{result}");
+            assert!(result.contains(node), "{result}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

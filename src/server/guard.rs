@@ -237,6 +237,8 @@ impl ToolGuard {
                 | "admin_ilm_get_recovery_record"
                 | "admin_ilm_get_recovery_export"
                 | "admin_kms_rekey_status"
+                | "admin_heal_mrf_cluster_responsibilities"
+                | "admin_heal_mrf_cluster_responsibility_detail"
         ) {
             Some("the site-wide response can include metadata for buckets outside the allowlist.")
         } else if matches!(
@@ -1114,8 +1116,6 @@ mod tests {
             "admin_site_replication_repair_status",
             "admin_site_replication_remove_capabilities",
             "admin_pools_decommission_status",
-            "admin_heal_mrf_cluster_responsibilities",
-            "admin_heal_mrf_cluster_responsibility_detail",
         ] {
             assert!(allowed.is_tool_visible(router.get(name).unwrap()), "{name}");
             assert!(
@@ -1134,6 +1134,8 @@ mod tests {
             "admin_site_replication_status",
             "admin_site_replication_metainfo",
             "admin_kms_rekey_status",
+            "admin_heal_mrf_cluster_responsibilities",
+            "admin_heal_mrf_cluster_responsibility_detail",
             "admin_rebalance_start",
             "admin_rebalance_stop",
             "admin_pools_decommission_start",

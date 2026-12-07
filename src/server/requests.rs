@@ -4558,13 +4558,17 @@ impl std::fmt::Debug for AdminSiteReplicationAddRequest {
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct AdminSiteReplicationEditRequest {
     #[serde(default)]
-    #[schemars(description = "Deployment ID of the peer site to edit")]
+    #[schemars(
+        description = "Deployment ID of the existing peer. Required when changing its endpoint"
+    )]
     pub deployment_id: Option<String>,
     #[serde(default)]
     #[schemars(description = "Updated site name (omitting preserves the stored name)")]
     pub name: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Updated site endpoint URL (changing it triggers target refresh)")]
+    #[schemars(
+        description = "Current site endpoint if deployment_id is omitted. With deployment_id, this may be the new endpoint"
+    )]
     pub endpoint: Option<String>,
     #[serde(default)]
     #[schemars(description = "Sync state override for this peer: 'enable' or 'disable'")]
@@ -4659,28 +4663,27 @@ pub struct AdminSiteReplicationRemoveCapabilitiesRequest {
 #[derive(Serialize, Deserialize, JsonSchema, Clone)]
 pub struct AdminSiteReplicationStatePeer {
     #[serde(default)]
-    #[schemars(description = "Site endpoint URL")]
+    #[schemars(description = "Site endpoint URL for a new deployment entry")]
     pub endpoint: String,
     #[serde(default)]
-    #[schemars(description = "Human-readable site name")]
+    #[schemars(description = "Human-readable site name for a new deployment entry")]
     pub name: String,
     #[serde(default)]
     #[schemars(description = "Deployment ID (defaults to the map key when omitted)")]
     pub deployment_id: String,
     #[serde(default)]
-    #[schemars(description = "Sync state: 'enable' or 'disable'")]
+    #[schemars(description = "Sync state for a new deployment entry: enable or disable")]
     pub sync: Option<String>,
-    #[serde(default)]
-    #[schemars(description = "Whether ILM expiry rules are replicated for this peer")]
+    #[schemars(description = "Required ILM expiry replication setting for this deployment")]
     pub replicate_ilm_expiry: bool,
     #[serde(default)]
-    #[schemars(description = "Object naming mode")]
+    #[schemars(description = "Object naming mode for a new deployment entry")]
     pub object_naming_mode: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Skip TLS verification for this peer")]
+    #[schemars(description = "Skip TLS verification for a new deployment entry")]
     pub skip_tls_verify: bool,
     #[serde(default)]
-    #[schemars(description = "Custom CA certificate PEM bundle for this peer")]
+    #[schemars(description = "Custom CA certificate PEM bundle for a new deployment entry")]
     pub ca_cert_pem: Option<String>,
 }
 
@@ -4706,7 +4709,7 @@ impl std::fmt::Debug for AdminSiteReplicationStatePeer {
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct AdminSiteReplicationStateEditRequest {
     #[schemars(
-        description = "Map of deployment ID to peer state entries to merge into site state"
+        description = "Map of deployment IDs to explicit ILM expiry settings. Existing peers update only that flag; use admin_site_replication_edit for other settings"
     )]
     pub peers: std::collections::BTreeMap<String, AdminSiteReplicationStatePeer>,
     #[schemars(
