@@ -20093,7 +20093,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: fetch a tokenized multi-object ZIP archive created by admin_create_object_zip_download and atomically save it to a local file (replaces an existing file). Writes a local file, so --read-only servers do not serve it. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: fetch a tokenized multi-object ZIP archive created by admin_create_object_zip_download and atomically save it to a local file (replaces an existing file). Unavailable with --read-only or --allowed-buckets. Needs --enable-admin and admin-grade credentials",
         annotations(destructive_hint = true, idempotent_hint = true)
     )]
     pub async fn admin_download_object_zip(

@@ -152,7 +152,6 @@ impl AdminClient {
         payload: Vec<u8>,
         deadline: Instant,
     ) -> Result<(http::response::Parts, SdkBody)> {
-        debug!("Admin request: {} {}", method, path_and_query);
         anyhow::ensure!(
             path_and_query.starts_with('/'),
             "The admin request path must start with '/'"
@@ -160,6 +159,8 @@ impl AdminClient {
         let uri: http::Uri = format!("{}{path_and_query}", self.base_url)
             .parse()
             .context("Invalid URI for the admin request")?;
+        // Some admin requests carry short-lived credentials in their query.
+        debug!("Admin request: {} {}", method, uri.path());
         let request_target = uri
             .path_and_query()
             .context("The admin request has no path")?;

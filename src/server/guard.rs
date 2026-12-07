@@ -224,6 +224,8 @@ impl ToolGuard {
                 | "admin_site_replication_rotate_service_account"
         ) {
             Some("this whole-site operation cannot be restricted to allowed buckets.")
+        } else if name == "admin_download_object_zip" {
+            Some("the download token does not expose a bucket for allowlist validation.")
         } else if name == "admin_import_bucket_metadata" {
             Some("the archive can affect buckets outside the allowlist.")
         } else if name == "admin_validate_oidc_config" {
@@ -242,6 +244,10 @@ impl ToolGuard {
                 | "admin_kms_rekey_status"
                 | "admin_heal_mrf_cluster_responsibilities"
                 | "admin_heal_mrf_cluster_responsibility_detail"
+                | "admin_get_plugin_delegation"
+                | "admin_query_plugin_delegation_runs"
+                | "admin_plugin_delegation_runs_history"
+                | "admin_plugin_delegation_runs_page"
         ) {
             Some("the site-wide response can include metadata for buckets outside the allowlist.")
         } else if matches!(
@@ -1151,6 +1157,10 @@ mod tests {
             "admin_kms_rekey_status",
             "admin_heal_mrf_cluster_responsibilities",
             "admin_heal_mrf_cluster_responsibility_detail",
+            "admin_get_plugin_delegation",
+            "admin_query_plugin_delegation_runs",
+            "admin_plugin_delegation_runs_history",
+            "admin_plugin_delegation_runs_page",
             "admin_rebalance_start",
             "admin_rebalance_stop",
             "admin_pools_decommission_start",
@@ -1614,7 +1624,7 @@ mod tests {
         let create_zip = router.get("admin_create_object_zip_download").unwrap();
         let download_zip = router.get("admin_download_object_zip").unwrap();
         assert!(restricted.is_tool_visible(create_zip));
-        assert!(restricted.is_tool_visible(download_zip));
+        assert!(!restricted.is_tool_visible(download_zip));
         assert!(
             restricted
                 .check_request(&request(
@@ -1637,7 +1647,9 @@ mod tests {
         assert!(
             restricted
                 .check_request(&request("admin_download_object_zip", None))
-                .is_ok()
+                .unwrap_err()
+                .message
+                .contains("--allowed-buckets")
         );
     }
 
