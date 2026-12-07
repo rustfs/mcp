@@ -221,6 +221,7 @@ impl ToolGuard {
                 | "admin_ilm_list_recovery_records"
                 | "admin_ilm_get_recovery_record"
                 | "admin_ilm_get_recovery_export"
+                | "admin_kms_rekey_status"
         ) {
             Some("the site-wide response can include metadata for buckets outside the allowlist.")
         } else if matches!(
@@ -1075,6 +1076,7 @@ mod tests {
         for name in [
             "admin_site_replication_status",
             "admin_site_replication_metainfo",
+            "admin_kms_rekey_status",
             "admin_rebalance_start",
             "admin_rebalance_stop",
             "admin_pools_maintenance_enter",
