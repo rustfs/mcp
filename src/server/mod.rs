@@ -6971,6 +6971,11 @@ impl RustfsMcpServer {
         admin.post_json(path, body).await
     }
 
+    async fn admin_post_empty(&self, path: &str) -> anyhow::Result<serde_json::Value> {
+        let admin = self.admin()?;
+        admin.post_empty(path).await
+    }
+
     async fn admin_delete_with_body(
         &self,
         path: &str,
@@ -16852,6 +16857,663 @@ impl RustfsMcpServer {
         Self::admin_json_answer("KMS key description updated!", fields, &value)
     }
 
+    #[tool(
+        description = "Admin: show the active KMS configuration summary (backend name, cache settings, default key ID) with all secrets omitted. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_kms_get_config(&self) -> String {
+        let value = match self.admin_get("/rustfs/admin/v3/kms/config").await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to read the KMS configuration", e),
+        };
+        let fields = vec![
+            (
+                "Backend",
+                value
+                    .get("backend")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Cache",
+                Self::admin_bool_word(&value, "cache_enabled", "enabled", "disabled"),
+            ),
+            (
+                "Cache Max Keys",
+                Self::admin_number(&value, "cache_max_keys", "?"),
+            ),
+            (
+                "Cache TTL (seconds)",
+                Self::admin_number(&value, "cache_ttl_seconds", "?"),
+            ),
+            (
+                "Default Key ID",
+                value
+                    .get("default_key_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("none")
+                    .to_string(),
+            ),
+        ];
+        Self::admin_json_answer("KMS configuration retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: show the dynamic KMS service manager status (NotConfigured, Configured, Running, or Error), backend type, health check result, and redacted configuration summary. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_kms_service_status(&self) -> String {
+        let value = match self.admin_get("/rustfs/admin/v3/kms/service-status").await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to read the KMS service status", e),
+        };
+        let status = match value.get("status") {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(other) if !other.is_null() => other.to_string(),
+            _ => "?".to_string(),
+        };
+        let healthy = match value.get("healthy").and_then(|v| v.as_bool()) {
+            Some(true) => "healthy".to_string(),
+            Some(false) => "unhealthy".to_string(),
+            None => "not checked (service not running)".to_string(),
+        };
+        let fields = vec![
+            ("Service Status", status),
+            (
+                "Backend Type",
+                value
+                    .get("backend_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("none")
+                    .to_string(),
+            ),
+            ("Healthy", healthy),
+            (
+                "Default Key ID",
+                value
+                    .pointer("/config_summary/default_key_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("none")
+                    .to_string(),
+            ),
+        ];
+        Self::admin_json_answer("KMS service status retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: configure the KMS service backend (Local, VaultKV2, VaultTransit, or AWS), persist the configuration, and broadcast a reload to cluster peers. Secrets travel in this call and are never echoed back. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_kms_configure(
+        &self,
+        Parameters(req): Parameters<AdminKmsConfigureRequest>,
+    ) -> String {
+        self.kms_configure_request(
+            "/rustfs/admin/v3/kms/configure",
+            "KMS configuration applied!",
+            "Failed to configure the KMS service",
+            &req,
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Admin: reconfigure and restart the KMS service with updated settings (Local, VaultKV2, VaultTransit, or AWS), persist the configuration, and broadcast a reload to cluster peers. Leave vault_token empty to reuse existing stored Vault credentials. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_kms_reconfigure(
+        &self,
+        Parameters(req): Parameters<AdminKmsConfigureRequest>,
+    ) -> String {
+        self.kms_configure_request(
+            "/rustfs/admin/v3/kms/reconfigure",
+            "KMS service reconfigured!",
+            "Failed to reconfigure the KMS service",
+            &req,
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Admin: start the configured KMS service, or force-restart it when force=true and it is already running. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = false)
+    )]
+    pub async fn admin_kms_start(
+        &self,
+        Parameters(req): Parameters<AdminKmsStartRequest>,
+    ) -> String {
+        let body = serde_json::json!({ "force": req.force });
+        let value = match self.admin_post("/rustfs/admin/v3/kms/start", &body).await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to start the KMS service", e),
+        };
+        Self::kms_service_lifecycle_answer("KMS service start processed!", &value)
+    }
+
+    #[tool(
+        description = "Admin: stop the running KMS service. Required before running admin_kms_restore so restore cannot race the live key directory. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_kms_stop(&self) -> String {
+        let value = match self.admin_post_empty("/rustfs/admin/v3/kms/stop").await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to stop the KMS service", e),
+        };
+        Self::kms_service_lifecycle_answer("KMS service stop processed!", &value)
+    }
+
+    #[tool(
+        description = "Admin: reload the cluster-persisted KMS configuration on this node and broadcast a reload to cluster peers (also recovers a node whose KMS is in Error state). Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_kms_reload(&self) -> String {
+        let value = match self.admin_post_empty("/rustfs/admin/v3/kms/reload").await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to reload the KMS configuration", e),
+        };
+        Self::kms_service_lifecycle_answer("KMS configuration reload processed!", &value)
+    }
+
+    #[tool(
+        description = "Admin: clear the in-memory KMS metadata cache on this node so subsequent operations fetch fresh key metadata from the backend. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = false, idempotent_hint = true)
+    )]
+    pub async fn admin_kms_clear_cache(&self) -> String {
+        let value = match self
+            .admin_post_empty("/rustfs/admin/v3/kms/clear-cache")
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to clear the KMS cache", e),
+        };
+        let fields = vec![
+            (
+                "Status",
+                value
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Message",
+                value
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+        ];
+        Self::admin_json_answer("KMS cache cleared!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: start a cluster-wide bulk DEK rekey sweep that rewraps stored object data-key envelopes onto current master key versions (rewrites object metadata only; optional buckets list and prefix filter). Only one sweep can run at a time. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = false)
+    )]
+    pub async fn admin_kms_rekey_start(
+        &self,
+        Parameters(req): Parameters<AdminKmsRekeyStartRequest>,
+    ) -> String {
+        let mut body = serde_json::Map::new();
+        if let Some(buckets) = req.buckets {
+            body.insert("buckets".to_string(), serde_json::json!(buckets));
+        }
+        if let Some(prefix) = req.prefix {
+            body.insert("prefix".to_string(), serde_json::Value::String(prefix));
+        }
+        let value = match self
+            .admin_post(
+                "/rustfs/admin/v3/kms/keys/rekey",
+                &serde_json::Value::Object(body),
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to start the KMS rekey sweep", e),
+        };
+        Self::kms_rekey_answer("KMS rekey sweep started!", &value)
+    }
+
+    #[tool(
+        description = "Admin: show the progress and counters of the currently running or most recent KMS bulk DEK rekey sweep. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_kms_rekey_status(&self) -> String {
+        let value = match self
+            .admin_get("/rustfs/admin/v3/kms/keys/rekey/status")
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to read the KMS rekey status", e),
+        };
+        Self::kms_rekey_answer("KMS rekey status retrieved!", &value)
+    }
+
+    #[tool(
+        description = "Admin: cancel the currently running KMS bulk DEK rekey sweep. Already-rewrapped objects stay rewrapped; re-running the sweep later converges on the remainder. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_kms_rekey_cancel(&self) -> String {
+        let value = match self
+            .admin_post_empty("/rustfs/admin/v3/kms/keys/rekey/cancel")
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to cancel the KMS rekey sweep", e),
+        };
+        Self::kms_rekey_answer("KMS rekey cancellation requested!", &value)
+    }
+
+    #[tool(
+        description = "Admin: show the KMS backup/restore subsystem readiness (service status, backend responsibility, export support, backup root, backup KEK identifier/version, and target key directory; never returns KEK material). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_kms_backup_status(&self) -> String {
+        let value = match self.admin_get("/rustfs/admin/v3/kms/backup").await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to read the KMS backup status", e),
+        };
+        let fields = vec![
+            (
+                "Service Status",
+                value
+                    .get("service_status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Backend",
+                value
+                    .get("backend")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("none")
+                    .to_string(),
+            ),
+            (
+                "Export Supported",
+                Self::admin_bool_word(&value, "export_supported", "yes", "no"),
+            ),
+            (
+                "Backup KEK Configured",
+                Self::admin_bool_word(&value, "backup_kek_configured", "yes", "no"),
+            ),
+            (
+                "Backup KEK ID",
+                value
+                    .get("backup_kek_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("none")
+                    .to_string(),
+            ),
+            (
+                "Backup Root",
+                value
+                    .get("backup_root")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("none")
+                    .to_string(),
+            ),
+            (
+                "Target Key Dir",
+                value
+                    .get("target_key_dir")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("none")
+                    .to_string(),
+            ),
+            (
+                "Unavailable Reason",
+                value
+                    .get("unavailable_reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("none")
+                    .to_string(),
+            ),
+        ];
+        Self::admin_json_answer("KMS backup status retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: create a sealed server-side KMS backup bundle under the server's RUSTFS_KMS_BACKUP_DIR encrypted with the server's independent backup KEK (returns manifest identifiers only, never key material). Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = false, idempotent_hint = false)
+    )]
+    pub async fn admin_kms_backup_create(
+        &self,
+        Parameters(req): Parameters<AdminKmsBackupCreateRequest>,
+    ) -> String {
+        let mut body = serde_json::Map::new();
+        if let Some(backup_id) = req.backup_id.as_deref() {
+            if let Err(message) = validate_kms_bundle_name(backup_id) {
+                return Self::admin_error("Invalid KMS backup_id", anyhow::anyhow!(message));
+            }
+            body.insert(
+                "backup_id".to_string(),
+                serde_json::Value::String(backup_id.to_string()),
+            );
+        }
+        let value = match self
+            .admin_post(
+                "/rustfs/admin/v3/kms/backup",
+                &serde_json::Value::Object(body),
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to create the KMS backup bundle", e),
+        };
+        let fields = vec![
+            (
+                "Backup ID",
+                value
+                    .get("backup_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Snapshot Generation",
+                Self::admin_number(&value, "snapshot_generation", "?"),
+            ),
+            (
+                "Artifact Count",
+                Self::admin_number(&value, "artifact_count", "?"),
+            ),
+            (
+                "Manifest Digest",
+                value
+                    .get("manifest_digest")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Backup KEK ID",
+                value
+                    .get("backup_kek_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Sanitized Config Included",
+                Self::admin_bool_word(&value, "sanitized_config_included", "yes", "no"),
+            ),
+        ];
+        Self::admin_json_answer("KMS backup bundle created!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: run a zero-write preflight dry-run of a KMS restore for a named bundle under the server's RUSTFS_KMS_BACKUP_DIR, reporting blockers, conflicts, and config comparison. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = false, idempotent_hint = true)
+    )]
+    pub async fn admin_kms_restore_dry_run(
+        &self,
+        Parameters(req): Parameters<AdminKmsRestoreDryRunRequest>,
+    ) -> String {
+        if let Err(message) = validate_kms_bundle_name(&req.bundle) {
+            return Self::admin_error("Invalid KMS bundle name", anyhow::anyhow!(message));
+        }
+        let body = serde_json::json!({
+            "bundle": req.bundle,
+            "observed_generation": req.observed_generation,
+        });
+        let value = match self
+            .admin_post("/rustfs/admin/v3/kms/restore/dry-run", &body)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to dry-run KMS restore for bundle '{}'", req.bundle),
+                    e,
+                );
+            }
+        };
+        let blockers = value
+            .pointer("/report/blockers")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len().to_string())
+            .unwrap_or_else(|| "?".to_string());
+        let conflicts = value
+            .pointer("/report/conflicts")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len().to_string())
+            .unwrap_or_else(|| "?".to_string());
+        let config_identical = match value.pointer("/config_comparison/identical") {
+            Some(v) if v.as_bool() == Some(true) => "identical".to_string(),
+            Some(v) if v.as_bool() == Some(false) => "differs from running config".to_string(),
+            _ => "not available".to_string(),
+        };
+        let fields = vec![
+            ("Bundle", req.bundle),
+            (
+                "Manifest Backup ID",
+                value
+                    .pointer("/report/backup_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            ("Blockers", blockers),
+            ("Conflicts", conflicts),
+            ("Config Comparison", config_identical),
+        ];
+        Self::admin_json_answer("KMS restore dry-run completed!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: execute a KMS restore from a sealed server-side backup bundle. Requires the KMS service to be stopped first (admin_kms_stop) and both confirmations: confirm_backup_id matching the bundle manifest and explicit confirm_conflict_policy (\"fail\" or \"restore-into-empty-target\"). Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = false)
+    )]
+    pub async fn admin_kms_restore(
+        &self,
+        Parameters(req): Parameters<AdminKmsRestoreRequest>,
+    ) -> String {
+        if let Err(message) = validate_kms_bundle_name(&req.bundle) {
+            return Self::admin_error("Invalid KMS bundle name", anyhow::anyhow!(message));
+        }
+        if req.confirm_backup_id.trim().is_empty() {
+            return Self::admin_error(
+                "Missing restore confirmation",
+                anyhow::anyhow!(
+                    "confirm_backup_id is required and must match the bundle manifest's backup_id from admin_kms_restore_dry_run"
+                ),
+            );
+        }
+        let policy = match kms_filter(
+            "confirm_conflict_policy",
+            &req.confirm_conflict_policy,
+            &KMS_RESTORE_CONFLICT_POLICIES,
+        ) {
+            Ok(policy) => policy,
+            Err(message) => {
+                return Self::admin_error(
+                    "Invalid KMS restore conflict policy",
+                    anyhow::anyhow!(message),
+                );
+            }
+        };
+        let body = serde_json::json!({
+            "bundle": req.bundle,
+            "observed_generation": req.observed_generation,
+            "confirm_backup_id": req.confirm_backup_id,
+            "confirm_conflict_policy": policy,
+        });
+        let value = match self.admin_post("/rustfs/admin/v3/kms/restore", &body).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to restore KMS bundle '{}'", req.bundle),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Bundle", req.bundle),
+            (
+                "Backup ID",
+                value
+                    .get("backup_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&req.confirm_backup_id)
+                    .to_string(),
+            ),
+            (
+                "Snapshot Generation",
+                Self::admin_number(&value, "snapshot_generation", "?"),
+            ),
+            ("Conflict Policy", policy),
+        ];
+        Self::admin_json_answer("KMS restore completed!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: abort and roll back an interrupted KMS restore by confirming the server's configured target_key_dir (from admin_kms_backup_status). Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_kms_restore_abort(
+        &self,
+        Parameters(req): Parameters<AdminKmsRestoreAbortRequest>,
+    ) -> String {
+        if req.confirm_target_key_dir.trim().is_empty() {
+            return Self::admin_error(
+                "Missing restore abort confirmation",
+                anyhow::anyhow!(
+                    "confirm_target_key_dir is required and must match the target_key_dir reported by admin_kms_backup_status"
+                ),
+            );
+        }
+        let body = serde_json::json!({
+            "confirm_target_key_dir": req.confirm_target_key_dir,
+        });
+        let value = match self
+            .admin_post("/rustfs/admin/v3/kms/restore/abort", &body)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to abort the interrupted KMS restore", e),
+        };
+        let fields = vec![
+            (
+                "Target Key Dir",
+                value
+                    .get("target_key_dir")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&req.confirm_target_key_dir)
+                    .to_string(),
+            ),
+            (
+                "Aborted",
+                Self::admin_bool_word(&value, "aborted", "yes", "no"),
+            ),
+        ];
+        Self::admin_json_answer("KMS restore abort processed!", fields, &value)
+    }
+
+    async fn kms_configure_request(
+        &self,
+        path: &str,
+        title: &str,
+        error_label: &str,
+        req: &AdminKmsConfigureRequest,
+    ) -> String {
+        let body = match build_kms_configure_body(req) {
+            Ok(body) => body,
+            Err(message) => {
+                return Self::admin_error(
+                    "Invalid KMS configuration request",
+                    anyhow::anyhow!(message),
+                );
+            }
+        };
+        let value = match self.admin_post(path, &body).await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error(error_label, e),
+        };
+        Self::kms_service_lifecycle_answer(title, &value)
+    }
+
+    fn kms_service_lifecycle_answer(title: &str, value: &serde_json::Value) -> String {
+        if value.get("success").and_then(serde_json::Value::as_bool) == Some(false) {
+            let message = value
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("The backend reported a failure without a message.");
+            return Self::admin_error("KMS operation failed", anyhow::anyhow!("{message}"));
+        }
+        let status = match value.get("status") {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(other) if !other.is_null() => other.to_string(),
+            _ => "?".to_string(),
+        };
+        let fields = vec![
+            (
+                "Success",
+                Self::admin_bool_word(value, "success", "yes", "no"),
+            ),
+            ("Service Status", status),
+            (
+                "Message",
+                value
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+        ];
+        Self::admin_json_answer(title, fields, value)
+    }
+
+    fn kms_rekey_answer(title: &str, value: &serde_json::Value) -> String {
+        let buckets = value
+            .get("buckets")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len().to_string())
+            .unwrap_or_else(|| "?".to_string());
+        let fields = vec![
+            (
+                "Job ID",
+                value
+                    .get("job_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "State",
+                value
+                    .get("state")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            ("Buckets", buckets),
+            (
+                "Current Bucket",
+                value
+                    .get("current_bucket")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("none")
+                    .to_string(),
+            ),
+            ("Scanned", Self::admin_number(value, "scanned", "?")),
+            ("Rewrapped", Self::admin_number(value, "rewrapped", "?")),
+            (
+                "Already Current",
+                Self::admin_number(value, "already_current", "?"),
+            ),
+            (
+                "Not Applicable",
+                Self::admin_number(value, "not_applicable", "?"),
+            ),
+            ("Failed", Self::admin_number(value, "failed", "?")),
+        ];
+        Self::admin_json_answer(title, fields, value)
+    }
+
     /// POST one `{key_id}` body to a key-state route and render the common
     /// `{success, message, key_id, key_metadata}` answer: cancel-deletion,
     /// enable, disable, and rotate differ only in their route and wording.
@@ -17059,6 +17721,363 @@ const KMS_KEY_USAGE_FILTERS: [&str; 2] = ["EncryptDecrypt", "SignVerify"];
 
 /// Data key specifications `admin_kms_generate_data_key` accepts.
 const KMS_KEY_SPEC_FILTERS: [&str; 3] = ["Aes256", "Aes128", "ChaCha20"];
+
+/// Conflict policies `admin_kms_restore` accepts.
+const KMS_RESTORE_CONFLICT_POLICIES: [&str; 2] = ["fail", "restore-into-empty-target"];
+
+/// Validate a single-component KMS backup bundle name, mirroring RustFS's
+/// server-side `validated_bundle_name` check so traversal attempts are
+/// rejected before signing a request.
+fn validate_kms_bundle_name(name: &str) -> Result<&str, String> {
+    if name.is_empty() {
+        return Err("bundle name must not be empty".to_string());
+    }
+    if name.len() > 128 {
+        return Err("bundle name must be at most 128 characters".to_string());
+    }
+    if name == "." || name == ".." || name.starts_with('.') {
+        return Err(format!(
+            "invalid bundle name '{name}': must not be '.' or '..' or start with '.'"
+        ));
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+    {
+        return Err(format!(
+            "invalid bundle name '{name}': expected a single name of [A-Za-z0-9._-] with no path separators"
+        ));
+    }
+    Ok(name)
+}
+
+/// Assemble the Vault `auth_method` JSON object matching RustFS's
+/// `StrictVaultAuthMethod` enum (`#[serde(deny_unknown_fields)]`).
+fn build_vault_auth_method(req: &AdminKmsConfigureRequest) -> Result<serde_json::Value, String> {
+    let raw_kind = req.auth_method_type.as_deref().unwrap_or("token");
+    match kms_canonical(raw_kind).as_str() {
+        "token" => {
+            let token = req.vault_token.clone().unwrap_or_default();
+            Ok(serde_json::json!({ "Token": { "token": token } }))
+        }
+        "approle" => {
+            let role_id = req
+                .vault_role_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "vault_role_id is required when auth_method_type is approle".to_string()
+                })?;
+            let secret_id = req.vault_secret_id.clone().unwrap_or_default();
+            let secret_id_file = req
+                .vault_secret_id_file
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if secret_id.trim().is_empty() && secret_id_file.is_none() {
+                return Err(
+                    "vault_secret_id or vault_secret_id_file is required when auth_method_type is approle"
+                        .to_string(),
+                );
+            }
+            let mut inner = serde_json::Map::new();
+            inner.insert(
+                "role_id".into(),
+                serde_json::Value::String(role_id.to_string()),
+            );
+            inner.insert("secret_id".into(), serde_json::Value::String(secret_id));
+            if let Some(file) = secret_id_file {
+                inner.insert(
+                    "secret_id_file".into(),
+                    serde_json::Value::String(file.to_string()),
+                );
+            }
+            if let Some(mount) = req
+                .vault_auth_mount
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                inner.insert("mount".into(), serde_json::Value::String(mount.to_string()));
+            }
+            if let Some(window) = req.vault_refresh_safety_window_secs {
+                inner.insert(
+                    "refresh_safety_window_secs".into(),
+                    serde_json::json!(window),
+                );
+            }
+            Ok(serde_json::json!({ "AppRole": inner }))
+        }
+        "kubernetes" => {
+            let role = req
+                .vault_kubernetes_role
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "vault_kubernetes_role is required when auth_method_type is kubernetes"
+                        .to_string()
+                })?;
+            let mut inner = serde_json::Map::new();
+            inner.insert("role".into(), serde_json::Value::String(role.to_string()));
+            if let Some(mount) = req
+                .vault_auth_mount
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                inner.insert("mount".into(), serde_json::Value::String(mount.to_string()));
+            }
+            if let Some(jwt_path) = req
+                .vault_kubernetes_jwt_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                inner.insert(
+                    "jwt_path".into(),
+                    serde_json::Value::String(jwt_path.to_string()),
+                );
+            }
+            if let Some(window) = req.vault_refresh_safety_window_secs {
+                inner.insert(
+                    "refresh_safety_window_secs".into(),
+                    serde_json::json!(window),
+                );
+            }
+            Ok(serde_json::json!({ "Kubernetes": inner }))
+        }
+        "tokenfile" => {
+            let path = req
+                .vault_token_file_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "vault_token_file_path is required when auth_method_type is token-file"
+                        .to_string()
+                })?;
+            let mut inner = serde_json::Map::new();
+            inner.insert("path".into(), serde_json::Value::String(path.to_string()));
+            if let Some(poll) = req.vault_token_poll_interval_secs {
+                inner.insert("poll_interval_secs".into(), serde_json::json!(poll));
+            }
+            if let Some(window) = req.vault_refresh_safety_window_secs {
+                inner.insert(
+                    "refresh_safety_window_secs".into(),
+                    serde_json::json!(window),
+                );
+            }
+            Ok(serde_json::json!({ "TokenFile": inner }))
+        }
+        _ => Err(format!(
+            "unsupported Vault auth_method_type '{raw_kind}': expected token, approle, kubernetes, or token-file"
+        )),
+    }
+}
+
+/// Build the strict tagged JSON body matching RustFS's `ConfigureKmsRequest`
+/// (`#[serde(tag = "backend_type")]` with `#[serde(deny_unknown_fields)]` on
+/// every backend variant).
+fn build_kms_configure_body(req: &AdminKmsConfigureRequest) -> Result<serde_json::Value, String> {
+    let mut map = serde_json::Map::new();
+    let backend = kms_canonical(&req.backend_type);
+    match backend.as_str() {
+        "local" => {
+            let key_dir = req
+                .key_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "key_dir is required for the Local KMS backend".to_string())?;
+            map.insert(
+                "backend_type".into(),
+                serde_json::Value::String("Local".into()),
+            );
+            map.insert(
+                "key_dir".into(),
+                serde_json::Value::String(key_dir.to_string()),
+            );
+            if let Some(master_key) = &req.master_key {
+                map.insert(
+                    "master_key".into(),
+                    serde_json::Value::String(master_key.clone()),
+                );
+            }
+            if let Some(file_permissions) = req.file_permissions {
+                map.insert(
+                    "file_permissions".into(),
+                    serde_json::json!(file_permissions),
+                );
+            }
+        }
+        "vaultkv2" | "vault" => {
+            let address = req
+                .address
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "address is required for the VaultKV2 KMS backend".to_string())?;
+            let auth_method = build_vault_auth_method(req)?;
+            map.insert(
+                "backend_type".into(),
+                serde_json::Value::String("VaultKV2".into()),
+            );
+            map.insert(
+                "address".into(),
+                serde_json::Value::String(address.to_string()),
+            );
+            map.insert("auth_method".into(), auth_method);
+            if let Some(ns) = &req.namespace {
+                map.insert("namespace".into(), serde_json::Value::String(ns.clone()));
+            }
+            if let Some(mount_path) = &req.mount_path {
+                map.insert(
+                    "mount_path".into(),
+                    serde_json::Value::String(mount_path.clone()),
+                );
+            }
+            if let Some(kv_mount) = &req.kv_mount {
+                map.insert(
+                    "kv_mount".into(),
+                    serde_json::Value::String(kv_mount.clone()),
+                );
+            }
+            if let Some(key_path_prefix) = &req.key_path_prefix {
+                map.insert(
+                    "key_path_prefix".into(),
+                    serde_json::Value::String(key_path_prefix.clone()),
+                );
+            }
+            insert_vault_tls_fields(&mut map, req);
+        }
+        "vaulttransit" => {
+            let address = req
+                .address
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "address is required for the VaultTransit KMS backend".to_string()
+                })?;
+            let auth_method = build_vault_auth_method(req)?;
+            map.insert(
+                "backend_type".into(),
+                serde_json::Value::String("VaultTransit".into()),
+            );
+            map.insert(
+                "address".into(),
+                serde_json::Value::String(address.to_string()),
+            );
+            map.insert("auth_method".into(), auth_method);
+            if let Some(ns) = &req.namespace {
+                map.insert("namespace".into(), serde_json::Value::String(ns.clone()));
+            }
+            if let Some(mount_path) = &req.mount_path {
+                map.insert(
+                    "mount_path".into(),
+                    serde_json::Value::String(mount_path.clone()),
+                );
+            }
+            insert_vault_tls_fields(&mut map, req);
+        }
+        "aws" | "awskms" => {
+            let region = req
+                .region
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "region is required for the AWS KMS backend".to_string())?;
+            map.insert(
+                "backend_type".into(),
+                serde_json::Value::String("AWS".into()),
+            );
+            map.insert(
+                "region".into(),
+                serde_json::Value::String(region.to_string()),
+            );
+            if let Some(endpoint_url) = &req.endpoint_url {
+                map.insert(
+                    "endpoint_url".into(),
+                    serde_json::Value::String(endpoint_url.clone()),
+                );
+            }
+        }
+        "static" => {
+            return Err(
+                "Static KMS cannot be configured through the admin API; set RUSTFS_KMS_STATIC_SECRET_KEY or RUSTFS_KMS_STATIC_SECRET_KEY_FILE on each server instead"
+                    .to_string(),
+            );
+        }
+        _ => {
+            return Err(format!(
+                "unsupported KMS backend_type '{}': expected Local, VaultKV2, VaultTransit, or AWS",
+                req.backend_type
+            ));
+        }
+    }
+
+    if let Some(default_key_id) = &req.default_key_id {
+        map.insert(
+            "default_key_id".into(),
+            serde_json::Value::String(default_key_id.clone()),
+        );
+    }
+    if let Some(timeout_seconds) = req.timeout_seconds {
+        map.insert("timeout_seconds".into(), serde_json::json!(timeout_seconds));
+    }
+    if let Some(retry_attempts) = req.retry_attempts {
+        map.insert("retry_attempts".into(), serde_json::json!(retry_attempts));
+    }
+    if let Some(enable_cache) = req.enable_cache {
+        map.insert("enable_cache".into(), serde_json::json!(enable_cache));
+    }
+    if let Some(max_cached_keys) = req.max_cached_keys {
+        map.insert("max_cached_keys".into(), serde_json::json!(max_cached_keys));
+    }
+    if let Some(cache_ttl_seconds) = req.cache_ttl_seconds {
+        map.insert(
+            "cache_ttl_seconds".into(),
+            serde_json::json!(cache_ttl_seconds),
+        );
+    }
+    if let Some(allow_insecure_dev_defaults) = req.allow_insecure_dev_defaults {
+        map.insert(
+            "allow_insecure_dev_defaults".into(),
+            serde_json::json!(allow_insecure_dev_defaults),
+        );
+    }
+
+    Ok(serde_json::Value::Object(map))
+}
+
+fn insert_vault_tls_fields(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    req: &AdminKmsConfigureRequest,
+) {
+    if let Some(skip_tls_verify) = req.skip_tls_verify {
+        map.insert("skip_tls_verify".into(), serde_json::json!(skip_tls_verify));
+    }
+    if let Some(ca_cert_path) = &req.ca_cert_path {
+        map.insert(
+            "ca_cert_path".into(),
+            serde_json::Value::String(ca_cert_path.clone()),
+        );
+    }
+    if let Some(client_cert_path) = &req.client_cert_path {
+        map.insert(
+            "client_cert_path".into(),
+            serde_json::Value::String(client_cert_path.clone()),
+        );
+    }
+    if let Some(client_key_path) = &req.client_key_path {
+        map.insert(
+            "client_key_path".into(),
+            serde_json::Value::String(client_key_path.clone()),
+        );
+    }
+}
 
 /// Fold a filter value the way the admin API does before comparing: casing
 /// and the `_`/`-` separators its spellings never carry do not change which
@@ -17535,7 +18554,7 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 258);
+        assert_eq!(router.list_all().len(), 274);
 
         // The credential-minting tools are not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
@@ -17576,10 +18595,14 @@ mod tests {
             "admin_list_notification_arns",
             "admin_list_tiers",
             "admin_kms_status",
+            "admin_kms_get_config",
+            "admin_kms_service_status",
             "admin_kms_describe_key",
             "admin_kms_key_status",
             "admin_list_kms_keys",
             "admin_get_kms_key",
+            "admin_kms_rekey_status",
+            "admin_kms_backup_status",
             "admin_tier_stats",
             "admin_replication_metrics",
             "admin_replication_diff",
@@ -18677,6 +19700,465 @@ mod tests {
                 "force_immediate": null,
                 "confirm_key_id": null,
             })
+        );
+    }
+
+    #[test]
+    fn test_admin_kms_configure_request_debug_redacts_secrets() {
+        let req = AdminKmsConfigureRequest {
+            backend_type: "VaultKV2".into(),
+            key_dir: None,
+            master_key: Some("super-secret-master-key".into()),
+            file_permissions: None,
+            address: Some("https://vault.example.com:8200".into()),
+            auth_method_type: Some("token".into()),
+            vault_token: Some("hvs.super-secret-token".into()),
+            vault_role_id: Some("role-123".into()),
+            vault_secret_id: Some("super-secret-id".into()),
+            vault_secret_id_file: None,
+            vault_auth_mount: None,
+            vault_kubernetes_role: None,
+            vault_kubernetes_jwt_path: None,
+            vault_token_file_path: None,
+            vault_token_poll_interval_secs: None,
+            vault_refresh_safety_window_secs: None,
+            namespace: None,
+            mount_path: None,
+            kv_mount: None,
+            key_path_prefix: None,
+            skip_tls_verify: None,
+            ca_cert_path: None,
+            client_cert_path: None,
+            client_key_path: None,
+            region: None,
+            endpoint_url: None,
+            default_key_id: None,
+            timeout_seconds: None,
+            retry_attempts: None,
+            enable_cache: None,
+            max_cached_keys: None,
+            cache_ttl_seconds: None,
+            allow_insecure_dev_defaults: None,
+        };
+        let rendered = format!("{req:?}");
+        assert!(!rendered.contains("super-secret-master-key"), "{rendered}");
+        assert!(!rendered.contains("hvs.super-secret-token"), "{rendered}");
+        assert!(!rendered.contains("super-secret-id"), "{rendered}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+        assert!(
+            rendered.contains("https://vault.example.com:8200"),
+            "{rendered}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_kms_config_and_service_lifecycle_tools() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|req| match (req.method.as_str(), req.target.as_str()) {
+            ("GET", "/rustfs/admin/v3/kms/config") => Answer::ok(
+                r#"{"backend":"vault-transit","cache_enabled":true,"cache_max_keys":1000,"cache_ttl_seconds":300,"default_key_id":"prod-key"}"#,
+            ),
+            ("GET", "/rustfs/admin/v3/kms/service-status") => Answer::ok(
+                r#"{"status":"Running","backend_type":"VaultTransit","healthy":true,"config_summary":{"default_key_id":"prod-key"}}"#,
+            ),
+            ("POST", "/rustfs/admin/v3/kms/configure") => Answer::ok(
+                r#"{"success":true,"message":"KMS configured successfully","status":"Configured"}"#,
+            ),
+            ("POST", "/rustfs/admin/v3/kms/reconfigure") => Answer::ok(
+                r#"{"success":true,"message":"KMS reconfigured and restarted successfully","status":"Running"}"#,
+            ),
+            ("POST", "/rustfs/admin/v3/kms/start") => Answer::ok(
+                r#"{"success":true,"message":"KMS service restarted successfully","status":"Running"}"#,
+            ),
+            ("POST", "/rustfs/admin/v3/kms/stop") => Answer::ok(
+                r#"{"success":true,"message":"KMS service stopped successfully","status":"Configured"}"#,
+            ),
+            ("POST", "/rustfs/admin/v3/kms/reload") => Answer::ok(
+                r#"{"success":true,"message":"Persisted KMS configuration reloaded successfully","status":"Running"}"#,
+            ),
+            ("POST", "/rustfs/admin/v3/kms/clear-cache") => {
+                Answer::ok(r#"{"status":"success","message":"cache cleared successfully"}"#)
+            }
+            _ => Answer::error(404, "NotFound", "unexpected"),
+        });
+        let server = admin_server(&endpoint).await;
+
+        let config_out = server.admin_kms_get_config().await;
+        assert!(
+            config_out.contains("KMS configuration retrieved!"),
+            "{config_out}"
+        );
+        assert!(
+            config_out.contains("**Backend:** vault-transit"),
+            "{config_out}"
+        );
+        assert!(
+            config_out.contains("**Default Key ID:** prod-key"),
+            "{config_out}"
+        );
+
+        let status_out = server.admin_kms_service_status().await;
+        assert!(
+            status_out.contains("KMS service status retrieved!"),
+            "{status_out}"
+        );
+        assert!(
+            status_out.contains("**Service Status:** Running"),
+            "{status_out}"
+        );
+        assert!(status_out.contains("**Healthy:** healthy"), "{status_out}");
+
+        // Static backend is refused locally without sending a request.
+        let static_req: AdminKmsConfigureRequest = serde_json::from_value(serde_json::json!({
+            "backend_type": "static"
+        }))
+        .unwrap();
+        let static_out = server.admin_kms_configure(Parameters(static_req)).await;
+        assert!(
+            static_out.contains("RUSTFS_KMS_STATIC_SECRET_KEY"),
+            "{static_out}"
+        );
+
+        let failure = RustfsMcpServer::kms_service_lifecycle_answer(
+            "KMS configuration reload processed!",
+            &serde_json::json!({"success": false, "message": "failed to persist configuration"}),
+        );
+        assert!(failure.contains("KMS operation failed"), "{failure}");
+        assert!(
+            failure.contains("failed to persist configuration"),
+            "{failure}"
+        );
+        assert!(
+            !failure.contains("KMS configuration reload processed!"),
+            "{failure}"
+        );
+
+        // Configure VaultTransit with AppRole auth.
+        let configure_req: AdminKmsConfigureRequest = serde_json::from_value(serde_json::json!({
+            "backend_type": "vault-transit",
+            "address": "https://vault.example.com:8200",
+            "auth_method_type": "approle",
+            "vault_role_id": "role-abc",
+            "vault_secret_id": "secret-xyz",
+            "vault_auth_mount": "approle",
+            "mount_path": "transit",
+            "default_key_id": "prod-key",
+            "enable_cache": true
+        }))
+        .unwrap();
+        let cfg_out = server.admin_kms_configure(Parameters(configure_req)).await;
+        assert!(cfg_out.contains("KMS configuration applied!"), "{cfg_out}");
+
+        // Reconfigure AWS backend.
+        let reconfigure_req: AdminKmsConfigureRequest = serde_json::from_value(serde_json::json!({
+            "backend_type": "aws",
+            "region": "us-west-2",
+            "default_key_id": "arn:aws:kms:us-west-2:111122223333:key/abc"
+        }))
+        .unwrap();
+        let recfg_out = server
+            .admin_kms_reconfigure(Parameters(reconfigure_req))
+            .await;
+        assert!(
+            recfg_out.contains("KMS service reconfigured!"),
+            "{recfg_out}"
+        );
+
+        let start_out = server
+            .admin_kms_start(Parameters(AdminKmsStartRequest { force: Some(true) }))
+            .await;
+        assert!(
+            start_out.contains("KMS service start processed!"),
+            "{start_out}"
+        );
+
+        let stop_out = server.admin_kms_stop().await;
+        assert!(
+            stop_out.contains("KMS service stop processed!"),
+            "{stop_out}"
+        );
+
+        let reload_out = server.admin_kms_reload().await;
+        assert!(
+            reload_out.contains("KMS configuration reload processed!"),
+            "{reload_out}"
+        );
+
+        let cache_out = server.admin_kms_clear_cache().await;
+        assert!(cache_out.contains("KMS cache cleared!"), "{cache_out}");
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 8);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].target, "/rustfs/admin/v3/kms/config");
+        assert_eq!(requests[1].method, "GET");
+        assert_eq!(requests[1].target, "/rustfs/admin/v3/kms/service-status");
+        assert_eq!(requests[2].method, "POST");
+        assert_eq!(requests[2].target, "/rustfs/admin/v3/kms/configure");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&requests[2].body).unwrap(),
+            serde_json::json!({
+                "backend_type": "VaultTransit",
+                "address": "https://vault.example.com:8200",
+                "auth_method": {
+                    "AppRole": {
+                        "role_id": "role-abc",
+                        "secret_id": "secret-xyz",
+                        "mount": "approle"
+                    }
+                },
+                "mount_path": "transit",
+                "default_key_id": "prod-key",
+                "enable_cache": true
+            })
+        );
+        assert_eq!(requests[3].method, "POST");
+        assert_eq!(requests[3].target, "/rustfs/admin/v3/kms/reconfigure");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&requests[3].body).unwrap(),
+            serde_json::json!({
+                "backend_type": "AWS",
+                "region": "us-west-2",
+                "default_key_id": "arn:aws:kms:us-west-2:111122223333:key/abc"
+            })
+        );
+        assert_eq!(requests[4].method, "POST");
+        assert_eq!(requests[4].target, "/rustfs/admin/v3/kms/start");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&requests[4].body).unwrap(),
+            serde_json::json!({ "force": true })
+        );
+        assert_eq!(requests[5].method, "POST");
+        assert_eq!(requests[5].target, "/rustfs/admin/v3/kms/stop");
+        assert!(requests[5].body.is_empty());
+        assert_eq!(requests[6].method, "POST");
+        assert_eq!(requests[6].target, "/rustfs/admin/v3/kms/reload");
+        assert!(requests[6].body.is_empty());
+        assert_eq!(requests[7].method, "POST");
+        assert_eq!(requests[7].target, "/rustfs/admin/v3/kms/clear-cache");
+        assert!(requests[7].body.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_kms_rekey_tools() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|req| match (req.method.as_str(), req.target.as_str()) {
+            ("POST", "/rustfs/admin/v3/kms/keys/rekey") => Answer::ok(
+                r#"{"job_id":"job-1","state":"running","buckets":["a","b"],"current_bucket":"a","scanned":0,"rewrapped":0,"already_current":0,"not_applicable":0,"failed":0}"#,
+            ),
+            ("GET", "/rustfs/admin/v3/kms/keys/rekey/status") => Answer::ok(
+                r#"{"job_id":"job-1","state":"running","buckets":["a","b"],"current_bucket":"b","scanned":12,"rewrapped":9,"already_current":2,"not_applicable":1,"failed":0}"#,
+            ),
+            ("POST", "/rustfs/admin/v3/kms/keys/rekey/cancel") => Answer::ok(
+                r#"{"job_id":"job-1","state":"cancelled","buckets":["a","b"],"current_bucket":null,"scanned":12,"rewrapped":9,"already_current":2,"not_applicable":1,"failed":0}"#,
+            ),
+            _ => Answer::error(404, "NotFound", "unexpected"),
+        });
+        let server = admin_server(&endpoint).await;
+
+        let start_out = server
+            .admin_kms_rekey_start(Parameters(AdminKmsRekeyStartRequest {
+                buckets: Some(vec!["a".into(), "b".into()]),
+                prefix: Some("photos/".into()),
+            }))
+            .await;
+        assert!(
+            start_out.contains("KMS rekey sweep started!"),
+            "{start_out}"
+        );
+        assert!(start_out.contains("**Job ID:** job-1"), "{start_out}");
+
+        let status_out = server.admin_kms_rekey_status().await;
+        assert!(
+            status_out.contains("KMS rekey status retrieved!"),
+            "{status_out}"
+        );
+        assert!(status_out.contains("**Rewrapped:** 9"), "{status_out}");
+
+        let cancel_out = server.admin_kms_rekey_cancel().await;
+        assert!(
+            cancel_out.contains("KMS rekey cancellation requested!"),
+            "{cancel_out}"
+        );
+        assert!(cancel_out.contains("**State:** cancelled"), "{cancel_out}");
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].target, "/rustfs/admin/v3/kms/keys/rekey");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&requests[0].body).unwrap(),
+            serde_json::json!({ "buckets": ["a", "b"], "prefix": "photos/" })
+        );
+        assert_eq!(requests[1].method, "GET");
+        assert_eq!(requests[1].target, "/rustfs/admin/v3/kms/keys/rekey/status");
+        assert_eq!(requests[2].method, "POST");
+        assert_eq!(requests[2].target, "/rustfs/admin/v3/kms/keys/rekey/cancel");
+        assert!(requests[2].body.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_kms_backup_and_restore_tools() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|req| match (req.method.as_str(), req.target.as_str()) {
+            ("GET", "/rustfs/admin/v3/kms/backup") => Answer::ok(
+                r#"{"service_status":"Running","backend":"local","responsibility":"full-material","export_supported":true,"deployment_identity":"dep-1","backup_root":"/var/backups/kms","backup_kek_configured":true,"backup_kek_id":"kek-1","backup_kek_version":1,"target_key_dir":"/var/lib/rustfs/kms"}"#,
+            ),
+            ("POST", "/rustfs/admin/v3/kms/backup") => Answer::ok(
+                r#"{"backup_id":"drill-001","snapshot_generation":1700000000,"deployment_identity":"dep-1","artifact_count":3,"manifest_digest":"deadbeef","backup_kek_id":"kek-1","backup_kek_version":1,"sanitized_config_included":true}"#,
+            ),
+            ("POST", "/rustfs/admin/v3/kms/restore/dry-run") => Answer::ok(
+                r#"{"report":{"backup_id":"drill-001","blockers":[],"conflicts":[]},"config_comparison":{"identical":true}}"#,
+            ),
+            ("POST", "/rustfs/admin/v3/kms/restore") => Answer::ok(
+                r#"{"backup_id":"drill-001","snapshot_generation":1700000000,"restored_keys":2}"#,
+            ),
+            ("POST", "/rustfs/admin/v3/kms/restore/abort") => {
+                Answer::ok(r#"{"target_key_dir":"/var/lib/rustfs/kms","aborted":true}"#)
+            }
+            _ => Answer::error(404, "NotFound", "unexpected"),
+        });
+        let server = admin_server(&endpoint).await;
+
+        // Path traversal bundle names and invalid policies are rejected locally.
+        let bad_backup = server
+            .admin_kms_backup_create(Parameters(AdminKmsBackupCreateRequest {
+                backup_id: Some("../escape".into()),
+            }))
+            .await;
+        assert!(bad_backup.contains("Invalid KMS backup_id"), "{bad_backup}");
+
+        let bad_dry = server
+            .admin_kms_restore_dry_run(Parameters(AdminKmsRestoreDryRunRequest {
+                bundle: "../../etc".into(),
+                observed_generation: None,
+            }))
+            .await;
+        assert!(bad_dry.contains("Invalid KMS bundle name"), "{bad_dry}");
+
+        let bad_policy = server
+            .admin_kms_restore(Parameters(AdminKmsRestoreRequest {
+                bundle: "drill-001".into(),
+                observed_generation: None,
+                confirm_backup_id: "drill-001".into(),
+                confirm_conflict_policy: "overwrite".into(),
+            }))
+            .await;
+        assert!(
+            bad_policy.contains("Invalid KMS restore conflict policy"),
+            "{bad_policy}"
+        );
+
+        let bad_abort = server
+            .admin_kms_restore_abort(Parameters(AdminKmsRestoreAbortRequest {
+                confirm_target_key_dir: "   ".into(),
+            }))
+            .await;
+        assert!(
+            bad_abort.contains("Missing restore abort confirmation"),
+            "{bad_abort}"
+        );
+        assert!(
+            endpoint.requests().is_empty(),
+            "local validations must not send requests"
+        );
+
+        // Happy-path calls.
+        let status_out = server.admin_kms_backup_status().await;
+        assert!(
+            status_out.contains("KMS backup status retrieved!"),
+            "{status_out}"
+        );
+        assert!(
+            status_out.contains("**Export Supported:** yes"),
+            "{status_out}"
+        );
+
+        let create_out = server
+            .admin_kms_backup_create(Parameters(AdminKmsBackupCreateRequest {
+                backup_id: Some("drill-001".into()),
+            }))
+            .await;
+        assert!(
+            create_out.contains("KMS backup bundle created!"),
+            "{create_out}"
+        );
+        assert!(
+            create_out.contains("**Backup ID:** drill-001"),
+            "{create_out}"
+        );
+
+        let dry_out = server
+            .admin_kms_restore_dry_run(Parameters(AdminKmsRestoreDryRunRequest {
+                bundle: "drill-001".into(),
+                observed_generation: Some(1699999999),
+            }))
+            .await;
+        assert!(
+            dry_out.contains("KMS restore dry-run completed!"),
+            "{dry_out}"
+        );
+        assert!(dry_out.contains("**Blockers:** 0"), "{dry_out}");
+
+        let restore_out = server
+            .admin_kms_restore(Parameters(AdminKmsRestoreRequest {
+                bundle: "drill-001".into(),
+                observed_generation: Some(1699999999),
+                confirm_backup_id: "drill-001".into(),
+                confirm_conflict_policy: "restore-into-empty-target".into(),
+            }))
+            .await;
+        assert!(
+            restore_out.contains("KMS restore completed!"),
+            "{restore_out}"
+        );
+
+        let abort_out = server
+            .admin_kms_restore_abort(Parameters(AdminKmsRestoreAbortRequest {
+                confirm_target_key_dir: "/var/lib/rustfs/kms".into(),
+            }))
+            .await;
+        assert!(
+            abort_out.contains("KMS restore abort processed!"),
+            "{abort_out}"
+        );
+        assert!(abort_out.contains("**Aborted:** yes"), "{abort_out}");
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 5);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].target, "/rustfs/admin/v3/kms/backup");
+        assert_eq!(requests[1].method, "POST");
+        assert_eq!(requests[1].target, "/rustfs/admin/v3/kms/backup");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&requests[1].body).unwrap(),
+            serde_json::json!({ "backup_id": "drill-001" })
+        );
+        assert_eq!(requests[2].method, "POST");
+        assert_eq!(requests[2].target, "/rustfs/admin/v3/kms/restore/dry-run");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&requests[2].body).unwrap(),
+            serde_json::json!({ "bundle": "drill-001", "observed_generation": 1699999999 })
+        );
+        assert_eq!(requests[3].method, "POST");
+        assert_eq!(requests[3].target, "/rustfs/admin/v3/kms/restore");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&requests[3].body).unwrap(),
+            serde_json::json!({
+                "bundle": "drill-001",
+                "observed_generation": 1699999999,
+                "confirm_backup_id": "drill-001",
+                "confirm_conflict_policy": "restore-into-empty-target"
+            })
+        );
+        assert_eq!(requests[4].method, "POST");
+        assert_eq!(requests[4].target, "/rustfs/admin/v3/kms/restore/abort");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&requests[4].body).unwrap(),
+            serde_json::json!({ "confirm_target_key_dir": "/var/lib/rustfs/kms" })
         );
     }
 
