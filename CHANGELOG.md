@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Added
+
+- `list_multipart_uploads`, `list_objects_v1`, and `list_object_versions` accept `encoding_type: "url"`. Decode key names, common prefixes, and next key markers when the backend declares URL encoding; upload IDs and version IDs stay unchanged. ([#125](https://github.com/rustfs/mcp/pull/125), [#126](https://github.com/rustfs/mcp/pull/126))
+- `copy_object` accepts a checksum algorithm override and reports backend digests. HEAD reports additional algorithms, including MD5 and XXHash. Single-object and multipart uploads show returned checksums in their receipts. Full-object GET reads and downloads show reported checksums when checksum mode is requested; byte-range and selected-part reads do not display them. ([#127](https://github.com/rustfs/mcp/pull/127), [#128](https://github.com/rustfs/mcp/pull/128), [#131](https://github.com/rustfs/mcp/pull/131), [#132](https://github.com/rustfs/mcp/pull/132), [#133](https://github.com/rustfs/mcp/pull/133))
+- Multipart uploads can use `FULL_OBJECT` with CRC32, CRC32C, or CRC64NVME and send an `expected_checksum` on completion. Set `if_match` to require the current destination ETag, or `if_none_match: "*"` for create-only completion. The backend evaluates the condition on the completion request. ([#134](https://github.com/rustfs/mcp/pull/134), [#135](https://github.com/rustfs/mcp/pull/135))
+
+### Fixed
+
+- `get_object_attributes` reports per-part checksums when provided and labels the repeated object-level composite checksum observed on RustFS 1.0.7. Inconsistent part markers, missing continuation data, and conflicting version IDs no longer produce apparently complete results. ([#129](https://github.com/rustfs/mcp/pull/129), [#130](https://github.com/rustfs/mcp/pull/130))
+
+### Documentation
+
+- Clarified the v0.9.4 HTTPS migration for admin and presigned POST endpoints, RustFS 1.0.6/1.0.7 STS browser POST behavior, bucket configuration resets, and the admin read-only guard. Expanded compatibility fixtures for public access block responses. ([#123](https://github.com/rustfs/mcp/pull/123), [#124](https://github.com/rustfs/mcp/pull/124))
+
 ## 0.9.4 - 2026-12-06
 
 This release adds 109 tools for a total of 217 across 28 domains: the S3 surface finishes the data-path parity (V1 listings, torrents, part reads, checksum reports, presigned POST, web-identity STS), a `--denied-tools` guardrail joins the runtime options, and the RustFS admin surface grows from 28 to 133 tools — server configuration, completed IAM, KMS key management, remote tiers and replication/notification/audit targets, site replication, heal/rebalance/pools, per-bucket operations, and diagnostics, plugins and batch jobs. The 105 new RustFS admin tools are gated behind `--enable-admin`, classified for `--read-only`, and verified against the upstream handlers' routes, methods, and parameter parsing, with the runtime guardrails (`--read-only`, `--allowed-buckets`, `--denied-tools`) applying across the surface.
