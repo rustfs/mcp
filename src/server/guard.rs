@@ -31,7 +31,7 @@ pub(super) const BUCKET_ARGUMENT_FIELDS: [&str; 4] = [
 ];
 
 /// Admin tools that only read but whose names carry no read verb prefix.
-const NAMED_ADMIN_READ_TOOLS: [&str; 54] = [
+const NAMED_ADMIN_READ_TOOLS: [&str; 58] = [
     "admin_server_info",
     "admin_storage_info",
     "admin_cluster_usage",
@@ -58,6 +58,7 @@ const NAMED_ADMIN_READ_TOOLS: [&str; 54] = [
     "admin_site_replication_status",
     "admin_site_replication_metainfo",
     "admin_site_replication_repair_status",
+    "admin_site_replication_remove_capabilities",
     "admin_bucket_durability",
     "admin_on_demand_migration_status",
     "admin_integrity_readiness",
@@ -67,10 +68,13 @@ const NAMED_ADMIN_READ_TOOLS: [&str; 54] = [
     "admin_background_heal_status",
     "admin_heal_mrf",
     "admin_heal_mrf_responsibilities",
+    "admin_heal_mrf_cluster_responsibilities",
+    "admin_heal_mrf_cluster_responsibility_detail",
     "admin_heal_replacement_recovery_status",
     "admin_rebalance_status",
     "admin_pools_list",
     "admin_pools_status",
+    "admin_pools_decommission_status",
     "admin_pools_maintenance_status",
     "admin_version_check",
     "admin_top_locks",
@@ -208,7 +212,13 @@ impl ToolGuard {
         self.allowed_buckets.as_ref()?;
         if matches!(
             name,
-            "admin_site_replication_resync" | "admin_site_replication_repair"
+            "admin_site_replication_resync"
+                | "admin_site_replication_repair"
+                | "admin_site_replication_add"
+                | "admin_site_replication_edit"
+                | "admin_site_replication_remove"
+                | "admin_site_replication_state_edit"
+                | "admin_site_replication_rotate_service_account"
         ) {
             Some("this whole-site operation cannot be restricted to allowed buckets.")
         } else if name == "admin_import_bucket_metadata" {
@@ -233,10 +243,15 @@ impl ToolGuard {
             name,
             "admin_rebalance_start"
                 | "admin_rebalance_stop"
+                | "admin_pools_decommission_start"
+                | "admin_pools_decommission_cancel"
+                | "admin_pools_decommission_clear"
+                | "admin_pools_reload"
                 | "admin_pools_maintenance_enter"
                 | "admin_pools_maintenance_exit"
                 | "admin_pools_config_check"
                 | "admin_pools_preflight"
+                | "admin_heal_mrf_cluster_responsibility_action"
                 | "admin_set_config"
                 | "admin_set_config_kv"
                 | "admin_delete_config_kv"
@@ -654,7 +669,7 @@ mod tests {
     /// `admin_` prefix counts as a read for `--read-only`, so a tool that
     /// changes something has to be named here — or start with `add_`,
     /// `delete_`, or `set_`, which the guard reads as a change too.
-    const CHANGING_ADMIN_TOOLS: [&str; 106] = [
+    const CHANGING_ADMIN_TOOLS: [&str; 116] = [
         "admin_add_user",
         "admin_delete_user",
         "admin_set_user_policy",
@@ -700,6 +715,11 @@ mod tests {
         "admin_integrity_job_control",
         "admin_site_replication_resync",
         "admin_site_replication_repair",
+        "admin_site_replication_add",
+        "admin_site_replication_edit",
+        "admin_site_replication_remove",
+        "admin_site_replication_state_edit",
+        "admin_site_replication_rotate_service_account",
         "admin_kms_create_key",
         "admin_kms_generate_data_key",
         "admin_kms_delete_key",
@@ -728,8 +748,13 @@ mod tests {
         "admin_restore_config_history",
         "admin_set_config",
         "admin_heal",
+        "admin_heal_mrf_cluster_responsibility_action",
         "admin_rebalance_start",
         "admin_rebalance_stop",
+        "admin_pools_decommission_start",
+        "admin_pools_decommission_cancel",
+        "admin_pools_decommission_clear",
+        "admin_pools_reload",
         "admin_pools_maintenance_enter",
         "admin_pools_maintenance_exit",
         "admin_pools_preflight",
@@ -803,8 +828,8 @@ mod tests {
             );
         }
         // Reads and changes together: the admin surface of this release.
-        assert_eq!(admin_tools.len(), 206);
-        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 106);
+        assert_eq!(admin_tools.len(), 220);
+        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 116);
     }
 
     /// `--denied-tools` hides and refuses exactly the tools it names, in an
@@ -1069,6 +1094,11 @@ mod tests {
         for name in [
             "admin_site_replication_resync",
             "admin_site_replication_repair",
+            "admin_site_replication_add",
+            "admin_site_replication_edit",
+            "admin_site_replication_remove",
+            "admin_site_replication_state_edit",
+            "admin_site_replication_rotate_service_account",
         ] {
             let tool = router.get(name).unwrap();
             let call = request(name, None);
@@ -1082,6 +1112,10 @@ mod tests {
         for name in [
             "admin_site_replication_info",
             "admin_site_replication_repair_status",
+            "admin_site_replication_remove_capabilities",
+            "admin_pools_decommission_status",
+            "admin_heal_mrf_cluster_responsibilities",
+            "admin_heal_mrf_cluster_responsibility_detail",
         ] {
             assert!(allowed.is_tool_visible(router.get(name).unwrap()), "{name}");
             assert!(
@@ -1102,10 +1136,15 @@ mod tests {
             "admin_kms_rekey_status",
             "admin_rebalance_start",
             "admin_rebalance_stop",
+            "admin_pools_decommission_start",
+            "admin_pools_decommission_cancel",
+            "admin_pools_decommission_clear",
+            "admin_pools_reload",
             "admin_pools_maintenance_enter",
             "admin_pools_maintenance_exit",
             "admin_pools_config_check",
             "admin_pools_preflight",
+            "admin_heal_mrf_cluster_responsibility_action",
             "admin_set_config",
             "admin_set_config_kv",
             "admin_delete_config_kv",
@@ -1503,9 +1542,11 @@ mod tests {
 
     #[test]
     fn test_bucket_argument_fields_cover_every_tool_schema() {
-        const NON_BUCKET_NAME_FIELDS: [&str; 4] = [
+        const NON_BUCKET_NAME_FIELDS: [&str; 6] = [
+            "acknowledge_bucket_incarnation_mismatch",
             "bucket_key_enabled",
             "bucket_region",
+            "expected_bucket_incarnation_id",
             "max_buckets",
             "restrict_public_buckets",
         ];

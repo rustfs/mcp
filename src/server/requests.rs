@@ -3498,6 +3498,66 @@ pub struct AdminHealMrfRequest {
     pub limit: Option<u32>,
 }
 
+/// Request payload inspecting one legacy MRF responsibility on a specific cluster node.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminHealMrfClusterResponsibilityDetailRequest {
+    #[schemars(
+        description = "Node ID (SHA-256 hex digest of the node's grid host) from admin_heal_mrf_cluster_responsibilities"
+    )]
+    pub node_id: String,
+    #[schemars(description = "Non-nil UUID of the legacy MRF responsibility to inspect")]
+    pub id: String,
+}
+
+/// Request payload running a lifecycle control action on one legacy MRF responsibility on a specific cluster node.
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AdminHealMrfClusterResponsibilityActionRequest {
+    #[schemars(
+        description = "Node ID (SHA-256 hex digest of the node's grid host) that owns the responsibility"
+    )]
+    pub node_id: String,
+    #[schemars(
+        description = "Lifecycle action: 'refresh' re-probes bucket identity, 'recheck' re-enqueues verification for a known incarnation, or 'acceptUnverifiedRisk' records operator risk acceptance"
+    )]
+    pub action: String,
+    #[schemars(description = "Non-nil UUID of the legacy MRF responsibility")]
+    pub responsibility_id: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Non-nil UUID of the expected current bucket incarnation (required for 'recheck' and 'acceptUnverifiedRisk'; optional for 'refresh')"
+    )]
+    pub expected_bucket_incarnation_id: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Must be true for 'acceptUnverifiedRisk' to acknowledge data has not been verified; forbidden for 'refresh' and 'recheck'"
+    )]
+    pub acknowledge_unverified_data_risk: Option<bool>,
+    #[serde(default)]
+    #[schemars(
+        description = "Required boolean for 'acceptUnverifiedRisk' acknowledging an unknown source incarnation; forbidden for 'refresh' and 'recheck'"
+    )]
+    pub acknowledge_unknown_source_incarnation: Option<bool>,
+    #[serde(default)]
+    #[schemars(
+        description = "Required boolean for 'acceptUnverifiedRisk' acknowledging a bucket incarnation mismatch; forbidden for 'refresh' and 'recheck'"
+    )]
+    pub acknowledge_bucket_incarnation_mismatch: Option<bool>,
+    #[serde(default)]
+    #[schemars(
+        description = "Operator justification required for 'acceptUnverifiedRisk' (non-empty, max 1024 UTF-8 bytes); forbidden for 'refresh' and 'recheck'"
+    )]
+    pub reason: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Ticket or incident reference required for 'acceptUnverifiedRisk' (non-empty, max 256 UTF-8 bytes); forbidden for 'refresh' and 'recheck'"
+    )]
+    pub reference: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Caller-generated non-nil UUID required for 'acceptUnverifiedRisk'")]
+    pub request_id: Option<String>,
+}
+
 /// Request payload querying the status of one storage pool.
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct AdminPoolStatusRequest {
@@ -3591,6 +3651,60 @@ pub struct AdminPoolConfigCheckRequest {
         description = "Server-side path of a candidate environment config file to evaluate"
     )]
     pub config_file_path: Option<String>,
+}
+
+/// Request payload for starting pool decommission on one or more storage pools.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminPoolDecommissionStartRequest {
+    #[schemars(
+        description = "One or more pools to decommission: endpoint layout strings (e.g. [\"http://server{1...4}/disk{1...4}\"]) or zero-based pool indices when by_id is true"
+    )]
+    pub pools: Vec<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Interpret entries in pools as zero-based pool indices instead of endpoint strings (default false)"
+    )]
+    pub by_id: bool,
+}
+
+/// Request payload targeting one storage pool for decommission cancel or clear.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminPoolDecommissionTargetRequest {
+    #[schemars(
+        description = "Pool to act on: its endpoint layout string or zero-based pool index when by_id is true"
+    )]
+    pub pool: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Interpret pool as a zero-based pool index instead of an endpoint string (default false)"
+    )]
+    pub by_id: bool,
+}
+
+/// Request payload for triggering a live storage pool hot-reload.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminPoolReloadRequest {
+    #[serde(default)]
+    #[schemars(description = "Topology change mode: expand or decommission")]
+    pub mode: Option<AdminTopologyReloadMode>,
+    #[serde(default)]
+    #[schemars(
+        description = "Candidate endpoint/volume list to apply, e.g. [\"http://server{1...4}/disk{1...4}\"]"
+    )]
+    pub volumes: Option<Vec<String>>,
+    #[serde(default)]
+    #[schemars(
+        description = "Candidate endpoint/volume specification string to apply, e.g. http://server{1...4}/disk{1...4}"
+    )]
+    pub volumes_spec: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Server-side path of a candidate environment config file to apply")]
+    pub config_file_path: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Require an active pool maintenance window before reloading (server default when omitted)"
+    )]
+    pub require_maintenance: Option<bool>,
 }
 
 /// Request payload naming one server config subsystem (with an optional
@@ -4360,6 +4474,254 @@ pub struct AdminSiteReplicationRepairRequest {
         description = "Caller-generated UUID required for execute. Keep it for admin_site_replication_repair_status if the response is lost; omit for dry-run"
     )]
     pub operation_id: Option<String>,
+}
+
+/// One site entry in a site-replication add request.
+#[derive(Serialize, Deserialize, JsonSchema, Clone)]
+pub struct AdminSiteReplicationPeerSite {
+    #[serde(default)]
+    #[schemars(description = "Human-readable site name, e.g. 'site-a'")]
+    pub name: String,
+    #[schemars(
+        description = "Site endpoint URL, e.g. 'https://site-b.example.com:9000' (sent as 'endpoints' on the wire)"
+    )]
+    pub endpoint: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Admin access key for this peer site (required for remote sites; omit for the local site)"
+    )]
+    pub access_key: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Admin secret key for this peer site (required for remote sites; omit for the local site)"
+    )]
+    pub secret_key: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Skip TLS certificate verification when connecting to this peer")]
+    pub skip_tls_verify: bool,
+    #[serde(default)]
+    #[schemars(
+        description = "Custom CA certificate PEM bundle used to verify this peer's TLS certificate"
+    )]
+    pub ca_cert_pem: Option<String>,
+}
+
+impl std::fmt::Debug for AdminSiteReplicationPeerSite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminSiteReplicationPeerSite")
+            .field("name", &self.name)
+            .field("endpoint", &self.endpoint)
+            .field(
+                "access_key",
+                &self.access_key.as_ref().map(|_| "[redacted]"),
+            )
+            .field(
+                "secret_key",
+                &self.secret_key.as_ref().map(|_| "[redacted]"),
+            )
+            .field("skip_tls_verify", &self.skip_tls_verify)
+            .field(
+                "has_custom_ca",
+                &self
+                    .ca_cert_pem
+                    .as_deref()
+                    .is_some_and(|pem| !pem.trim().is_empty()),
+            )
+            .finish()
+    }
+}
+
+/// Request payload for adding sites to site replication.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminSiteReplicationAddRequest {
+    #[schemars(
+        description = "Peer sites to configure for site replication (at least one remote site with credentials; the server injects the local site if omitted)"
+    )]
+    pub sites: Vec<AdminSiteReplicationPeerSite>,
+    #[serde(default)]
+    #[schemars(
+        description = "Enable ILM expiry rule replication across the added sites (default false)"
+    )]
+    pub replicate_ilm_expiry: bool,
+}
+
+impl std::fmt::Debug for AdminSiteReplicationAddRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminSiteReplicationAddRequest")
+            .field("sites", &self.sites)
+            .field("replicate_ilm_expiry", &self.replicate_ilm_expiry)
+            .finish()
+    }
+}
+
+/// Request payload for editing an existing site-replication peer configuration.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminSiteReplicationEditRequest {
+    #[serde(default)]
+    #[schemars(description = "Deployment ID of the peer site to edit")]
+    pub deployment_id: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Updated site name (omitting preserves the stored name)")]
+    pub name: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Updated site endpoint URL (changing it triggers target refresh)")]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Sync state override for this peer: 'enable' or 'disable'")]
+    pub sync: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Default per-bucket replication bandwidth limit in bytes/sec (0 disables throttling)"
+    )]
+    pub default_bandwidth_limit: Option<u64>,
+    #[serde(default)]
+    #[schemars(description = "Object naming mode for this peer")]
+    pub object_naming_mode: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Override TLS verification skip for this peer (omit to preserve current setting)"
+    )]
+    pub skip_tls_verify: Option<bool>,
+    #[serde(default)]
+    #[schemars(
+        description = "Override custom CA certificate PEM bundle for this peer (omit to preserve current setting)"
+    )]
+    pub ca_cert_pem: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Cluster-wide ILM expiry replication toggle: true enables, false disables, omit leaves unchanged"
+    )]
+    pub ilm_expiry_replication: Option<bool>,
+}
+
+impl std::fmt::Debug for AdminSiteReplicationEditRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminSiteReplicationEditRequest")
+            .field("deployment_id", &self.deployment_id)
+            .field("name", &self.name)
+            .field("endpoint", &self.endpoint)
+            .field("sync", &self.sync)
+            .field("default_bandwidth_limit", &self.default_bandwidth_limit)
+            .field("object_naming_mode", &self.object_naming_mode)
+            .field("skip_tls_verify", &self.skip_tls_verify)
+            .field(
+                "ca_cert_pem",
+                &self.ca_cert_pem.as_ref().map(|_| "[redacted]"),
+            )
+            .field("ilm_expiry_replication", &self.ilm_expiry_replication)
+            .finish()
+    }
+}
+
+/// Request payload for removing sites from site replication (legacy v1 or durable v2).
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AdminSiteReplicationRemoveRequest {
+    #[serde(default)]
+    #[schemars(
+        description = "Removal protocol mode: omit for legacy remove (/remove), or set 'dry-run' / 'execute' for durable two-phase removal (/remove-v2)"
+    )]
+    pub mode: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Site names to remove from replication")]
+    pub sites: Vec<String>,
+    #[serde(default)]
+    #[schemars(description = "Remove all sites from site replication (default false)")]
+    pub all: bool,
+    #[serde(default)]
+    #[schemars(
+        description = "Sites to mark as decommissioned during durable remove-v2 (only valid when mode is set)"
+    )]
+    pub decommissioned_sites: Vec<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Operation ID from the dry-run answer (required for mode 'execute'; only valid for remove-v2)"
+    )]
+    pub operation_id: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Preflight token from the dry-run answer (required for mode 'execute'; not accepted by 'dry-run')"
+    )]
+    pub preflight_token: Option<String>,
+}
+
+/// Request payload for checking durable site-replication removal v2 capabilities.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminSiteReplicationRemoveCapabilitiesRequest {
+    #[serde(default)]
+    #[schemars(
+        description = "Set true to query only the receiving node instead of probing every node in the local site (default false)"
+    )]
+    pub local: bool,
+}
+
+/// One peer entry in a direct site-replication state edit request.
+#[derive(Serialize, Deserialize, JsonSchema, Clone)]
+pub struct AdminSiteReplicationStatePeer {
+    #[serde(default)]
+    #[schemars(description = "Site endpoint URL")]
+    pub endpoint: String,
+    #[serde(default)]
+    #[schemars(description = "Human-readable site name")]
+    pub name: String,
+    #[serde(default)]
+    #[schemars(description = "Deployment ID (defaults to the map key when omitted)")]
+    pub deployment_id: String,
+    #[serde(default)]
+    #[schemars(description = "Sync state: 'enable' or 'disable'")]
+    pub sync: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Whether ILM expiry rules are replicated for this peer")]
+    pub replicate_ilm_expiry: bool,
+    #[serde(default)]
+    #[schemars(description = "Object naming mode")]
+    pub object_naming_mode: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Skip TLS verification for this peer")]
+    pub skip_tls_verify: bool,
+    #[serde(default)]
+    #[schemars(description = "Custom CA certificate PEM bundle for this peer")]
+    pub ca_cert_pem: Option<String>,
+}
+
+impl std::fmt::Debug for AdminSiteReplicationStatePeer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminSiteReplicationStatePeer")
+            .field("endpoint", &self.endpoint)
+            .field("name", &self.name)
+            .field("deployment_id", &self.deployment_id)
+            .field("sync", &self.sync)
+            .field("replicate_ilm_expiry", &self.replicate_ilm_expiry)
+            .field("object_naming_mode", &self.object_naming_mode)
+            .field("skip_tls_verify", &self.skip_tls_verify)
+            .field(
+                "ca_cert_pem",
+                &self.ca_cert_pem.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
+}
+
+/// Request payload for directly editing the site-replication state map.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminSiteReplicationStateEditRequest {
+    #[schemars(
+        description = "Map of deployment ID to peer state entries to merge into site state"
+    )]
+    pub peers: std::collections::BTreeMap<String, AdminSiteReplicationStatePeer>,
+    #[schemars(
+        description = "RFC3339 timestamp newer than the site's current updatedAt (e.g. '2026-07-22T01:00:00Z'); older or missing timestamps are ignored by the server"
+    )]
+    pub updated_at: String,
+}
+
+impl std::fmt::Debug for AdminSiteReplicationStateEditRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminSiteReplicationStateEditRequest")
+            .field("peers", &self.peers)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
 }
 
 /// Request payload for exporting the bucket metadata archive.
