@@ -7,6 +7,7 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - `copy_object` and `upload_part_copy` report the source version returned by the backend separately from a requested source version or the destination version.
+- `copy_object` preserves the source HTTP `Expires` cache deadline when applying metadata overrides.
 
 ## 0.9.5 - 2026-12-07
 

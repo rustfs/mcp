@@ -412,8 +412,8 @@ impl S3Client {
             // overridden is preserved instead of being reset by REPLACE.
             // The source metadata is read with the source's own key: a
             // version under a customer key answers nothing without it.
-            let source_meta = self
-                .head_object_detailed(
+            let (source_meta, expires) = self
+                .head_object_with_expires(
                     source_bucket,
                     source_key,
                     HeadObjectOptions {
@@ -436,7 +436,9 @@ impl S3Client {
 
             let metadata = effective_copy_metadata(&options, &source_meta);
 
-            request = request.metadata_directive(aws_sdk_s3::types::MetadataDirective::Replace);
+            request = request
+                .metadata_directive(aws_sdk_s3::types::MetadataDirective::Replace)
+                .set_expires(expires);
 
             if let Some(ref content_type) = metadata.content_type {
                 request = request.content_type(content_type);
@@ -611,6 +613,64 @@ mod tests {
             Some("XXHASH3")
         );
         assert_eq!(requests[2].header("x-amz-checksum-algorithm"), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_copy_with_content_type_override_preserves_http_expires() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        const EXPIRES: &str = "Mon, 01 Jan 2035 00:00:00 GMT";
+        let endpoint = FakeS3::start(|request| match request.method.as_str() {
+            "HEAD" => Answer::with_headers(
+                200,
+                "",
+                [("Cache-Control", "max-age=42")]
+                    .into_iter()
+                    .chain((request.key == "with-expires").then_some(("Expires", EXPIRES))),
+            ),
+            "PUT" => Answer::ok("<CopyObjectResult><ETag>etag</ETag></CopyObjectResult>"),
+            _ => unreachable!(),
+        });
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+        for key in ["with-expires", "without-expires"] {
+            client
+                .copy_object(
+                    "src",
+                    key,
+                    "dst",
+                    key,
+                    CopyObjectOptions {
+                        content_type: Some("application/pdf".to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        client
+            .copy_object(
+                "src",
+                "with-expires",
+                "dst",
+                "plain-copy",
+                Default::default(),
+            )
+            .await
+            .unwrap();
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 5);
+        for (pair, expected_expires) in requests[..4].chunks_exact(2).zip([Some(EXPIRES), None]) {
+            assert_eq!(pair[0].method, "HEAD");
+            assert_eq!(pair[1].method, "PUT");
+            assert_eq!(pair[1].header("x-amz-metadata-directive"), Some("REPLACE"));
+            assert_eq!(pair[1].header("content-type"), Some("application/pdf"));
+            assert_eq!(pair[1].header("cache-control"), Some("max-age=42"));
+            assert_eq!(pair[1].header("expires"), expected_expires);
+        }
+        assert_eq!(requests[4].method, "PUT");
+        assert_eq!(requests[4].header("x-amz-metadata-directive"), None);
+        assert_eq!(requests[4].header("expires"), None);
     }
 
     #[test]
