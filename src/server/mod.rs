@@ -140,6 +140,23 @@ impl RustfsMcpServer {
     }
 }
 
+/// Report the source revision from the copy response, never infer it from
+/// the request. A literal "null" is distinct from a missing response header.
+fn append_copy_source_version(
+    output: &mut String,
+    reported: Option<&str>,
+    requested: Option<&str>,
+) {
+    if let Some(version_id) = reported {
+        output.push_str(&format!("**Source Version ID:** {version_id}\n"));
+    }
+    if reported != requested
+        && let Some(version_id) = requested
+    {
+        output.push_str(&format!("**Requested Source Version ID:** {version_id}\n"));
+    }
+}
+
 #[tool_router(router = tool_router)]
 impl RustfsMcpServer {
     /// Build a server instance from validated configuration.
@@ -3935,7 +3952,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Copy an object server-side within the same bucket or across buckets. Content type and cache control overrides are applied on top of the source object's preserved headers and user metadata; storage class can be changed without affecting metadata",
+        description = "Copy an object server-side within the same bucket or across buckets. Content type and cache control overrides are applied on top of the source object's preserved headers and user metadata; storage class can be changed without affecting metadata. Reports the copied source version when the backend returns it, separately from the destination version",
         annotations(destructive_hint = true)
     )]
     pub async fn copy_object(&self, Parameters(req): Parameters<CopyObjectRequest>) -> String {
@@ -3970,7 +3987,7 @@ impl RustfsMcpServer {
 
         match self
             .s3_client
-            .copy_object(
+            .copy_object_with_source_version(
                 &req.source_bucket,
                 &req.source_key,
                 &req.destination_bucket,
@@ -3979,7 +3996,7 @@ impl RustfsMcpServer {
             )
             .await
         {
-            Ok(result) => {
+            Ok((result, source_version_id)) => {
                 let mut result_text = format!(
                     "✅ **Object copied successfully!**\n\n\
                      **Source:** s3://{}/{}\n\
@@ -3990,9 +4007,11 @@ impl RustfsMcpServer {
                     result.destination_key
                 );
 
-                if let Some(ref version_id) = req.source_version_id {
-                    result_text.push_str(&format!("**Source Version ID:** {version_id}\n"));
-                }
+                append_copy_source_version(
+                    &mut result_text,
+                    source_version_id.as_deref(),
+                    req.source_version_id.as_deref(),
+                );
                 if let Some(ref etag) = result.etag {
                     result_text.push_str(&format!("**ETag:** {etag}\n"));
                 }
@@ -6538,7 +6557,7 @@ impl RustfsMcpServer {
 
     #[tool(
         name = "upload_part_copy",
-        description = "Upload one part of a multipart upload by copying an existing object server-side, without downloading it: either the whole source object or an inclusive byte range of it (range \"<start>-<end>\"). Assembles large objects from data already in S3. Each part except the last must be at least 5 MiB",
+        description = "Upload one part of a multipart upload by copying an existing object server-side, without downloading it: either the whole source object or an inclusive byte range of it (range \"<start>-<end>\"). Assembles large objects from data already in S3. Each part except the last must be at least 5 MiB. Reports the source version when returned by the backend; a non-null version can be pinned for remaining parts",
         annotations(destructive_hint = true, idempotent_hint = true)
     )]
     async fn upload_part_copy_sse_tool(
@@ -6621,7 +6640,8 @@ impl RustfsMcpServer {
             )
             .await
         {
-            Ok((result, checksum)) => {
+            Ok(receipt) => {
+                let result = receipt.part;
                 debug!(
                     "Successfully copied part {} of s3://{}/{} from s3://{}/{} (ETag {})",
                     result.part_number,
@@ -6651,13 +6671,14 @@ impl RustfsMcpServer {
                 }
 
                 result_text.push_str(&format!(
-                    "**Copied From:** s3://{}/{}",
+                    "**Copied From:** s3://{}/{}\n",
                     req.source_bucket, req.source_key
                 ));
-                if let Some(ref version_id) = req.source_version_id {
-                    result_text.push_str(&format!(" (version {version_id})"));
-                }
-                result_text.push('\n');
+                append_copy_source_version(
+                    &mut result_text,
+                    receipt.source_version_id.as_deref(),
+                    req.source_version_id.as_deref(),
+                );
 
                 if let Some(range) = range {
                     result_text.push_str(&format!("**Source Range:** {}\n", range.to_header()));
@@ -6670,7 +6691,7 @@ impl RustfsMcpServer {
                     result.etag, result.part_number
                 ));
 
-                if let Some(checksum) = checksum {
+                if let Some(checksum) = receipt.checksum {
                     result_text.push_str(&format!(
                         "\n\n**Part Checksum ({}):** `{}`\nPass it with this part in complete_multipart_upload.",
                         checksum.algorithm, checksum.value
@@ -22547,6 +22568,96 @@ mod tests {
             ..Config::default()
         };
         RustfsMcpServer::new(config).await.unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_copy_receipts_report_only_backend_confirmed_source_versions() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            assert_eq!(request.method, "PUT");
+            let is_part = request.target.contains("partNumber=");
+            let (body, destination_version) = if is_part {
+                (
+                    "<CopyPartResult><ETag>part-etag</ETag></CopyPartResult>",
+                    None,
+                )
+            } else {
+                (
+                    "<CopyObjectResult><ETag>object-etag</ETag></CopyObjectResult>",
+                    Some(("x-amz-version-id", "destination-version")),
+                )
+            };
+            let source_version = match request.key.as_str() {
+                "latest" => Some("actual-source"),
+                "explicit" => Some("older-source"),
+                "mismatch" => Some("actual-source"),
+                "null-version" => Some("null"),
+                "omitted" => None,
+                _ => unreachable!(),
+            };
+            Answer::with_headers(
+                200,
+                body,
+                destination_version
+                    .into_iter()
+                    .chain(source_version.map(|id| ("x-amz-copy-source-version-id", id))),
+            )
+        });
+        let server = test_admin_server(endpoint.endpoint(), false).await;
+        for (key, requested, reported) in [
+            ("latest", None, Some("actual-source")),
+            ("explicit", Some("older-source"), Some("older-source")),
+            ("mismatch", Some("older-source"), Some("actual-source")),
+            ("null-version", None, Some("null")),
+            ("omitted", Some("unconfirmed"), None),
+            ("omitted", None, None),
+        ] {
+            let copy = server
+                .copy_object(Parameters(
+                    serde_json::from_value(serde_json::json!({
+                        "source_bucket": "source",
+                        "source_key": "object",
+                        "destination_bucket": "destination",
+                        "destination_key": key,
+                        "source_version_id": requested,
+                    }))
+                    .unwrap(),
+                ))
+                .await;
+            let part = server
+                .upload_part_copy(Parameters(
+                    serde_json::from_value(serde_json::json!({
+                        "source_bucket": "source",
+                        "source_key": "object",
+                        "bucket_name": "destination",
+                        "object_key": key,
+                        "part_number": 1,
+                        "upload_id": "upload",
+                        "source_version_id": requested,
+                    }))
+                    .unwrap(),
+                ))
+                .await;
+
+            assert!(copy.contains("Object copied successfully"), "{copy}");
+            assert!(
+                copy.contains("**Version ID:** destination-version"),
+                "{copy}"
+            );
+            assert!(part.contains("Part 1 uploaded successfully"), "{part}");
+            for receipt in [copy, part] {
+                let field = |label: &str| receipt.lines().find_map(|line| line.strip_prefix(label));
+                assert_eq!(field("**Source Version ID:** "), reported, "{receipt}");
+                assert_eq!(
+                    field("**Requested Source Version ID:** "),
+                    requested.filter(|id| Some(*id) != reported),
+                    "{receipt}"
+                );
+            }
+        }
+        // Both tools report the version returned by the write itself, no lookup.
+        assert_eq!(endpoint.requests().len(), 12);
     }
 
     #[test]

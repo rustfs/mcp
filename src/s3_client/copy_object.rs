@@ -318,6 +318,26 @@ impl S3Client {
         destination_key: &str,
         options: CopyObjectOptions,
     ) -> Result<CopyObjectResultData> {
+        self.copy_object_with_source_version(
+            source_bucket,
+            source_key,
+            destination_bucket,
+            destination_key,
+            options,
+        )
+        .await
+        .map(|(result, _)| result)
+    }
+
+    /// Copy an object and retain the source version reported by this same request.
+    pub(crate) async fn copy_object_with_source_version(
+        &self,
+        source_bucket: &str,
+        source_key: &str,
+        destination_bucket: &str,
+        destination_key: &str,
+        options: CopyObjectOptions,
+    ) -> Result<(CopyObjectResultData, Option<String>)> {
         info!(
             "Copying object: s3://{}/{} -> s3://{}/{}",
             source_bucket, source_key, destination_bucket, destination_key
@@ -484,7 +504,7 @@ impl S3Client {
             source_bucket, source_key, destination_bucket, destination_key
         );
 
-        Ok(result)
+        Ok((result, response.copy_source_version_id))
     }
 }
 
