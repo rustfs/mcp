@@ -4,20 +4,56 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## 0.9.5 - 2026-12-07
+
+This release adds **125 new RustFS Admin and Iceberg / S3 Tables REST Catalog tools** — expanding the surface from 217 tools across 28 domains to **342 tools across 33 domains** — alongside full S3 checksum reporting/verification across upload, copy, HEAD, GET, and multipart completion, URL encoding parity for V1/version/multipart listings, and conditional multipart copy and completion. Every new admin and Iceberg tool is gated behind `--enable-admin`, classified for `--read-only`, enforced under `--allowed-buckets` and `--denied-tools`.
+
 ### Added
 
 - `list_multipart_uploads`, `list_objects_v1`, and `list_object_versions` accept `encoding_type: "url"`. Decode key names, common prefixes, and next key markers when the backend declares URL encoding; upload IDs and version IDs stay unchanged. ([#125](https://github.com/rustfs/mcp/pull/125), [#126](https://github.com/rustfs/mcp/pull/126))
 - `copy_object` accepts a checksum algorithm override and reports backend digests. HEAD reports additional algorithms, including MD5 and XXHash. Single-object and multipart uploads show returned checksums in their receipts. Full-object GET reads and downloads show reported checksums when checksum mode is requested; byte-range and selected-part reads do not display them. ([#127](https://github.com/rustfs/mcp/pull/127), [#128](https://github.com/rustfs/mcp/pull/128), [#131](https://github.com/rustfs/mcp/pull/131), [#132](https://github.com/rustfs/mcp/pull/132), [#133](https://github.com/rustfs/mcp/pull/133))
 - Multipart uploads can use `FULL_OBJECT` with CRC32, CRC32C, or CRC64NVME and send an `expected_checksum` on completion. Set `if_match` to require the current destination ETag, or `if_none_match: "*"` for create-only completion. The backend evaluates the condition on the completion request. ([#134](https://github.com/rustfs/mcp/pull/134), [#135](https://github.com/rustfs/mcp/pull/135))
-- `upload_part_copy` accepts source ETag and last-modified conditions alongside copy ranges and source version IDs, so callers can stop copying if an unversioned source changes.
+- `upload_part_copy` accepts source ETag and last-modified conditions alongside copy ranges and source version IDs, so callers can stop copying if an unversioned source changes. ([#145](https://github.com/rustfs/mcp/pull/145))
+- **Admin Parity Completion (19 tools, #137):**
+  - Config read: `admin_get_config` (`GET /rustfs/admin/v3/config`)
+  - Bucket durability & hourly lifecycle writes: `admin_set_bucket_durability`, `admin_delete_bucket_durability`, `admin_put_hourly_lifecycle` (with SigV4-signed `If-Match` via `AdminClient::put_json_with_headers`)
+  - Remote tier lifecycle: `admin_get_tier`, `admin_edit_tier`, `admin_tier_deletion_check`, `admin_tier_cleanup_retry`, `admin_tier_clear`
+  - Quota & notification subscriptions: `admin_quota_check`, `admin_quota_migration`, `admin_list_notification_subscriptions`
+  - TLS, version, extensions & diagnostics: `admin_publish_tls_certificate`, `admin_version_check`, `admin_list_extension_instances`, `admin_top_locks`, `admin_force_unlock`, `admin_obd_info`, `admin_speedtest`
+- **Admin Scanner & ILM Operations (16 tools, #138):**
+  - Scanner: `admin_scanner_status`, `admin_scanner_reset_cycle_state`, `admin_scanner_reset_usage_state`, `admin_scanner_usage_recovery_intent`
+  - ILM expiry, transition & recovery: `admin_ilm_expiry_status`, `admin_ilm_transition_run`, `admin_ilm_transition_job_status`, `admin_ilm_transition_job_cancel`, `admin_ilm_transition_reconcile_status`, `admin_ilm_transition_reconcile`, `admin_ilm_transition_state_reconcile_status`, `admin_ilm_transition_state_reconcile`, `admin_ilm_list_recovery_records`, `admin_ilm_get_recovery_record`, `admin_ilm_action_recovery_record`, `admin_ilm_get_recovery_export`
+- **Admin KMS Operations (16 tools, #139):**
+  - KMS config & service lifecycle: `admin_kms_get_config`, `admin_kms_service_status`, `admin_kms_configure`, `admin_kms_reconfigure`, `admin_kms_start`, `admin_kms_stop`, `admin_kms_reload`, `admin_kms_clear_cache`
+  - KMS rekey: `admin_kms_rekey_start`, `admin_kms_rekey_status`, `admin_kms_rekey_cancel`
+  - KMS backup & restore: `admin_kms_backup_status`, `admin_kms_backup_create`, `admin_kms_restore_dry_run`, `admin_kms_restore`, `admin_kms_restore_abort`
+- **Admin OIDC & External IDP Management (16 tools, #140):**
+  - OIDC: `admin_list_oidc_providers`, `admin_get_oidc_config`, `admin_put_oidc_config`, `admin_delete_oidc_config`, `admin_validate_oidc_config`
+  - External IDP & token revocation: `admin_list_idp_configs`, `admin_get_idp_config`, `admin_put_idp_config`, `admin_delete_idp_config`, `admin_revoke_tokens`
+  - LDAP service accounts & policy bindings: `admin_idp_ldap_add_service_account`, `admin_idp_ldap_list_access_keys`, `admin_idp_ldap_list_policy_entities`, `admin_idp_ldap_policy_action`, `admin_attach_builtin_policy`, `admin_detach_builtin_policy`
+- **Admin Account, Permissions & MFA (6 tools, #141):**
+  - `admin_is_admin`, `admin_evaluate_account_permissions`, `admin_change_own_password`, `admin_get_account_mfa`, `admin_get_user_mfa`, `admin_reset_user_mfa`
+- **Admin Cluster Ops — Pool Decommission, Site Replication Topology & MRF Cluster Actions (14 tools, #142):**
+  - Pool decommission & reload: `admin_pools_decommission_status`, `admin_pools_decommission_start`, `admin_pools_decommission_cancel`, `admin_pools_decommission_clear`, `admin_pools_reload`
+  - Site replication topology: `admin_site_replication_add`, `admin_site_replication_edit`, `admin_site_replication_remove`, `admin_site_replication_remove_capabilities`, `admin_site_replication_state_edit`, `admin_site_replication_rotate_service_account`
+  - Heal MRF cluster responsibilities: `admin_heal_mrf_cluster_responsibilities`, `admin_heal_mrf_cluster_responsibility_detail`, `admin_heal_mrf_cluster_responsibility_action`
+- **Admin Plugin Delegations & Object ZIP Downloads (11 tools, #143):**
+  - Plugin delegations: `admin_create_plugin_delegation`, `admin_get_plugin_delegation`, `admin_revoke_plugin_delegation`, `admin_submit_plugin_delegation_job`, `admin_query_plugin_delegation_runs`, `admin_plugin_delegation_runs_history`, `admin_plugin_delegation_runs_page`, `admin_cancel_plugin_delegation_run`, `admin_replay_plugin_delegation_run`
+  - Object ZIP downloads: `admin_create_object_zip_download`, `admin_download_object_zip` (atomically staged local ZIP archive download, refused under `--read-only`)
+- **Admin Iceberg / S3 Tables REST Catalog (27 tools, #144):**
+  - Config & warehouses: `admin_iceberg_get_config`, `admin_iceberg_get_warehouse`, `admin_iceberg_create_warehouse`, `admin_iceberg_delete_warehouse`
+  - Namespaces: `admin_iceberg_list_namespaces`, `admin_iceberg_create_namespace`, `admin_iceberg_get_namespace`, `admin_iceberg_update_namespace_properties`, `admin_iceberg_delete_namespace`
+  - Tables & views: `admin_iceberg_list_tables`, `admin_iceberg_create_table`, `admin_iceberg_get_table`, `admin_iceberg_commit_table`, `admin_iceberg_delete_table`, `admin_iceberg_rename_table`, `admin_iceberg_register_table`, `admin_iceberg_list_views`, `admin_iceberg_create_view`, `admin_iceberg_get_view`, `admin_iceberg_delete_view`
+  - Refs, metadata & maintenance: `admin_iceberg_list_table_refs`, `admin_iceberg_put_table_ref`, `admin_iceberg_delete_table_ref`, `admin_iceberg_get_table_metadata_location`, `admin_iceberg_get_table_maintenance_config`, `admin_iceberg_put_table_maintenance_config`, `admin_iceberg_get_table_diagnostics`
 
 ### Fixed
 
-- `get_object_attributes` reports per-part checksums when provided and labels the repeated object-level composite checksum observed on RustFS 1.0.7. Inconsistent part markers, missing continuation data, and conflicting version IDs no longer produce apparently complete results. ([#129](https://github.com/rustfs/mcp/pull/129), [#130](https://github.com/rustfs/mcp/pull/130))
+- `get_object_attributes` reports per-part checksums when provided and labels repeated object-level composite checksums on RustFS 1.0.7. It rejects inconsistent part markers, missing continuation data, and conflicting version IDs. ([#129](https://github.com/rustfs/mcp/pull/129), [#130](https://github.com/rustfs/mcp/pull/130))
 
 ### Documentation
 
-- Clarified the v0.9.4 HTTPS migration for admin and presigned POST endpoints, RustFS 1.0.6/1.0.7 STS browser POST behavior, bucket configuration resets, and the admin read-only guard. Expanded compatibility fixtures for public access block responses. ([#123](https://github.com/rustfs/mcp/pull/123), [#124](https://github.com/rustfs/mcp/pull/124))
+- Document the v0.9.4 HTTPS endpoint migration (#123) and align RustFS compatibility guidance and fixtures (#124)
+- Update `README.md`, `docs/tools.md`, and all eight localized READMEs (`docs/i18n/README.{ar,de,es,fr,ja,ko,pt,zh-CN}.md`) for the 342-tool, 33-domain `v0.9.5` release and `rustfs/mcp:0.9.5` Docker tag
 
 ## 0.9.4 - 2026-12-06
 

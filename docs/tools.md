@@ -1,4 +1,4 @@
-# RustFS MCP Server — Complete Tools Reference (217 Tools)
+# RustFS MCP Server — Complete Tools Reference (342 Tools)
 
 <p>
   <a href="../README.md">← Back to README (English)</a> ·
@@ -12,7 +12,7 @@
   <a href="./i18n/README.ar.md">العربية</a>
 </p>
 
-This reference documents all **217 tools** (84 S3-compatible, 133 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
+This reference documents all **342 tools** (84 S3-compatible, 258 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
 
 ## MCP Tool Safety Annotations
 
@@ -2495,3 +2495,92 @@ Show the hourly lifecycle rules of one bucket: per-rule id, status, hours, and p
 **Parameters:**
 
 - `bucket_name` (string): Name of the S3 bucket
+---
+
+## v0.9.5 Admin Additions (behind `--enable-admin`)
+
+All 125 tools added in `v0.9.5` require `--enable-admin`, carry MCP safety annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`), respect `--read-only`, `--allowed-buckets`, and `--denied-tools`.
+
+### Admin Parity Completion (19 Tools)
+
+- `admin_get_config` (`GET /rustfs/admin/v3/config`, read-only): Export full server configuration text (secrets redacted by server).
+- `admin_set_bucket_durability` (`PUT /rustfs/admin/v3/bucket-durability/{bucket}`, write, bucket-scoped): Set per-bucket durability mode (`strict`, `file-sync`, `relaxed`, `none`).
+- `admin_delete_bucket_durability` (`DELETE /rustfs/admin/v3/bucket-durability/{bucket}`, write, bucket-scoped): Clear bucket durability override back to cluster default.
+- `admin_put_hourly_lifecycle` (`PUT /rustfs/admin/v4/buckets/{bucket}/lifecycle/hourly`, write, bucket-scoped): Replace hourly lifecycle rules with SigV4-signed `If-Match` revision guard.
+- `admin_get_tier` (`GET /rustfs/admin/v3/tier/{tier}`, read-only): Inspect one configured remote tier.
+- `admin_edit_tier` (`POST /rustfs/admin/v3/tier/{tiername}`, write): Rotate a static access/secret key pair or set base64-encoded GCS service account credentials.
+- `admin_tier_deletion_check` (`GET /rustfs/admin/v3/tier/{tier}/deletion-check`, read-only): Check whether a remote tier can be safely deleted.
+- `admin_tier_cleanup_retry` (`POST /rustfs/admin/v3/tier/{tier}/cleanup-retry`, write): Retry failed remote tier cleanup tasks.
+- `admin_tier_clear` (`POST /rustfs/admin/v3/tier/clear`, write, blocked under `--allowed-buckets`): Clear all remote tier configurations (requires `rand` confirmation token).
+- `admin_quota_check` (`POST /rustfs/admin/v3/quota-check/{bucket}`, read-only, bucket-scoped): Dry-run quota admission check for an operation size.
+- `admin_quota_migration` (`POST /rustfs/admin/v3/quota-migration`, write, blocked under `--allowed-buckets`): Trigger cluster quota metadata migration.
+- `admin_list_notification_subscriptions` (`GET /rustfs/admin/v3/target/{target_type}/{target_name}/subscriptions`, read-only, blocked under `--allowed-buckets`): List buckets subscribed to a notification target.
+- `admin_publish_tls_certificate` (`POST /rustfs/admin/v3/tls/certificate`, write, blocked under `--allowed-buckets`): Publish a TLS certificate/private key bundle (private key never echoed).
+- `admin_version_check` (`GET /rustfs/admin/v3/version-check`, read-only): Check running RustFS version vs latest available release.
+- `admin_list_extension_instances` (`GET /rustfs/admin/v4/extensions/instances`, read-only): List configured extension instances.
+- `admin_top_locks` (`GET /rustfs/admin/v3/top/locks`, read-only, requires an unrestricted bucket scope): Inspect oldest active cluster locks.
+- `admin_force_unlock` (`POST /rustfs/admin/v3/force-unlock`, write, blocked under `--allowed-buckets`): Force-release stuck distributed locks.
+- `admin_obd_info` (`GET /rustfs/admin/v3/obdinfo`, read-only): Collect host/cluster OBD diagnostics (CPU, memory, drives, OS, version).
+- `admin_speedtest` (`POST /rustfs/admin/v3/speedtest[/{mode}]`, non-read-only): Run server speedtest (`object`, `drive`, `net`, `site`, or default).
+
+### Admin KMS Operations Additions (16 Tools)
+
+- `admin_kms_get_config` (`GET /rustfs/admin/v3/kms/config`, read-only)
+- `admin_kms_service_status` (`GET /rustfs/admin/v3/kms/service-status`, read-only)
+- `admin_kms_configure` (`POST /rustfs/admin/v3/kms/configure`, write, blocked under `--allowed-buckets`)
+- `admin_kms_reconfigure` (`POST /rustfs/admin/v3/kms/reconfigure`, write, blocked under `--allowed-buckets`)
+- `admin_kms_start`, `admin_kms_stop`, `admin_kms_reload`, `admin_kms_clear_cache` (`POST /rustfs/admin/v3/kms/{start,stop,reload,clear-cache}`, writes, blocked under `--allowed-buckets`)
+- `admin_kms_rekey_start`, `admin_kms_rekey_status` (read-only, requires an unrestricted bucket scope), `admin_kms_rekey_cancel` (`/rustfs/admin/v3/kms/keys/rekey*`)
+- `admin_kms_backup_status` (read-only), `admin_kms_backup_create`, `admin_kms_restore_dry_run`, `admin_kms_restore`, `admin_kms_restore_abort` (`/rustfs/admin/v3/kms/{backup,restore*}`)
+
+### Admin Cluster Ops Additions (14 Tools)
+
+- **Pool Decommission & Reload:** `admin_pools_decommission_status` (read-only), `admin_pools_decommission_start`, `admin_pools_decommission_cancel`, `admin_pools_decommission_clear`, `admin_pools_reload`
+- **Site Replication Topology:** `admin_site_replication_add`, `admin_site_replication_edit`, `admin_site_replication_remove`, `admin_site_replication_remove_capabilities` (read-only), `admin_site_replication_state_edit`, `admin_site_replication_rotate_service_account`
+- **Heal MRF Cluster Responsibilities:** `admin_heal_mrf_cluster_responsibilities` and `admin_heal_mrf_cluster_responsibility_detail` (read-only, require an unrestricted bucket scope), `admin_heal_mrf_cluster_responsibility_action`
+
+---
+
+## Admin Scanner & ILM Operations (RustFS, behind `--enable-admin`)
+
+Transition job status, transaction reconciliation status, and recovery record and export reads require an unrestricted bucket scope.
+
+- **Scanner:** `admin_scanner_status` (`GET /v3/scanner/status`, read-only), `admin_scanner_reset_cycle_state` (`POST /v3/scanner/cycle-state/reset`), `admin_scanner_reset_usage_state` (`POST /v3/scanner/usage-state/reset`), `admin_scanner_usage_recovery_intent` (`GET /v3/scanner/usage-state/recovery-intents/{intent_id}`, read-only).
+- **ILM Expiry & Transition:** `admin_ilm_expiry_status` (`GET /v3/ilm/expiry/status`, read-only), `admin_ilm_transition_run` (`POST /v3/ilm/transition/run`, bucket-scoped), `admin_ilm_transition_job_status` (`GET /v3/ilm/transition/jobs/{job_id}`, read-only), `admin_ilm_transition_job_cancel` (`DELETE /v3/ilm/transition/jobs/{job_id}`), `admin_ilm_transition_reconcile_status` (`GET /v3/ilm/transition/reconcile/{transaction_id}`, read-only), `admin_ilm_transition_reconcile` (`POST /v3/ilm/transition/reconcile/{transaction_id}`), `admin_ilm_transition_state_reconcile_status` (`GET /v3/ilm/transition/state/reconcile`, read-only, bucket-scoped), `admin_ilm_transition_state_reconcile` (`POST /v3/ilm/transition/state/reconcile`, bucket-scoped), `admin_ilm_list_recovery_records` (`GET /v3/ilm/recovery/records`, read-only), `admin_ilm_get_recovery_record` (`GET /v3/ilm/recovery/records/{control_id}`, read-only), `admin_ilm_action_recovery_record` (`POST /v3/ilm/recovery/records/{control_id}`), `admin_ilm_get_recovery_export` (`GET /v3/ilm/recovery/exports/{export_id}`, read-only).
+
+---
+
+## Admin OIDC & External IDP (RustFS, behind `--enable-admin`)
+
+- **OIDC:** `admin_list_oidc_providers` (`GET /v3/oidc/providers`, read-only), `admin_get_oidc_config` (`GET /v3/oidc/config`, read-only), `admin_put_oidc_config` (`PUT /v3/oidc/config/{provider_id}`), `admin_delete_oidc_config` (`DELETE /v3/oidc/config/{provider_id}`), `admin_validate_oidc_config` (`POST /v3/oidc/validate`).
+- **External IDP & Token Revocation:** `admin_list_idp_configs` (`GET /v3/idp-config/{idp_type}`, read-only), `admin_get_idp_config` (`GET /v3/idp-config/{idp_type}/{name}`, read-only), `admin_put_idp_config` (`PUT /v3/idp-config/{idp_type}/{name}`), `admin_delete_idp_config` (`DELETE /v3/idp-config/{idp_type}/{name}`), `admin_revoke_tokens` (`POST /v3/revoke-tokens/{user_provider}`).
+- **LDAP Service Accounts & Policy Bindings:** `admin_idp_ldap_add_service_account` (`PUT /v3/idp/ldap/add-service-account`), `admin_idp_ldap_list_access_keys` (`GET /v3/idp/ldap/list-access-keys`, read-only), `admin_idp_ldap_list_policy_entities` (`GET /v3/idp/ldap/policy-entities`, read-only), `admin_idp_ldap_policy_action` (`POST /v3/idp/ldap/policy/{operation}`), `admin_attach_builtin_policy` (`POST /v3/idp/builtin/policy/attach`), `admin_detach_builtin_policy` (`POST /v3/idp/builtin/policy/detach`).
+
+---
+
+## Admin Account, Permissions & MFA (RustFS, behind `--enable-admin`)
+
+- `admin_is_admin` (`GET /v3/is-admin`, read-only): Check whether the current credentials have administrator privileges.
+- `admin_evaluate_account_permissions` (`POST /v4/account/permissions`, read-only): Evaluate effective IAM permissions for 1–128 action/resource checks.
+- `admin_change_own_password` (`POST /v3/account/password`, write, blocked under `--allowed-buckets`): Rotate the authenticated account password (redacted in `Debug`).
+- `admin_get_account_mfa` (`GET /v3/account/mfa`, read-only): Inspect the caller MFA enrollment status.
+- `admin_get_user_mfa` (`GET /v3/user/mfa`, read-only): Inspect a user MFA status by `access_key`.
+- `admin_reset_user_mfa` (`DELETE /v3/user/mfa`, write, blocked under `--allowed-buckets`): Break-glass admin MFA reset for a user.
+
+---
+
+## Admin Plugin Delegations & Object ZIP Downloads (RustFS, behind `--enable-admin`)
+
+- **Plugin Delegations** (require an unrestricted bucket scope): `admin_create_plugin_delegation` (`POST /v3/plugin-delegations`), `admin_get_plugin_delegation` (`GET /v3/plugin-delegations/{id}`, read-only), `admin_revoke_plugin_delegation` (`POST /v3/plugin-delegations/{id}/revoke`), `admin_submit_plugin_delegation_job` (`POST /v3/plugin-delegations/{id}/submit`), `admin_query_plugin_delegation_runs` (`POST /v3/plugin-delegations/{id}/runs/query`, read-only), `admin_plugin_delegation_runs_history` (`POST /v3/plugin-delegations/{id}/runs/history`, read-only), `admin_plugin_delegation_runs_page` (`POST /v3/plugin-delegations/{id}/runs/page`, read-only), `admin_cancel_plugin_delegation_run` (`POST /v3/plugin-delegations/{id}/runs/cancel`), `admin_replay_plugin_delegation_run` (`POST /v3/plugin-delegations/{id}/runs/replay`).
+- **Object ZIP Downloads:** `admin_create_object_zip_download` (`POST /v3/object-zip-downloads`, bucket-scoped), `admin_download_object_zip` (`GET /v3/object-zip-downloads/{id}.zip?token=...`, writes an atomically staged local ZIP file, unavailable with `--read-only` or `--allowed-buckets`).
+
+---
+
+## Admin Iceberg / S3 Tables REST Catalog (RustFS, behind `--enable-admin`)
+
+All 27 `admin_iceberg_*` tools enforce `--allowed-buckets` on `warehouse` and are gated behind `--enable-admin`:
+
+- **Catalog Config & Warehouses (4):** `admin_iceberg_get_config` (read-only), `admin_iceberg_get_warehouse` (read-only), `admin_iceberg_create_warehouse`, `admin_iceberg_delete_warehouse`.
+- **Namespaces (5):** `admin_iceberg_list_namespaces` (read-only), `admin_iceberg_create_namespace`, `admin_iceberg_get_namespace` (read-only), `admin_iceberg_update_namespace_properties`, `admin_iceberg_delete_namespace`.
+- **Tables & Views (11):** `admin_iceberg_list_tables` (read-only), `admin_iceberg_create_table`, `admin_iceberg_get_table` (read-only), `admin_iceberg_commit_table`, `admin_iceberg_delete_table`, `admin_iceberg_rename_table`, `admin_iceberg_register_table`, `admin_iceberg_list_views` (read-only), `admin_iceberg_create_view`, `admin_iceberg_get_view` (read-only), `admin_iceberg_delete_view`.
+- **Refs, Metadata & Maintenance/Diagnostics (7):** `admin_iceberg_list_table_refs` (read-only), `admin_iceberg_put_table_ref`, `admin_iceberg_delete_table_ref`, `admin_iceberg_get_table_metadata_location` (read-only), `admin_iceberg_get_table_maintenance_config` (read-only), `admin_iceberg_put_table_maintenance_config`, `admin_iceberg_get_table_diagnostics` (read-only).
