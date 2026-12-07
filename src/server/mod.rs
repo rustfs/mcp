@@ -17437,6 +17437,13 @@ impl RustfsMcpServer {
     }
 
     fn kms_service_lifecycle_answer(title: &str, value: &serde_json::Value) -> String {
+        if value.get("success").and_then(serde_json::Value::as_bool) == Some(false) {
+            let message = value
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("The backend reported a failure without a message.");
+            return Self::admin_error("KMS operation failed", anyhow::anyhow!("{message}"));
+        }
         let status = match value.get("status") {
             Some(serde_json::Value::String(s)) => s.clone(),
             Some(other) if !other.is_null() => other.to_string(),
@@ -18547,7 +18554,7 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 258);
+        assert_eq!(router.list_all().len(), 274);
 
         // The credential-minting tools are not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
@@ -19811,6 +19818,20 @@ mod tests {
         assert!(
             static_out.contains("RUSTFS_KMS_STATIC_SECRET_KEY"),
             "{static_out}"
+        );
+
+        let failure = RustfsMcpServer::kms_service_lifecycle_answer(
+            "KMS configuration reload processed!",
+            &serde_json::json!({"success": false, "message": "failed to persist configuration"}),
+        );
+        assert!(failure.contains("KMS operation failed"), "{failure}");
+        assert!(
+            failure.contains("failed to persist configuration"),
+            "{failure}"
+        );
+        assert!(
+            !failure.contains("KMS configuration reload processed!"),
+            "{failure}"
         );
 
         // Configure VaultTransit with AppRole auth.
