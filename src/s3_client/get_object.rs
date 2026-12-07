@@ -17,8 +17,8 @@ use aws_sdk_s3::operation::get_object::GetObjectOutput;
 use aws_sdk_s3::types::ChecksumMode;
 use tracing::{debug, info};
 
-use super::S3Client;
 use super::types::{DetectedFileType, GetObjectOptions, GetObjectResult};
+use super::{Checksum, S3Client, object_attributes::checksums_from_fields};
 
 pub(crate) enum InlineObjectContent {
     Text(String),
@@ -30,6 +30,51 @@ pub(crate) struct InlineObject {
     pub content: InlineObjectContent,
     pub content_type: String,
     pub size: usize,
+    pub checksum: Option<GetChecksumReceipt>,
+}
+
+/// Backend checksum metadata from a successful full-object GET.
+pub(crate) struct GetChecksumReceipt {
+    pub checksums: Vec<Checksum>,
+    pub checksum_type: Option<String>,
+    pub version_id: Option<String>,
+}
+
+impl GetChecksumReceipt {
+    pub(super) fn requested(options: &GetObjectOptions) -> bool {
+        options.checksum_mode && options.range.is_none() && options.part_number.is_none()
+    }
+
+    pub(super) fn from_response(requested: bool, response: &GetObjectOutput) -> Option<Self> {
+        // A selected part may carry the whole object's checksum in RustFS.
+        // Also exclude a partial response signaled by the backend itself.
+        if !requested || response.content_range().is_some() {
+            return None;
+        }
+        let checksums = checksums_from_fields([
+            ("CRC32", response.checksum_crc32()),
+            ("CRC32C", response.checksum_crc32_c()),
+            ("CRC64NVME", response.checksum_crc64_nvme()),
+            ("SHA1", response.checksum_sha1()),
+            ("SHA256", response.checksum_sha256()),
+            ("SHA512", response.checksum_sha512()),
+            ("MD5", response.checksum_md5()),
+            ("XXHASH64", response.checksum_xxhash64()),
+            ("XXHASH3", response.checksum_xxhash3()),
+            ("XXHASH128", response.checksum_xxhash128()),
+        ]);
+        let checksum_type = response
+            .checksum_type()
+            .map(|kind| kind.as_str().to_string());
+        if checksums.is_empty() && checksum_type.is_none() {
+            return None;
+        }
+        Some(Self {
+            checksums,
+            checksum_type,
+            version_id: response.version_id().map(str::to_string),
+        })
+    }
 }
 
 impl S3Client {
@@ -76,10 +121,12 @@ impl S3Client {
         object_key: &str,
         options: GetObjectOptions,
     ) -> Result<InlineObject> {
+        let checksum_requested = GetChecksumReceipt::requested(&options);
         let (response, content) = self
             .read_bounded_object(bucket_name, object_key, options)
             .await?;
         let size = content.len();
+        let checksum = GetChecksumReceipt::from_response(checksum_requested, &response);
         let content_type = response
             .content_type
             .unwrap_or_else(|| "application/octet-stream".to_string());
@@ -93,6 +140,7 @@ impl S3Client {
             content,
             content_type,
             size,
+            checksum,
         })
     }
 

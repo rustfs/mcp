@@ -15,6 +15,7 @@
 use tracing::{error, info};
 
 use super::RustfsMcpServer;
+use super::read_mode::append_get_checksum;
 use super::requests::GetObjectRequest;
 
 impl RustfsMcpServer {
@@ -31,10 +32,10 @@ impl RustfsMcpServer {
         let options = req.take_s3_options();
         match self
             .s3_client
-            .download_object_to_file(&req.bucket_name, &req.object_key, &local_path, options)
+            .download_object_with_receipt(&req.bucket_name, &req.object_key, &local_path, options)
             .await
         {
-            Ok((bytes_downloaded, absolute_path)) => {
+            Ok((bytes_downloaded, absolute_path, checksum)) => {
                 info!(
                     "Successfully downloaded object s3://{}/{} to {} ({} bytes)",
                     req.bucket_name, req.object_key, absolute_path, bytes_downloaded
@@ -50,6 +51,7 @@ impl RustfsMcpServer {
                 if let Some(ref range) = req.range {
                     result_text.push_str(&format!("**Range:** {range} (partial read)\n"));
                 }
+                append_get_checksum(&mut result_text, checksum.as_ref());
                 result_text.push_str(&format!(
                     "**File Size:** {} bytes ({:.2} MB)\n\n\
                      **✨ File saved successfully!** You can now access it at:\n\

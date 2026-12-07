@@ -22,8 +22,8 @@ use tempfile::NamedTempFile;
 use tokio::io::{AsyncWriteExt, BufWriter};
 use tracing::info;
 
-use super::S3Client;
 use super::types::GetObjectOptions;
+use super::{S3Client, get_object::GetChecksumReceipt};
 
 impl S3Client {
     /// Download an S3 object and publish the file after a successful transfer.
@@ -34,11 +34,25 @@ impl S3Client {
         local_path: &str,
         options: GetObjectOptions,
     ) -> Result<(u64, String)> {
+        let (bytes, path, _) = self
+            .download_object_with_receipt(bucket_name, object_key, local_path, options)
+            .await?;
+        Ok((bytes, path))
+    }
+
+    pub(crate) async fn download_object_with_receipt(
+        &self,
+        bucket_name: &str,
+        object_key: &str,
+        local_path: &str,
+        options: GetObjectOptions,
+    ) -> Result<(u64, String, Option<GetChecksumReceipt>)> {
         info!(
             "Downloading object: s3://{}/{} -> {}",
             bucket_name, object_key, local_path
         );
 
+        let checksum_requested = GetChecksumReceipt::requested(&options);
         let response = self
             .send_get_object(bucket_name, object_key, options)
             .await?;
@@ -52,6 +66,7 @@ impl S3Client {
         let (file, staged_path) = staged.into_parts();
         let mut file = BufWriter::with_capacity(64 * 1024, tokio::fs::File::from_std(file));
 
+        let checksum = GetChecksumReceipt::from_response(checksum_requested, &response);
         let mut byte_stream = response.body;
         let mut total_bytes = 0u64;
 
@@ -89,7 +104,7 @@ impl S3Client {
             total_bytes, bucket_name, object_key, absolute_path
         );
 
-        Ok((total_bytes, absolute_path))
+        Ok((total_bytes, absolute_path, checksum))
     }
 }
 

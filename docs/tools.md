@@ -163,7 +163,7 @@ Download mode streams to a temporary file next to the destination and replaces t
 - `response_cache_control` (string, optional): Override the GET response `Cache-Control`
 - `response_content_disposition` (string, optional): Override the GET response `Content-Disposition`
 - `response_content_encoding` (string, optional): Override the GET response `Content-Encoding`
-- `checksum_mode` (boolean, optional): Request the stored checksum so the SDK can verify the response when supported (both modes, default false)
+- `checksum_mode` (boolean, optional): Request the stored checksum so the SDK can verify the response when supported (both modes, default false). For a successful full-object read or download, MCP shows the checksum values and type that S3 returns, if any. A composite checksum combines the part checksums; it is not a direct hash of the returned bytes. MCP does not display checksums for byte-range or part-number reads
 - `sse_customer_algorithm` (string, optional): `AES256` (exact spelling); goes together with `sse_customer_key` (both modes; half-specified pairs and non-`AES256` algorithms fail locally)
 - `sse_customer_key` (string, optional): The base64-encoded 32-byte key an SSE-C-encrypted object was written with; the key's MD5 is computed locally and a bad key fails before the request (both modes)
 
