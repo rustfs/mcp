@@ -149,7 +149,7 @@ impl S3Client {
             bucket_name, object_key
         );
 
-        let request = || {
+        let request = |version_id: Option<&str>| {
             let mut request = self
                 .client
                 .get_object_attributes()
@@ -174,9 +174,10 @@ impl S3Client {
             request
         };
 
-        let first = request().send().await.context(format!(
+        let first = request(version_id).send().await.context(format!(
             "Failed to get the attributes of s3://{bucket_name}/{object_key}"
         ))?;
+        let pinned_version = version_id.or(first.version_id()).map(str::to_owned);
 
         // Every response carries the whole object's attributes; only the
         // parts list is paginated.
@@ -184,10 +185,7 @@ impl S3Client {
         let mut result = ObjectAttributesInfo {
             bucket: bucket_name.to_string(),
             key: object_key.to_string(),
-            version_id: first
-                .version_id()
-                .map(|v| v.to_string())
-                .or_else(|| version_id.map(|v| v.to_string())),
+            version_id: pinned_version.clone(),
             last_modified: first
                 .last_modified()
                 .map(|dt| dt.fmt(DateTimeFormat::DateTime).unwrap()),
@@ -205,17 +203,37 @@ impl S3Client {
             total_parts_count: first.object_parts().and_then(|p| p.total_parts_count()),
         };
 
-        // Later pages must describe the same version the first page read:
-        // without pinning it, a page request without a version ID reads the
-        // current version again and mixes attributes when the key is
-        // overwritten in between.
-        let pinned_version = first.version_id().map(|v| v.to_string());
+        // Pin the explicit request version or the version reported on the
+        // first page. Some backends do not echo a version header.
         let mut page = first;
-        let mut part_number_marker: Option<String> = None;
-        while let Some(object_parts) = page.object_parts() {
-            result
-                .parts
-                .extend(object_parts.parts().iter().map(|part| ObjectPart {
+        let mut last_marker = 0;
+        loop {
+            if let (Some(expected), Some(actual)) = (pinned_version.as_deref(), page.version_id()) {
+                anyhow::ensure!(
+                    actual == expected,
+                    "GetObjectAttributes returned version {actual:?} instead of {expected:?}"
+                );
+            }
+            let Some(object_parts) = page.object_parts() else {
+                anyhow::ensure!(
+                    last_marker == 0,
+                    "GetObjectAttributes continuation omitted ObjectParts after part {last_marker}"
+                );
+                break;
+            };
+
+            let mut last_part = last_marker;
+            for part in object_parts.parts() {
+                if let Some(number) = part.part_number() {
+                    super::ensure_part_number(number)
+                        .context("Invalid GetObjectAttributes part number")?;
+                    anyhow::ensure!(
+                        number > last_part,
+                        "GetObjectAttributes returned a duplicate or out-of-order part number"
+                    );
+                    last_part = number;
+                }
+                result.parts.push(ObjectPart {
                     part_number: part.part_number(),
                     size: part.size(),
                     checksums: checksums_from_fields([
@@ -230,33 +248,42 @@ impl S3Client {
                         ("XXHASH3", part.checksum_xxhash3()),
                         ("XXHASH128", part.checksum_xxhash128()),
                     ]),
-                }));
-
-            let next_marker = object_parts
-                .next_part_number_marker()
-                .filter(|marker| !marker.is_empty());
-            let is_truncated = object_parts.is_truncated() == Some(true);
-            match next_marker {
-                // A truncated page continues at its marker; a marker that
-                // repeats the one just sent cannot advance the listing.
-                Some(next_marker)
-                    if is_truncated && part_number_marker.as_deref() != Some(next_marker) =>
-                {
-                    part_number_marker = Some(next_marker.to_string());
-                    let mut page_request = request();
-                    if let Some(ref version_id) = pinned_version {
-                        page_request = page_request.version_id(version_id);
-                    }
-                    page = page_request
-                        .part_number_marker(next_marker)
-                        .send()
-                        .await
-                        .context(format!(
-                            "Failed to list the parts of s3://{bucket_name}/{object_key} after part {next_marker}"
-                        ))?;
-                }
-                _ => break,
+                });
             }
+
+            if object_parts.is_truncated() != Some(true) {
+                break;
+            }
+            let next_marker = object_parts.next_part_number_marker().context(
+                "Truncated GetObjectAttributes response omitted the next part number marker",
+            )?;
+            let next_number = next_marker
+                .parse::<i32>()
+                .context("Invalid GetObjectAttributes part number marker")?;
+            super::ensure_part_number(next_number)
+                .context("Invalid GetObjectAttributes part number marker")?;
+            anyhow::ensure!(
+                next_number > last_marker,
+                "GetObjectAttributes did not advance its part number marker"
+            );
+            if let Some(last_number) = object_parts
+                .parts()
+                .last()
+                .and_then(|part| part.part_number())
+            {
+                anyhow::ensure!(
+                    next_number == last_number,
+                    "GetObjectAttributes marker did not match the last part on the page"
+                );
+            }
+            last_marker = next_number;
+            page = request(pinned_version.as_deref())
+                .part_number_marker(next_marker)
+                .send()
+                .await
+                .context(format!(
+                    "Failed to list the parts of s3://{bucket_name}/{object_key} after part {next_marker}"
+                ))?;
         }
 
         debug!(
@@ -274,6 +301,147 @@ impl S3Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+    fn part_page(parts: Option<&str>, version: Option<&'static str>) -> Answer {
+        let parts = parts.map_or_else(String::new, |p| format!("<ObjectParts>{p}</ObjectParts>"));
+        Answer::with_headers(
+            200,
+            format!("<GetObjectAttributesOutput>{parts}</GetObjectAttributesOutput>"),
+            version.into_iter().map(|v| ("x-amz-version-id", v)),
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_attributes_rejects_invalid_or_incomplete_part_pagination() {
+        let endpoint = FakeS3::start(|request| {
+            let continuation = request.header("x-amz-part-number-marker").is_some();
+            let (rows, marker, truncated) = match (request.key.as_str(), continuation) {
+                ("omitted", true) => return part_page(None, None),
+                ("missing-marker", _) => ("", "", true),
+                ("empty-marker", _) => ("", "<NextPartNumberMarker/>", true),
+                ("malformed", _) => ("", "<NextPartNumberMarker>abc</NextPartNumberMarker>", true),
+                ("out-of-range", _) => (
+                    "",
+                    "<NextPartNumberMarker>10001</NextPartNumberMarker>",
+                    true,
+                ),
+                ("wrong-last", _) => (
+                    "<Part><PartNumber>1</PartNumber></Part>",
+                    "<NextPartNumberMarker>2</NextPartNumberMarker>",
+                    true,
+                ),
+                ("repeat", true) => ("", "<NextPartNumberMarker>02</NextPartNumberMarker>", true),
+                ("backwards", true) => ("", "<NextPartNumberMarker>1</NextPartNumberMarker>", true),
+                ("duplicate", true) => ("<Part><PartNumber>2</PartNumber></Part>", "", false),
+                (_, _) => (
+                    "<Part><PartNumber>2</PartNumber></Part>",
+                    "<NextPartNumberMarker>2</NextPartNumberMarker>",
+                    true,
+                ),
+            };
+            part_page(
+                Some(&format!(
+                    "<IsTruncated>{truncated}</IsTruncated>{marker}{rows}"
+                )),
+                None,
+            )
+        });
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+        for (key, expected) in [
+            ("missing-marker", "omitted the next part number marker"),
+            ("empty-marker", "part number marker"),
+            (
+                "malformed",
+                "Invalid GetObjectAttributes part number marker",
+            ),
+            (
+                "out-of-range",
+                "Invalid GetObjectAttributes part number marker",
+            ),
+            ("wrong-last", "did not match the last part"),
+            ("repeat", "did not advance"),
+            ("backwards", "did not advance"),
+            ("duplicate", "duplicate or out-of-order part number"),
+            ("omitted", "continuation omitted ObjectParts"),
+        ] {
+            let err = client
+                .get_object_attributes("bucket", key, None)
+                .await
+                .unwrap_err();
+            assert!(format!("{err:#}").contains(expected), "{key}: {err:#}");
+        }
+        assert_eq!(endpoint.requests().len(), 13);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_attributes_version_pinning_and_optional_headers() {
+        let endpoint = FakeS3::start(|req| {
+            let continuation = req.header("x-amz-part-number-marker").is_some();
+            const FIRST: &str = "<IsTruncated>true</IsTruncated><NextPartNumberMarker>3</NextPartNumberMarker><TotalPartsCount>8</TotalPartsCount><Part><PartNumber>1</PartNumber></Part><Part><PartNumber>3</PartNumber></Part>";
+            const LAST: &str =
+                "<IsTruncated>false</IsTruncated><Part><PartNumber>8</PartNumber></Part>";
+            match (req.key.as_str(), continuation) {
+                ("wrong-first", _) => part_page(Some(FIRST), Some("wrong-v")),
+                ("wrong-later", false) => part_page(Some(FIRST), Some("pinned-v")),
+                ("wrong-later", true) => part_page(Some(LAST), Some("wrong-v")),
+                ("no-parts", _) => part_page(None, None),
+                (_, false) => part_page(Some(FIRST), None),
+                (_, true) => part_page(Some(LAST), None),
+            }
+        });
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        let err = client
+            .get_object_attributes("bucket", "wrong-first", Some("pinned-v"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("instead of"), "{err:#}");
+        let err = client
+            .get_object_attributes("bucket", "wrong-later", None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("instead of"), "{err:#}");
+        let sparse = client
+            .get_object_attributes("bucket", "no-echo", Some("pinned-v"))
+            .await
+            .unwrap();
+        assert_eq!(sparse.version_id.as_deref(), Some("pinned-v"));
+        assert_eq!(
+            sparse
+                .parts
+                .iter()
+                .map(|p| p.part_number)
+                .collect::<Vec<_>>(),
+            [Some(1), Some(3), Some(8)]
+        );
+        let unversioned = client
+            .get_object_attributes("bucket", "unversioned", None)
+            .await
+            .unwrap();
+        assert!(unversioned.version_id.is_none());
+        assert_eq!(unversioned.parts.len(), 3);
+        let no_parts = client
+            .get_object_attributes("bucket", "no-parts", None)
+            .await
+            .unwrap();
+        assert!(no_parts.parts.is_empty());
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 8);
+        assert_eq!(requests[0].query("versionId"), Some("pinned-v"));
+        assert_eq!(requests[1].query("versionId"), None);
+        for request in &requests[2..5] {
+            assert_eq!(request.query("versionId"), Some("pinned-v"));
+        }
+        for request in &requests[5..] {
+            assert_eq!(request.query("versionId"), None);
+        }
+        for request in [&requests[2], &requests[4], &requests[6]] {
+            assert_eq!(request.header("x-amz-part-number-marker"), Some("3"));
+        }
+    }
+
     use aws_sdk_s3::types::Checksum as SdkChecksum;
 
     #[test]
