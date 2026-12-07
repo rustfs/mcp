@@ -23,15 +23,16 @@ use serde_json::Value;
 /// The top-level request fields of this crate's tools that name a bucket. A
 /// tool call may carry several of them (a copy names a source and a
 /// destination), and every one it carries must be allowed.
-pub(super) const BUCKET_ARGUMENT_FIELDS: [&str; 4] = [
+pub(super) const BUCKET_ARGUMENT_FIELDS: [&str; 5] = [
     "bucket_name",
     "source_bucket",
     "destination_bucket",
     "target_bucket",
+    "warehouse",
 ];
 
 /// Admin tools that only read but whose names carry no read verb prefix.
-const NAMED_ADMIN_READ_TOOLS: [&str; 61] = [
+const NAMED_ADMIN_READ_TOOLS: [&str; 73] = [
     "admin_server_info",
     "admin_storage_info",
     "admin_cluster_usage",
@@ -93,6 +94,18 @@ const NAMED_ADMIN_READ_TOOLS: [&str; 61] = [
     "admin_query_plugin_delegation_runs",
     "admin_plugin_delegation_runs_history",
     "admin_plugin_delegation_runs_page",
+    "admin_iceberg_get_config",
+    "admin_iceberg_get_warehouse",
+    "admin_iceberg_list_namespaces",
+    "admin_iceberg_get_namespace",
+    "admin_iceberg_list_tables",
+    "admin_iceberg_get_table",
+    "admin_iceberg_list_views",
+    "admin_iceberg_get_view",
+    "admin_iceberg_list_table_refs",
+    "admin_iceberg_get_table_metadata_location",
+    "admin_iceberg_get_table_maintenance_config",
+    "admin_iceberg_get_table_diagnostics",
 ];
 
 /// Whether a tool only reads from the storage. The listing, reading, and
@@ -685,7 +698,7 @@ mod tests {
     /// `admin_` prefix counts as a read for `--read-only`, so a tool that
     /// changes something has to be named here — or start with `add_`,
     /// `delete_`, or `set_`, which the guard reads as a change too.
-    const CHANGING_ADMIN_TOOLS: [&str; 123] = [
+    const CHANGING_ADMIN_TOOLS: [&str; 138] = [
         "admin_add_user",
         "admin_delete_user",
         "admin_set_user_policy",
@@ -809,6 +822,21 @@ mod tests {
         "admin_replay_plugin_delegation_run",
         "admin_create_object_zip_download",
         "admin_download_object_zip",
+        "admin_iceberg_create_warehouse",
+        "admin_iceberg_delete_warehouse",
+        "admin_iceberg_create_namespace",
+        "admin_iceberg_update_namespace_properties",
+        "admin_iceberg_delete_namespace",
+        "admin_iceberg_create_table",
+        "admin_iceberg_commit_table",
+        "admin_iceberg_delete_table",
+        "admin_iceberg_rename_table",
+        "admin_iceberg_register_table",
+        "admin_iceberg_create_view",
+        "admin_iceberg_delete_view",
+        "admin_iceberg_put_table_ref",
+        "admin_iceberg_delete_table_ref",
+        "admin_iceberg_put_table_maintenance_config",
     ];
 
     /// Every admin tool is either a read or a change, and the guard, the
@@ -851,8 +879,8 @@ mod tests {
             );
         }
         // Reads and changes together: the admin surface of this release.
-        assert_eq!(admin_tools.len(), 231);
-        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 123);
+        assert_eq!(admin_tools.len(), 258);
+        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 138);
     }
 
     /// `--denied-tools` hides and refuses exactly the tools it names, in an
@@ -1650,6 +1678,111 @@ mod tests {
                 .unwrap_err()
                 .message
                 .contains("--allowed-buckets")
+        );
+    }
+
+    #[test]
+    fn test_iceberg_catalog_tools_respect_admin_read_only_and_warehouse_allowlist() {
+        let router = RustfsMcpServer::tool_router();
+        let iceberg_reads = [
+            "admin_iceberg_get_config",
+            "admin_iceberg_get_warehouse",
+            "admin_iceberg_list_namespaces",
+            "admin_iceberg_get_namespace",
+            "admin_iceberg_list_tables",
+            "admin_iceberg_get_table",
+            "admin_iceberg_list_views",
+            "admin_iceberg_get_view",
+            "admin_iceberg_list_table_refs",
+            "admin_iceberg_get_table_metadata_location",
+            "admin_iceberg_get_table_maintenance_config",
+            "admin_iceberg_get_table_diagnostics",
+        ];
+        let iceberg_writes = [
+            "admin_iceberg_create_warehouse",
+            "admin_iceberg_delete_warehouse",
+            "admin_iceberg_create_namespace",
+            "admin_iceberg_update_namespace_properties",
+            "admin_iceberg_delete_namespace",
+            "admin_iceberg_create_table",
+            "admin_iceberg_commit_table",
+            "admin_iceberg_delete_table",
+            "admin_iceberg_rename_table",
+            "admin_iceberg_register_table",
+            "admin_iceberg_create_view",
+            "admin_iceberg_delete_view",
+            "admin_iceberg_put_table_ref",
+            "admin_iceberg_delete_table_ref",
+            "admin_iceberg_put_table_maintenance_config",
+        ];
+
+        // Read-only mode keeps all 12 reads and refuses all 15 writes.
+        let readonly = ToolGuard::new(true, true, Vec::new(), Vec::new());
+        for name in iceberg_reads {
+            assert!(
+                readonly.is_tool_visible(router.get(name).unwrap()),
+                "{name}"
+            );
+            assert!(
+                readonly.check_request(&request(name, None)).is_ok(),
+                "{name}"
+            );
+        }
+        for name in iceberg_writes {
+            assert!(
+                !readonly.is_tool_visible(router.get(name).unwrap()),
+                "{name}"
+            );
+            assert!(
+                readonly.check_request(&request(name, None)).is_err(),
+                "{name}"
+            );
+        }
+
+        // --allowed-buckets enforces `warehouse` across every Iceberg tool.
+        let restricted = ToolGuard::new(false, true, vec!["lakehouse".into()], Vec::new());
+        for name in iceberg_reads.into_iter().chain(iceberg_writes) {
+            assert!(
+                restricted
+                    .check_request(&request(
+                        name,
+                        Some(arguments(&[("warehouse", "lakehouse")]))
+                    ))
+                    .is_ok(),
+                "{name}"
+            );
+            let err = restricted
+                .check_request(&request(name, Some(arguments(&[("warehouse", "other")]))))
+                .unwrap_err()
+                .message;
+            assert!(
+                err.contains("The bucket 'other' is not allowed"),
+                "{name}: {err}"
+            );
+        }
+
+        // `admin_iceberg_get_config` without a warehouse is allowed under --allowed-buckets.
+        assert!(
+            restricted
+                .check_request(&request("admin_iceberg_get_config", None))
+                .is_ok()
+        );
+        let null_warehouse = serde_json::from_value(json!({"warehouse": null})).unwrap();
+        assert!(
+            restricted
+                .check_request(&request("admin_iceberg_get_config", Some(null_warehouse)))
+                .is_ok()
+        );
+        let bad_type = serde_json::from_value(json!({"warehouse": 123})).unwrap();
+        let err = restricted
+            .check_request(&request("admin_iceberg_get_warehouse", Some(bad_type)))
+            .unwrap_err()
+            .message;
+        assert!(
+            err.contains(
+                "The 'warehouse' argument must be a bucket name (a string), not a number."
+            ),
+            "{err}"
         );
     }
 

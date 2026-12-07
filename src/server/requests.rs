@@ -5850,3 +5850,441 @@ pub struct AdminDownloadObjectZipRequest {
     )]
     pub file_path: String,
 }
+
+/// Request payload for reading the Iceberg REST Catalog configuration.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIcebergGetConfigRequest {
+    #[serde(default)]
+    #[schemars(
+        description = "Optional warehouse (table bucket) name to include as the catalog prefix in defaults"
+    )]
+    pub warehouse: Option<String>,
+}
+
+/// Request payload naming one Iceberg warehouse (table bucket).
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIcebergWarehouseRequest {
+    #[schemars(description = "Name of the S3 bucket acting as the Iceberg warehouse")]
+    pub warehouse: String,
+}
+
+/// Request payload for disabling or cleaning up an Iceberg warehouse (table bucket).
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIcebergDeleteWarehouseRequest {
+    #[schemars(description = "Name of the S3 bucket acting as the Iceberg warehouse")]
+    pub warehouse: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Set true to also remove empty table-catalog metadata objects before disabling the warehouse (default: false)"
+    )]
+    pub cleanup: Option<bool>,
+}
+
+/// Request payload for listing Iceberg namespaces in a warehouse.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIcebergListNamespacesRequest {
+    #[schemars(description = "Name of the S3 bucket acting as the Iceberg warehouse")]
+    pub warehouse: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional parent namespace to list direct children under (dot-separated or unit-separator-delimited, e.g. 'analytics' or 'analytics.daily')"
+    )]
+    pub parent: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Continuation token from a previous list response. Pass an empty string for the first page with the default page size"
+    )]
+    pub page_token: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional page size (positive integer, max 1000)")]
+    pub page_size: Option<usize>,
+}
+
+/// Request payload for creating an Iceberg namespace.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIcebergCreateNamespaceRequest {
+    #[schemars(description = "Name of the S3 bucket acting as the Iceberg warehouse")]
+    pub warehouse: String,
+    #[schemars(
+        description = "Non-empty list of namespace levels, e.g. ['analytics'] or ['analytics', 'daily']"
+    )]
+    pub namespace: Vec<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional key-value properties to store on the namespace")]
+    pub properties: Option<std::collections::BTreeMap<String, String>>,
+}
+
+/// Request payload naming one Iceberg namespace.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIcebergNamespaceRequest {
+    #[schemars(description = "Name of the S3 bucket acting as the Iceberg warehouse")]
+    pub warehouse: String,
+    #[schemars(
+        description = "Namespace name (single level like 'analytics', or nested levels separated by '.' or '\\u001f', e.g. 'analytics.daily')"
+    )]
+    pub namespace: String,
+}
+
+/// Request payload for updating or removing Iceberg namespace properties.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIcebergUpdateNamespacePropertiesRequest {
+    #[schemars(description = "Name of the S3 bucket acting as the Iceberg warehouse")]
+    pub warehouse: String,
+    #[schemars(
+        description = "Namespace name (single level like 'analytics', or nested levels separated by '.' or '\\u001f')"
+    )]
+    pub namespace: String,
+    #[serde(default)]
+    #[schemars(description = "Optional property keys to remove from the namespace")]
+    pub removals: Option<Vec<String>>,
+    #[serde(default)]
+    #[schemars(description = "Optional key-value properties to insert or overwrite")]
+    pub updates: Option<std::collections::BTreeMap<String, String>>,
+}
+
+/// Request payload for listing Iceberg tables in a namespace.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIcebergListTablesRequest {
+    #[schemars(description = "Name of the S3 bucket acting as the Iceberg warehouse")]
+    pub warehouse: String,
+    #[schemars(
+        description = "Namespace name (single level like 'analytics', or nested levels separated by '.' or '\\u001f')"
+    )]
+    pub namespace: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Continuation token from a previous list response. Pass an empty string for the first page with the default page size"
+    )]
+    pub page_token: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional page size (positive integer, max 1000)")]
+    pub page_size: Option<usize>,
+}
+
+/// Request payload for creating an Iceberg table.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIcebergCreateTableRequest {
+    #[schemars(description = "Name of the S3 bucket acting as the Iceberg warehouse")]
+    pub warehouse: String,
+    #[schemars(
+        description = "Namespace name (single level like 'analytics', or nested levels separated by '.' or '\\u001f')"
+    )]
+    pub namespace: String,
+    #[schemars(description = "Name of the table to create")]
+    pub name: String,
+    #[schemars(description = "Iceberg table schema as a JSON object")]
+    pub schema: serde_json::Value,
+    #[serde(default)]
+    #[schemars(description = "Optional custom s3:// table location inside the warehouse")]
+    pub location: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional Iceberg partition-spec JSON object")]
+    pub partition_spec: Option<serde_json::Value>,
+    #[serde(default)]
+    #[schemars(description = "Optional Iceberg write-order (sort order) JSON object")]
+    pub write_order: Option<serde_json::Value>,
+    #[serde(default)]
+    #[schemars(
+        description = "Set true to stage table creation without publishing to the catalog (default: false)"
+    )]
+    pub stage_create: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Optional key-value table properties")]
+    pub properties: Option<std::collections::BTreeMap<String, String>>,
+}
+
+/// Request payload for loading an Iceberg table's metadata.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIcebergGetTableRequest {
+    #[schemars(description = "Name of the S3 bucket acting as the Iceberg warehouse")]
+    pub warehouse: String,
+    #[schemars(
+        description = "Namespace name (single level like 'analytics', or nested levels separated by '.' or '\\u001f')"
+    )]
+    pub namespace: String,
+    #[schemars(description = "Name of the table")]
+    pub table: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional snapshot filter: 'all' (default, return all snapshots) or 'refs' (only snapshots referenced by refs or current-snapshot-id)"
+    )]
+    pub snapshots: Option<String>,
+}
+
+/// Request payload for committing updates to an Iceberg table.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIcebergCommitTableRequest {
+    #[schemars(description = "Name of the S3 bucket acting as the Iceberg warehouse")]
+    pub warehouse: String,
+    #[schemars(
+        description = "Namespace name (single level like 'analytics', or nested levels separated by '.' or '\\u001f')"
+    )]
+    pub namespace: String,
+    #[schemars(description = "Name of the table")]
+    pub table: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Iceberg REST commit requirements (array of requirement objects); sent as [] if omitted on standard commits"
+    )]
+    pub requirements: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    #[schemars(
+        description = "Iceberg REST commit updates (array of update objects); sent as [] if omitted on standard commits"
+    )]
+    pub updates: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    #[schemars(description = "Optional caller-supplied commit identifier")]
+    pub commit_id: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional idempotency key for retrying a commit safely")]
+    pub idempotency_key: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional commit operation label")]
+    pub operation: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional expected version token for optimistic concurrency")]
+    pub expected_version_token: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional expected current metadata-location")]
+    pub expected_metadata_location: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional new metadata-location for a legacy pointer commit (mutually exclusive with non-empty requirements/updates)"
+    )]
+    pub new_metadata_location: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional writer identifier recorded with the commit")]
+    pub writer: Option<String>,
+}
+
+/// Request payload for deleting an Iceberg table.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIcebergDeleteTableRequest {
+    #[schemars(description = "Name of the S3 bucket acting as the Iceberg warehouse")]
+    pub warehouse: String,
+    #[schemars(
+        description = "Namespace name (single level like 'analytics', or nested levels separated by '.' or '\\u001f')"
+    )]
+    pub namespace: String,
+    #[schemars(description = "Name of the table to drop")]
+    pub table: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional purgeRequested flag (RustFS currently rejects purgeRequested=true with 406)"
+    )]
+    pub purge_requested: Option<bool>,
+}
+
+/// Request payload for renaming an Iceberg table within a warehouse.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIcebergRenameTableRequest {
+    #[schemars(description = "Name of the S3 bucket acting as the Iceberg warehouse")]
+    pub warehouse: String,
+    #[schemars(description = "Source namespace levels, e.g. ['analytics']")]
+    pub source_namespace: Vec<String>,
+    #[schemars(description = "Current name of the table")]
+    pub source_table: String,
+    #[schemars(description = "Destination namespace levels, e.g. ['archive']")]
+    pub destination_namespace: Vec<String>,
+    #[schemars(description = "New name of the table")]
+    pub destination_table: String,
+}
+
+/// Request payload for registering an existing Iceberg table metadata file.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIcebergRegisterTableRequest {
+    #[schemars(description = "Name of the S3 bucket acting as the Iceberg warehouse")]
+    pub warehouse: String,
+    #[schemars(
+        description = "Namespace name (single level like 'analytics', or nested levels separated by '.' or '\\u001f')"
+    )]
+    pub namespace: String,
+    #[schemars(description = "Name of the table to register")]
+    pub name: String,
+    #[schemars(description = "s3:// URI of the existing Iceberg metadata JSON file")]
+    pub metadata_location: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Set true to overwrite an existing table registration (default: false)"
+    )]
+    pub overwrite: Option<bool>,
+}
+
+/// Request payload for listing Iceberg views in a namespace.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIcebergListViewsRequest {
+    #[schemars(description = "Name of the S3 bucket acting as the Iceberg warehouse")]
+    pub warehouse: String,
+    #[schemars(
+        description = "Namespace name (single level like 'analytics', or nested levels separated by '.' or '\\u001f')"
+    )]
+    pub namespace: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Continuation token from a previous list response. Pass an empty string for the first page with the default page size"
+    )]
+    pub page_token: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional page size (positive integer, max 1000)")]
+    pub page_size: Option<usize>,
+}
+
+/// Request payload for creating an Iceberg view.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIcebergCreateViewRequest {
+    #[schemars(description = "Name of the S3 bucket acting as the Iceberg warehouse")]
+    pub warehouse: String,
+    #[schemars(
+        description = "Namespace name (single level like 'analytics', or nested levels separated by '.' or '\\u001f')"
+    )]
+    pub namespace: String,
+    #[schemars(description = "Name of the view to create")]
+    pub name: String,
+    #[schemars(description = "Iceberg view schema as a JSON object")]
+    pub schema: serde_json::Value,
+    #[schemars(description = "Initial Iceberg view-version JSON object")]
+    pub view_version: serde_json::Value,
+    #[serde(default)]
+    #[schemars(description = "Optional custom s3:// view location inside the warehouse")]
+    pub location: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional key-value view properties")]
+    pub properties: Option<std::collections::BTreeMap<String, String>>,
+}
+
+/// Request payload naming one Iceberg view.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIcebergViewRequest {
+    #[schemars(description = "Name of the S3 bucket acting as the Iceberg warehouse")]
+    pub warehouse: String,
+    #[schemars(
+        description = "Namespace name (single level like 'analytics', or nested levels separated by '.' or '\\u001f')"
+    )]
+    pub namespace: String,
+    #[schemars(description = "Name of the view")]
+    pub view: String,
+}
+
+/// Request payload naming one Iceberg table.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIcebergTableRequest {
+    #[schemars(description = "Name of the S3 bucket acting as the Iceberg warehouse")]
+    pub warehouse: String,
+    #[schemars(
+        description = "Namespace name (single level like 'analytics', or nested levels separated by '.' or '\\u001f')"
+    )]
+    pub namespace: String,
+    #[schemars(description = "Name of the table")]
+    pub table: String,
+}
+
+// A missing field uses the default. Any supplied value must be an integer.
+fn deserialize_iceberg_expected_snapshot_id<'de, D>(
+    deserializer: D,
+) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    i64::deserialize(deserializer).map(Some)
+}
+
+/// Request payload for creating or updating an Iceberg table branch or tag ref.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIcebergPutTableRefRequest {
+    #[schemars(description = "Name of the S3 bucket acting as the Iceberg warehouse")]
+    pub warehouse: String,
+    #[schemars(
+        description = "Namespace name (single level like 'analytics', or nested levels separated by '.' or '\\u001f')"
+    )]
+    pub namespace: String,
+    #[schemars(description = "Name of the table")]
+    pub table: String,
+    #[schemars(description = "Name of the branch or tag reference")]
+    pub ref_name: String,
+    #[schemars(description = "Target Iceberg snapshot ID for the reference")]
+    pub snapshot_id: i64,
+    #[schemars(description = "Reference type: 'branch' or 'tag'")]
+    pub ref_type: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_iceberg_expected_snapshot_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(
+        with = "i64",
+        description = "Expected current snapshot ID for compare-and-swap. Omit to skip the snapshot ID condition. To require an absent reference, use admin_iceberg_commit_table with an assert-ref-snapshot-id requirement and a null snapshot-id."
+    )]
+    pub expected_snapshot_id: Option<i64>,
+    #[serde(default)]
+    #[schemars(description = "Optional minimum number of snapshots to keep on a branch")]
+    pub min_snapshots_to_keep: Option<i64>,
+    #[serde(default)]
+    #[schemars(description = "Optional maximum snapshot age in milliseconds on a branch")]
+    pub max_snapshot_age_ms: Option<i64>,
+    #[serde(default)]
+    #[schemars(description = "Optional maximum reference age in milliseconds")]
+    pub max_ref_age_ms: Option<i64>,
+    #[serde(default)]
+    #[schemars(description = "Optional caller-supplied commit identifier")]
+    pub commit_id: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional idempotency key")]
+    pub idempotency_key: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional writer identifier")]
+    pub writer: Option<String>,
+}
+
+/// Request payload for deleting an Iceberg table branch or tag ref.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIcebergDeleteTableRefRequest {
+    #[schemars(description = "Name of the S3 bucket acting as the Iceberg warehouse")]
+    pub warehouse: String,
+    #[schemars(
+        description = "Namespace name (single level like 'analytics', or nested levels separated by '.' or '\\u001f')"
+    )]
+    pub namespace: String,
+    #[schemars(description = "Name of the table")]
+    pub table: String,
+    #[schemars(description = "Name of the branch or tag reference to delete")]
+    pub ref_name: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_iceberg_expected_snapshot_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(
+        with = "i64",
+        description = "Expected current snapshot ID for compare-and-swap. Omit to skip the snapshot ID condition."
+    )]
+    pub expected_snapshot_id: Option<i64>,
+    #[serde(default)]
+    #[schemars(description = "Optional force flag (default: false)")]
+    pub force: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Optional caller-supplied commit identifier")]
+    pub commit_id: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional idempotency key")]
+    pub idempotency_key: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional writer identifier")]
+    pub writer: Option<String>,
+}
+
+/// Request payload for updating an Iceberg table's maintenance configuration.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIcebergPutTableMaintenanceConfigRequest {
+    #[schemars(description = "Name of the S3 bucket acting as the Iceberg warehouse")]
+    pub warehouse: String,
+    #[schemars(
+        description = "Namespace name (single level like 'analytics', or nested levels separated by '.' or '\\u001f')"
+    )]
+    pub namespace: String,
+    #[schemars(description = "Name of the table")]
+    pub table: String,
+    #[schemars(
+        description = "TableMaintenanceConfig JSON object validated by RustFS (e.g. snapshot_expiration, compaction, metadata_cleanup settings)"
+    )]
+    pub config: std::collections::BTreeMap<String, serde_json::Value>,
+}
