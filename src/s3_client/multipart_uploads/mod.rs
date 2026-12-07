@@ -21,4 +21,5 @@ mod upload_part_copy;
 pub use list_multipart_uploads::{
     ListMultipartUploadsOptions, ListMultipartUploadsResult, MultipartUploadInfo,
 };
+pub(crate) use upload_part_copy::PartCopySourceConditions;
 pub use upload_part_copy::{CopiedPart, CopyRange};

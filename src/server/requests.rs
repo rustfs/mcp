@@ -1569,6 +1569,24 @@ pub(crate) struct MultipartCompleteOptionsInput {
     pub(crate) if_none_match: Option<String>,
 }
 
+#[derive(Default, Deserialize, JsonSchema)]
+pub(crate) struct MultipartCopySourceInput {
+    #[schemars(description = "Copy only if the selected source object's ETag matches this value.")]
+    pub(crate) copy_source_if_match: Option<String>,
+    #[schemars(
+        description = "Copy only if the selected source object's ETag differs from this value."
+    )]
+    pub(crate) copy_source_if_none_match: Option<String>,
+    #[schemars(
+        description = "Copy only if the selected source object was modified after this date (ISO 8601 or HTTP-date)."
+    )]
+    pub(crate) copy_source_if_modified_since: Option<String>,
+    #[schemars(
+        description = "Copy only if the selected source object was not modified after this date (ISO 8601 or HTTP-date)."
+    )]
+    pub(crate) copy_source_if_unmodified_since: Option<String>,
+}
+
 /// Request payload for initiating a multipart upload.
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct InitiateMultipartUploadRequest {

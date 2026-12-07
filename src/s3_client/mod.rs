@@ -81,6 +81,7 @@ pub use lifecycle::*;
 pub use list_buckets::{BucketListPage, ListBucketsOptions};
 pub use list_parts::*;
 pub use logging::*;
+pub(crate) use multipart_uploads::PartCopySourceConditions;
 pub use multipart_uploads::*;
 pub use notification::*;
 pub use object_attributes::{Checksum, ObjectAttributesInfo, ObjectPart};
