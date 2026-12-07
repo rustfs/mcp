@@ -434,6 +434,22 @@ impl S3Client {
                     "Failed to read source metadata from s3://{source_bucket}/{source_key} before applying copy overrides"
                 ))?;
 
+            // Resolve latest only once. Otherwise a concurrent overwrite could
+            // pair these inherited headers with a different object's bytes.
+            // A null version is mutable and cannot serve as a snapshot.
+            if options.source_version_id.is_none()
+                && let Some(version_id) = source_meta
+                    .version_id
+                    .as_deref()
+                    .filter(|id| !id.is_empty() && *id != "null")
+            {
+                request = request.copy_source(copy_source_header(
+                    source_bucket,
+                    source_key,
+                    Some(version_id),
+                ));
+            }
+
             let metadata = effective_copy_metadata(&options, &source_meta);
 
             request = request.metadata_directive(aws_sdk_s3::types::MetadataDirective::Replace);
@@ -520,6 +536,92 @@ mod tests {
         assert!(options.cache_control.is_none());
         assert!(options.source_version_id.is_none());
         assert!(options.checksum_algorithm.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_copy_overrides_pin_the_version_used_for_inherited_metadata() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        for (requested, head_version, expected_source) in [
+            (None, Some("v1+/"), "source/key?versionId=v1%2B%2F"),
+            (
+                Some("explicit"),
+                Some("different"),
+                "source/key?versionId=explicit",
+            ),
+            (Some("null"), Some("null"), "source/key?versionId=null"),
+            (None, Some("null"), "source/key"),
+            (None, None, "source/key"),
+        ] {
+            let endpoint = FakeS3::start(move |request| match request.method.as_str() {
+                "HEAD" => Answer::with_headers(
+                    200,
+                    "",
+                    [
+                        ("Cache-Control", "max-age=17"),
+                        ("x-amz-meta-origin", "from-head"),
+                    ]
+                    .into_iter()
+                    .chain(head_version.map(|id| ("x-amz-version-id", id))),
+                ),
+                "PUT" => {
+                    // Latest has moved to v2 by the time CopyObject runs.
+                    let version = match request.header("x-amz-copy-source").unwrap() {
+                        "source/key?versionId=v1%2B%2F" => "v1+/",
+                        "source/key?versionId=explicit" => "explicit",
+                        "source/key?versionId=null" => "null",
+                        _ => "v2",
+                    };
+                    Answer::with_headers(
+                        200,
+                        "<CopyObjectResult><ETag>copy-etag</ETag></CopyObjectResult>",
+                        [("x-amz-copy-source-version-id", version)],
+                    )
+                }
+                _ => unreachable!(),
+            });
+            let client = S3Client::for_endpoint(endpoint.endpoint());
+            let (_, receipt_version) = client
+                .copy_object_with_source_version(
+                    "source",
+                    "key",
+                    "destination",
+                    "copy",
+                    CopyObjectOptions {
+                        source_version_id: requested.map(str::to_string),
+                        content_type: Some("text/plain".to_string()),
+                        copy_source_if_match: Some("\"original-etag\"".to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+
+            let requests = endpoint.requests();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0].method, "HEAD");
+            assert_eq!(requests[0].query("versionId"), requested);
+            assert_eq!(requests[1].method, "PUT");
+            assert_eq!(
+                requests[1].header("x-amz-copy-source"),
+                Some(expected_source)
+            );
+            assert_eq!(
+                requests[1].header("x-amz-metadata-directive"),
+                Some("REPLACE")
+            );
+            assert_eq!(requests[1].header("content-type"), Some("text/plain"));
+            assert_eq!(requests[1].header("cache-control"), Some("max-age=17"));
+            assert_eq!(requests[1].header("x-amz-meta-origin"), Some("from-head"));
+            assert_eq!(
+                requests[1].header("x-amz-copy-source-if-match"),
+                Some("\"original-etag\"")
+            );
+            let expected_receipt = requested
+                .or(head_version.filter(|id| *id != "null"))
+                .unwrap_or("v2");
+            assert_eq!(receipt_version.as_deref(), Some(expected_receipt));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
