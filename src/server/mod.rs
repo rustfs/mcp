@@ -17514,6 +17514,938 @@ impl RustfsMcpServer {
         Self::admin_json_answer(title, fields, value)
     }
 
+    /// Validate an OIDC provider ID using the same rule as RustFS
+    /// (`oidc::is_valid_provider_id`): non-empty ASCII alphanumeric, `_`, or `-`.
+    fn admin_oidc_provider_id_segment(provider_id: &str) -> Result<String, String> {
+        if provider_id.is_empty()
+            || !provider_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(format!(
+                "❌ **Invalid OIDC provider_id '{provider_id}'**\n\n\
+                 Provider IDs must be non-empty and contain only ASCII letters, digits, \
+                 underscores ('_'), or hyphens ('-')."
+            ));
+        }
+        Ok(provider_id.to_string())
+    }
+
+    /// Validate and normalize the `{idp_type}` path segment for `/v3/idp-config`.
+    fn admin_idp_type_segment(idp_type: &str) -> Result<&'static str, String> {
+        match idp_type.trim().to_ascii_lowercase().as_str() {
+            "openid" => Ok("openid"),
+            "ldap" => Ok("ldap"),
+            _ => Err(format!(
+                "❌ **Invalid idp_type '{idp_type}'**\n\n\
+                 Supported IDP config types are 'openid' and 'ldap'."
+            )),
+        }
+    }
+
+    /// Validate and normalize the `{user_provider}` path segment for `/v3/revoke-tokens`.
+    fn admin_user_provider_segment(user_provider: &str) -> Result<&'static str, String> {
+        match user_provider.trim().to_ascii_lowercase().as_str() {
+            "builtin" => Ok("builtin"),
+            "ldap" => Ok("ldap"),
+            "openid" => Ok("openid"),
+            _ => Err(format!(
+                "❌ **Invalid user_provider '{user_provider}'**\n\n\
+                 Supported user providers are 'builtin', 'ldap', and 'openid'."
+            )),
+        }
+    }
+
+    /// Validate and normalize the `{operation}` path segment for `/v3/idp/ldap/policy/{operation}`.
+    fn admin_policy_operation_segment(operation: &str) -> Result<&'static str, String> {
+        match operation.trim().to_ascii_lowercase().as_str() {
+            "attach" => Ok("attach"),
+            "detach" => Ok("detach"),
+            _ => Err(format!(
+                "❌ **Invalid policy operation '{operation}'**\n\n\
+                 Supported policy operations are 'attach' and 'detach'."
+            )),
+        }
+    }
+
+    /// Validate and encode the JSON body for builtin/LDAP policy attach & detach routes.
+    fn admin_policy_association_body(
+        policies: &[String],
+        user: Option<&str>,
+        group: Option<&str>,
+    ) -> Result<(serde_json::Value, &'static str, String), String> {
+        if policies.is_empty() {
+            return Err("❌ **No policies specified**\n\n\
+                 Provide at least one policy name in 'policies'."
+                .to_string());
+        }
+        if policies.iter().any(|p| p.trim().is_empty()) {
+            return Err("❌ **Empty policy name**\n\n\
+                 Every entry in 'policies' must be a non-empty policy name."
+                .to_string());
+        }
+        let user = user.map(str::trim).filter(|s| !s.is_empty());
+        let group = group.map(str::trim).filter(|s| !s.is_empty());
+        let (target_kind, target_name, body) = match (user, group) {
+            (Some(u), None) => (
+                "User",
+                u.to_string(),
+                serde_json::json!({ "policies": policies, "user": u }),
+            ),
+            (None, Some(g)) => (
+                "Group",
+                g.to_string(),
+                serde_json::json!({ "policies": policies, "group": g }),
+            ),
+            (None, None) => {
+                return Err("❌ **Missing target user or group**\n\n\
+                     Provide either 'user' or 'group' (exactly one is required)."
+                    .to_string());
+            }
+            (Some(_), Some(_)) => {
+                return Err("❌ **Conflicting targets**\n\n\
+                     Provide either 'user' or 'group', not both."
+                    .to_string());
+            }
+        };
+        Ok((body, target_kind, target_name))
+    }
+
+    /// Build the snake_case JSON body for `OidcProviderConfigInput` or `OidcProviderValidationInput`.
+    #[allow(clippy::too_many_arguments)]
+    fn admin_oidc_config_body(
+        provider_id: Option<&str>,
+        config_url: &str,
+        client_id: &str,
+        client_secret: Option<&str>,
+        enabled: Option<bool>,
+        display_name: Option<&str>,
+        issuer: Option<&str>,
+        scopes: Option<&[String]>,
+        other_audiences: Option<&[String]>,
+        redirect_uri: Option<&str>,
+        redirect_uri_dynamic: Option<bool>,
+        claim_name: Option<&str>,
+        claim_prefix: Option<&str>,
+        role_policy: Option<&str>,
+        groups_claim: Option<&str>,
+        roles_claim: Option<&str>,
+        email_claim: Option<&str>,
+        username_claim: Option<&str>,
+        hide_from_ui: Option<bool>,
+    ) -> Result<serde_json::Value, String> {
+        if config_url.trim().is_empty() {
+            return Err("❌ **Missing config_url**\n\n\
+                 Provide a non-empty OIDC discovery URL in 'config_url'."
+                .to_string());
+        }
+        if client_id.trim().is_empty() {
+            return Err("❌ **Missing client_id**\n\n\
+                 Provide a non-empty OAuth2/OIDC client ID in 'client_id'."
+                .to_string());
+        }
+        let mut map = serde_json::Map::new();
+        if let Some(id) = provider_id {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() {
+                let valid = Self::admin_oidc_provider_id_segment(trimmed)?;
+                map.insert("provider_id".into(), serde_json::Value::String(valid));
+            }
+        }
+        map.insert("config_url".into(), serde_json::json!(config_url));
+        map.insert("client_id".into(), serde_json::json!(client_id));
+        if let Some(v) = client_secret {
+            map.insert("client_secret".into(), serde_json::json!(v));
+        }
+        if let Some(v) = enabled {
+            map.insert("enabled".into(), serde_json::json!(v));
+        }
+        if let Some(v) = display_name {
+            map.insert("display_name".into(), serde_json::json!(v));
+        }
+        if let Some(v) = issuer {
+            map.insert("issuer".into(), serde_json::json!(v));
+        }
+        if let Some(v) = scopes {
+            map.insert("scopes".into(), serde_json::json!(v));
+        }
+        if let Some(v) = other_audiences {
+            map.insert("other_audiences".into(), serde_json::json!(v));
+        }
+        if let Some(v) = redirect_uri {
+            map.insert("redirect_uri".into(), serde_json::json!(v));
+        }
+        if let Some(v) = redirect_uri_dynamic {
+            map.insert("redirect_uri_dynamic".into(), serde_json::json!(v));
+        }
+        if let Some(v) = claim_name {
+            map.insert("claim_name".into(), serde_json::json!(v));
+        }
+        if let Some(v) = claim_prefix {
+            map.insert("claim_prefix".into(), serde_json::json!(v));
+        }
+        if let Some(v) = role_policy {
+            map.insert("role_policy".into(), serde_json::json!(v));
+        }
+        if let Some(v) = groups_claim {
+            map.insert("groups_claim".into(), serde_json::json!(v));
+        }
+        if let Some(v) = roles_claim {
+            map.insert("roles_claim".into(), serde_json::json!(v));
+        }
+        if let Some(v) = email_claim {
+            map.insert("email_claim".into(), serde_json::json!(v));
+        }
+        if let Some(v) = username_claim {
+            map.insert("username_claim".into(), serde_json::json!(v));
+        }
+        if let Some(v) = hide_from_ui {
+            map.insert("hide_from_ui".into(), serde_json::json!(v));
+        }
+        Ok(serde_json::Value::Object(map))
+    }
+
+    #[tool(
+        description = "Admin: list visible OIDC identity providers configured for login discovery (provider_id and display_name). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_list_oidc_providers(&self) -> String {
+        let value = match self.admin_get("/rustfs/admin/v3/oidc/providers").await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to list OIDC providers", e),
+        };
+        let providers = value.as_array();
+        let count = providers.map_or(0, Vec::len);
+        let fields = vec![("Providers", count.to_string())];
+        let mut text = Self::admin_json_answer("OIDC providers listed!", fields, &value);
+        if let Some(items) = providers
+            && !items.is_empty()
+        {
+            text.push_str("\n**Visible Providers:**\n");
+            for item in items {
+                let id = item
+                    .get("provider_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                let display = item
+                    .get("display_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(id);
+                let _ = writeln!(text, "• {id} ({display})");
+            }
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: read the full OIDC provider configuration list (both environment-managed and persisted providers, with client secrets redacted as client_secret_configured) and whether a restart is required. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_get_oidc_config(&self) -> String {
+        let value = match self.admin_get("/rustfs/admin/v3/oidc/config").await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to read OIDC configuration", e),
+        };
+        let count = value
+            .get("providers")
+            .and_then(|v| v.as_array())
+            .map_or(0, Vec::len);
+        let fields = vec![
+            ("Providers", count.to_string()),
+            (
+                "Restart Required",
+                Self::admin_bool_word(&value, "restart_required", "yes", "no"),
+            ),
+        ];
+        Self::admin_json_answer("OIDC configuration retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: create or update a persisted OIDC provider configuration by provider_id (environment-managed providers cannot be edited). Omitting client_secret preserves any previously persisted secret; changes require a server restart to take effect. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_put_oidc_config(
+        &self,
+        Parameters(req): Parameters<AdminPutOidcConfigRequest>,
+    ) -> String {
+        let provider_id = match Self::admin_oidc_provider_id_segment(&req.provider_id) {
+            Ok(id) => id,
+            Err(msg) => return msg,
+        };
+        let body = match Self::admin_oidc_config_body(
+            None,
+            &req.config_url,
+            &req.client_id,
+            req.client_secret.as_deref(),
+            req.enabled,
+            req.display_name.as_deref(),
+            req.issuer.as_deref(),
+            req.scopes.as_deref(),
+            req.other_audiences.as_deref(),
+            req.redirect_uri.as_deref(),
+            req.redirect_uri_dynamic,
+            req.claim_name.as_deref(),
+            req.claim_prefix.as_deref(),
+            req.role_policy.as_deref(),
+            req.groups_claim.as_deref(),
+            req.roles_claim.as_deref(),
+            req.email_claim.as_deref(),
+            req.username_claim.as_deref(),
+            req.hide_from_ui,
+        ) {
+            Ok(b) => b,
+            Err(msg) => return msg,
+        };
+        let path = format!("/rustfs/admin/v3/oidc/config/{provider_id}");
+        let value = match self.admin_put(&path, &body).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to save OIDC provider '{provider_id}'"),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Provider ID", provider_id),
+            (
+                "Restart Required",
+                Self::admin_bool_word(&value, "restart_required", "yes", "no"),
+            ),
+        ];
+        Self::admin_json_answer("OIDC provider saved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: delete a persisted OIDC provider configuration by provider_id (environment-managed providers cannot be deleted; changes require a server restart). Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_delete_oidc_config(
+        &self,
+        Parameters(req): Parameters<AdminOidcProviderIdRequest>,
+    ) -> String {
+        let provider_id = match Self::admin_oidc_provider_id_segment(&req.provider_id) {
+            Ok(id) => id,
+            Err(msg) => return msg,
+        };
+        let path = format!("/rustfs/admin/v3/oidc/config/{provider_id}");
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.delete_json(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to delete OIDC provider '{provider_id}'"),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Provider ID", provider_id),
+            (
+                "Restart Required",
+                Self::admin_bool_word(&value, "restart_required", "yes", "no"),
+            ),
+        ];
+        Self::admin_json_answer("OIDC provider deleted!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: validate a candidate OIDC provider configuration by probing its OpenID discovery endpoint without saving changes. Causes the server to make an outbound HTTP request, so it is not served under --read-only. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = false, idempotent_hint = true)
+    )]
+    pub async fn admin_validate_oidc_config(
+        &self,
+        Parameters(req): Parameters<AdminValidateOidcConfigRequest>,
+    ) -> String {
+        let body = match Self::admin_oidc_config_body(
+            req.provider_id.as_deref(),
+            &req.config_url,
+            &req.client_id,
+            req.client_secret.as_deref(),
+            req.enabled,
+            req.display_name.as_deref(),
+            req.issuer.as_deref(),
+            req.scopes.as_deref(),
+            req.other_audiences.as_deref(),
+            req.redirect_uri.as_deref(),
+            req.redirect_uri_dynamic,
+            req.claim_name.as_deref(),
+            req.claim_prefix.as_deref(),
+            req.role_policy.as_deref(),
+            req.groups_claim.as_deref(),
+            req.roles_claim.as_deref(),
+            req.email_claim.as_deref(),
+            req.username_claim.as_deref(),
+            req.hide_from_ui,
+        ) {
+            Ok(b) => b,
+            Err(msg) => return msg,
+        };
+        let value = match self
+            .admin_post("/rustfs/admin/v3/oidc/validate", &body)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to validate OIDC configuration", e),
+        };
+        let fields = vec![
+            ("Valid", Self::admin_bool_word(&value, "valid", "yes", "no")),
+            (
+                "Issuer",
+                value
+                    .get("issuer")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+        ];
+        Self::admin_json_answer("OIDC configuration validated!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: list external identity provider configurations of a given type ('openid' or 'ldap') with their enabled state. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_list_idp_configs(
+        &self,
+        Parameters(req): Parameters<AdminIdpTypeRequest>,
+    ) -> String {
+        let idp_type = match Self::admin_idp_type_segment(&req.idp_type) {
+            Ok(t) => t,
+            Err(msg) => return msg,
+        };
+        let path = format!("/rustfs/admin/v3/idp-config/{idp_type}");
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to list '{idp_type}' IDP configurations"),
+                    e,
+                );
+            }
+        };
+        let count = value
+            .get("idp")
+            .and_then(|v| v.as_array())
+            .map_or(0, Vec::len);
+        let fields = vec![
+            ("Type", idp_type.to_string()),
+            ("Configs", count.to_string()),
+        ];
+        Self::admin_json_answer("IDP configurations listed!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: read one external identity provider configuration by type ('openid' or 'ldap') and name (secrets such as client_secret are redacted by the server). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_get_idp_config(
+        &self,
+        Parameters(req): Parameters<AdminIdpConfigNameRequest>,
+    ) -> String {
+        let idp_type = match Self::admin_idp_type_segment(&req.idp_type) {
+            Ok(t) => t,
+            Err(msg) => return msg,
+        };
+        let name = match Self::admin_path_segment(&req.name, "IDP config name") {
+            Ok(n) => n,
+            Err(msg) => return msg,
+        };
+        let path = format!("/rustfs/admin/v3/idp-config/{idp_type}/{name}");
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to read '{idp_type}' IDP configuration '{}'",
+                        req.name
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Type", idp_type.to_string()),
+            ("Name", req.name.trim().to_string()),
+            (
+                "Enabled",
+                Self::admin_bool_word(&value, "enabled", "yes", "no"),
+            ),
+        ];
+        Self::admin_json_answer("IDP configuration retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: create or update an external identity provider configuration via the generic MinIO-compatible idp-config route ('openid' or 'ldap'). Note: on RustFS, OpenID provider writes are handled by admin_put_oidc_config and this generic route returns NotImplemented. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_put_idp_config(
+        &self,
+        Parameters(req): Parameters<AdminPutIdpConfigRequest>,
+    ) -> String {
+        let idp_type = match Self::admin_idp_type_segment(&req.idp_type) {
+            Ok(t) => t,
+            Err(msg) => return msg,
+        };
+        let name = match Self::admin_path_segment(&req.name, "IDP config name") {
+            Ok(n) => n,
+            Err(msg) => return msg,
+        };
+        let path = format!("/rustfs/admin/v3/idp-config/{idp_type}/{name}");
+        let body = match req.config {
+            Some(config) => match serde_json::to_value(config) {
+                Ok(v) => v,
+                Err(e) => return Self::admin_error("Failed to encode IDP config", e.into()),
+            },
+            None => serde_json::json!({}),
+        };
+        let value = match self.admin_put(&path, &body).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to save '{idp_type}' IDP configuration '{}'",
+                        req.name
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Type", idp_type.to_string()),
+            ("Name", req.name.trim().to_string()),
+        ];
+        Self::admin_json_answer("IDP configuration saved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: delete an external identity provider configuration via the generic MinIO-compatible idp-config route ('openid' or 'ldap'). Note: on RustFS, OpenID provider deletes are handled by admin_delete_oidc_config and this generic route returns NotImplemented. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_delete_idp_config(
+        &self,
+        Parameters(req): Parameters<AdminIdpConfigNameRequest>,
+    ) -> String {
+        let idp_type = match Self::admin_idp_type_segment(&req.idp_type) {
+            Ok(t) => t,
+            Err(msg) => return msg,
+        };
+        let name = match Self::admin_path_segment(&req.name, "IDP config name") {
+            Ok(n) => n,
+            Err(msg) => return msg,
+        };
+        let path = format!("/rustfs/admin/v3/idp-config/{idp_type}/{name}");
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.delete_json(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to delete '{idp_type}' IDP configuration '{}'",
+                        req.name
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Type", idp_type.to_string()),
+            ("Name", req.name.trim().to_string()),
+        ];
+        Self::admin_json_answer("IDP configuration deleted!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: revoke temporary STS credentials for a user under a specific identity provider ('builtin', 'ldap', or 'openid'). Defaults to revoking the calling identity's tokens when 'user' is omitted. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_revoke_tokens(
+        &self,
+        Parameters(req): Parameters<AdminRevokeTokensRequest>,
+    ) -> String {
+        let provider = match Self::admin_user_provider_segment(&req.user_provider) {
+            Ok(p) => p,
+            Err(msg) => return msg,
+        };
+        let mut query = Vec::new();
+        if let Some(user) = req.user.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            query.push(format!("user={}", urlencoding::encode(user)));
+        }
+        if let Some(revoke_type) = req
+            .token_revoke_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            query.push(format!(
+                "tokenRevokeType={}",
+                urlencoding::encode(revoke_type)
+            ));
+        }
+        if let Some(full) = req.full_revoke {
+            query.push(format!("fullRevoke={full}"));
+        }
+        let mut path = format!("/rustfs/admin/v3/revoke-tokens/{provider}");
+        if !query.is_empty() {
+            path.push('?');
+            path.push_str(&query.join("&"));
+        }
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.post_empty(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(&format!("Failed to revoke '{provider}' tokens"), e);
+            }
+        };
+        let fields = vec![
+            ("Provider", provider.to_string()),
+            (
+                "User",
+                value
+                    .get("user")
+                    .and_then(|v| v.as_str())
+                    .or(req.user.as_deref())
+                    .unwrap_or("the caller")
+                    .to_string(),
+            ),
+            ("Revoked", Self::admin_number(&value, "revoked", "0")),
+        ];
+        Self::admin_json_answer("Tokens revoked!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: create a service account (access key) under an LDAP user DN, optionally with its own inline session policy. Credentials are shown once when created. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = false)
+    )]
+    pub async fn admin_idp_ldap_add_service_account(
+        &self,
+        Parameters(req): Parameters<AdminIdpLdapAddServiceAccountRequest>,
+    ) -> String {
+        let mut body = serde_json::Map::new();
+        if let Some(target) = &req.target_user {
+            body.insert(
+                "targetUser".into(),
+                serde_json::Value::String(target.clone()),
+            );
+        }
+        if let Some(name) = &req.name {
+            body.insert("name".into(), serde_json::Value::String(name.clone()));
+        }
+        if let Some(description) = &req.description {
+            body.insert(
+                "description".into(),
+                serde_json::Value::String(description.clone()),
+            );
+        }
+        if let Some(policy) = &req.policy {
+            match serde_json::to_value(policy) {
+                Ok(policy) => {
+                    body.insert("policy".into(), policy);
+                }
+                Err(e) => {
+                    return Self::admin_error("Failed to encode the session policy", e.into());
+                }
+            }
+        }
+        let value = match self
+            .admin_put(
+                "/rustfs/admin/v3/idp/ldap/add-service-account",
+                &serde_json::Value::Object(body),
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to create LDAP service account", e),
+        };
+        let credentials = value.pointer("/credentials");
+        let fields = vec![
+            (
+                "Access Key",
+                credentials
+                    .and_then(|c| c.get("accessKey"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Secret Key",
+                credentials
+                    .and_then(|c| c.get("secretKey"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "For User DN",
+                req.target_user
+                    .clone()
+                    .unwrap_or_else(|| "the caller".into()),
+            ),
+        ];
+        let mut text = Self::admin_json_answer("LDAP service account created!", fields, &value);
+        text.push_str(
+            "\n⚠️ **Note:** The credentials are shown only here - store them now. They carry \
+             the target user's permissions (narrowed by the session policy when one was given).",
+        );
+        text
+    }
+
+    #[tool(
+        description = "Admin: list LDAP service-account and/or STS access keys for a single LDAP user DN (defaults to the calling identity). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_idp_ldap_list_access_keys(
+        &self,
+        Parameters(req): Parameters<AdminIdpLdapListAccessKeysRequest>,
+    ) -> String {
+        let list_type = req.list_type.as_deref().unwrap_or("all");
+        if !matches!(list_type, "all" | "users-only" | "sts-only" | "svcacc-only") {
+            return format!(
+                "❌ **Invalid list_type '{list_type}'**\n\n\
+                 The type of keys to list is 'all', 'users-only', 'sts-only', or 'svcacc-only'."
+            );
+        }
+        let mut query = Vec::new();
+        if let Some(dn) = req
+            .user_dn
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            query.push(format!("userDN={}", urlencoding::encode(dn)));
+        }
+        if list_type != "all" {
+            query.push(format!("listType={list_type}"));
+        }
+        let mut path = "/rustfs/admin/v3/idp/ldap/list-access-keys".to_string();
+        if !query.is_empty() {
+            path.push('?');
+            path.push_str(&query.join("&"));
+        }
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to list LDAP access keys", e),
+        };
+        let svc_count = value
+            .get("serviceAccounts")
+            .and_then(|v| v.as_array())
+            .map_or(0, Vec::len);
+        let sts_count = value
+            .get("stsKeys")
+            .and_then(|v| v.as_array())
+            .map_or(0, Vec::len);
+        let fields = vec![
+            (
+                "User DN",
+                req.user_dn
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("the caller")
+                    .to_string(),
+            ),
+            ("Service Accounts", svc_count.to_string()),
+            ("STS Keys", sts_count.to_string()),
+        ];
+        Self::admin_json_answer("LDAP access keys listed!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: list policy entity mappings (users, groups, and policies) via the LDAP policy-entities route, optionally filtered by user, group, or policy names. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_idp_ldap_list_policy_entities(
+        &self,
+        Parameters(req): Parameters<AdminIdpLdapListPolicyEntitiesRequest>,
+    ) -> String {
+        let mut query = Vec::new();
+        for user in req.users.unwrap_or_default() {
+            let trimmed = user.trim();
+            if !trimmed.is_empty() {
+                query.push(format!("user={}", urlencoding::encode(trimmed)));
+            }
+        }
+        for group in req.groups.unwrap_or_default() {
+            let trimmed = group.trim();
+            if !trimmed.is_empty() {
+                query.push(format!("group={}", urlencoding::encode(trimmed)));
+            }
+        }
+        for policy in req.policies.unwrap_or_default() {
+            let trimmed = policy.trim();
+            if !trimmed.is_empty() {
+                query.push(format!("policy={}", urlencoding::encode(trimmed)));
+            }
+        }
+        let mut path = "/rustfs/admin/v3/idp/ldap/policy-entities".to_string();
+        if !query.is_empty() {
+            path.push('?');
+            path.push_str(&query.join("&"));
+        }
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to list LDAP policy entities", e),
+        };
+        let user_mappings = value
+            .get("userMappings")
+            .and_then(|v| v.as_array())
+            .map_or(0, Vec::len);
+        let group_mappings = value
+            .get("groupMappings")
+            .and_then(|v| v.as_array())
+            .map_or(0, Vec::len);
+        let policy_mappings = value
+            .get("policyMappings")
+            .and_then(|v| v.as_array())
+            .map_or(0, Vec::len);
+        let fields = vec![
+            ("User Mappings", user_mappings.to_string()),
+            ("Group Mappings", group_mappings.to_string()),
+            ("Policy Mappings", policy_mappings.to_string()),
+        ];
+        Self::admin_json_answer("LDAP policy entities listed!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: attach or detach canned policies on an LDAP user or group DN ('operation': 'attach' or 'detach'; give either 'user' or 'group', not both). Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_idp_ldap_policy_action(
+        &self,
+        Parameters(req): Parameters<AdminIdpLdapPolicyActionRequest>,
+    ) -> String {
+        let operation = match Self::admin_policy_operation_segment(&req.operation) {
+            Ok(op) => op,
+            Err(msg) => return msg,
+        };
+        let (body, target_kind, target_name) = match Self::admin_policy_association_body(
+            &req.policies,
+            req.user.as_deref(),
+            req.group.as_deref(),
+        ) {
+            Ok(parsed) => parsed,
+            Err(msg) => return msg,
+        };
+        let path = format!("/rustfs/admin/v3/idp/ldap/policy/{operation}");
+        let value = match self.admin_post(&path, &body).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to {operation} LDAP policies for '{target_name}'"),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Operation", operation.to_string()),
+            (target_kind, target_name),
+            ("Requested Policies", req.policies.join(", ")),
+        ];
+        let label = if operation == "attach" {
+            "LDAP policies attached!"
+        } else {
+            "LDAP policies detached!"
+        };
+        Self::admin_json_answer(label, fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: attach one or more canned IAM policies to a builtin IAM user or group (give either 'user' or 'group', not both). Existing attached policies are preserved. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_attach_builtin_policy(
+        &self,
+        Parameters(req): Parameters<AdminBuiltinPolicyAssociationRequest>,
+    ) -> String {
+        let (body, target_kind, target_name) = match Self::admin_policy_association_body(
+            &req.policies,
+            req.user.as_deref(),
+            req.group.as_deref(),
+        ) {
+            Ok(parsed) => parsed,
+            Err(msg) => return msg,
+        };
+        let value = match self
+            .admin_post("/rustfs/admin/v3/idp/builtin/policy/attach", &body)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to attach builtin policies to '{target_name}'"),
+                    e,
+                );
+            }
+        };
+        let attached = value
+            .get("policiesAttached")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "none (already attached)".to_string());
+        let fields = vec![(target_kind, target_name), ("Attached", attached)];
+        Self::admin_json_answer("Builtin policies attached!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: detach one or more canned IAM policies from a builtin IAM user or group (give either 'user' or 'group', not both). Other attached policies remain intact. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_detach_builtin_policy(
+        &self,
+        Parameters(req): Parameters<AdminBuiltinPolicyAssociationRequest>,
+    ) -> String {
+        let (body, target_kind, target_name) = match Self::admin_policy_association_body(
+            &req.policies,
+            req.user.as_deref(),
+            req.group.as_deref(),
+        ) {
+            Ok(parsed) => parsed,
+            Err(msg) => return msg,
+        };
+        let value = match self
+            .admin_post("/rustfs/admin/v3/idp/builtin/policy/detach", &body)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to detach builtin policies from '{target_name}'"),
+                    e,
+                );
+            }
+        };
+        let detached = value
+            .get("policiesDetached")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "none (not attached)".to_string());
+        let fields = vec![(target_kind, target_name), ("Detached", detached)];
+        Self::admin_json_answer("Builtin policies detached!", fields, &value)
+    }
+
     /// POST one `{key_id}` body to a key-state route and render the common
     /// `{success, message, key_id, key_metadata}` answer: cancel-deletion,
     /// enable, disable, and rotate differ only in their route and wording.
@@ -18554,7 +19486,7 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 274);
+        assert_eq!(router.list_all().len(), 290);
 
         // The credential-minting tools are not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
@@ -26186,5 +27118,499 @@ mod tests {
             .strip_suffix("\n```")
             .unwrap();
         assert_eq!(exported_json, export_json);
+    }
+
+    #[test]
+    fn test_oidc_and_idp_admin_tools_annotations() {
+        for name in [
+            "admin_list_oidc_providers",
+            "admin_get_oidc_config",
+            "admin_list_idp_configs",
+            "admin_get_idp_config",
+            "admin_idp_ldap_list_access_keys",
+            "admin_idp_ldap_list_policy_entities",
+        ] {
+            assert_eq!(hints(name), (Some(true), None, None), "{name}");
+        }
+        assert_eq!(
+            hints("admin_validate_oidc_config"),
+            (None, Some(false), Some(true))
+        );
+        assert_eq!(
+            hints("admin_idp_ldap_add_service_account"),
+            (None, Some(false), None)
+        );
+        for name in [
+            "admin_put_oidc_config",
+            "admin_delete_oidc_config",
+            "admin_put_idp_config",
+            "admin_delete_idp_config",
+            "admin_revoke_tokens",
+            "admin_idp_ldap_policy_action",
+            "admin_attach_builtin_policy",
+            "admin_detach_builtin_policy",
+        ] {
+            assert_eq!(hints(name), (None, Some(true), Some(true)), "{name}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_oidc_tools_routes_bodies_and_validation() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|req| match (req.method.as_str(), req.target.as_str()) {
+            ("GET", "/rustfs/admin/v3/oidc/providers") => {
+                Answer::ok(r#"[{"provider_id":"okta","display_name":"Okta SSO"}]"#)
+            }
+            ("GET", "/rustfs/admin/v3/oidc/config") => Answer::ok(
+                r#"{"providers":[{"provider_id":"okta","source":"persisted","editable":true,"enabled":true,"client_secret_configured":true}],"restart_required":false}"#,
+            ),
+            ("PUT", "/rustfs/admin/v3/oidc/config/okta") => Answer::ok(
+                r#"{"success":true,"message":"OIDC provider saved","restart_required":true}"#,
+            ),
+            ("DELETE", "/rustfs/admin/v3/oidc/config/okta") => Answer::ok(
+                r#"{"success":true,"message":"OIDC provider deleted","restart_required":true}"#,
+            ),
+            ("POST", "/rustfs/admin/v3/oidc/validate") => Answer::ok(
+                r#"{"valid":true,"message":"OIDC configuration is valid","issuer":"https://idp.example.com","authorization_endpoint":"https://idp.example.com/auth","token_endpoint":"https://idp.example.com/token"}"#,
+            ),
+            _ => Answer::error(404, "NotFound", "not found"),
+        });
+        let server = admin_server(&endpoint).await;
+
+        // Invalid provider IDs and missing required fields are refused locally.
+        for bad_id in ["", "bad/id", "bad id", "bad?id", "bad.id"] {
+            let out = server
+                .admin_delete_oidc_config(Parameters(AdminOidcProviderIdRequest {
+                    provider_id: bad_id.to_string(),
+                }))
+                .await;
+            assert!(out.contains("Invalid OIDC provider_id"), "{bad_id}: {out}");
+        }
+        let out = server
+            .admin_put_oidc_config(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "provider_id": "okta",
+                    "config_url": "   ",
+                    "client_id": "cid"
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(out.contains("Missing config_url"), "{out}");
+        let out = server
+            .admin_validate_oidc_config(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "provider_id": "bad/id",
+                    "config_url": "https://idp.example.com/.well-known/openid-configuration",
+                    "client_id": "cid"
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(out.contains("Invalid OIDC provider_id"), "{out}");
+        assert!(endpoint.requests().is_empty());
+
+        // 1. List OIDC providers
+        let out = server.admin_list_oidc_providers().await;
+        assert!(out.contains("OIDC providers listed!"), "{out}");
+        assert!(out.contains("okta (Okta SSO)"), "{out}");
+
+        // 2. Get OIDC config
+        let out = server.admin_get_oidc_config().await;
+        assert!(out.contains("OIDC configuration retrieved!"), "{out}");
+        assert!(out.contains("**Providers:** 1"), "{out}");
+        assert!(out.contains("**Restart Required:** no"), "{out}");
+
+        // 3. Put OIDC config (secret is sent in JSON body, never echoed in summary)
+        let out = server
+            .admin_put_oidc_config(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "provider_id": "okta",
+                    "config_url": "https://idp.example.com/.well-known/openid-configuration",
+                    "client_id": "rustfs-console",
+                    "client_secret": "super-secret-value",
+                    "scopes": ["openid", "profile"],
+                    "enabled": true
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(out.contains("OIDC provider saved!"), "{out}");
+        assert!(out.contains("**Restart Required:** yes"), "{out}");
+        assert!(!out.contains("super-secret-value"), "{out}");
+
+        // 4. Delete OIDC config
+        let out = server
+            .admin_delete_oidc_config(Parameters(AdminOidcProviderIdRequest {
+                provider_id: "okta".to_string(),
+            }))
+            .await;
+        assert!(out.contains("OIDC provider deleted!"), "{out}");
+
+        // 5. Validate OIDC config
+        let out = server
+            .admin_validate_oidc_config(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "provider_id": "okta_1",
+                    "config_url": "https://idp.example.com/.well-known/openid-configuration",
+                    "client_id": "rustfs-console"
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(out.contains("OIDC configuration validated!"), "{out}");
+        assert!(out.contains("**Valid:** yes"), "{out}");
+        assert!(out.contains("**Issuer:** https://idp.example.com"), "{out}");
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 5);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].target, "/rustfs/admin/v3/oidc/providers");
+        assert_eq!(requests[1].method, "GET");
+        assert_eq!(requests[1].target, "/rustfs/admin/v3/oidc/config");
+        assert_eq!(requests[2].method, "PUT");
+        assert_eq!(requests[2].target, "/rustfs/admin/v3/oidc/config/okta");
+        let put_body: serde_json::Value = serde_json::from_slice(&requests[2].body).unwrap();
+        assert_eq!(
+            put_body["config_url"],
+            "https://idp.example.com/.well-known/openid-configuration"
+        );
+        assert_eq!(put_body["client_id"], "rustfs-console");
+        assert_eq!(put_body["client_secret"], "super-secret-value");
+        assert_eq!(put_body["scopes"], serde_json::json!(["openid", "profile"]));
+        assert_eq!(put_body["enabled"], true);
+        assert!(put_body.get("provider_id").is_none());
+        assert_eq!(requests[3].method, "DELETE");
+        assert_eq!(requests[3].target, "/rustfs/admin/v3/oidc/config/okta");
+        assert_eq!(requests[4].method, "POST");
+        assert_eq!(requests[4].target, "/rustfs/admin/v3/oidc/validate");
+        let val_body: serde_json::Value = serde_json::from_slice(&requests[4].body).unwrap();
+        assert_eq!(val_body["provider_id"], "okta_1");
+        assert_eq!(val_body["client_id"], "rustfs-console");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_idp_config_and_revoke_tokens_routes_and_validation() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|req| {
+            let path = req.target.split('?').next().unwrap_or(&req.target);
+            match (req.method.as_str(), path) {
+                ("GET", "/rustfs/admin/v3/idp-config/openid") => {
+                    Answer::ok(r#"{"type":"openid","idp":[{"name":"default","enabled":true}]}"#)
+                }
+                ("GET", "/rustfs/admin/v3/idp-config/openid/default") => Answer::ok(
+                    r#"{"type":"openid","name":"default","enabled":true,"info":[{"key":"client_secret","value":"[redacted]"}]}"#,
+                ),
+                ("PUT", "/rustfs/admin/v3/idp-config/ldap/corp") => Answer::ok(r#"{"ok":true}"#),
+                ("DELETE", "/rustfs/admin/v3/idp-config/ldap/corp") => Answer::ok(r#"{"ok":true}"#),
+                ("POST", "/rustfs/admin/v3/revoke-tokens/openid") => {
+                    Answer::ok(r#"{"revoked":3,"userProvider":"openid","user":"alice"}"#)
+                }
+                _ => Answer::error(404, "NotFound", "not found"),
+            }
+        });
+        let server = admin_server(&endpoint).await;
+
+        // Local validations reject bad idp_type, bad config name, bad user_provider.
+        let out = server
+            .admin_list_idp_configs(Parameters(AdminIdpTypeRequest {
+                idp_type: "saml".to_string(),
+            }))
+            .await;
+        assert!(out.contains("Invalid idp_type"), "{out}");
+
+        let out = server
+            .admin_get_idp_config(Parameters(AdminIdpConfigNameRequest {
+                idp_type: "openid".to_string(),
+                name: "a/b".to_string(),
+            }))
+            .await;
+        assert!(out.contains("Invalid IDP config name"), "{out}");
+
+        let out = server
+            .admin_revoke_tokens(Parameters(AdminRevokeTokensRequest {
+                user_provider: "saml".to_string(),
+                user: None,
+                token_revoke_type: None,
+                full_revoke: None,
+            }))
+            .await;
+        assert!(out.contains("Invalid user_provider"), "{out}");
+        assert!(endpoint.requests().is_empty());
+
+        // Case-insensitive normalization for idp_type and user_provider.
+        let out = server
+            .admin_list_idp_configs(Parameters(AdminIdpTypeRequest {
+                idp_type: "OpenID".to_string(),
+            }))
+            .await;
+        assert!(out.contains("IDP configurations listed!"), "{out}");
+        assert!(out.contains("**Configs:** 1"), "{out}");
+
+        let out = server
+            .admin_get_idp_config(Parameters(AdminIdpConfigNameRequest {
+                idp_type: "openid".to_string(),
+                name: "default".to_string(),
+            }))
+            .await;
+        assert!(out.contains("IDP configuration retrieved!"), "{out}");
+        assert!(out.contains("**Enabled:** yes"), "{out}");
+
+        let out = server
+            .admin_put_idp_config(Parameters(AdminPutIdpConfigRequest {
+                idp_type: "LDAP".to_string(),
+                name: "corp".to_string(),
+                config: Some(std::collections::BTreeMap::from([(
+                    "server_addr".to_string(),
+                    serde_json::json!("ldap.example.com:636"),
+                )])),
+            }))
+            .await;
+        assert!(out.contains("IDP configuration saved!"), "{out}");
+
+        let out = server
+            .admin_delete_idp_config(Parameters(AdminIdpConfigNameRequest {
+                idp_type: "ldap".to_string(),
+                name: "corp".to_string(),
+            }))
+            .await;
+        assert!(out.contains("IDP configuration deleted!"), "{out}");
+
+        let out = server
+            .admin_revoke_tokens(Parameters(AdminRevokeTokensRequest {
+                user_provider: "OPENID".to_string(),
+                user: Some("alice@example.com".to_string()),
+                token_revoke_type: Some("session".to_string()),
+                full_revoke: Some(true),
+            }))
+            .await;
+        assert!(out.contains("Tokens revoked!"), "{out}");
+        assert!(out.contains("**Revoked:** 3"), "{out}");
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 5);
+        assert_eq!(requests[0].target, "/rustfs/admin/v3/idp-config/openid");
+        assert_eq!(
+            requests[1].target,
+            "/rustfs/admin/v3/idp-config/openid/default"
+        );
+        assert_eq!(requests[2].method, "PUT");
+        assert_eq!(requests[2].target, "/rustfs/admin/v3/idp-config/ldap/corp");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&requests[2].body).unwrap(),
+            serde_json::json!({"server_addr": "ldap.example.com:636"})
+        );
+        assert_eq!(requests[3].method, "DELETE");
+        assert_eq!(requests[3].target, "/rustfs/admin/v3/idp-config/ldap/corp");
+        assert_eq!(requests[4].method, "POST");
+        assert_eq!(
+            requests[4].target,
+            "/rustfs/admin/v3/revoke-tokens/openid?user=alice%40example.com&tokenRevokeType=session&fullRevoke=true"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_ldap_service_accounts_and_policy_bindings() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|req| {
+            let path = req.target.split('?').next().unwrap_or(&req.target);
+            match (req.method.as_str(), path) {
+                ("PUT", "/rustfs/admin/v3/idp/ldap/add-service-account") => Answer::ok(
+                    r#"{"credentials":{"accessKey":"LDAPAK123","secretKey":"LDAPSK456"}}"#,
+                ),
+                ("GET", "/rustfs/admin/v3/idp/ldap/list-access-keys") => Answer::ok(
+                    r#"{"serviceAccounts":[{"accessKey":"LDAPAK123"}],"stsKeys":[{"accessKey":"STS1"}]}"#,
+                ),
+                ("GET", "/rustfs/admin/v3/idp/ldap/policy-entities") => Answer::ok(
+                    r#"{"timestamp":"2026-12-07T00:00:00Z","userMappings":[{"user":"uid=alice","policies":["readonly"]}],"groupMappings":[],"policyMappings":[{"policy":"readonly","users":["uid=alice"],"groups":[]}]}"#,
+                ),
+                ("POST", "/rustfs/admin/v3/idp/ldap/policy/attach")
+                | ("POST", "/rustfs/admin/v3/idp/builtin/policy/attach") => Answer::ok(
+                    r#"{"policiesAttached":["readonly"],"updatedAt":"2026-12-07T00:00:00Z"}"#,
+                ),
+                ("POST", "/rustfs/admin/v3/idp/ldap/policy/detach")
+                | ("POST", "/rustfs/admin/v3/idp/builtin/policy/detach") => Answer::ok(
+                    r#"{"policiesDetached":["readonly"],"updatedAt":"2026-12-07T00:00:00Z"}"#,
+                ),
+                _ => Answer::error(404, "NotFound", "not found"),
+            }
+        });
+        let server = admin_server(&endpoint).await;
+
+        // Local validations reject invalid list_type, invalid operation, missing/conflicting targets, empty policies.
+        let out = server
+            .admin_idp_ldap_list_access_keys(Parameters(AdminIdpLdapListAccessKeysRequest {
+                user_dn: None,
+                list_type: Some("bogus".to_string()),
+            }))
+            .await;
+        assert!(out.contains("Invalid list_type"), "{out}");
+
+        let out = server
+            .admin_idp_ldap_policy_action(Parameters(AdminIdpLdapPolicyActionRequest {
+                operation: "replace".to_string(),
+                policies: vec!["readonly".to_string()],
+                user: Some("uid=alice".to_string()),
+                group: None,
+            }))
+            .await;
+        assert!(out.contains("Invalid policy operation"), "{out}");
+
+        let out = server
+            .admin_attach_builtin_policy(Parameters(AdminBuiltinPolicyAssociationRequest {
+                policies: vec![],
+                user: Some("alice".to_string()),
+                group: None,
+            }))
+            .await;
+        assert!(out.contains("No policies specified"), "{out}");
+
+        let out = server
+            .admin_attach_builtin_policy(Parameters(AdminBuiltinPolicyAssociationRequest {
+                policies: vec!["readonly".to_string()],
+                user: Some("alice".to_string()),
+                group: Some("devs".to_string()),
+            }))
+            .await;
+        assert!(out.contains("Conflicting targets"), "{out}");
+
+        let out = server
+            .admin_detach_builtin_policy(Parameters(AdminBuiltinPolicyAssociationRequest {
+                policies: vec!["readonly".to_string()],
+                user: None,
+                group: None,
+            }))
+            .await;
+        assert!(out.contains("Missing target user or group"), "{out}");
+        assert!(endpoint.requests().is_empty());
+
+        // 1. LDAP add service account
+        let out = server
+            .admin_idp_ldap_add_service_account(Parameters(AdminIdpLdapAddServiceAccountRequest {
+                target_user: Some("uid=alice,ou=people".to_string()),
+                name: Some("ci-key".to_string()),
+                description: Some("LDAP CI".to_string()),
+                policy: None,
+            }))
+            .await;
+        assert!(out.contains("LDAP service account created!"), "{out}");
+        assert!(out.contains("LDAPAK123"), "{out}");
+        assert!(out.contains("LDAPSK456"), "{out}");
+
+        // 2. LDAP list access keys
+        let out = server
+            .admin_idp_ldap_list_access_keys(Parameters(AdminIdpLdapListAccessKeysRequest {
+                user_dn: Some("uid=alice,ou=people".to_string()),
+                list_type: Some("sts-only".to_string()),
+            }))
+            .await;
+        assert!(out.contains("LDAP access keys listed!"), "{out}");
+        assert!(out.contains("**Service Accounts:** 1"), "{out}");
+        assert!(out.contains("**STS Keys:** 1"), "{out}");
+
+        // 3. LDAP list policy entities
+        let out = server
+            .admin_idp_ldap_list_policy_entities(Parameters(
+                AdminIdpLdapListPolicyEntitiesRequest {
+                    users: Some(vec!["uid=alice".to_string()]),
+                    groups: Some(vec!["cn=devs".to_string()]),
+                    policies: Some(vec!["readonly".to_string()]),
+                },
+            ))
+            .await;
+        assert!(out.contains("LDAP policy entities listed!"), "{out}");
+        assert!(out.contains("**User Mappings:** 1"), "{out}");
+        assert!(out.contains("**Policy Mappings:** 1"), "{out}");
+
+        // 4. LDAP policy attach
+        let out = server
+            .admin_idp_ldap_policy_action(Parameters(AdminIdpLdapPolicyActionRequest {
+                operation: "attach".to_string(),
+                policies: vec!["readonly".to_string()],
+                user: Some("uid=alice".to_string()),
+                group: None,
+            }))
+            .await;
+        assert!(out.contains("LDAP policies attached!"), "{out}");
+
+        // 5. Builtin policy attach (group)
+        let out = server
+            .admin_attach_builtin_policy(Parameters(AdminBuiltinPolicyAssociationRequest {
+                policies: vec!["readonly".to_string()],
+                user: None,
+                group: Some("devs".to_string()),
+            }))
+            .await;
+        assert!(out.contains("Builtin policies attached!"), "{out}");
+        assert!(out.contains("**Group:** devs"), "{out}");
+        assert!(out.contains("**Attached:** readonly"), "{out}");
+
+        // 6. Builtin policy detach (user)
+        let out = server
+            .admin_detach_builtin_policy(Parameters(AdminBuiltinPolicyAssociationRequest {
+                policies: vec!["readonly".to_string()],
+                user: Some("alice".to_string()),
+                group: None,
+            }))
+            .await;
+        assert!(out.contains("Builtin policies detached!"), "{out}");
+        assert!(out.contains("**User:** alice"), "{out}");
+        assert!(out.contains("**Detached:** readonly"), "{out}");
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 6);
+        assert_eq!(requests[0].method, "PUT");
+        assert_eq!(
+            requests[0].target,
+            "/rustfs/admin/v3/idp/ldap/add-service-account"
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&requests[0].body).unwrap(),
+            serde_json::json!({
+                "targetUser": "uid=alice,ou=people",
+                "name": "ci-key",
+                "description": "LDAP CI"
+            })
+        );
+        assert_eq!(requests[1].method, "GET");
+        assert_eq!(
+            requests[1].target,
+            "/rustfs/admin/v3/idp/ldap/list-access-keys?userDN=uid%3Dalice%2Cou%3Dpeople&listType=sts-only"
+        );
+        assert_eq!(requests[2].method, "GET");
+        assert_eq!(
+            requests[2].target,
+            "/rustfs/admin/v3/idp/ldap/policy-entities?user=uid%3Dalice&group=cn%3Ddevs&policy=readonly"
+        );
+        assert_eq!(requests[3].method, "POST");
+        assert_eq!(
+            requests[3].target,
+            "/rustfs/admin/v3/idp/ldap/policy/attach"
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&requests[3].body).unwrap(),
+            serde_json::json!({"policies": ["readonly"], "user": "uid=alice"})
+        );
+        assert_eq!(requests[4].method, "POST");
+        assert_eq!(
+            requests[4].target,
+            "/rustfs/admin/v3/idp/builtin/policy/attach"
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&requests[4].body).unwrap(),
+            serde_json::json!({"policies": ["readonly"], "group": "devs"})
+        );
+        assert_eq!(requests[5].method, "POST");
+        assert_eq!(
+            requests[5].target,
+            "/rustfs/admin/v3/idp/builtin/policy/detach"
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&requests[5].body).unwrap(),
+            serde_json::json!({"policies": ["readonly"], "user": "alice"})
+        );
     }
 }
