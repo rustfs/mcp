@@ -5097,10 +5097,12 @@ pub struct AdminPutOidcConfigRequest {
     #[schemars(description = "JWT claim carrying policy names (server default: 'policy')")]
     pub claim_name: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Optional prefix stripped from or prepended to mapped policy claims")]
+    #[schemars(description = "Optional prefix prepended to claim-derived policy names")]
     pub claim_prefix: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Fallback IAM policy name when no policy claim is present")]
+    #[schemars(
+        description = "Comma-separated IAM policies. A non-empty value overrides both policy-claim and group-derived policies"
+    )]
     pub role_policy: Option<String>,
     #[serde(default)]
     #[schemars(description = "JWT claim carrying group memberships (server default: 'groups')")]
@@ -5178,10 +5180,12 @@ pub struct AdminValidateOidcConfigRequest {
     #[schemars(description = "JWT claim carrying policy names (server default: 'policy')")]
     pub claim_name: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Optional prefix for mapped policy claims")]
+    #[schemars(description = "Optional prefix prepended to claim-derived policy names")]
     pub claim_prefix: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Fallback IAM policy name when no policy claim is present")]
+    #[schemars(
+        description = "Comma-separated IAM policies. A non-empty value overrides both policy-claim and group-derived policies"
+    )]
     pub role_policy: Option<String>,
     #[serde(default)]
     #[schemars(description = "JWT claim carrying group memberships (server default: 'groups')")]
