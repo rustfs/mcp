@@ -65,28 +65,18 @@ impl S3Client {
             "Failed to upload file to s3://{bucket_name}/{object_key}"
         ))?;
 
-        let etag = response.e_tag().unwrap_or("unknown").to_string();
-        let version_id = response.version_id().map(|v| v.to_string());
-
-        let location = format!("s3://{bucket_name}/{object_key}");
-
-        let upload_result = UploadResult {
-            bucket: bucket_name.to_string(),
-            key: object_key.to_string(),
-            etag,
-            location,
-            version_id,
-            file_size: file_size as u64,
-            content_type,
-            upload_id: None,
-        };
-
         info!(
             "File upload completed successfully: {} bytes uploaded to s3://{}/{}",
             file_size, bucket_name, object_key
         );
 
-        Ok(upload_result)
+        Ok(UploadResult::from_put_object(
+            bucket_name,
+            object_key,
+            file_size as u64,
+            content_type,
+            &response,
+        ))
     }
 }
 

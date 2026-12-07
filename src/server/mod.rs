@@ -49,6 +49,7 @@ use crate::config::Config;
 use crate::s3_client::{
     CopyObjectOptions, HeadObjectOptions, ListBucketsOptions, ListObjectsOptions,
     ListObjectsV1Options, PresignMethod, S3Client, UploadFileOptions, UploadPartOptions,
+    UploadResult,
 };
 use shell_quote::shell_single_quote;
 
@@ -59,6 +60,19 @@ pub struct RustfsMcpServer {
     admin_client: Option<crate::admin_client::AdminClient>,
     tool_router: ToolRouter<Self>,
     guard: guard::ToolGuard,
+}
+
+fn append_upload_checksums(receipt: &mut String, result: &UploadResult) {
+    if result.checksums.is_empty() && result.checksum_type.is_none() {
+        return;
+    }
+    receipt.push_str("**Checksums:**\n");
+    for checksum in &result.checksums {
+        let _ = writeln!(receipt, "• {}: `{}`", checksum.algorithm, checksum.value);
+    }
+    if let Some(ref kind) = result.checksum_type {
+        let _ = writeln!(receipt, "• Type: {kind}");
+    }
 }
 
 /// How much of the backend's raw answer (JSON or the config routes'
@@ -3370,6 +3384,8 @@ impl RustfsMcpServer {
                     result_text.push_str(&format!("**Version ID:** {version_id}\n"));
                 }
 
+                append_upload_checksums(&mut result_text, &result);
+
                 result_text.push_str("\n---\n");
                 result_text.push_str("**Upload Summary:**\n");
                 result_text.push_str(&format!("• Source: {}\n", req.local_file_path));
@@ -3487,6 +3503,8 @@ impl RustfsMcpServer {
                 if let Some(ref version_id) = result.version_id {
                     result_text.push_str(&format!("**Version ID:** {version_id}\n"));
                 }
+
+                append_upload_checksums(&mut result_text, &result);
 
                 result_text.push_str("\n---\n");
                 result_text.push_str("**Upload Summary:**\n");
@@ -19534,6 +19552,71 @@ mod tests {
             );
             assert!(!request.body_text().contains(KEY));
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_upload_tools_report_only_returned_checksums() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        const SHA256: &str = "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=";
+        let endpoint = FakeS3::start(|request| {
+            assert_eq!(request.method, "PUT");
+            let mut headers = vec![("ETag", "\"not-the-digest\""), ("x-amz-version-id", "v1")];
+            if !request.key.ends_with("no-checksum") {
+                headers.push(("x-amz-checksum-sha256", SHA256));
+                headers.push(("x-amz-checksum-type", "FULL_OBJECT"));
+            }
+            Answer::with_headers(200, "", headers)
+        });
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".to_string()),
+            secret_access_key: Some("secret".to_string()),
+            endpoint_url: Some(endpoint.endpoint().to_string()),
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("upload.txt");
+        tokio::fs::write(&path, b"abc").await.unwrap();
+
+        for (suffix, has_checksum) in [("checksum", true), ("no-checksum", false)] {
+            let from_file = server
+                .upload_file(Parameters(
+                    serde_json::from_value(serde_json::json!({
+                        "local_file_path": path, "bucket_name": "bucket",
+                        "object_key": format!("file-{suffix}"), "checksum_algorithm": "SHA256",
+                    }))
+                    .unwrap(),
+                ))
+                .await;
+            let from_content = server
+                .upload_content(Parameters(
+                    serde_json::from_value(serde_json::json!({
+                        "content": "abc", "bucket_name": "bucket",
+                        "object_key": format!("text-{suffix}"), "checksum_algorithm": "SHA256",
+                    }))
+                    .unwrap(),
+                ))
+                .await;
+            for output in [from_file, from_content] {
+                assert!(output.contains("uploaded successfully"), "{output}");
+                assert!(output.contains("**ETag:** \"not-the-digest\""), "{output}");
+                assert!(output.contains("**Version ID:** v1"), "{output}");
+                assert_eq!(output.contains("**Checksums:**"), has_checksum, "{output}");
+                assert_eq!(
+                    output.contains(&format!("• SHA256: `{SHA256}`")),
+                    has_checksum,
+                    "{output}"
+                );
+                assert_eq!(
+                    output.contains("• Type: FULL_OBJECT"),
+                    has_checksum,
+                    "{output}"
+                );
+            }
+        }
+        assert_eq!(endpoint.requests().len(), 4);
     }
 
     #[tokio::test(flavor = "multi_thread")]

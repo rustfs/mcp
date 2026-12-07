@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use aws_sdk_s3::operation::put_object::PutObjectOutput;
 use serde::{Deserialize, Serialize};
+
+use super::object_attributes::{Checksum, checksums_from_fields};
 
 /// Basic S3 bucket information.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,7 +237,7 @@ pub struct GetObjectResult {
     pub text_content: Option<String>, // UTF-8 decoded content for text files
 }
 
-/// Result payload for file upload.
+/// Result payload for a single-object upload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UploadResult {
     pub bucket: String,
@@ -245,11 +248,65 @@ pub struct UploadResult {
     pub file_size: u64,
     pub content_type: String,
     pub upload_id: Option<String>,
+    /// Digests returned by PutObject, independent of the ETag.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checksums: Vec<Checksum>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum_type: Option<String>,
+}
+
+impl UploadResult {
+    pub(super) fn from_put_object(
+        bucket: &str,
+        key: &str,
+        file_size: u64,
+        content_type: String,
+        response: &PutObjectOutput,
+    ) -> Self {
+        Self {
+            bucket: bucket.to_string(),
+            key: key.to_string(),
+            etag: response.e_tag().unwrap_or("unknown").to_string(),
+            location: format!("s3://{bucket}/{key}"),
+            version_id: response.version_id().map(str::to_string),
+            file_size,
+            content_type,
+            upload_id: None,
+            checksums: checksums_from_fields([
+                ("CRC32", response.checksum_crc32()),
+                ("CRC32C", response.checksum_crc32_c()),
+                ("CRC64NVME", response.checksum_crc64_nvme()),
+                ("SHA1", response.checksum_sha1()),
+                ("SHA256", response.checksum_sha256()),
+                ("SHA512", response.checksum_sha512()),
+                ("MD5", response.checksum_md5()),
+                ("XXHASH64", response.checksum_xxhash64()),
+                ("XXHASH3", response.checksum_xxhash3()),
+                ("XXHASH128", response.checksum_xxhash128()),
+            ]),
+            checksum_type: response
+                .checksum_type()
+                .map(|kind| kind.as_str().to_string()),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_result_accepts_receipts_without_checksum_fields() {
+        let old = serde_json::json!({
+            "bucket": "bucket", "key": "file", "etag": "etag",
+            "location": "s3://bucket/file", "version_id": null,
+            "file_size": 3, "content_type": "text/plain", "upload_id": null,
+        });
+        let result: UploadResult = serde_json::from_value(old.clone()).unwrap();
+        assert!(result.checksums.is_empty());
+        assert!(result.checksum_type.is_none());
+        assert_eq!(serde_json::to_value(result).unwrap(), old);
+    }
 
     #[test]
     fn test_bucket_info_serialization() {
