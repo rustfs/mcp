@@ -2499,7 +2499,7 @@ Show the hourly lifecycle rules of one bucket: per-rule id, status, hours, and p
 
 ## v0.9.5 Admin Additions (behind `--enable-admin`)
 
-All 125 tools added in `v0.9.5` require `--enable-admin`, carry MCP safety annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`), respect `--read-only`, `--allowed-buckets`, and `--denied-tools`.
+All 125 tools added in `v0.9.5` require `--enable-admin`. See the [MCP parameter reference](#v095-admin-tool-parameters) for inputs and operation-specific requirements.
 
 ### Admin Parity Completion (19 Tools)
 
@@ -2507,7 +2507,7 @@ All 125 tools added in `v0.9.5` require `--enable-admin`, carry MCP safety annot
 - `admin_set_bucket_durability` (`PUT /rustfs/admin/v3/bucket-durability/{bucket}`, write, bucket-scoped): Set per-bucket durability mode (`strict`, `file-sync`, `relaxed`, `none`).
 - `admin_delete_bucket_durability` (`DELETE /rustfs/admin/v3/bucket-durability/{bucket}`, write, bucket-scoped): Clear bucket durability override back to cluster default.
 - `admin_put_hourly_lifecycle` (`PUT /rustfs/admin/v4/buckets/{bucket}/lifecycle/hourly`, write, bucket-scoped): Replace hourly lifecycle rules with SigV4-signed `If-Match` revision guard.
-- `admin_get_tier` (`GET /rustfs/admin/v3/tier/{tier}`, read-only): Inspect one configured remote tier.
+- `admin_get_tier` (`GET /rustfs/admin/v3/tier/{tier}`): Inspect a remote tier and verify connectivity. RustFS writes and removes a temporary object during verification. The current tool is still exposed under `--read-only`.
 - `admin_edit_tier` (`POST /rustfs/admin/v3/tier/{tiername}`, write): Rotate a static access/secret key pair or set base64-encoded GCS service account credentials.
 - `admin_tier_deletion_check` (`GET /rustfs/admin/v3/tier/{tier}/deletion-check`, read-only): Check whether a remote tier can be safely deleted.
 - `admin_tier_cleanup_retry` (`POST /rustfs/admin/v3/tier/{tier}/cleanup-retry`, write): Retry failed remote tier cleanup tasks.
@@ -2584,3 +2584,1404 @@ All 27 `admin_iceberg_*` tools enforce `--allowed-buckets` on `warehouse` and ar
 - **Namespaces (5):** `admin_iceberg_list_namespaces` (read-only), `admin_iceberg_create_namespace`, `admin_iceberg_get_namespace` (read-only), `admin_iceberg_update_namespace_properties`, `admin_iceberg_delete_namespace`.
 - **Tables & Views (11):** `admin_iceberg_list_tables` (read-only), `admin_iceberg_create_table`, `admin_iceberg_get_table` (read-only), `admin_iceberg_commit_table`, `admin_iceberg_delete_table`, `admin_iceberg_rename_table`, `admin_iceberg_register_table`, `admin_iceberg_list_views` (read-only), `admin_iceberg_create_view`, `admin_iceberg_get_view` (read-only), `admin_iceberg_delete_view`.
 - **Refs, Metadata & Maintenance/Diagnostics (7):** `admin_iceberg_list_table_refs` (read-only), `admin_iceberg_put_table_ref`, `admin_iceberg_delete_table_ref`, `admin_iceberg_get_table_metadata_location` (read-only), `admin_iceberg_get_table_maintenance_config` (read-only), `admin_iceberg_put_table_maintenance_config`, `admin_iceberg_get_table_diagnostics` (read-only).
+
+---
+
+## v0.9.5 Admin Tool Parameters
+
+Field names and types below match the MCP input schemas. A nested field is required only when its containing object is supplied.
+
+### Admin Parity Completion
+
+#### `admin_get_config`
+
+Export the full server configuration as plain-text directive lines (one subsystem/target per line. Sensitive values are masked as *redacted*). Complements admin_set_config.
+
+**Parameters**
+
+This tool takes no arguments.
+
+#### `admin_set_bucket_durability`
+
+Set the durability tier override of one bucket (strict, file-sync, relaxed, or none). System buckets cannot carry an override.
+
+**Parameters**
+
+- `bucket_name` (required, string) — Name of the S3 bucket to configure
+- `mode` (required, string) — Durability override tier: strict, file-sync, relaxed, or none (system buckets cannot carry an override)
+
+#### `admin_delete_bucket_durability`
+
+Clear the durability tier override of one bucket so it inherits the process-wide durability mode again.
+
+**Parameters**
+
+- `bucket_name` (required, string) — Name of the S3 bucket
+
+#### `admin_put_hourly_lifecycle`
+
+Replace the hourly lifecycle expiration rules of one bucket using optimistic concurrency (expected_revision UUID from admin_get_hourly_lifecycle, sent in the signed If-Match header). Pass an empty rules list to clear all hourly rules.
+
+**Parameters**
+
+- `bucket_name` (required, string) — Name of the S3 bucket to update
+- `expected_revision` (required, string) — Current hourly lifecycle revision UUID returned by admin_get_hourly_lifecycle (sent in the signed If-Match header for optimistic concurrency)
+- `rules` (required, array of object) — Complete list of hourly lifecycle rules to store (pass an empty list to clear all hourly rules)
+- `rules[].hours` (required, integer) — Expiration age in positive whole hours (1..=2147483647)
+- `rules[].id` (required, string) — Unique rule ID (1-255 characters, no control characters, quotes, or backslashes)
+- `rules[].status` (required, string) — Rule status: Enabled or Disabled
+- `rules[].object_size_greater_than` (optional, integer or null) — Optional minimum object size in bytes (exclusive)
+- `rules[].object_size_less_than` (optional, integer or null) — Optional maximum object size in bytes (exclusive)
+- `rules[].prefix` (optional, string or null) — Optional key prefix filter (up to 1024 bytes)
+- `rules[].tags` (optional, array of object or null) — Optional object tag filters (up to 10 tags with unique keys)
+- `rules[].tags[].key` (required, string) — Object tag key (1-128 characters)
+- `rules[].tags[].value` (required, string) — Object tag value (up to 256 characters)
+
+#### `admin_get_tier`
+
+Verify connectivity to one remote storage tier and read its configuration.
+
+**Parameters**
+
+- `tier_name` (required, string) — Name of the remote tier (e.g. COLD-S3)
+
+#### `admin_edit_tier`
+
+Rotate or update credentials of an existing remote storage tier (access/secret keys or base64 GCS credentials JSON). Secrets are sent once and never echoed back.
+
+**Parameters**
+
+- `tier_name` (required, string) — Name of the existing remote tier to update (e.g. COLD-S3)
+- `access_key` (optional, string or null) — New access key (S3-compatible, Wasabi, MinIO, RustFS, Aliyun, Tencent, Huawei Cloud, R2, or Azure account name)
+- `creds_json_base64` (optional, string or null) — Base64-encoded GCS service account JSON credentials (sent once and never echoed back)
+- `secret_key` (optional, string or null) — New secret key (or Azure account key). Sent once and never echoed back
+
+#### `admin_tier_deletion_check`
+
+Run a deletion-safety diagnostic check for one remote storage tier before removing it (reports referencing buckets/rules or pending cleanup).
+
+**Parameters**
+
+- `tier_name` (required, string) — Name of the remote tier (e.g. COLD-S3)
+
+#### `admin_tier_cleanup_retry`
+
+Trigger a retry of deferred free-version cleanup on one remote storage tier.
+
+**Parameters**
+
+- `tier_name` (required, string) — Name of the remote tier (e.g. COLD-S3)
+
+#### `admin_tier_clear`
+
+Clear ALL remote storage tier configurations from the cluster (requires the server's confirmation_token as the 'rand' query parameter. Optionally set force=true). Destructive cluster-wide operation.
+
+**Parameters**
+
+- `confirmation_token` (required, string) — Server confirmation token required by POST /rustfs/admin/v3/tier/clear (sent as the 'rand' query parameter)
+- `force` (optional, boolean or null) — Set true to force-clear tiers even when referenced by lifecycle rules
+
+#### `admin_quota_check`
+
+Dry-run check whether a hypothetical operation (PUT, POST, COPY, DELETE) of operation_size bytes would be allowed under a bucket's quota.
+
+**Parameters**
+
+- `bucket_name` (required, string) — Name of the S3 bucket to check
+- `operation_size` (required, integer) — Hypothetical operation size in bytes
+- `operation_type` (required, string) — Operation to simulate: PUT, PUTOBJECT, POST, POSTOBJECT, COPY, COPYOBJECT, DELETE, or DELETEOBJECT
+
+#### `admin_quota_migration`
+
+Migrate all buckets whose quota predates the sharded durable reservation protocol (v2) without changing limits or types, returning a per-bucket report.
+
+**Parameters**
+
+This tool takes no arguments.
+
+#### `admin_list_notification_subscriptions`
+
+List all bucket notification subscriptions delivering into a specific notification target (target_type and target_name).
+
+**Parameters**
+
+- `target_name` (required, string) — Name of the target instance, e.g. primary-hook
+- `target_type` (required, string) — Target type: notify_webhook, notify_amqp, notify_kafka, notify_mqtt, notify_mysql, notify_nats, notify_postgres, notify_redis, or notify_pulsar (audit targets use the audit_ prefix: audit_webhook, audit_kafka, audit_mqtt, audit_amqp, audit_nats, audit_pulsar)
+
+#### `admin_publish_tls_certificate`
+
+Publish a new server TLS certificate and private key using optimistic concurrency (expected_target_revision from admin_list_tls_certificates and a fresh issuance_id UUID). The listener must run native TLS. The private key is sent once and never echoed back.
+
+**Parameters**
+
+- `certificate_pem` (required, string) — PEM-encoded leaf certificate (and optional chain)
+- `expected_target_revision` (required, string) — Expected target_revision from admin_list_tls_certificates for optimistic concurrency
+- `issuance_id` (required, string) — Non-nil UUID identifying this certificate issuance
+- `private_key_pem` (required, string) — PEM-encoded private key matching the leaf certificate (sent once and never echoed back)
+- `resource_id` (optional, string or null) — Target resource ID (defaults to 'server-default')
+- `schema_version` (optional, string or null) — Publication schema version (defaults to 'rustfs.tls-publish/v1alpha1')
+
+#### `admin_version_check`
+
+Check the server's current version against the latest known release snapshot (current_version, latest_version, update_available).
+
+**Parameters**
+
+This tool takes no arguments.
+
+#### `admin_list_extension_instances`
+
+List extension instances (configured and running target plugin extensions) with status, operational state, diagnostics, and optional filtering/pagination.
+
+**Parameters**
+
+- `diagnostic_code` (optional, string or null) — Filter by diagnostic code: module_disabled, instance_disabled, environment_managed, mixed_source, not_loaded_in_runtime, or runtime_offline
+- `domain` (optional, string or null) — Filter by domain: notify or audit
+- `enabled` (optional, boolean or null) — Filter by enabled state: true or false
+- `limit` (optional, integer or null) — Maximum number of instances to return
+- `marker` (optional, string or null) — Instance id to start listing after (the next_marker of the previous page)
+- `q` (optional, string or null) — Substring to match against instance id, plugin id, subsystem, account, or service
+- `service` (optional, string or null) — Filter by service, e.g. webhook, kafka, amqp, redis
+- `source` (optional, string or null) — Filter by configuration source: config, env, mixed, or runtime
+- `status` (optional, string or null) — Filter by status: online or offline
+
+#### `admin_top_locks`
+
+Enumerate the longest-held namespace locks on the server (resource, type, owner, holder count, elapsed time, and remaining TTL).
+
+**Parameters**
+
+- `count` (optional, integer or null) — Maximum number of held locks to return, 1-10000 (default 1000)
+
+#### `admin_force_unlock`
+
+Force-release held namespace locks on one or more resources (each 'bucket/object' or bucket name). Use only to clear wedged locks identified via admin_top_locks.
+
+**Parameters**
+
+- `resources` (required, array of string) — Non-empty list of lock resources to force-release, each as 'bucket/object' or a bucket-only name
+
+#### `admin_obd_info`
+
+Read the on-board diagnostics (OBD) host and storage telemetry via the legacy /v3/obdinfo alias (CPU, memory, OS, process, and per-drive metrics).
+
+**Parameters**
+
+This tool takes no arguments.
+
+#### `admin_speedtest`
+
+Run a server speedtest (optional mode: object, drive, net, or site. Omitting mode runs /v3/speedtest). Drive reports live per-drive throughput and net probes inter-node peers.
+
+**Parameters**
+
+- `mode` (optional, string or null) — Optional speedtest mode: object (default), drive (live per-drive throughput), net (inter-node network probe), or site
+
+### Admin Scanner & ILM Operations
+
+#### `admin_scanner_status`
+
+Show the scanner status (enabled state, freshness, cycle schedule, runtime config, cycle recovery, bitrot, disk I/O budget, data movement pause, backlog, catch-up estimate, and heal observation).
+
+**Parameters**
+
+This tool takes no arguments.
+
+#### `admin_scanner_reset_cycle_state`
+
+Reset the scanner cycle recovery state to trigger a full rescan (mode must be 'full-rescan').
+
+**Parameters**
+
+- `mode` (optional, string or null) — Reset mode to execute. Only 'full-rescan' is accepted by RustFS (default: 'full-rescan')
+
+#### `admin_scanner_reset_usage_state`
+
+Reset the scanner usage state for a full rebuild (mode must be 'full-rebuild'). Set async_mode=true with an idempotency_key to submit an asynchronous durable recovery intent, or omit both for a synchronous reset.
+
+**Parameters**
+
+- `async_mode` (optional, boolean or null) — Set true to submit an asynchronous durable recovery intent (returns 202 with an intent_id). Requires idempotency_key
+- `idempotency_key` (optional, string or null) — Idempotency key for async usage state reset. Required when async_mode is true and forbidden when async_mode is false or omitted
+- `mode` (optional, string or null) — Reset mode to execute. Only 'full-rebuild' is accepted by RustFS (default: 'full-rebuild')
+
+#### `admin_scanner_usage_recovery_intent`
+
+Check the status of one asynchronous scanner usage-state recovery intent by its 64-character lowercase hex SHA-256 intent_id.
+
+**Parameters**
+
+- `intent_id` (required, string) — 64-character lowercase hexadecimal SHA-256 intent ID returned by an async scanner usage state reset
+
+#### `admin_ilm_expiry_status`
+
+Show the ILM lifecycle expiry status (scanner enabled state, freshness, lifecycle expiry queue/action counters, maintenance control, pause status, and catch-up estimate).
+
+**Parameters**
+
+This tool takes no arguments.
+
+#### `admin_ilm_transition_run`
+
+Trigger a manual ILM transition scan/enqueue run for one bucket (bounded synchronous enqueue_only by default, or async durable job with async_mode=true / mode='async'). Supports prefix, tier, dry_run, pagination markers/continuation_token, max_objects (1..100000), and max_duration_seconds (1..3600).
+
+**Parameters**
+
+- `bucket_name` (required, string) — Name of the S3 bucket to scan for eligible ILM transition objects
+- `async_mode` (optional, boolean or null) — Set true to run as a durable background job (returns 202 with job_id). Must not conflict with mode
+- `continuation_token` (optional, string or null) — Optional opaque continuation token from a previous truncated run (cannot be combined with marker or version_marker)
+- `dry_run` (optional, boolean or null) — Set true to evaluate eligibility without enqueuing or moving objects
+- `marker` (optional, string or null) — Optional key marker to resume scanning from (cannot be combined with continuation_token)
+- `max_duration_seconds` (optional, integer or null) — Maximum run duration in seconds (1 to 3600)
+- `max_objects` (optional, integer or null) — Maximum objects to scan in this run (1 to 100000. Server default 10000)
+- `mode` (optional, string or null) — Execution mode: 'enqueue_only' (default synchronous bounded run) or 'async' (durable background job)
+- `prefix` (optional, string or null) — Optional object key prefix to scope the manual transition run
+- `tier` (optional, string or null) — Optional remote tier name filter
+- `version_marker` (optional, string or null) — Optional version marker paired with marker (cannot be combined with continuation_token)
+
+#### `admin_ilm_transition_job_status`
+
+Show the status and progress report of a durable manual ILM transition job by its UUID job_id.
+
+**Parameters**
+
+- `job_id` (required, string) — UUID of the manual ILM transition job, e.g. 7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c
+
+#### `admin_ilm_transition_job_cancel`
+
+Request cancellation of a running durable manual ILM transition job by its UUID job_id.
+
+**Parameters**
+
+- `job_id` (required, string) — UUID of the manual ILM transition job, e.g. 7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c
+
+#### `admin_ilm_transition_reconcile_status`
+
+Inspect an ILM transition transaction for operator reconciliation by its UUID transaction_id.
+
+**Parameters**
+
+- `transaction_id` (required, string) — UUID of the ILM transition transaction, e.g. 7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c
+
+#### `admin_ilm_transition_reconcile`
+
+Apply an operator reconciliation action ('delete_candidate' with remote_version_id, or 'finalize_missing' without remote_version_id) to an ILM transition transaction. Requires confirm=true.
+
+**Parameters**
+
+- `action` (required, string) — Operator reconciliation action: 'delete_candidate' (requires remote_version_id) or 'finalize_missing' (must omit remote_version_id)
+- `confirm` (required, boolean) — Must be true to confirm applying the reconciliation action. Use admin_ilm_transition_reconcile_status to inspect without changes
+- `transaction_id` (required, string) — UUID of the ILM transition transaction, e.g. 7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c
+- `remote_version_id` (optional, string or null) — Exact non-empty remote version ID to delete. Required for 'delete_candidate' and forbidden for 'finalize_missing'
+
+#### `admin_ilm_transition_state_reconcile_status`
+
+Inspect legacy ILM transition state metadata for one exact object version (bucket_name, object_key, and version_id as a non-nil UUID or 'null').
+
+**Parameters**
+
+- `bucket_name` (required, string) — Name of the S3 bucket containing the object
+- `object_key` (required, string) — Exact object key to inspect
+- `version_id` (required, string) — Exact local version ID: a non-nil UUID or the literal 'null' for an unversioned object
+
+#### `admin_ilm_transition_state_reconcile`
+
+Apply generation-conditional reconciliation to legacy ILM transition state metadata for one exact object version. Requires confirm=true and the source, original_sets, target, and reconciliation_digest returned by admin_ilm_transition_state_reconcile_status.
+
+**Parameters**
+
+- `bucket_name` (required, string) — Name of the S3 bucket containing the object
+- `confirm` (required, boolean) — Must be true to confirm applying the reconciliation. Use admin_ilm_transition_state_reconcile_status to inspect first
+- `object_key` (required, string) — Exact object key to reconcile
+- `original_sets` (required, array of JSON value) — The 'original_sets' JSON array returned by admin_ilm_transition_state_reconcile_status
+- `reconciliation_digest` (required, string) — The 'reconciliation_digest' string returned by admin_ilm_transition_state_reconcile_status
+- `source` (required, object) — The 'source' JSON object returned by admin_ilm_transition_state_reconcile_status
+- `target` (required, object) — The 'target' JSON object returned by admin_ilm_transition_state_reconcile_status
+- `version_id` (required, string) — Exact local version ID: a non-nil UUID or the literal 'null' for an unversioned object
+
+#### `admin_ilm_list_recovery_records`
+
+List ILM recovery control records for a protocol ('transition_transaction', 'tier_delete_journal', or 'tier_delete_manifest'), optionally filtered by classification, limit (1..1000), and marker.
+
+**Parameters**
+
+- `protocol` (required, string) — Recovery protocol to list: 'transition_transaction', 'tier_delete_journal', or 'tier_delete_manifest'
+- `classification` (optional, string or null) — Optional classification filter: 'retrying', 'retained_ambiguous', 'corrupt', 'operator_required', 'abandoned', or 'terminal'
+- `limit` (optional, integer or null) — Optional maximum records to return (1 to 1000. Server default 100)
+- `marker` (optional, string or null) — Optional non-empty pagination marker from a previous page
+
+#### `admin_ilm_get_recovery_record`
+
+Inspect one ILM recovery control record by its 64-character lowercase hex SHA-256 control_id (includes export readiness, observation receipts, and transition retry status).
+
+**Parameters**
+
+- `control_id` (required, string) — 64-character lowercase hexadecimal SHA-256 control ID of the ILM recovery record
+
+#### `admin_ilm_action_recovery_record`
+
+Run an operator recovery action on one ILM recovery control record by its 64-character lowercase hex SHA-256 control_id: 'export' (with observation_receipt), 'abandon_remote_cleanup' (dry_run or execute with confirm+acknowledge_remote_cleanup_abandoned), or 'retry_transition_recovery' (dry_run or execute with confirm).
+
+**Parameters**
+
+- `action` (required, string) — Action to run: 'export', 'abandon_remote_cleanup', or 'retry_transition_recovery'
+- `control_id` (required, string) — 64-character lowercase hexadecimal SHA-256 control ID of the ILM recovery record
+- `acknowledge_remote_cleanup_abandoned` (optional, boolean or null) — Abandonment acknowledgement flag: must be true for 'abandon_remote_cleanup' with mode='execute' and omitted for mode='dry_run'
+- `confirm` (optional, boolean or null) — Terminal confirmation flag: must be true for mode='execute' and omitted for mode='dry_run'
+- `expected_control_revision` (optional, integer or null) — Nonzero expected control revision (required for 'retry_transition_recovery')
+- `expected_source_generation_sha256` (optional, string or null) — 64-character lowercase hex SHA-256 expected source generation checksum (required for 'retry_transition_recovery')
+- `export_id` (optional, string or null) — 64-character lowercase hex SHA-256 export ID (required for 'abandon_remote_cleanup')
+- `export_sha256` (optional, string or null) — 64-character lowercase hex SHA-256 export content checksum (required for 'abandon_remote_cleanup')
+- `mode` (optional, string or null) — Mode for 'abandon_remote_cleanup' and 'retry_transition_recovery': 'dry_run' or 'execute'
+- `observation_receipt` (optional, string or null) — Opaque observation receipt token (required for 'export' and 'abandon_remote_cleanup')
+- `reason_code` (optional, string or null) — Disposition reason code (required for 'abandon_remote_cleanup', e.g. 'legacy_remote_cleanup_abandoned')
+
+#### `admin_ilm_get_recovery_export`
+
+Fetch an ILM recovery export JSON document by its 64-character lowercase hex SHA-256 export_id.
+
+**Parameters**
+
+- `export_id` (required, string) — 64-character lowercase hexadecimal SHA-256 export ID returned when creating a recovery export
+
+### Admin KMS Operations
+
+#### `admin_kms_get_config`
+
+Show the active KMS configuration summary (backend name, cache settings, default key ID) with all secrets omitted.
+
+**Parameters**
+
+This tool takes no arguments.
+
+#### `admin_kms_service_status`
+
+Show the dynamic KMS service manager status (NotConfigured, Configured, Running, or Error), backend type, health check result, and redacted configuration summary.
+
+**Parameters**
+
+This tool takes no arguments.
+
+#### `admin_kms_configure`
+
+Configure the KMS service backend (Local, VaultKV2, VaultTransit, or AWS), persist the configuration, and broadcast a reload to cluster peers. Secrets travel in this call and are never echoed back.
+
+**Parameters**
+
+- `backend_type` (required, string) — KMS backend type: Local, VaultKV2 (aliases: vault, vault-kv2), VaultTransit (alias: vault-transit), or AWS (aliases: aws, aws-kms). Static KMS must be configured via server environment variables rather than this endpoint
+- `address` (optional, string or null) — Vault server URL, e.g. https://vault.example.com:8200 (required for VaultKV2 and VaultTransit)
+- `allow_insecure_dev_defaults` (optional, boolean or null) — Allow development-only insecure defaults such as plaintext Local KMS or HTTP Vault (default: false)
+- `auth_method_type` (optional, string or null) — Vault authentication method: token (default for Vault), approle, kubernetes, or token-file
+- `ca_cert_path` (optional, string or null) — Server-local path to a PEM CA bundle for Vault TLS
+- `cache_ttl_seconds` (optional, integer or null) — Optional cache entry TTL in seconds
+- `client_cert_path` (optional, string or null) — Server-local path to a PEM client certificate for Vault mTLS
+- `client_key_path` (optional, string or null) — Server-local path to a PEM client private key for Vault mTLS
+- `default_key_id` (optional, string or null) — Optional default master key ID or ARN for automatic encryption
+- `enable_cache` (optional, boolean or null) — Whether to enable KMS metadata caching (default: true)
+- `endpoint_url` (optional, string or null) — Optional AWS KMS endpoint URL override for local emulators or private endpoints (AWS backend only)
+- `file_permissions` (optional, integer or null) — Optional octal file permissions for Local KMS key files, e.g. 384 for 0o600
+- `key_dir` (optional, string or null) — Directory to store key files (required for Local backend)
+- `key_path_prefix` (optional, string or null) — Path prefix for keys inside the Vault KV v2 store (VaultKV2 only. Default: rustfs/kms/keys)
+- `kv_mount` (optional, string or null) — Vault KV v2 engine mount path (VaultKV2 only. Default: secret)
+- `master_key` (optional, string or null) — Optional master key for encrypting stored Local KMS keys. Never echoed back
+- `max_cached_keys` (optional, integer or null) — Optional maximum number of keys to keep in cache
+- `mount_path` (optional, string or null) — Vault Transit engine mount path (default: transit. Optional legacy field on VaultKV2)
+- `namespace` (optional, string or null) — Optional Vault Enterprise namespace
+- `region` (optional, string or null) — AWS region hosting the KMS keys, e.g. us-east-1 (required for AWS backend)
+- `retry_attempts` (optional, integer or null) — Optional number of backend retry attempts (default: 3)
+- `skip_tls_verify` (optional, boolean or null) — Skip TLS certificate verification for Vault (development only)
+- `timeout_seconds` (optional, integer or null) — Optional KMS backend operation timeout in seconds (default: 30)
+- `vault_auth_mount` (optional, string or null) — Vault auth engine mount path for approle (default: approle) or kubernetes (default: kubernetes)
+- `vault_kubernetes_jwt_path` (optional, string or null) — Server-local path to the projected Kubernetes ServiceAccount JWT (optional for kubernetes)
+- `vault_kubernetes_role` (optional, string or null) — Vault Kubernetes role name (required when auth_method_type is kubernetes)
+- `vault_refresh_safety_window_secs` (optional, integer or null) — Fail-closed token refresh safety window in seconds (optional for approle, kubernetes, or token-file)
+- `vault_role_id` (optional, string or null) — Vault AppRole role_id (required when auth_method_type is approle)
+- `vault_secret_id` (optional, string or null) — Inline Vault AppRole secret_id (when auth_method_type is approle and vault_secret_id_file is unset). Never echoed back
+- `vault_secret_id_file` (optional, string or null) — Server-local file path holding the Vault AppRole secret_id (optional for approle. Takes precedence over vault_secret_id)
+- `vault_token` (optional, string or null) — Vault token when auth_method_type is token. Leave empty on reconfigure to reuse existing stored Vault credentials
+- `vault_token_file_path` (optional, string or null) — Server-local path to the Vault agent token file (required when auth_method_type is token-file)
+- `vault_token_poll_interval_secs` (optional, integer or null) — Seconds between Vault token-file re-reads (optional for token-file. Default 30)
+
+#### `admin_kms_reconfigure`
+
+Reconfigure and restart the KMS service with updated settings (Local, VaultKV2, VaultTransit, or AWS), persist the configuration, and broadcast a reload to cluster peers. Leave vault_token empty to reuse existing stored Vault credentials.
+
+**Parameters**
+
+- `backend_type` (required, string) — KMS backend type: Local, VaultKV2 (aliases: vault, vault-kv2), VaultTransit (alias: vault-transit), or AWS (aliases: aws, aws-kms). Static KMS must be configured via server environment variables rather than this endpoint
+- `address` (optional, string or null) — Vault server URL, e.g. https://vault.example.com:8200 (required for VaultKV2 and VaultTransit)
+- `allow_insecure_dev_defaults` (optional, boolean or null) — Allow development-only insecure defaults such as plaintext Local KMS or HTTP Vault (default: false)
+- `auth_method_type` (optional, string or null) — Vault authentication method: token (default for Vault), approle, kubernetes, or token-file
+- `ca_cert_path` (optional, string or null) — Server-local path to a PEM CA bundle for Vault TLS
+- `cache_ttl_seconds` (optional, integer or null) — Optional cache entry TTL in seconds
+- `client_cert_path` (optional, string or null) — Server-local path to a PEM client certificate for Vault mTLS
+- `client_key_path` (optional, string or null) — Server-local path to a PEM client private key for Vault mTLS
+- `default_key_id` (optional, string or null) — Optional default master key ID or ARN for automatic encryption
+- `enable_cache` (optional, boolean or null) — Whether to enable KMS metadata caching (default: true)
+- `endpoint_url` (optional, string or null) — Optional AWS KMS endpoint URL override for local emulators or private endpoints (AWS backend only)
+- `file_permissions` (optional, integer or null) — Optional octal file permissions for Local KMS key files, e.g. 384 for 0o600
+- `key_dir` (optional, string or null) — Directory to store key files (required for Local backend)
+- `key_path_prefix` (optional, string or null) — Path prefix for keys inside the Vault KV v2 store (VaultKV2 only. Default: rustfs/kms/keys)
+- `kv_mount` (optional, string or null) — Vault KV v2 engine mount path (VaultKV2 only. Default: secret)
+- `master_key` (optional, string or null) — Optional master key for encrypting stored Local KMS keys. Never echoed back
+- `max_cached_keys` (optional, integer or null) — Optional maximum number of keys to keep in cache
+- `mount_path` (optional, string or null) — Vault Transit engine mount path (default: transit. Optional legacy field on VaultKV2)
+- `namespace` (optional, string or null) — Optional Vault Enterprise namespace
+- `region` (optional, string or null) — AWS region hosting the KMS keys, e.g. us-east-1 (required for AWS backend)
+- `retry_attempts` (optional, integer or null) — Optional number of backend retry attempts (default: 3)
+- `skip_tls_verify` (optional, boolean or null) — Skip TLS certificate verification for Vault (development only)
+- `timeout_seconds` (optional, integer or null) — Optional KMS backend operation timeout in seconds (default: 30)
+- `vault_auth_mount` (optional, string or null) — Vault auth engine mount path for approle (default: approle) or kubernetes (default: kubernetes)
+- `vault_kubernetes_jwt_path` (optional, string or null) — Server-local path to the projected Kubernetes ServiceAccount JWT (optional for kubernetes)
+- `vault_kubernetes_role` (optional, string or null) — Vault Kubernetes role name (required when auth_method_type is kubernetes)
+- `vault_refresh_safety_window_secs` (optional, integer or null) — Fail-closed token refresh safety window in seconds (optional for approle, kubernetes, or token-file)
+- `vault_role_id` (optional, string or null) — Vault AppRole role_id (required when auth_method_type is approle)
+- `vault_secret_id` (optional, string or null) — Inline Vault AppRole secret_id (when auth_method_type is approle and vault_secret_id_file is unset). Never echoed back
+- `vault_secret_id_file` (optional, string or null) — Server-local file path holding the Vault AppRole secret_id (optional for approle. Takes precedence over vault_secret_id)
+- `vault_token` (optional, string or null) — Vault token when auth_method_type is token. Leave empty on reconfigure to reuse existing stored Vault credentials
+- `vault_token_file_path` (optional, string or null) — Server-local path to the Vault agent token file (required when auth_method_type is token-file)
+- `vault_token_poll_interval_secs` (optional, integer or null) — Seconds between Vault token-file re-reads (optional for token-file. Default 30)
+
+#### `admin_kms_start`
+
+Start the configured KMS service, or force-restart it when force=true and it is already running.
+
+**Parameters**
+
+- `force` (optional, boolean or null) — Force restart the KMS service if it is already running (default: false)
+
+#### `admin_kms_stop`
+
+Stop the running KMS service. Required before running admin_kms_restore so restore cannot race the live key directory.
+
+**Parameters**
+
+This tool takes no arguments.
+
+#### `admin_kms_reload`
+
+Reload the cluster-persisted KMS configuration on this node and broadcast a reload to cluster peers (also recovers a node whose KMS is in Error state).
+
+**Parameters**
+
+This tool takes no arguments.
+
+#### `admin_kms_clear_cache`
+
+Clear the in-memory KMS metadata cache on this node so subsequent operations fetch fresh key metadata from the backend.
+
+**Parameters**
+
+This tool takes no arguments.
+
+#### `admin_kms_rekey_start`
+
+Start a cluster-wide bulk DEK rekey sweep that rewraps stored object data-key envelopes onto current master key versions (rewrites object metadata only. Optional buckets list and prefix filter). Only one sweep can run at a time.
+
+**Parameters**
+
+- `buckets` (optional, array of string or null) — Optional list of bucket names to sweep. Sweeps every bucket when omitted or empty
+- `prefix` (optional, string or null) — Optional object key prefix to restrict the rekey sweep to
+
+#### `admin_kms_rekey_status`
+
+Show the progress and counters of the currently running or most recent KMS bulk DEK rekey sweep.
+
+**Parameters**
+
+This tool takes no arguments.
+
+#### `admin_kms_rekey_cancel`
+
+Cancel the currently running KMS bulk DEK rekey sweep. Already-rewrapped objects stay rewrapped. Re-running the sweep later converges on the remainder.
+
+**Parameters**
+
+This tool takes no arguments.
+
+#### `admin_kms_backup_status`
+
+Show the KMS backup/restore subsystem readiness (service status, backend responsibility, export support, backup root, backup KEK identifier/version, and target key directory. Never returns KEK material).
+
+**Parameters**
+
+This tool takes no arguments.
+
+#### `admin_kms_backup_create`
+
+Create a sealed server-side KMS backup bundle under the server's RUSTFS_KMS_BACKUP_DIR encrypted with the server's independent backup KEK (returns manifest identifiers only, never key material).
+
+**Parameters**
+
+- `backup_id` (optional, string or null) — Optional bundle name under the server's RUSTFS_KMS_BACKUP_DIR (single path component of [A-Za-z0-9._-], not starting with '.'). Generated automatically when omitted
+
+#### `admin_kms_restore_dry_run`
+
+Run a zero-write preflight dry-run of a KMS restore for a named bundle under the server's RUSTFS_KMS_BACKUP_DIR, reporting blockers, conflicts, and config comparison.
+
+**Parameters**
+
+- `bundle` (required, string) — Bundle name under the server's RUSTFS_KMS_BACKUP_DIR to preflight (single name component, no path separators)
+- `observed_generation` (optional, integer or null) — Optional highest snapshot generation the target has already observed. A bundle older than this is reported as a generation regression
+
+#### `admin_kms_restore`
+
+Execute a KMS restore from a sealed server-side backup bundle. Requires the KMS service to be stopped first (admin_kms_stop) and both confirmations: confirm_backup_id matching the bundle manifest and explicit confirm_conflict_policy ("fail" or "restore-into-empty-target").
+
+**Parameters**
+
+- `bundle` (required, string) — Bundle name under the server's RUSTFS_KMS_BACKUP_DIR to restore (single name component, no path separators)
+- `confirm_backup_id` (required, string) — First confirmation: the exact backup_id reported by admin_kms_restore_dry_run for this bundle
+- `confirm_conflict_policy` (required, string) — Second confirmation: explicit conflict policy, either "fail" (refuses writes) or "restore-into-empty-target" (writes only into an empty target key directory)
+- `observed_generation` (optional, integer or null) — Optional highest snapshot generation the target has already observed
+
+#### `admin_kms_restore_abort`
+
+Abort and roll back an interrupted KMS restore by confirming the server's configured target_key_dir (from admin_kms_backup_status).
+
+**Parameters**
+
+- `confirm_target_key_dir` (required, string) — Confirmation: the exact target_key_dir reported by admin_kms_backup_status whose interrupted restore is being rolled back
+
+### Admin OIDC & External IDP Management
+
+#### `admin_list_oidc_providers`
+
+List visible OIDC identity providers configured for login discovery (provider_id and display_name).
+
+**Parameters**
+
+This tool takes no arguments.
+
+#### `admin_get_oidc_config`
+
+Read the full OIDC provider configuration list (both environment-managed and persisted providers, with client secrets redacted as client_secret_configured) and whether a restart is required.
+
+**Parameters**
+
+This tool takes no arguments.
+
+#### `admin_put_oidc_config`
+
+Create or update a persisted OIDC provider configuration by provider_id (environment-managed providers cannot be edited). Omitting client_secret preserves any previously persisted secret. Changes require a server restart to take effect.
+
+**Parameters**
+
+- `client_id` (required, string) — OAuth2 / OIDC client ID registered with the identity provider
+- `config_url` (required, string) — OpenID Connect discovery URL (absolute https:// URL, or http:// for loopback), e.g. https://idp.example.com/.well-known/openid-configuration
+- `provider_id` (required, string) — Identifier of the OIDC provider (ASCII letters, digits, underscores, or hyphens, e.g. 'default' or 'okta')
+- `claim_name` (optional, string or null) — JWT claim carrying policy names (server default: 'policy')
+- `claim_prefix` (optional, string or null) — Optional prefix prepended to claim-derived policy names
+- `client_secret` (optional, string or null) — Optional OAuth2 / OIDC client secret. When omitted on an update, the server preserves any previously persisted secret
+- `display_name` (optional, string or null) — Display name shown on the login page
+- `email_claim` (optional, string or null) — JWT claim carrying user email (server default: 'email')
+- `enabled` (optional, boolean or null) — Whether the provider is enabled (server default: true)
+- `groups_claim` (optional, string or null) — JWT claim carrying group memberships (server default: 'groups')
+- `hide_from_ui` (optional, boolean or null) — Hide this provider from the public login UI (server default: false)
+- `issuer` (optional, string or null) — Optional expected OIDC issuer URL override
+- `other_audiences` (optional, array of string or null) — Additional accepted JWT audience values
+- `redirect_uri` (optional, string or null) — Explicit callback redirect URI (required when redirect_uri_dynamic is false)
+- `redirect_uri_dynamic` (optional, boolean or null) — Whether to derive the callback redirect URI dynamically from incoming request headers (server default: true)
+- `role_policy` (optional, string or null) — Comma-separated IAM policies. A non-empty value overrides both policy-claim and group-derived policies
+- `roles_claim` (optional, string or null) — JWT claim carrying roles (server default: 'roles')
+- `scopes` (optional, array of string or null) — OAuth2 scopes to request (must include 'openid'. Server default: ['openid', 'profile', 'email'])
+- `username_claim` (optional, string or null) — JWT claim carrying username (server default: 'preferred_username')
+
+#### `admin_delete_oidc_config`
+
+Delete a persisted OIDC provider configuration by provider_id (environment-managed providers cannot be deleted. Changes require a server restart).
+
+**Parameters**
+
+- `provider_id` (required, string) — Identifier of the OIDC provider (ASCII letters, digits, underscores, or hyphens, e.g. 'default' or 'okta')
+
+#### `admin_validate_oidc_config`
+
+Validate a candidate OIDC provider configuration by probing its OpenID discovery endpoint without saving changes. Causes the server to make an outbound HTTP request, so it is not served under --read-only.
+
+**Parameters**
+
+- `client_id` (required, string) — OAuth2 / OIDC client ID registered with the identity provider
+- `config_url` (required, string) — OpenID Connect discovery URL (absolute https:// URL, or http:// for loopback)
+- `claim_name` (optional, string or null) — JWT claim carrying policy names (server default: 'policy')
+- `claim_prefix` (optional, string or null) — Optional prefix prepended to claim-derived policy names
+- `client_secret` (optional, string or null) — Optional OAuth2 / OIDC client secret
+- `display_name` (optional, string or null) — Display name shown on the login page
+- `email_claim` (optional, string or null) — JWT claim carrying user email (server default: 'email')
+- `enabled` (optional, boolean or null) — Whether the provider is enabled (server default: true)
+- `groups_claim` (optional, string or null) — JWT claim carrying group memberships (server default: 'groups')
+- `hide_from_ui` (optional, boolean or null) — Hide this provider from the public login UI (server default: false)
+- `issuer` (optional, string or null) — Optional expected OIDC issuer URL override
+- `other_audiences` (optional, array of string or null) — Additional accepted JWT audience values
+- `provider_id` (optional, string or null) — Optional OIDC provider ID to validate under (ASCII letters, digits, underscores, or hyphens. Server default: 'default')
+- `redirect_uri` (optional, string or null) — Explicit callback redirect URI (required when redirect_uri_dynamic is false)
+- `redirect_uri_dynamic` (optional, boolean or null) — Whether to derive the callback redirect URI dynamically (server default: true)
+- `role_policy` (optional, string or null) — Comma-separated IAM policies. A non-empty value overrides both policy-claim and group-derived policies
+- `roles_claim` (optional, string or null) — JWT claim carrying roles (server default: 'roles')
+- `scopes` (optional, array of string or null) — OAuth2 scopes to request (must include 'openid'. Server default: ['openid', 'profile', 'email'])
+- `username_claim` (optional, string or null) — JWT claim carrying username (server default: 'preferred_username')
+
+#### `admin_list_idp_configs`
+
+List external identity provider configurations of a given type ('openid' or 'ldap') with their enabled state.
+
+**Parameters**
+
+- `idp_type` (required, string) — Identity provider type: 'openid' or 'ldap'
+
+#### `admin_get_idp_config`
+
+Read one external identity provider configuration by type ('openid' or 'ldap') and name (secrets such as client_secret are redacted by the server).
+
+**Parameters**
+
+- `idp_type` (required, string) — Identity provider type: 'openid' or 'ldap'
+- `name` (required, string) — Provider configuration name (e.g. 'default', '_', or 'okta')
+
+#### `admin_put_idp_config`
+
+Create or update an external identity provider configuration via the generic MinIO-compatible idp-config route ('openid' or 'ldap'). Note: on RustFS, OpenID provider writes are handled by admin_put_oidc_config and this generic route returns NotImplemented.
+
+**Parameters**
+
+- `idp_type` (required, string) — Identity provider type: 'openid' or 'ldap'
+- `name` (required, string) — Provider configuration name (e.g. 'default', '_', or 'okta')
+- `config` (optional, object or null) — Optional JSON configuration payload to send with the PUT request
+
+#### `admin_delete_idp_config`
+
+Delete an external identity provider configuration via the generic MinIO-compatible idp-config route ('openid' or 'ldap'). Note: on RustFS, OpenID provider deletes are handled by admin_delete_oidc_config and this generic route returns NotImplemented.
+
+**Parameters**
+
+- `idp_type` (required, string) — Identity provider type: 'openid' or 'ldap'
+- `name` (required, string) — Provider configuration name (e.g. 'default', '_', or 'okta')
+
+#### `admin_revoke_tokens`
+
+Revoke temporary STS credentials for a user under a specific identity provider ('builtin', 'ldap', or 'openid'). Defaults to revoking the calling identity's tokens when 'user' is omitted.
+
+**Parameters**
+
+- `user_provider` (required, string) — Identity provider of the tokens to revoke: 'builtin', 'ldap', or 'openid'
+- `full_revoke` (optional, boolean or null) — Set true to revoke all matching STS credentials for the user under the provider even when token_revoke_type is set
+- `token_revoke_type` (optional, string or null) — Optional MinIO-compatible tokenRevokeType filter (note: RustFS does not persist tokenRevokeType claims, so a non-empty value revokes nothing unless full_revoke is true)
+- `user` (optional, string or null) — Target parent user whose STS tokens are revoked (default: the calling identity. Revoking another user's tokens requires admin ListUsers permission)
+
+#### `admin_idp_ldap_add_service_account`
+
+Create a service account (access key) under an LDAP user DN, optionally with its own inline session policy. Credentials are shown once when created.
+
+**Parameters**
+
+- `description` (optional, string or null) — Optional description of the service account
+- `name` (optional, string or null) — Optional display name of the service account
+- `policy` (optional, object or null) — Optional inline session policy as a JSON object that narrows the account below the parent user's permissions
+- `target_user` (optional, string or null) — LDAP user DN the service account is created for, e.g. uid=alice,ou=people,dc=example,dc=com (default: the calling admin)
+
+#### `admin_idp_ldap_list_access_keys`
+
+List LDAP service-account and/or STS access keys for a single LDAP user DN (defaults to the calling identity).
+
+**Parameters**
+
+- `list_type` (optional, string or null) — Which keys to include: 'all' (default), 'sts-only', 'svcacc-only', or 'users-only'
+- `user_dn` (optional, string or null) — LDAP user DN whose access keys are listed, e.g. uid=alice,ou=people,dc=example,dc=com (default: the calling identity)
+
+#### `admin_idp_ldap_list_policy_entities`
+
+List policy entity mappings (users, groups, and policies) via the LDAP policy-entities route, optionally filtered by user, group, or policy names.
+
+**Parameters**
+
+- `groups` (optional, array of string or null) — Optional group names or LDAP group DNs to query policy mappings for
+- `policies` (optional, array of string or null) — Optional policy names to filter the returned policy mappings by
+- `users` (optional, array of string or null) — Optional user names or LDAP DNs to query policy mappings for
+
+#### `admin_idp_ldap_policy_action`
+
+Attach or detach canned policies on an LDAP user or group DN ('operation': 'attach' or 'detach'. Give either 'user' or 'group', not both).
+
+**Parameters**
+
+- `operation` (required, string) — Policy operation to perform: 'attach' or 'detach'
+- `policies` (required, array of string) — Non-empty list of canned policy names to attach or detach
+- `group` (optional, string or null) — Target LDAP group DN (give either 'user' or 'group', not both)
+- `user` (optional, string or null) — Target LDAP user DN (give either 'user' or 'group', not both)
+
+#### `admin_attach_builtin_policy`
+
+Attach one or more canned IAM policies to a builtin IAM user or group (give either 'user' or 'group', not both). Existing attached policies are preserved.
+
+**Parameters**
+
+- `policies` (required, array of string) — Non-empty list of canned policy names to attach or detach
+- `group` (optional, string or null) — Target IAM group name (give either 'user' or 'group', not both)
+- `user` (optional, string or null) — Target IAM user access key (give either 'user' or 'group', not both)
+
+#### `admin_detach_builtin_policy`
+
+Detach one or more canned IAM policies from a builtin IAM user or group (give either 'user' or 'group', not both). Other attached policies remain intact.
+
+**Parameters**
+
+- `policies` (required, array of string) — Non-empty list of canned policy names to attach or detach
+- `group` (optional, string or null) — Target IAM group name (give either 'user' or 'group', not both)
+- `user` (optional, string or null) — Target IAM user access key (give either 'user' or 'group', not both)
+
+### Admin Account, Permissions & MFA
+
+#### `admin_is_admin`
+
+Check whether the authenticated caller has administrator privileges.
+
+**Parameters**
+
+This tool takes no arguments.
+
+#### `admin_evaluate_account_permissions`
+
+Evaluate effective S3, Admin, or KMS permissions for 1 to 128 advisory caller-bound checks without executing any operation.
+
+**Parameters**
+
+- `checks` (required, array of object) — List of 1 to 128 permission checks with unique IDs to evaluate for the authenticated caller
+- `checks[].action` (required, string) — Concrete S3, Admin, or KMS action to evaluate (e.g., s3:GetObject, s3:PutObject, admin:ServerInfo, kms:ListKeys). Wildcards are not allowed
+- `checks[].id` (required, string) — Unique non-empty caller-chosen identifier for this check (1 to 128 characters)
+- `checks[].auth_type` (optional, string or null) — Planned S3 authentication type: REST-HEADER or REST-QUERY-STRING
+- `checks[].bucket` (optional, string or null) — Target bucket name, when applicable
+- `checks[].copy_source` (optional, object or null) — Planned copy source facts for s3:PutObject
+- `checks[].copy_source.bucket` (required, string) — Source bucket name for a planned copy operation
+- `checks[].copy_source.object` (required, string) — Source object key for a planned copy operation
+- `checks[].copy_source.version_id` (optional, string or null) — Optional source object version ID
+- `checks[].if_match` (optional, string or null) — Planned If-Match conditional header value for supported S3 object actions
+- `checks[].if_none_match` (optional, string or null) — Planned If-None-Match conditional header value for supported S3 object actions
+- `checks[].key_id` (optional, string or null) — Target KMS key ID (only for KMS actions)
+- `checks[].legal_hold_status` (optional, string or null) — Planned legal hold status for s3:PutObjectLegalHold: ON or OFF
+- `checks[].object` (optional, string or null) — Target object key (or table/namespace target), when applicable
+- `checks[].operation` (optional, string or null) — Planned S3 operation shape for s3:PutObject: PutObject, CopyObject, CreateMultipartUpload, UploadPart, UploadPartCopy, or CompleteMultipartUpload
+- `checks[].prefix` (optional, string or null) — List prefix for s3:ListBucket or s3:ListBucketVersions
+- `checks[].request_tags` (optional, map of string or null) — Planned object tags for s3:PutObject, s3:PutObjectTagging, or s3:PutObjectVersionTagging (at most 10 tags)
+- `checks[].retain_until_date` (optional, string or null) — Planned RFC 3339 retention date for s3:PutObjectRetention
+- `checks[].retention_mode` (optional, string or null) — Planned retention mode for s3:PutObjectRetention: GOVERNANCE or COMPLIANCE
+- `checks[].version_id` (optional, string or null) — Target object version ID (only for version-specific S3 actions)
+
+#### `admin_change_own_password`
+
+Rotate the authenticated account's own secret key (password). Existing sessions are revoked by the server. Root credentials provisioned from the environment cannot be rotated at runtime. Both secrets travel in the tool call - share them carefully. Unavailable with --allowed-buckets.
+
+**Parameters**
+
+- `current_secret_key` (required, string) — Current secret key (password) of the authenticated account as proof of possession
+- `new_secret_key` (required, string) — New secret key (at least 8 characters and different from the current secret key). Shown in this call only
+
+#### `admin_get_account_mfa`
+
+Inspect the authenticated caller's own MFA (two-factor authentication) status, enrollment availability, and remaining recovery codes.
+
+**Parameters**
+
+This tool takes no arguments.
+
+#### `admin_get_user_mfa`
+
+Inspect an IAM user's MFA (two-factor authentication) status and remaining recovery codes.
+
+**Parameters**
+
+- `access_key` (required, string) — Access key of the IAM user or service account
+
+#### `admin_reset_user_mfa`
+
+Break-glass reset of an IAM user's MFA (two-factor authentication), clearing their TOTP secret and recovery codes so they can re-enroll. Unavailable with --allowed-buckets.
+
+**Parameters**
+
+- `access_key` (required, string) — Access key of the IAM user or service account
+
+### Admin Cluster Ops — Pool Decommission, Site Replication Topology & MRF Cluster Actions
+
+#### `admin_pools_decommission_status`
+
+Show storage pool decommission status for all pools or one pool (by endpoint string or zero-based index when by_id is true).
+
+**Parameters**
+
+- `by_id` (optional, boolean) — Interpret pool as a zero-based index instead of an endpoint name (default false) · default `false`
+- `pool` (optional, string or null) — Pool to query: its endpoint name or index. Omit for every pool
+
+#### `admin_pools_decommission_start`
+
+Start decommissioning one or more storage pools (drains objects off the selected pool(s) onto remaining active pools). Refused while a rebalance or pool-expansion maintenance window is active. Disabled when --allowed-buckets is configured.
+
+**Parameters**
+
+- `pools` (required, array of string) — One or more pools to decommission: endpoint layout strings (e.g. ["http://server{1...4}/disk{1...4}"]) or zero-based pool indices when by_id is true
+- `by_id` (optional, boolean) — Interpret entries in pools as zero-based pool indices instead of endpoint strings (default false) · default `false`
+
+#### `admin_pools_decommission_cancel`
+
+Cancel an in-progress storage pool decommission for one pool (by endpoint string or zero-based index when by_id is true). Already moved objects stay on their destination pools. Disabled when --allowed-buckets is configured.
+
+**Parameters**
+
+- `pool` (required, string) — Pool to act on: its endpoint layout string or zero-based pool index when by_id is true
+- `by_id` (optional, boolean) — Interpret pool as a zero-based pool index instead of an endpoint string (default false) · default `false`
+
+#### `admin_pools_decommission_clear`
+
+Clear failed or canceled decommission metadata for one storage pool so it can accept writes again (already moved data is not rolled back). Disabled when --allowed-buckets is configured.
+
+**Parameters**
+
+- `pool` (required, string) — Pool to act on: its endpoint layout string or zero-based pool index when by_id is true
+- `by_id` (optional, boolean) — Interpret pool as a zero-based pool index instead of an endpoint string (default false) · default `false`
+
+#### `admin_pools_reload`
+
+Trigger a live storage pool hot-reload to apply a candidate pool topology (volumes, volumes_spec, or server-side config file) across the cluster. Run admin_pools_config_check and admin_pools_preflight first. Disabled when --allowed-buckets is configured.
+
+**Parameters**
+
+- `config_file_path` (optional, string or null) — Server-side path of a candidate environment config file to apply
+- `mode` (optional, `"expand"` or `"decommission"` or null) — Topology change mode: expand or decommission
+- `require_maintenance` (optional, boolean or null) — Require an active pool maintenance window before reloading (server default when omitted)
+- `volumes` (optional, array of string or null) — Candidate endpoint/volume list to apply, e.g. ["http://server{1...4}/disk{1...4}"]
+- `volumes_spec` (optional, string or null) — Candidate endpoint/volume specification string to apply, e.g. http://server{1...4}/disk{1...4}
+
+#### `admin_site_replication_add`
+
+Add one or more sites to site replication (configures peer topology, service accounts, and initial bucket/metadata backfill). Disabled when --allowed-buckets is configured.
+
+**Parameters**
+
+- `sites` (required, array of object) — Peer sites to configure for site replication (at least one remote site with credentials. The server injects the local site if omitted)
+- `sites[].endpoint` (required, string) — Site endpoint URL, e.g. 'https://site-b.example.com:9000' (sent as 'endpoints' on the wire)
+- `sites[].access_key` (optional, string or null) — Admin access key for this peer site (required for remote sites. Omit for the local site)
+- `sites[].ca_cert_pem` (optional, string or null) — Custom CA certificate PEM bundle used to verify this peer's TLS certificate
+- `sites[].name` (optional, string) — Human-readable site name, e.g. 'site-a' · default `""`
+- `sites[].secret_key` (optional, string or null) — Admin secret key for this peer site (required for remote sites. Omit for the local site)
+- `sites[].skip_tls_verify` (optional, boolean) — Skip TLS certificate verification when connecting to this peer · default `false`
+- `replicate_ilm_expiry` (optional, boolean) — Enable ILM expiry rule replication across the added sites (default false) · default `false`
+
+#### `admin_site_replication_edit`
+
+Edit an existing site's replication settings by deployment_id or current endpoint. Reads the current peer before applying the supplied changes. To change the endpoint, identify the peer by deployment_id. For a cluster-wide ILM expiry toggle alone, omit all peer fields. Disabled when --allowed-buckets is configured.
+
+**Parameters**
+
+- `ca_cert_pem` (optional, string or null) — Override custom CA certificate PEM bundle for this peer (omit to preserve current setting)
+- `default_bandwidth_limit` (optional, integer or null) — Default per-bucket replication bandwidth limit in bytes/sec (0 disables throttling)
+- `deployment_id` (optional, string or null) — Deployment ID of the existing peer. Required when changing its endpoint
+- `endpoint` (optional, string or null) — Current site endpoint if deployment_id is omitted. With deployment_id, this may be the new endpoint
+- `ilm_expiry_replication` (optional, boolean or null) — Cluster-wide ILM expiry replication toggle: true enables, false disables, omit leaves unchanged
+- `name` (optional, string or null) — Updated site name (omitting preserves the stored name)
+- `object_naming_mode` (optional, string or null) — Object naming mode for this peer
+- `skip_tls_verify` (optional, boolean or null) — Override TLS verification skip for this peer (omit to preserve current setting)
+- `sync` (optional, string or null) — Sync state override for this peer: 'enable' or 'disable'
+
+#### `admin_site_replication_remove`
+
+Remove one or more sites (or all sites) from site replication. Omit mode for legacy removal (/remove), or set mode='dry-run' then mode='execute' (with operation_id and preflight_token from dry-run) for durable two-phase removal (/remove-v2). Check admin_site_replication_remove_capabilities first for remove-v2 support. Disabled when --allowed-buckets is configured.
+
+**Parameters**
+
+- `all` (optional, boolean) — Remove all sites from site replication (default false) · default `false`
+- `decommissioned_sites` (optional, array of string) — Sites to mark as decommissioned during durable remove-v2 (only valid when mode is set) · default `[]`
+- `mode` (optional, string or null) — Removal protocol mode: omit for legacy remove (/remove), or set 'dry-run' / 'execute' for durable two-phase removal (/remove-v2)
+- `operation_id` (optional, string or null) — Operation ID from the dry-run answer (required for mode 'execute'. Only valid for remove-v2)
+- `preflight_token` (optional, string or null) — Preflight token from the dry-run answer (required for mode 'execute'. Not accepted by 'dry-run')
+- `sites` (optional, array of string) — Site names to remove from replication · default `[]`
+
+#### `admin_site_replication_remove_capabilities`
+
+Check whether this site (and optionally all local cluster nodes) supports durable site-replication removal v2.
+
+**Parameters**
+
+- `local` (optional, boolean) — Set true to query only the receiving node instead of probing every node in the local site (default false) · default `false`
+
+#### `admin_site_replication_state_edit`
+
+Apply explicit per-peer ILM expiry settings with a newer RFC3339 updated_at timestamp. For an existing deployment, the server updates only replicate_ilm_expiry. Use admin_site_replication_edit for other peer settings. A new deployment entry requires its peer configuration. Disabled when --allowed-buckets is configured.
+
+**Parameters**
+
+- `peers` (required, map of object) — Map of deployment IDs to explicit ILM expiry settings. Existing peers update only that flag. Use admin_site_replication_edit for other settings
+- `peers.{key}.replicate_ilm_expiry` (required, boolean) — Required ILM expiry replication setting for this deployment
+- `peers.{key}.ca_cert_pem` (optional, string or null) — Custom CA certificate PEM bundle for a new deployment entry
+- `peers.{key}.deployment_id` (optional, string) — Deployment ID (defaults to the map key when omitted) · default `""`
+- `peers.{key}.endpoint` (optional, string) — Site endpoint URL for a new deployment entry · default `""`
+- `peers.{key}.name` (optional, string) — Human-readable site name for a new deployment entry · default `""`
+- `peers.{key}.object_naming_mode` (optional, string or null) — Object naming mode for a new deployment entry
+- `peers.{key}.skip_tls_verify` (optional, boolean) — Skip TLS verification for a new deployment entry · default `false`
+- `peers.{key}.sync` (optional, string or null) — Sync state for a new deployment entry: enable or disable
+- `updated_at` (required, string) — RFC3339 timestamp newer than the site's current updatedAt (e.g. '2026-07-22T01:00:00Z'). Older or missing timestamps are ignored by the server
+
+#### `admin_site_replication_rotate_service_account`
+
+Rotate the internal site-replicator service account secret locally and push the new credentials to every remote peer (a retry resumes a partial rotation. Another call after completion starts a new rotation). Disabled when --allowed-buckets is configured.
+
+**Parameters**
+
+This tool takes no arguments.
+
+#### `admin_heal_mrf_cluster_responsibilities`
+
+List legacy MRF responsibilities across cluster nodes with cursor pagination (up to 256 entries per page across a bounded node budget per call).
+
+**Parameters**
+
+- `cursor` (optional, string or null) — Cursor from the previous page's next_cursor. Omit for the first page
+- `limit` (optional, integer or null) — Page cap: nodes per page for the cluster summary (max 32), entries per page for the legacy responsibilities (max 256)
+
+#### `admin_heal_mrf_cluster_responsibility_detail`
+
+Inspect one legacy MRF responsibility on a specific cluster node by node ID and responsibility UUID.
+
+**Parameters**
+
+- `id` (required, string) — Non-nil UUID of the legacy MRF responsibility to inspect
+- `node_id` (required, string) — Node ID (SHA-256 hex digest of the node's grid host) from admin_heal_mrf_cluster_responsibilities
+
+#### `admin_heal_mrf_cluster_responsibility_action`
+
+Run a lifecycle control action ('refresh', 'recheck', or 'acceptUnverifiedRisk') on one legacy MRF responsibility on a specific cluster node. 'recheck' requires expected_bucket_incarnation_id. 'acceptUnverifiedRisk' additionally requires acknowledge_unverified_data_risk=true, both source-incarnation acknowledgment flags, reason, reference, and a caller-generated request_id UUID. Disabled when --allowed-buckets is configured.
+
+**Parameters**
+
+- `action` (required, string) — Lifecycle action: 'refresh' re-probes bucket identity, 'recheck' re-enqueues verification for a known incarnation, or 'acceptUnverifiedRisk' records operator risk acceptance
+- `node_id` (required, string) — Node ID (SHA-256 hex digest of the node's grid host) that owns the responsibility
+- `responsibility_id` (required, string) — Non-nil UUID of the legacy MRF responsibility
+- `acknowledge_bucket_incarnation_mismatch` (optional, boolean or null) — Required boolean for 'acceptUnverifiedRisk' acknowledging a bucket incarnation mismatch. Forbidden for 'refresh' and 'recheck'
+- `acknowledge_unknown_source_incarnation` (optional, boolean or null) — Required boolean for 'acceptUnverifiedRisk' acknowledging an unknown source incarnation. Forbidden for 'refresh' and 'recheck'
+- `acknowledge_unverified_data_risk` (optional, boolean or null) — Must be true for 'acceptUnverifiedRisk' to acknowledge data has not been verified. Forbidden for 'refresh' and 'recheck'
+- `expected_bucket_incarnation_id` (optional, string or null) — Non-nil UUID of the expected current bucket incarnation (required for 'recheck' and 'acceptUnverifiedRisk'. Optional for 'refresh')
+- `reason` (optional, string or null) — Operator justification required for 'acceptUnverifiedRisk' (non-empty, max 1024 UTF-8 bytes). Forbidden for 'refresh' and 'recheck'
+- `reference` (optional, string or null) — Ticket or incident reference required for 'acceptUnverifiedRisk' (non-empty, max 256 UTF-8 bytes). Forbidden for 'refresh' and 'recheck'
+- `request_id` (optional, string or null) — Caller-generated non-nil UUID required for 'acceptUnverifiedRisk'
+
+### Admin Plugin Delegations & Object ZIP Downloads
+
+#### `admin_create_plugin_delegation`
+
+Create a plugin delegation restriction record scoped to one deployment, input bucket/prefix, output prefix (and optional v2 output bucket), and expiration timestamp. Requires an authenticated non-root IAM user (not root, temporary, or service account).
+
+**Parameters**
+
+- `bucket_name` (required, string) — Name of the S3 input bucket the delegation is scoped to
+- `deployment` (required, string) — Deployment identifier the delegation is scoped to (must match RUSTFS_PLUGIN_RUNNER_DEPLOYMENT)
+- `expires_at_unix_seconds` (required, integer) — Expiration timestamp in Unix seconds (must be in the future and at most 24 hours ahead)
+- `input_prefix` (required, string) — Non-empty input key prefix within bucket_name (no '*' or '?')
+- `output_prefix` (required, string) — Non-empty output key prefix (no '*' or '?')
+- `destination_bucket` (optional, string or null) — Optional output bucket for v2 cross-bucket delegations (sends version=2 and output_bucket). Omit for v1 same-bucket delegations
+
+#### `admin_get_plugin_delegation`
+
+Fetch one active plugin delegation record by ID (restrictions, revision, owner, and expiration).
+
+**Parameters**
+
+- `delegation_id` (required, string) — Plugin delegation ID (32-character hex identifier returned by admin_create_plugin_delegation)
+
+#### `admin_revoke_plugin_delegation`
+
+Revoke a plugin delegation by ID so it can no longer be used to submit or replay plugin jobs.
+
+**Parameters**
+
+- `delegation_id` (required, string) — Plugin delegation ID (32-character hex identifier returned by admin_create_plugin_delegation)
+
+#### `admin_submit_plugin_delegation_job`
+
+Submit a manual plugin job under an active plugin delegation for one versioned object and plugin instance. Returns the run receipt (run_id, pool, deadline).
+
+**Parameters**
+
+- `bucket_name` (required, string) — Name of the S3 bucket holding the target object (must match the delegation scope)
+- `delegation_id` (required, string) — Plugin delegation ID
+- `idempotency_key` (required, string) — Caller-chosen idempotency key for deduplicating job submissions
+- `instance_id` (required, string) — Plugin instance ID to run the job
+- `object_key` (required, string) — Object key within bucket_name (must fall under the delegation's input_prefix)
+- `version_id` (required, string) — Explicit object version ID (non-empty, must not be 'null')
+
+#### `admin_query_plugin_delegation_runs`
+
+Query the current status, epoch, and result manifest of one plugin run under a delegation.
+
+**Parameters**
+
+- `delegation_id` (required, string) — Plugin delegation ID
+- `run_id` (required, string) — UUID of the plugin run
+
+#### `admin_plugin_delegation_runs_history`
+
+Retrieve the state transition event history of one plugin run under a delegation.
+
+**Parameters**
+
+- `delegation_id` (required, string) — Plugin delegation ID
+- `run_id` (required, string) — UUID of the plugin run
+
+#### `admin_plugin_delegation_runs_page`
+
+List a page of plugin runs owned under a delegation (1-100 runs per page, with optional cursor pagination).
+
+**Parameters**
+
+- `delegation_id` (required, string) — Plugin delegation ID
+- `cursor` (optional, object or null) — Optional pagination cursor returned as next_cursor by a previous page
+- `cursor.created_at_unix_micros` (required, integer) — Creation timestamp in Unix microseconds from next_cursor
+- `cursor.run_id` (required, string) — UUID of the run from next_cursor
+- `limit` (optional, integer or null) — Optional page size (1-100. Defaults to 50)
+
+#### `admin_cancel_plugin_delegation_run`
+
+Cancel one plugin run under a delegation. Returns the updated run state and whether cleanup is pending.
+
+**Parameters**
+
+- `delegation_id` (required, string) — Plugin delegation ID
+- `run_id` (required, string) — UUID of the plugin run
+
+#### `admin_replay_plugin_delegation_run`
+
+Replay an existing plugin run under an active delegation with a new idempotency key and deadline. Returns the new run receipt.
+
+**Parameters**
+
+- `deadline_unix_micros` (required, integer) — Positive deadline timestamp in Unix microseconds for the replayed run
+- `delegation_id` (required, string) — Plugin delegation ID
+- `idempotency_key` (required, string) — Caller-chosen idempotency key for the replay (1-1024 bytes)
+- `origin_run_id` (required, string) — UUID of the original run to replay
+
+#### `admin_create_object_zip_download`
+
+Create a short-lived tokenized multi-object ZIP download job for one bucket (by explicit objects, prefixes, or a base prefix). Returns the download_url (with download_id and token) and expires_at for use with admin_download_object_zip.
+
+**Parameters**
+
+- `bucket_name` (required, string) — Name of the S3 bucket to package objects from
+- `filename` (optional, string or null) — Optional filename for the ZIP Content-Disposition header (defaults to download.zip)
+- `objects` (optional, array of string or null) — Optional list of explicit object keys in bucket_name to include
+- `prefix` (optional, string or null) — Optional base prefix stripped from ZIP entry names. Also listed when both objects and prefixes are empty
+- `prefixes` (optional, array of string or null) — Optional list of key prefixes in bucket_name to recursively include
+
+#### `admin_download_object_zip`
+
+Fetch a tokenized multi-object ZIP archive created by admin_create_object_zip_download and atomically save it to a local file (replaces an existing file). Unavailable with --read-only or --allowed-buckets.
+
+**Parameters**
+
+- `download_id` (required, string) — Download ID from the download_url returned by admin_create_object_zip_download (the segment before .zip)
+- `file_path` (required, string) — Local path where the ZIP archive will be written atomically (replaces an existing file)
+- `token` (required, string) — Encrypted download token from the token query parameter of download_url
+
+### Admin Iceberg / S3 Tables REST Catalog
+
+#### `admin_iceberg_get_config`
+
+Fetch the RustFS Iceberg REST Catalog configuration (defaults, overrides, supported endpoints, and admin discovery routes), optionally scoped to a warehouse.
+
+**Parameters**
+
+- `warehouse` (optional, string or null) — Optional warehouse (table bucket) name to include as the catalog prefix in defaults
+
+#### `admin_iceberg_get_warehouse`
+
+Inspect an Iceberg warehouse (table bucket), including whether table-bucket mode is enabled, warehouse location, catalog URI, and credential vending metadata.
+
+**Parameters**
+
+- `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
+
+#### `admin_iceberg_create_warehouse`
+
+Enable an existing S3 bucket as an Iceberg warehouse (table bucket) in the RustFS REST Catalog.
+
+**Parameters**
+
+- `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
+
+#### `admin_iceberg_delete_warehouse`
+
+Disable an Iceberg warehouse (table bucket), optionally cleaning up empty table-catalog metadata objects when cleanup is true.
+
+**Parameters**
+
+- `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
+- `cleanup` (optional, boolean or null) — Set true to also remove empty table-catalog metadata objects before disabling the warehouse (default: false)
+
+#### `admin_iceberg_list_namespaces`
+
+List Iceberg namespaces in a warehouse, optionally under a parent namespace and with pagination.
+
+**Parameters**
+
+- `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
+- `page_size` (optional, integer or null) — Optional page size (positive integer, max 1000)
+- `page_token` (optional, string or null) — Continuation token from a previous list response. Pass an empty string for the first page with the default page size
+- `parent` (optional, string or null) — Optional parent namespace to list direct children under (dot-separated or unit-separator-delimited, e.g. 'analytics' or 'analytics.daily')
+
+#### `admin_iceberg_create_namespace`
+
+Create a new Iceberg namespace (single or multi-level) in a warehouse with optional properties.
+
+**Parameters**
+
+- `namespace` (required, array of string) — Non-empty list of namespace levels, e.g. ['analytics'] or ['analytics', 'daily']
+- `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
+- `properties` (optional, map of string or null) — Optional key-value properties to store on the namespace
+
+#### `admin_iceberg_get_namespace`
+
+Load an Iceberg namespace's metadata and properties.
+
+**Parameters**
+
+- `namespace` (required, string) — Namespace name (single level like 'analytics', or nested levels separated by '.' or '\u001f', e.g. 'analytics.daily')
+- `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
+
+#### `admin_iceberg_update_namespace_properties`
+
+Update and/or remove properties on an Iceberg namespace.
+
+**Parameters**
+
+- `namespace` (required, string) — Namespace name (single level like 'analytics', or nested levels separated by '.' or '\u001f')
+- `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
+- `removals` (optional, array of string or null) — Optional property keys to remove from the namespace
+- `updates` (optional, map of string or null) — Optional key-value properties to insert or overwrite
+
+#### `admin_iceberg_delete_namespace`
+
+Delete an empty Iceberg namespace from a warehouse.
+
+**Parameters**
+
+- `namespace` (required, string) — Namespace name (single level like 'analytics', or nested levels separated by '.' or '\u001f', e.g. 'analytics.daily')
+- `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
+
+#### `admin_iceberg_list_tables`
+
+List Iceberg tables in a namespace with optional pagination.
+
+**Parameters**
+
+- `namespace` (required, string) — Namespace name (single level like 'analytics', or nested levels separated by '.' or '\u001f')
+- `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
+- `page_size` (optional, integer or null) — Optional page size (positive integer, max 1000)
+- `page_token` (optional, string or null) — Continuation token from a previous list response. Pass an empty string for the first page with the default page size
+
+#### `admin_iceberg_create_table`
+
+Create an Iceberg table in a namespace with the given schema and optional location, partition spec, write order, stage-create flag, and properties.
+
+**Parameters**
+
+- `name` (required, string) — Name of the table to create
+- `namespace` (required, string) — Namespace name (single level like 'analytics', or nested levels separated by '.' or '\u001f')
+- `schema` (required, JSON value) — Iceberg table schema as a JSON object
+- `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
+- `location` (optional, string or null) — Optional custom s3:// table location inside the warehouse
+- `partition_spec` (optional, JSON value) — Optional Iceberg partition-spec JSON object
+- `properties` (optional, map of string or null) — Optional key-value table properties
+- `stage_create` (optional, boolean or null) — Set true to stage table creation without publishing to the catalog (default: false)
+- `write_order` (optional, JSON value) — Optional Iceberg write-order (sort order) JSON object
+
+#### `admin_iceberg_get_table`
+
+Load an Iceberg table's metadata, config, and storage credentials. Optionally filter snapshots with snapshots='all' or 'refs'.
+
+**Parameters**
+
+- `namespace` (required, string) — Namespace name (single level like 'analytics', or nested levels separated by '.' or '\u001f')
+- `table` (required, string) — Name of the table
+- `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
+- `snapshots` (optional, string or null) — Optional snapshot filter: 'all' (default, return all snapshots) or 'refs' (only snapshots referenced by refs or current-snapshot-id)
+
+#### `admin_iceberg_commit_table`
+
+Commit atomic metadata updates (requirements and updates) or a legacy metadata-location pointer update to an Iceberg table.
+
+**Parameters**
+
+- `namespace` (required, string) — Namespace name (single level like 'analytics', or nested levels separated by '.' or '\u001f')
+- `table` (required, string) — Name of the table
+- `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
+- `commit_id` (optional, string or null) — Optional caller-supplied commit identifier
+- `expected_metadata_location` (optional, string or null) — Optional expected current metadata-location
+- `expected_version_token` (optional, string or null) — Optional expected version token for optimistic concurrency
+- `idempotency_key` (optional, string or null) — Optional idempotency key for retrying a commit safely
+- `new_metadata_location` (optional, string or null) — Optional new metadata-location for a legacy pointer commit (mutually exclusive with non-empty requirements/updates)
+- `operation` (optional, string or null) — Optional commit operation label
+- `requirements` (optional, array of JSON value or null) — Iceberg REST commit requirements (array of requirement objects). Sent as [] if omitted on standard commits
+- `updates` (optional, array of JSON value or null) — Iceberg REST commit updates (array of update objects). Sent as [] if omitted on standard commits
+- `writer` (optional, string or null) — Optional writer identifier recorded with the commit
+
+#### `admin_iceberg_delete_table`
+
+Drop an Iceberg table from a namespace.
+
+**Parameters**
+
+- `namespace` (required, string) — Namespace name (single level like 'analytics', or nested levels separated by '.' or '\u001f')
+- `table` (required, string) — Name of the table to drop
+- `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
+- `purge_requested` (optional, boolean or null) — Optional purgeRequested flag (RustFS currently rejects purgeRequested=true with 406)
+
+#### `admin_iceberg_rename_table`
+
+Rename or move an Iceberg table to another name or namespace within the same warehouse.
+
+**Parameters**
+
+- `destination_namespace` (required, array of string) — Destination namespace levels, e.g. ['archive']
+- `destination_table` (required, string) — New name of the table
+- `source_namespace` (required, array of string) — Source namespace levels, e.g. ['analytics']
+- `source_table` (required, string) — Current name of the table
+- `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
+
+#### `admin_iceberg_register_table`
+
+Register an existing Iceberg table metadata file into a namespace.
+
+**Parameters**
+
+- `metadata_location` (required, string) — s3:// URI of the existing Iceberg metadata JSON file
+- `name` (required, string) — Name of the table to register
+- `namespace` (required, string) — Namespace name (single level like 'analytics', or nested levels separated by '.' or '\u001f')
+- `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
+- `overwrite` (optional, boolean or null) — Set true to overwrite an existing table registration (default: false)
+
+#### `admin_iceberg_list_views`
+
+List Iceberg views in a namespace with optional pagination.
+
+**Parameters**
+
+- `namespace` (required, string) — Namespace name (single level like 'analytics', or nested levels separated by '.' or '\u001f')
+- `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
+- `page_size` (optional, integer or null) — Optional page size (positive integer, max 1000)
+- `page_token` (optional, string or null) — Continuation token from a previous list response. Pass an empty string for the first page with the default page size
+
+#### `admin_iceberg_create_view`
+
+Create an Iceberg view in a namespace with the given schema, initial view-version, and optional location and properties.
+
+**Parameters**
+
+- `name` (required, string) — Name of the view to create
+- `namespace` (required, string) — Namespace name (single level like 'analytics', or nested levels separated by '.' or '\u001f')
+- `schema` (required, JSON value) — Iceberg view schema as a JSON object
+- `view_version` (required, JSON value) — Initial Iceberg view-version JSON object
+- `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
+- `location` (optional, string or null) — Optional custom s3:// view location inside the warehouse
+- `properties` (optional, map of string or null) — Optional key-value view properties
+
+#### `admin_iceberg_get_view`
+
+Load an Iceberg view's metadata and config.
+
+**Parameters**
+
+- `namespace` (required, string) — Namespace name (single level like 'analytics', or nested levels separated by '.' or '\u001f')
+- `view` (required, string) — Name of the view
+- `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
+
+#### `admin_iceberg_delete_view`
+
+Drop an Iceberg view from a namespace.
+
+**Parameters**
+
+- `namespace` (required, string) — Namespace name (single level like 'analytics', or nested levels separated by '.' or '\u001f')
+- `view` (required, string) — Name of the view
+- `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
+
+#### `admin_iceberg_list_table_refs`
+
+List all branches and tags (snapshot references) of an Iceberg table.
+
+**Parameters**
+
+- `namespace` (required, string) — Namespace name (single level like 'analytics', or nested levels separated by '.' or '\u001f')
+- `table` (required, string) — Name of the table
+- `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
+
+#### `admin_iceberg_put_table_ref`
+
+Create or update a branch or tag reference on an Iceberg table pointing to a snapshot ID.
+
+**Parameters**
+
+- `namespace` (required, string) — Namespace name (single level like 'analytics', or nested levels separated by '.' or '\u001f')
+- `ref_name` (required, string) — Name of the branch or tag reference
+- `ref_type` (required, string) — Reference type: 'branch' or 'tag'
+- `snapshot_id` (required, integer) — Target Iceberg snapshot ID for the reference
+- `table` (required, string) — Name of the table
+- `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
+- `commit_id` (optional, string or null) — Optional caller-supplied commit identifier
+- `expected_snapshot_id` (optional, JSON value) — Optional expected current snapshot ID for compare-and-swap (integer or null)
+- `idempotency_key` (optional, string or null) — Optional idempotency key
+- `max_ref_age_ms` (optional, integer or null) — Optional maximum reference age in milliseconds
+- `max_snapshot_age_ms` (optional, integer or null) — Optional maximum snapshot age in milliseconds on a branch
+- `min_snapshots_to_keep` (optional, integer or null) — Optional minimum number of snapshots to keep on a branch
+- `writer` (optional, string or null) — Optional writer identifier
+
+#### `admin_iceberg_delete_table_ref`
+
+Delete a branch or tag reference from an Iceberg table.
+
+**Parameters**
+
+- `namespace` (required, string) — Namespace name (single level like 'analytics', or nested levels separated by '.' or '\u001f')
+- `ref_name` (required, string) — Name of the branch or tag reference to delete
+- `table` (required, string) — Name of the table
+- `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
+- `commit_id` (optional, string or null) — Optional caller-supplied commit identifier
+- `expected_snapshot_id` (optional, JSON value) — Optional expected current snapshot ID for compare-and-swap (integer or null)
+- `force` (optional, boolean or null) — Optional force flag (default: false)
+- `idempotency_key` (optional, string or null) — Optional idempotency key
+- `writer` (optional, string or null) — Optional writer identifier
+
+#### `admin_iceberg_get_table_metadata_location`
+
+Read the current metadata-location, version-token, generation, and warehouse-location of an Iceberg table.
+
+**Parameters**
+
+- `namespace` (required, string) — Namespace name (single level like 'analytics', or nested levels separated by '.' or '\u001f')
+- `table` (required, string) — Name of the table
+- `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
+
+#### `admin_iceberg_get_table_maintenance_config`
+
+Inspect the maintenance configuration (snapshot expiration, compaction, metadata cleanup) of an Iceberg table.
+
+**Parameters**
+
+- `namespace` (required, string) — Namespace name (single level like 'analytics', or nested levels separated by '.' or '\u001f')
+- `table` (required, string) — Name of the table
+- `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
+
+#### `admin_iceberg_put_table_maintenance_config`
+
+Replace the maintenance configuration of an Iceberg table.
+
+**Parameters**
+
+- `config` (required, object) — TableMaintenanceConfig JSON object validated by RustFS (e.g. snapshot_expiration, compaction, metadata_cleanup settings)
+- `namespace` (required, string) — Namespace name (single level like 'analytics', or nested levels separated by '.' or '\u001f')
+- `table` (required, string) — Name of the table
+- `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
+
+#### `admin_iceberg_get_table_diagnostics`
+
+Run catalog diagnostics for an Iceberg table (metadata consistency, orphan metadata files, and commit health).
+
+**Parameters**
+
+- `namespace` (required, string) — Namespace name (single level like 'analytics', or nested levels separated by '.' or '\u001f')
+- `table` (required, string) — Name of the table
+- `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
