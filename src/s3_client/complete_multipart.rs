@@ -17,7 +17,7 @@ use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
-use super::{Checksum, S3Client, ensure_part_number};
+use super::{Checksum, S3Client, ensure_part_number, object_attributes::checksums_from_fields};
 
 /// Result payload for completing a multipart upload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -27,6 +27,11 @@ pub struct CompletedMultipartResult {
     pub location: Option<String>,
     pub etag: Option<String>,
     pub version_id: Option<String>,
+    /// Checksums of the assembled object, not of an individual part.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checksums: Vec<Checksum>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum_type: Option<String>,
 }
 
 impl S3Client {
@@ -136,12 +141,30 @@ impl S3Client {
 
         info!("Multipart upload completed successfully");
 
+        let checksums = checksums_from_fields([
+            ("CRC32", response.checksum_crc32()),
+            ("CRC32C", response.checksum_crc32_c()),
+            ("CRC64NVME", response.checksum_crc64_nvme()),
+            ("SHA1", response.checksum_sha1()),
+            ("SHA256", response.checksum_sha256()),
+            ("SHA512", response.checksum_sha512()),
+            ("MD5", response.checksum_md5()),
+            ("XXHASH64", response.checksum_xxhash64()),
+            ("XXHASH3", response.checksum_xxhash3()),
+            ("XXHASH128", response.checksum_xxhash128()),
+        ]);
+        let checksum_type = response
+            .checksum_type()
+            .map(|kind| kind.as_str().to_string());
+
         Ok(CompletedMultipartResult {
             bucket: bucket_name.to_string(),
             key: object_key.to_string(),
             location: response.location,
             etag: response.e_tag,
             version_id: response.version_id,
+            checksums,
+            checksum_type,
         })
     }
 }
@@ -187,16 +210,16 @@ mod tests {
 
     #[test]
     fn test_completed_multipart_result_serialization() {
-        let completed = CompletedMultipartResult {
-            bucket: "test-bucket".to_string(),
-            key: "big/video.mp4".to_string(),
-            location: Some("https://example.com/test-bucket/big/video.mp4".to_string()),
-            etag: Some("\"combined-etag\"".to_string()),
-            version_id: None,
-        };
-        let json = serde_json::to_string(&completed).unwrap();
-        let deserialized: CompletedMultipartResult = serde_json::from_str(&json).unwrap();
-        assert!(deserialized.location.is_some());
-        assert!(deserialized.version_id.is_none());
+        let old = serde_json::json!({
+            "bucket": "test-bucket",
+            "key": "big/video.mp4",
+            "location": "https://example.com/test-bucket/big/video.mp4",
+            "etag": "\"combined-etag\"",
+            "version_id": null,
+        });
+        let completed: CompletedMultipartResult = serde_json::from_value(old.clone()).unwrap();
+        assert!(completed.checksums.is_empty());
+        assert!(completed.checksum_type.is_none());
+        assert_eq!(serde_json::to_value(completed).unwrap(), old);
     }
 }

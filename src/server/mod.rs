@@ -6162,6 +6162,20 @@ impl RustfsMcpServer {
                     result_text.push_str(&format!("**Version ID:** {version_id}\n"));
                 }
 
+                if !result.checksums.is_empty() || result.checksum_type.is_some() {
+                    result_text.push_str("**Object Checksums:**\n");
+                    for checksum in &result.checksums {
+                        let _ = writeln!(
+                            result_text,
+                            "• {}: `{}`",
+                            checksum.algorithm, checksum.value
+                        );
+                    }
+                    if let Some(ref kind) = result.checksum_type {
+                        let _ = writeln!(result_text, "• Type: {kind}");
+                    }
+                }
+
                 info!("complete_multipart_upload tool executed successfully");
                 result_text
             }
@@ -19527,6 +19541,7 @@ mod tests {
             complete.contains("Multipart upload completed"),
             "{complete}"
         );
+        assert!(!complete.contains("**Object Checksums:**"), "{complete}");
         for response in [init, copy, upload, list, complete] {
             assert!(!response.contains(KEY) && !response.contains(SOURCE_KEY));
         }
@@ -19802,6 +19817,7 @@ mod tests {
 
         const DIGEST: &str = "kIii3oFiJEV7o0hhohVqCyoBVX8H2kw0Dy7MXj/AOMw=";
         const LAST_DIGEST: &str = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+        const COMPOSITE: &str = "/RHEh9oMM5l0ogLnlSv24PO+X2KW9RDySOgTCV9MQZ4=-2";
         let endpoint = FakeS3::start(|request| match request.method.as_str() {
             "PUT" => Answer::ok(format!(
                 "<CopyPartResult><ETag>part-one</ETag><ChecksumSHA256>{DIGEST}</ChecksumSHA256></CopyPartResult>"
@@ -19809,9 +19825,15 @@ mod tests {
             "GET" => Answer::ok(format!(
                 "<ListPartsResult><IsTruncated>false</IsTruncated><Part><PartNumber>1</PartNumber><ETag>part-one</ETag><ChecksumSHA256>{DIGEST}</ChecksumSHA256></Part></ListPartsResult>"
             )),
-            "POST" if request.body_text().matches("<ChecksumSHA256>").count() == 2 => Answer::ok(
-                "<CompleteMultipartUploadResult><ETag>combined</ETag></CompleteMultipartUploadResult>",
-            ),
+            "POST" if request.body_text().matches("<ChecksumSHA256>").count() == 2 => {
+                Answer::with_headers(
+                    200,
+                    format!(
+                        "<CompleteMultipartUploadResult><ETag>combined</ETag><ChecksumSHA256>{COMPOSITE}</ChecksumSHA256><ChecksumType>COMPOSITE</ChecksumType></CompleteMultipartUploadResult>"
+                    ),
+                    [("x-amz-version-id", "assembled-version")],
+                )
+            }
             "POST" => Answer::error(
                 400,
                 "InvalidRequest",
@@ -19878,6 +19900,19 @@ mod tests {
             .complete_multipart_upload_tool(Parameters(serde_json::from_value(request).unwrap()))
             .await;
         assert!(output.contains("Multipart upload completed"), "{output}");
+        assert!(
+            output.contains("**Version ID:** assembled-version"),
+            "{output}"
+        );
+        assert!(
+            output.contains(&format!("• SHA256: `{COMPOSITE}`")),
+            "{output}"
+        );
+        assert!(output.contains("• Type: COMPOSITE"), "{output}");
+        assert!(
+            !output.contains(DIGEST) && !output.contains(LAST_DIGEST),
+            "{output}"
+        );
         let body = endpoint.requests()[3].body_text();
         let parts: Vec<_> = body.split("<Part>").skip(1).collect();
         assert_eq!(parts.len(), 2, "{body}");

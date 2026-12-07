@@ -512,6 +512,8 @@ List the in-progress multipart uploads of a bucket — the uploads started with 
 
 Assemble the uploaded parts into the final object. Parts are sorted by part number automatically.
 
+The receipt includes the assembled object's checksum values and checksum type when the backend returns them. These are not the individual part checksums. If the response omits the checksum, use `head_object` with `checksum_mode: true`, the returned version ID (if available), and the SSE-C key when required.
+
 **Parameters:**
 
 - `bucket_name` (string): Target S3 bucket
