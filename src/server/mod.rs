@@ -21369,7 +21369,10 @@ impl RustfsMcpServer {
         );
         body.insert("type".to_string(), serde_json::json!(req.ref_type));
         if let Some(expected_snapshot_id) = req.expected_snapshot_id {
-            body.insert("expected-snapshot-id".to_string(), expected_snapshot_id);
+            body.insert(
+                "expected-snapshot-id".to_string(),
+                serde_json::Value::from(expected_snapshot_id),
+            );
         }
         if let Some(min_snapshots_to_keep) = req.min_snapshots_to_keep {
             body.insert(
@@ -21456,7 +21459,10 @@ impl RustfsMcpServer {
         };
         let mut body = serde_json::Map::new();
         if let Some(expected_snapshot_id) = req.expected_snapshot_id {
-            body.insert("expected-snapshot-id".to_string(), expected_snapshot_id);
+            body.insert(
+                "expected-snapshot-id".to_string(),
+                serde_json::Value::from(expected_snapshot_id),
+            );
         }
         if let Some(force) = req.force {
             body.insert("force".to_string(), serde_json::json!(force));
@@ -32170,6 +32176,67 @@ mod tests {
     }
 
     #[test]
+    fn test_iceberg_reference_cas_rejects_explicit_null() {
+        let mut delete = serde_json::json!({
+            "warehouse": "lakehouse",
+            "namespace": "analytics",
+            "table": "events",
+            "ref_name": "release-1",
+        });
+        let mut put = delete.clone();
+        put["snapshot_id"] = serde_json::json!(42);
+        put["ref_type"] = serde_json::json!("tag");
+
+        assert!(
+            serde_json::from_value::<AdminIcebergPutTableRefRequest>(put.clone())
+                .unwrap()
+                .expected_snapshot_id
+                .is_none()
+        );
+        assert!(
+            serde_json::from_value::<AdminIcebergDeleteTableRefRequest>(delete.clone())
+                .unwrap()
+                .expected_snapshot_id
+                .is_none()
+        );
+        for value in [
+            serde_json::Value::Null,
+            serde_json::json!("42"),
+            serde_json::json!(42.5),
+        ] {
+            put["expected_snapshot_id"] = value.clone();
+            delete["expected_snapshot_id"] = value.clone();
+            let err = serde_json::from_value::<AdminIcebergPutTableRefRequest>(put.clone())
+                .err()
+                .expect("PUT must reject a non-integer condition");
+            assert!(err.to_string().contains("expected i64"), "{err}");
+            let err = serde_json::from_value::<AdminIcebergDeleteTableRefRequest>(delete.clone())
+                .err()
+                .expect("DELETE must reject a non-integer condition");
+            assert!(err.to_string().contains("expected i64"), "{err}");
+        }
+
+        let router = RustfsMcpServer::tool_router();
+        for name in [
+            "admin_iceberg_put_table_ref",
+            "admin_iceberg_delete_table_ref",
+        ] {
+            let schema = &router.get(name).unwrap().input_schema;
+            assert_eq!(
+                schema["properties"]["expected_snapshot_id"]["type"],
+                "integer"
+            );
+            assert!(
+                !schema["required"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|field| field == "expected_snapshot_id")
+            );
+        }
+    }
+
+    #[test]
     fn test_iceberg_first_page_distinguishes_empty_and_absent_tokens() {
         assert_eq!(
             RustfsMcpServer::admin_iceberg_pagination_query(Some(""), None).unwrap(),
@@ -32642,7 +32709,7 @@ mod tests {
                 ref_name: "release-1".into(),
                 snapshot_id: 42,
                 ref_type: "tag".into(),
-                expected_snapshot_id: None,
+                expected_snapshot_id: Some(41),
                 min_snapshots_to_keep: None,
                 max_snapshot_age_ms: None,
                 max_ref_age_ms: Some(86_400_000),
@@ -32677,7 +32744,7 @@ mod tests {
                 namespace: "analytics".into(),
                 table: "events".into(),
                 ref_name: "release-1".into(),
-                expected_snapshot_id: Some(serde_json::json!(42)),
+                expected_snapshot_id: Some(42),
                 force: Some(true),
                 commit_id: Some("c-del".into()),
                 idempotency_key: None,
@@ -32748,6 +32815,7 @@ mod tests {
         assert_eq!(reqs.len(), 8);
         let put_ref_body: serde_json::Value = serde_json::from_slice(&reqs[1].body).unwrap();
         assert_eq!(put_ref_body["snapshot-id"], 42);
+        assert_eq!(put_ref_body["expected-snapshot-id"], 41);
         assert_eq!(put_ref_body["type"], "tag");
         assert_eq!(put_ref_body["max-ref-age-ms"], 86_400_000);
         assert!(reqs[2].body.is_empty());

@@ -6178,6 +6178,16 @@ pub struct AdminIcebergTableRequest {
     pub table: String,
 }
 
+// A missing field uses the default. Any supplied value must be an integer.
+fn deserialize_iceberg_expected_snapshot_id<'de, D>(
+    deserializer: D,
+) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    i64::deserialize(deserializer).map(Some)
+}
+
 /// Request payload for creating or updating an Iceberg table branch or tag ref.
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct AdminIcebergPutTableRefRequest {
@@ -6195,11 +6205,16 @@ pub struct AdminIcebergPutTableRefRequest {
     pub snapshot_id: i64,
     #[schemars(description = "Reference type: 'branch' or 'tag'")]
     pub ref_type: String,
-    #[serde(default)]
-    #[schemars(
-        description = "Optional expected current snapshot ID for compare-and-swap (integer or null)"
+    #[serde(
+        default,
+        deserialize_with = "deserialize_iceberg_expected_snapshot_id",
+        skip_serializing_if = "Option::is_none"
     )]
-    pub expected_snapshot_id: Option<serde_json::Value>,
+    #[schemars(
+        with = "i64",
+        description = "Expected current snapshot ID for compare-and-swap. Omit to skip the snapshot ID condition. To require an absent reference, use admin_iceberg_commit_table with an assert-ref-snapshot-id requirement and a null snapshot-id."
+    )]
+    pub expected_snapshot_id: Option<i64>,
     #[serde(default)]
     #[schemars(description = "Optional minimum number of snapshots to keep on a branch")]
     pub min_snapshots_to_keep: Option<i64>,
@@ -6233,11 +6248,16 @@ pub struct AdminIcebergDeleteTableRefRequest {
     pub table: String,
     #[schemars(description = "Name of the branch or tag reference to delete")]
     pub ref_name: String,
-    #[serde(default)]
-    #[schemars(
-        description = "Optional expected current snapshot ID for compare-and-swap (integer or null)"
+    #[serde(
+        default,
+        deserialize_with = "deserialize_iceberg_expected_snapshot_id",
+        skip_serializing_if = "Option::is_none"
     )]
-    pub expected_snapshot_id: Option<serde_json::Value>,
+    #[schemars(
+        with = "i64",
+        description = "Expected current snapshot ID for compare-and-swap. Omit to skip the snapshot ID condition."
+    )]
+    pub expected_snapshot_id: Option<i64>,
     #[serde(default)]
     #[schemars(description = "Optional force flag (default: false)")]
     pub force: Option<bool>,
