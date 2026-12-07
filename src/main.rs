@@ -19,7 +19,8 @@ use rustfs_mcp::{Config, RustfsMcpServer};
 use std::env;
 use tokio::io::{stdin, stdout};
 use tracing::{Level, error, info};
-use tracing_subscriber::{EnvFilter, FmtSubscriber};
+use tracing_subscriber::filter::{EnvFilter, FilterExt, filter_fn};
+use tracing_subscriber::prelude::*;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -69,14 +70,25 @@ fn init_tracing(config: &Config) -> Result<()> {
         .or_else(|_| EnvFilter::try_new(&config.log_level))
         .context("Failed to create log filter")?;
 
-    let subscriber = FmtSubscriber::builder()
-        .with_max_level(Level::TRACE)
-        .with_env_filter(filter)
-        .with_target(false)
-        .with_thread_ids(false)
-        .with_thread_names(false)
-        .with_writer(std::io::stderr) // Force logs to stderr to avoid interfering with MCP protocol on stdout
-        .finish();
+    // RMCP's protocol diagnostics can print tool payloads and parameter errors
+    // containing input values. Keep them private even with a global debug filter.
+    let private_protocol_filter =
+        filter_fn(|metadata| match (metadata.target(), *metadata.level()) {
+            ("rmcp::service" | "rmcp::transport::async_rw", Level::DEBUG | Level::TRACE) => false,
+            ("rmcp::service", Level::WARN) => {
+                let fields = metadata.fields();
+                !(fields.field("id").is_some() && fields.field("error").is_some())
+            }
+            _ => true,
+        });
+    let subscriber = tracing_subscriber::registry().with(
+        tracing_subscriber::fmt::layer()
+            .with_target(false)
+            .with_thread_ids(false)
+            .with_thread_names(false)
+            .with_writer(std::io::stderr)
+            .with_filter(filter.and(private_protocol_filter)),
+    );
 
     tracing::subscriber::set_global_default(subscriber)
         .context("Failed to set global tracing subscriber")?;

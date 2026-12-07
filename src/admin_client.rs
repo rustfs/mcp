@@ -187,7 +187,12 @@ impl AdminClient {
             .settings(settings)
             .build()
             .context("Failed to prepare the admin signing parameters")?;
-        let signed = sign(signable, &params.into()).context("Failed to sign the admin request")?;
+        // The AWS signer can trace the raw query and request body. Signing is
+        // synchronous, so silence its tracing only for this call.
+        let signed = tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
+            sign(signable, &params.into())
+        })
+        .context("Failed to sign the admin request")?;
         let (instructions, _signature) = signed.into_parts();
 
         let mut builder = http::Request::builder()
@@ -315,6 +320,7 @@ impl AdminClient {
         &self,
         path_and_query: &str,
         request: Option<&Value>,
+        expected_media_type: Option<&str>,
         writer: &mut (impl AsyncWrite + Unpin),
     ) -> Result<u64> {
         let (method, payload, max_bytes) = match request {
@@ -341,6 +347,18 @@ impl AdminClient {
             return Err(Self::status_error(&parts, &body));
         }
 
+        if let Some(expected) = expected_media_type {
+            let actual = parts
+                .headers
+                .get(CONTENT_TYPE)
+                .and_then(|header| header.to_str().ok())
+                .and_then(|header| header.split(';').next())
+                .map(str::trim);
+            anyhow::ensure!(
+                actual.is_some_and(|actual| actual.eq_ignore_ascii_case(expected)),
+                "The admin archive response did not have content type {expected}"
+            );
+        }
         anyhow::ensure!(
             body.content_length().unwrap_or_default() <= max_bytes,
             "The admin archive exceeds {max_bytes} bytes"
@@ -640,6 +658,36 @@ mod tests {
             .find_map(|part| part.strip_prefix("SignedHeaders="))
             .expect("the authorization names its signed headers");
         signed.split(';').map(str::to_string).collect()
+    }
+
+    #[tokio::test]
+    async fn test_signed_admin_request_keeps_query_out_of_trace_logs() {
+        use tracing::instrument::WithSubscriber as _;
+
+        const MARKER: &str = "example-query-marker";
+        let endpoint = FakeS3::start(|_| Answer::ok("{}"));
+        let client = client(endpoint.endpoint(), None);
+        let path = format!("/rustfs/admin/v3/info?marker={MARKER}");
+        let logs = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(logs.reopen().unwrap())
+            .finish();
+
+        client
+            .get_json(&path)
+            .with_subscriber(subscriber)
+            .await
+            .expect("signed request succeeds");
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].target, path);
+        assert!(requests[0].header("authorization").is_some());
+        let logs = std::fs::read_to_string(logs.path()).unwrap();
+        assert!(logs.contains("Admin request: GET /rustfs/admin/v3/info"));
+        assert!(!logs.contains(MARKER));
     }
 
     fn sha256_hex(payload: &[u8]) -> String {

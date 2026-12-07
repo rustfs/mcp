@@ -206,6 +206,7 @@ impl S3Client {
         // Pin the explicit request version or the version reported on the
         // first page. Some backends do not echo a version header.
         let mut page = first;
+        let mut observed_etag = result.etag.clone();
         let mut last_marker = 0;
         loop {
             if let (Some(expected), Some(actual)) = (pinned_version.as_deref(), page.version_id()) {
@@ -214,6 +215,15 @@ impl S3Client {
                     "GetObjectAttributes returned version {actual:?} instead of {expected:?}"
                 );
             }
+            if let Some(etag) = page.e_tag().map(quoted_etag) {
+                anyhow::ensure!(
+                    observed_etag
+                        .as_ref()
+                        .is_none_or(|expected| expected == &etag),
+                    "GetObjectAttributes returned a different ETag across parts pages"
+                );
+                observed_etag = Some(etag);
+            }
             let Some(object_parts) = page.object_parts() else {
                 anyhow::ensure!(
                     last_marker == 0,
@@ -221,6 +231,16 @@ impl S3Client {
                 );
                 break;
             };
+
+            if let Some(total) = object_parts.total_parts_count() {
+                anyhow::ensure!(
+                    result
+                        .total_parts_count
+                        .is_none_or(|expected| expected == total),
+                    "GetObjectAttributes reported a different total parts count across pages"
+                );
+                result.total_parts_count = Some(total);
+            }
 
             let mut last_part = last_marker;
             for part in object_parts.parts() {
@@ -251,7 +271,17 @@ impl S3Client {
                 });
             }
 
-            if object_parts.is_truncated() != Some(true) {
+            let is_truncated = object_parts.is_truncated() == Some(true);
+            if let Some(total) = result.total_parts_count {
+                let total = usize::try_from(total)
+                    .context("Invalid GetObjectAttributes total parts count")?;
+                let observed = result.parts.len();
+                anyhow::ensure!(
+                    observed <= total && (is_truncated || observed == total),
+                    "GetObjectAttributes returned {observed} parts but reported a total of {total}"
+                );
+            }
+            if !is_truncated {
                 break;
             }
             let next_marker = object_parts.next_part_number_marker().context(
@@ -378,7 +408,7 @@ mod tests {
     async fn test_attributes_version_pinning_and_optional_headers() {
         let endpoint = FakeS3::start(|req| {
             let continuation = req.header("x-amz-part-number-marker").is_some();
-            const FIRST: &str = "<IsTruncated>true</IsTruncated><NextPartNumberMarker>3</NextPartNumberMarker><TotalPartsCount>8</TotalPartsCount><Part><PartNumber>1</PartNumber></Part><Part><PartNumber>3</PartNumber></Part>";
+            const FIRST: &str = "<IsTruncated>true</IsTruncated><NextPartNumberMarker>3</NextPartNumberMarker><PartsCount>3</PartsCount><Part><PartNumber>1</PartNumber></Part><Part><PartNumber>3</PartNumber></Part>";
             const LAST: &str =
                 "<IsTruncated>false</IsTruncated><Part><PartNumber>8</PartNumber></Part>";
             match (req.key.as_str(), continuation) {
@@ -440,6 +470,56 @@ mod tests {
         for request in [&requests[2], &requests[4], &requests[6]] {
             assert_eq!(request.header("x-amz-part-number-marker"), Some("3"));
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_attributes_checks_paged_etags_and_reported_part_counts() {
+        let endpoint = FakeS3::start(|req| {
+            let continuation = req.header("x-amz-part-number-marker").is_some();
+            let etag = match (req.key.as_str(), continuation) {
+                ("etag-changed", true) => "replacement",
+                (_, true) => "&quot;original&quot;",
+                _ => "original",
+            };
+            let reported = match (req.key.as_str(), continuation) {
+                ("no-count", _) | ("late-count", false) | ("short", true) => String::new(),
+                ("count-changed", true) | ("short", false) => {
+                    "<PartsCount>3</PartsCount>".to_string()
+                }
+                _ => "<PartsCount>2</PartsCount>".to_string(),
+            };
+            let parts = if continuation {
+                "<IsTruncated>false</IsTruncated><Part><PartNumber>8</PartNumber></Part>"
+            } else {
+                "<IsTruncated>true</IsTruncated><NextPartNumberMarker>3</NextPartNumberMarker><Part><PartNumber>3</PartNumber></Part>"
+            };
+            Answer::ok(format!(
+                "<GetObjectAttributesOutput><ETag>{etag}</ETag><ObjectParts>{reported}{parts}</ObjectParts></GetObjectAttributesOutput>"
+            ))
+        });
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        for (key, expected) in [
+            ("etag-changed", "different ETag"),
+            ("count-changed", "different total parts count"),
+            ("short", "returned 2 parts but reported a total of 3"),
+        ] {
+            let err = client
+                .get_object_attributes("bucket", key, None)
+                .await
+                .unwrap_err();
+            assert!(format!("{err:#}").contains(expected), "{key}: {err:#}");
+        }
+
+        for (key, total) in [("no-count", None), ("late-count", Some(2))] {
+            let result = client
+                .get_object_attributes("bucket", key, None)
+                .await
+                .unwrap();
+            assert_eq!(result.total_parts_count, total);
+            assert_eq!(result.parts.len(), 2);
+        }
+        assert_eq!(endpoint.requests().len(), 10);
     }
 
     use aws_sdk_s3::types::Checksum as SdkChecksum;

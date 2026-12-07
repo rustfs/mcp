@@ -4924,24 +4924,47 @@ pub struct AdminPermissionCheck {
     #[serde(default)]
     #[schemars(description = "Planned S3 authentication type: REST-HEADER or REST-QUERY-STRING")]
     pub auth_type: Option<String>,
-    #[serde(default)]
-    #[schemars(description = "Planned copy source facts for s3:PutObject")]
-    pub copy_source: Option<AdminPermissionCopySource>,
-    #[serde(default)]
-    #[schemars(
-        description = "Planned If-Match conditional header value for supported S3 object actions"
+    #[serde(
+        default,
+        deserialize_with = "deserialize_permission_fact",
+        skip_serializing_if = "Option::is_none"
     )]
-    pub if_match: Option<String>,
-    #[serde(default)]
     #[schemars(
-        description = "Planned If-None-Match conditional header value for supported S3 object actions"
+        description = "Planned copy source for s3:PutObject. Omit when unknown or pass null to state it will be absent"
     )]
-    pub if_none_match: Option<String>,
+    pub copy_source: Option<Option<AdminPermissionCopySource>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_permission_fact",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(
+        description = "Planned If-Match header for supported S3 object actions. Omit when unknown or pass null to state it will be absent"
+    )]
+    pub if_match: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_permission_fact",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(
+        description = "Planned If-None-Match header for supported S3 object actions. Omit when unknown or pass null to state it will be absent"
+    )]
+    pub if_none_match: Option<Option<String>>,
     #[serde(default)]
     #[schemars(
         description = "Planned S3 operation shape for s3:PutObject: PutObject, CopyObject, CreateMultipartUpload, UploadPart, UploadPartCopy, or CompleteMultipartUpload"
     )]
     pub operation: Option<String>,
+}
+
+// Preserve explicitly absent request facts for the advisory permission evaluator.
+fn deserialize_permission_fact<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 /// Request payload for evaluating effective permissions of the calling account.
@@ -6105,7 +6128,7 @@ pub struct AdminIcebergRegisterTableRequest {
     pub metadata_location: String,
     #[serde(default)]
     #[schemars(
-        description = "Set true to overwrite an existing table registration (default: false)"
+        description = "Optional overwrite flag. The RustFS registration endpoint supports false or omission"
     )]
     pub overwrite: Option<bool>,
 }

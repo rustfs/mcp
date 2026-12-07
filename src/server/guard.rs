@@ -127,9 +127,10 @@ pub(super) fn is_read_only_tool(name: &str) -> bool {
         // changes something. The list works in this direction so a new
         // admin write verb — update, remove, reset, restore, rotate — is
         // hidden under `--read-only` without having to be named here, and
-        // a new admin read has to state that it only reads.
+        // a new admin read has to state that it only reads. The remote tier
+        // getter is an exception because its connectivity check writes a probe.
         || (name.starts_with("admin_")
-            && (name.starts_with("admin_get_")
+            && ((name.starts_with("admin_get_") && name != "admin_get_tier")
                 || name.starts_with("admin_list_")
                 || name.starts_with("admin_help_")
                 || NAMED_ADMIN_READ_TOOLS.contains(&name)))
@@ -255,6 +256,10 @@ impl ToolGuard {
                 | "admin_ilm_get_recovery_record"
                 | "admin_ilm_get_recovery_export"
                 | "admin_kms_rekey_status"
+                | "admin_evaluate_account_permissions"
+                | "admin_pools_list"
+                | "admin_pools_status"
+                | "admin_pools_decommission_status"
                 | "admin_heal_mrf_cluster_responsibilities"
                 | "admin_heal_mrf_cluster_responsibility_detail"
                 | "admin_get_plugin_delegation"
@@ -281,6 +286,9 @@ impl ToolGuard {
                 | "admin_delete_config_kv"
                 | "admin_clear_config_history"
                 | "admin_restore_config_history"
+                | "admin_get_tier"
+                | "admin_edit_tier"
+                | "admin_tier_cleanup_retry"
                 | "admin_tier_clear"
                 | "admin_quota_migration"
                 | "admin_publish_tls_certificate"
@@ -698,7 +706,7 @@ mod tests {
     /// `admin_` prefix counts as a read for `--read-only`, so a tool that
     /// changes something has to be named here — or start with `add_`,
     /// `delete_`, or `set_`, which the guard reads as a change too.
-    const CHANGING_ADMIN_TOOLS: [&str; 138] = [
+    const CHANGING_ADMIN_TOOLS: [&str; 139] = [
         "admin_add_user",
         "admin_delete_user",
         "admin_set_user_policy",
@@ -720,6 +728,7 @@ mod tests {
         "admin_import_iam",
         "admin_export_iam",
         "admin_add_tier",
+        "admin_get_tier",
         "admin_edit_tier",
         "admin_remove_tier",
         "admin_tier_cleanup_retry",
@@ -880,7 +889,7 @@ mod tests {
         }
         // Reads and changes together: the admin surface of this release.
         assert_eq!(admin_tools.len(), 258);
-        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 138);
+        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 139);
     }
 
     /// `--denied-tools` hides and refuses exactly the tools it names, in an
@@ -1164,7 +1173,6 @@ mod tests {
             "admin_site_replication_info",
             "admin_site_replication_repair_status",
             "admin_site_replication_remove_capabilities",
-            "admin_pools_decommission_status",
         ] {
             assert!(allowed.is_tool_visible(router.get(name).unwrap()), "{name}");
             assert!(
@@ -1183,6 +1191,10 @@ mod tests {
             "admin_site_replication_status",
             "admin_site_replication_metainfo",
             "admin_kms_rekey_status",
+            "admin_evaluate_account_permissions",
+            "admin_pools_list",
+            "admin_pools_status",
+            "admin_pools_decommission_status",
             "admin_heal_mrf_cluster_responsibilities",
             "admin_heal_mrf_cluster_responsibility_detail",
             "admin_get_plugin_delegation",
@@ -1509,10 +1521,14 @@ mod tests {
     #[test]
     fn test_admin_parity_tools_enforce_allowlist_and_read_only() {
         let allowlist = ToolGuard::new(false, true, vec!["prod-data".into()], Vec::new());
+        let unrestricted = ToolGuard::new(false, true, Vec::new(), Vec::new());
         let router = RustfsMcpServer::tool_router();
 
         // Cluster-wide destructive/sensitive tools and cross-bucket reads are hidden & refused under --allowed-buckets.
         for tool_name in [
+            "admin_get_tier",
+            "admin_edit_tier",
+            "admin_tier_cleanup_retry",
             "admin_tier_clear",
             "admin_quota_migration",
             "admin_publish_tls_certificate",
@@ -1528,6 +1544,13 @@ mod tests {
             assert!(
                 allowlist.check_request(&request(tool_name, None)).is_err(),
                 "{tool_name} must be refused under --allowed-buckets"
+            );
+            assert!(unrestricted.is_tool_visible(tool), "{tool_name}");
+            assert!(
+                unrestricted
+                    .check_request(&request(tool_name, None))
+                    .is_ok(),
+                "{tool_name}"
             );
         }
 
@@ -1558,11 +1581,10 @@ mod tests {
             );
         }
 
-        // Read-only mode allows all 9 parity reads and refuses all 10 parity writes.
+        // Read-only mode permits metadata reads and refuses operations with side effects.
         let ro = ToolGuard::new(true, true, Vec::new(), Vec::new());
         for read_tool in [
             "admin_get_config",
-            "admin_get_tier",
             "admin_tier_deletion_check",
             "admin_quota_check",
             "admin_list_notification_subscriptions",
@@ -1580,6 +1602,7 @@ mod tests {
             "admin_set_bucket_durability",
             "admin_delete_bucket_durability",
             "admin_put_hourly_lifecycle",
+            "admin_get_tier",
             "admin_edit_tier",
             "admin_tier_cleanup_retry",
             "admin_tier_clear",
