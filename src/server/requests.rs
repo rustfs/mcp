@@ -1554,11 +1554,19 @@ pub(crate) struct MultipartInitChecksumInput {
 }
 
 #[derive(Default, Deserialize, JsonSchema)]
-pub(crate) struct MultipartCompleteChecksumInput {
+pub(crate) struct MultipartCompleteOptionsInput {
     #[schemars(
         description = "Expected checksum of the entire assembled object, with algorithm (CRC32, CRC32C or CRC64NVME) and standard Base64 value. Use only for an upload initiated with FULL_OBJECT and the same algorithm. Not a per-part checksum."
     )]
     pub(crate) expected_checksum: Option<crate::s3_client::Checksum>,
+    #[schemars(
+        description = "Complete only if the destination's current ETag matches this value. Use the ETag as returned by S3. Do not combine with if_none_match."
+    )]
+    pub(crate) if_match: Option<String>,
+    #[schemars(
+        description = "Use only \"*\" to complete only when the destination has no current object. Do not combine with if_match."
+    )]
+    pub(crate) if_none_match: Option<String>,
 }
 
 /// Request payload for initiating a multipart upload.

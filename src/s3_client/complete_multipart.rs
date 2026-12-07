@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use aws_sdk_s3::types::{ChecksumType, CompletedMultipartUpload, CompletedPart};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,33 @@ pub struct CompletedMultipartResult {
     pub checksum_type: Option<String>,
 }
 
+/// Options that apply only at multipart completion, not at initiation.
+#[derive(Default)]
+pub(crate) struct MultipartCompletionOptions<'a> {
+    pub(crate) sse: (Option<&'a str>, Option<&'a str>),
+    pub(crate) expected_checksum: Option<&'a Checksum>,
+    pub(crate) if_match: Option<&'a str>,
+    pub(crate) if_none_match: Option<&'a str>,
+}
+
+impl MultipartCompletionOptions<'_> {
+    fn validate_conditions(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.if_match.is_none() || self.if_none_match.is_none(),
+            "Set only one of if_match or if_none_match for multipart completion"
+        );
+        anyhow::ensure!(
+            self.if_match.is_none_or(|etag| !etag.trim().is_empty()),
+            "if_match must not be empty"
+        );
+        anyhow::ensure!(
+            self.if_none_match.is_none_or(|value| value == "*"),
+            "if_none_match must be \"*\" for multipart completion"
+        );
+        Ok(())
+    }
+}
+
 impl S3Client {
     /// Complete a multipart upload from the collected parts.
     ///
@@ -52,8 +79,7 @@ impl S3Client {
             object_key,
             upload_id,
             parts.into_iter().map(|(number, etag)| (number, etag, None)),
-            (None, None),
-            None,
+            MultipartCompletionOptions::default(),
         )
         .await
     }
@@ -115,8 +141,11 @@ impl S3Client {
             object_key,
             upload_id,
             parts.into_iter(),
-            sse,
-            expected_checksum,
+            MultipartCompletionOptions {
+                sse,
+                expected_checksum,
+                ..Default::default()
+            },
         )
         .await
     }
@@ -128,10 +157,10 @@ impl S3Client {
         object_key: &str,
         upload_id: &str,
         parts: impl ExactSizeIterator<Item = (i32, String, Option<Checksum>)> + Send,
-        sse: (Option<&str>, Option<&str>),
-        expected_checksum: Option<&Checksum>,
+        options: MultipartCompletionOptions<'_>,
     ) -> Result<CompletedMultipartResult> {
-        let sse = super::validate_sse_pair("sse_customer", sse.0, sse.1)?;
+        options.validate_conditions()?;
+        let sse = super::validate_sse_pair("sse_customer", options.sse.0, options.sse.1)?;
         if sse.is_some() {
             self.ensure_multipart_sse_transport()?;
         }
@@ -154,14 +183,16 @@ impl S3Client {
             .bucket(bucket_name)
             .key(object_key)
             .upload_id(upload_id)
-            .multipart_upload(completed_upload);
+            .multipart_upload(completed_upload)
+            .set_if_match(options.if_match.map(str::to_owned))
+            .set_if_none_match(options.if_none_match.map(str::to_owned));
         if let Some(sse) = sse {
             request = request
                 .sse_customer_algorithm(sse.algorithm)
                 .sse_customer_key(sse.key)
                 .sse_customer_key_md5(sse.key_md5.as_str());
         }
-        if let Some(checksum) = expected_checksum {
+        if let Some(checksum) = options.expected_checksum {
             let value_len = match checksum.algorithm.as_str() {
                 "CRC32" | "CRC32C" => 4,
                 "CRC64NVME" => 8,
@@ -183,8 +214,20 @@ impl S3Client {
                 _ => unreachable!("algorithm validated above"),
             };
         }
-        let response = request.send().await.with_context(|| {
-            format!("Failed to complete multipart upload for s3://{bucket_name}/{object_key}")
+        let response = request.send().await.map_err(|error| {
+            let target = format!("s3://{bucket_name}/{object_key}");
+            let status = error.raw_response().map(|response| response.status().as_u16());
+            let conditional = options.if_match.is_some() || options.if_none_match.is_some();
+            let context = match (conditional, status) {
+                (true, Some(412)) => format!(
+                    "Destination precondition failed (HTTP 412) for {target}. Check the current object before deciding whether to try again"
+                ),
+                (true, Some(409)) => format!(
+                    "Multipart completion conflict (HTTP 409) for {target}. Check the current object and the backend's instructions before starting a new upload or retrying"
+                ),
+                _ => format!("Failed to complete multipart upload for {target}"),
+            };
+            anyhow::Error::new(error).context(context)
         })?;
 
         info!("Multipart upload completed successfully");

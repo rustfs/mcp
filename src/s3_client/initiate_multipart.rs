@@ -76,7 +76,7 @@ impl S3Client {
         }
         anyhow::ensure!(
             options.if_match.is_none() && options.if_none_match.is_none(),
-            "Conditional writes with if_match or if_none_match use upload_file or upload_content."
+            "Conditional writes with if_match or if_none_match use upload_file, upload_content or complete_multipart_upload."
         );
 
         let mut request = self
