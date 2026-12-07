@@ -4330,3 +4330,195 @@ impl std::fmt::Debug for AdminChangeOwnPasswordRequest {
             .finish()
     }
 }
+
+/// Request payload for setting the durability tier override of a bucket.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminSetBucketDurabilityRequest {
+    #[schemars(description = "Name of the S3 bucket to configure")]
+    pub bucket_name: String,
+    #[schemars(
+        description = "Durability override tier: strict, file-sync, relaxed, or none (system buckets cannot carry an override)"
+    )]
+    pub mode: String,
+}
+
+/// Tag predicate inside an hourly lifecycle rule filter.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminHourlyLifecycleTagInput {
+    #[schemars(description = "Object tag key (1-128 characters)")]
+    pub key: String,
+    #[schemars(description = "Object tag value (up to 256 characters)")]
+    pub value: String,
+}
+
+/// One hourly lifecycle expiration rule for a bucket.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminHourlyLifecycleRuleInput {
+    #[schemars(
+        description = "Unique rule ID (1-255 characters, no control characters, quotes, or backslashes)"
+    )]
+    pub id: String,
+    #[schemars(description = "Rule status: Enabled or Disabled")]
+    pub status: String,
+    #[schemars(description = "Expiration age in positive whole hours (1..=2147483647)")]
+    pub hours: u32,
+    #[serde(default)]
+    #[schemars(description = "Optional key prefix filter (up to 1024 bytes)")]
+    pub prefix: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional object tag filters (up to 10 tags with unique keys)")]
+    pub tags: Option<Vec<AdminHourlyLifecycleTagInput>>,
+    #[serde(default)]
+    #[schemars(description = "Optional minimum object size in bytes (exclusive)")]
+    pub object_size_greater_than: Option<i64>,
+    #[serde(default)]
+    #[schemars(description = "Optional maximum object size in bytes (exclusive)")]
+    pub object_size_less_than: Option<i64>,
+}
+
+/// Request payload for replacing the hourly lifecycle rules of a bucket.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminPutHourlyLifecycleRequest {
+    #[schemars(description = "Name of the S3 bucket to update")]
+    pub bucket_name: String,
+    #[schemars(
+        description = "Current hourly lifecycle revision UUID returned by admin_get_hourly_lifecycle (sent in the signed If-Match header for optimistic concurrency)"
+    )]
+    pub expected_revision: String,
+    #[schemars(
+        description = "Complete list of hourly lifecycle rules to store (pass an empty list to clear all hourly rules)"
+    )]
+    pub rules: Vec<AdminHourlyLifecycleRuleInput>,
+}
+
+/// Request payload naming one remote storage tier.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminTierNameRequest {
+    #[schemars(description = "Name of the remote tier (e.g. COLD-S3)")]
+    pub tier_name: String,
+}
+
+/// Request payload for rotating/updating credentials of an existing remote tier.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminEditTierRequest {
+    #[schemars(description = "Name of the existing remote tier to update (e.g. COLD-S3)")]
+    pub tier_name: String,
+    #[serde(default)]
+    #[schemars(
+        description = "New access key (S3-compatible, Wasabi, MinIO, RustFS, Aliyun, Tencent, Huawei Cloud, R2, or Azure account name)"
+    )]
+    pub access_key: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "New secret key (or Azure account key). Sent once and never echoed back"
+    )]
+    pub secret_key: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Enable AWS IAM role / STS authentication for an S3 tier")]
+    pub aws_role: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Web identity token file path for AWS IAM role authentication")]
+    pub aws_role_web_identity_token_file: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "AWS IAM role ARN for STS authentication")]
+    pub aws_role_arn: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Azure Service Principal TenantID (must be paired with azure_client_id and azure_client_secret)"
+    )]
+    pub azure_tenant_id: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Azure Service Principal ClientID (must be paired with azure_tenant_id and azure_client_secret)"
+    )]
+    pub azure_client_id: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Azure Service Principal ClientSecret (sent once and never echoed back)"
+    )]
+    pub azure_client_secret: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Base64-encoded GCS service account JSON credentials (sent once and never echoed back)"
+    )]
+    pub creds_json_base64: Option<String>,
+}
+
+/// Request payload for clearing all remote storage tiers.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminTierClearRequest {
+    #[schemars(
+        description = "Server confirmation token required by POST /rustfs/admin/v3/tier/clear (sent as the 'rand' query parameter)"
+    )]
+    pub confirmation_token: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Set true to force-clear tiers even when referenced by lifecycle rules"
+    )]
+    pub force: Option<bool>,
+}
+
+/// Request payload for checking whether a hypothetical operation fits inside a bucket's quota.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminQuotaCheckRequest {
+    #[schemars(description = "Name of the S3 bucket to check")]
+    pub bucket_name: String,
+    #[schemars(
+        description = "Operation to simulate: PUT, PUTOBJECT, POST, POSTOBJECT, COPY, COPYOBJECT, DELETE, or DELETEOBJECT"
+    )]
+    pub operation_type: String,
+    #[schemars(description = "Hypothetical operation size in bytes")]
+    pub operation_size: u64,
+}
+
+/// Request payload for publishing a TLS server certificate and private key.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminPublishTlsCertificateRequest {
+    #[schemars(
+        description = "Expected target_revision from admin_list_tls_certificates for optimistic concurrency"
+    )]
+    pub expected_target_revision: String,
+    #[schemars(description = "Non-nil UUID identifying this certificate issuance")]
+    pub issuance_id: String,
+    #[schemars(description = "PEM-encoded leaf certificate (and optional chain)")]
+    pub certificate_pem: String,
+    #[schemars(
+        description = "PEM-encoded private key matching the leaf certificate (sent once and never echoed back)"
+    )]
+    pub private_key_pem: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Publication schema version (defaults to 'rustfs.tls-publish/v1alpha1')"
+    )]
+    pub schema_version: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Target resource ID (defaults to 'server-default')")]
+    pub resource_id: Option<String>,
+}
+
+/// Request payload for enumerating the longest-held namespace locks.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminTopLocksRequest {
+    #[serde(default)]
+    #[schemars(description = "Maximum number of held locks to return, 1-10000 (default 1000)")]
+    pub count: Option<u32>,
+}
+
+/// Request payload for force-releasing namespace locks.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminForceUnlockRequest {
+    #[schemars(
+        description = "Non-empty list of lock resources to force-release, each as 'bucket/object' or a bucket-only name"
+    )]
+    pub resources: Vec<String>,
+}
+
+/// Request payload for running an admin speedtest.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminSpeedtestRequest {
+    #[serde(default)]
+    #[schemars(
+        description = "Optional speedtest mode: object (default), drive (live per-drive throughput), net (inter-node network probe), or site"
+    )]
+    pub mode: Option<String>,
+}

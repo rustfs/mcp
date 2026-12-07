@@ -148,6 +148,7 @@ impl AdminClient {
         method: &str,
         path_and_query: &str,
         content_type: &str,
+        extra_headers: &[(&str, &str)],
         payload: Vec<u8>,
         deadline: Instant,
     ) -> Result<(http::response::Parts, SdkBody)> {
@@ -163,10 +164,12 @@ impl AdminClient {
             .path_and_query()
             .context("The admin request has no path")?;
 
+        let host = self.host.to_str()?;
+        let signable_headers = std::iter::once(("host", host)).chain(extra_headers.iter().copied());
         let signable = SignableRequest::new(
             method,
             request_target.as_str(),
-            std::iter::once(("host", self.host.to_str()?)),
+            signable_headers,
             SignableBody::Bytes(&payload),
         )
         .context("Failed to prepare the admin request for signing")?;
@@ -186,12 +189,16 @@ impl AdminClient {
         let signed = sign(signable, &params.into()).context("Failed to sign the admin request")?;
         let (instructions, _signature) = signed.into_parts();
 
-        let mut request = http::Request::builder()
+        let mut builder = http::Request::builder()
             .method(method)
             .uri(uri)
             .header(HOST, self.host.clone())
             .header(ACCEPT, "application/json")
-            .header(CONTENT_TYPE, content_type)
+            .header(CONTENT_TYPE, content_type);
+        for &(name, value) in extra_headers {
+            builder = builder.header(name, value);
+        }
+        let mut request = builder
             .body(SdkBody::from(payload))
             .context("Failed to build the admin request")?;
         let (headers, _) = instructions.into_parts();
@@ -211,11 +218,19 @@ impl AdminClient {
         method: &str,
         path_and_query: &str,
         content_type: &str,
+        extra_headers: &[(&str, &str)],
         payload: Vec<u8>,
     ) -> Result<(http::response::Parts, Vec<u8>)> {
         let deadline = Instant::now() + REQUEST_TIMEOUT;
         let (parts, body) = self
-            .send_signed_response(method, path_and_query, content_type, payload, deadline)
+            .send_signed_response(
+                method,
+                path_and_query,
+                content_type,
+                extra_headers,
+                payload,
+                deadline,
+            )
             .await?;
         let body = Self::read_body(body, deadline).await?;
         if !parts.status.is_success() {
@@ -315,6 +330,7 @@ impl AdminClient {
                 method,
                 path_and_query,
                 "application/json",
+                &[],
                 payload,
                 deadline,
             )
@@ -373,6 +389,26 @@ impl AdminClient {
         self.request("PUT", path_and_query, payload).await
     }
 
+    /// PUT a JSON body with additional SigV4-signed headers (such as `if-match`
+    /// on conditional updates) and parse the JSON answer.
+    pub async fn put_json_with_headers(
+        &self,
+        path_and_query: &str,
+        body: &Value,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<Value> {
+        let payload =
+            serde_json::to_vec(body).context("Failed to encode the admin request body")?;
+        self.request_with_content_type_and_headers(
+            "PUT",
+            path_and_query,
+            "application/json",
+            extra_headers,
+            payload,
+        )
+        .await
+    }
+
     /// PUT to an admin path without a body and parse the JSON answer.
     pub async fn put_empty(&self, path_and_query: &str) -> Result<Value> {
         self.request("PUT", path_and_query, Vec::new()).await
@@ -421,6 +457,7 @@ impl AdminClient {
                 "GET",
                 path_and_query,
                 "text/plain; charset=utf-8",
+                &[],
                 Vec::new(),
             )
             .await?;
@@ -462,8 +499,28 @@ impl AdminClient {
         content_type: &str,
         payload: Vec<u8>,
     ) -> Result<Value> {
+        self.request_with_content_type_and_headers(
+            method,
+            path_and_query,
+            content_type,
+            &[],
+            payload,
+        )
+        .await
+    }
+
+    /// Issue one signed admin request with an explicit request content
+    /// type, extra signed headers, and parse the JSON answer.
+    async fn request_with_content_type_and_headers(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        content_type: &str,
+        extra_headers: &[(&str, &str)],
+        payload: Vec<u8>,
+    ) -> Result<Value> {
         let (parts, body) = self
-            .send_signed(method, path_and_query, content_type, payload)
+            .send_signed(method, path_and_query, content_type, extra_headers, payload)
             .await?;
 
         // Several admin writes answer `200` with an empty body; a
@@ -1241,5 +1298,42 @@ mod tests {
         assert_eq!(body.content_length(), None);
         let error = read_capped(body, 8).await.unwrap_err();
         assert_eq!(error.to_string(), "The admin answer exceeds 8 bytes");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_put_json_with_headers_signs_extra_headers() {
+        let endpoint = FakeS3::start(|_| Answer::ok(r#"{"version":1,"rules":[]}"#));
+        let client = client(endpoint.endpoint(), None);
+
+        let body = serde_json::json!({"version": 1, "rules": []});
+        let revision = "\"11111111-1111-1111-1111-111111111111\"";
+        let value = client
+            .put_json_with_headers(
+                "/rustfs/admin/v4/buckets/cache/lifecycle/hourly",
+                &body,
+                &[("if-match", revision)],
+            )
+            .await
+            .expect("conditional PUT succeeds");
+
+        assert_eq!(value["version"], 1);
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert_eq!(request.method, "PUT");
+        assert_eq!(
+            request.target,
+            "/rustfs/admin/v4/buckets/cache/lifecycle/hourly"
+        );
+        assert_eq!(request.header("if-match"), Some(revision));
+        let signed = signed_header_names(request);
+        assert!(
+            signed.iter().any(|h| h == "if-match"),
+            "if-match must be signed: {signed:?}"
+        );
+        assert!(
+            signed.iter().any(|h| h == "x-amz-content-sha256"),
+            "x-amz-content-sha256 must be signed: {signed:?}"
+        );
     }
 }
