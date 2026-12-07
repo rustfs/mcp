@@ -9388,6 +9388,107 @@ impl RustfsMcpServer {
     }
 
     #[tool(
+        description = "Admin: dry-run check whether a hypothetical operation (PUT, POST, COPY, DELETE) of operation_size bytes would be allowed under a bucket's quota. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_quota_check(
+        &self,
+        Parameters(req): Parameters<AdminQuotaCheckRequest>,
+    ) -> String {
+        let operation_type = req.operation_type.trim().to_ascii_uppercase();
+        if !matches!(
+            operation_type.as_str(),
+            "PUT"
+                | "PUTOBJECT"
+                | "POST"
+                | "POSTOBJECT"
+                | "COPY"
+                | "COPYOBJECT"
+                | "DELETE"
+                | "DELETEOBJECT"
+        ) {
+            return format!(
+                "❌ **Invalid quota check operation '{}'**\n\n\
+                 Use one of: PUT, PUTOBJECT, POST, POSTOBJECT, COPY, COPYOBJECT, DELETE, or DELETEOBJECT.",
+                req.operation_type
+            );
+        }
+        let bucket = match Self::admin_bucket_segment(&req.bucket_name) {
+            Ok(bucket) => bucket,
+            Err(refusal) => return refusal,
+        };
+        let path = format!("/rustfs/admin/v3/quota-check/{bucket}");
+        let body = serde_json::json!({
+            "operation_type": operation_type,
+            "operation_size": req.operation_size,
+        });
+        let value = match self.admin_post(&path, &body).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to check the quota of bucket '{}'", req.bucket_name),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Bucket", req.bucket_name.clone()),
+            ("Operation", operation_type),
+            ("Operation Size (bytes)", req.operation_size.to_string()),
+            (
+                "Allowed",
+                value
+                    .get("allowed")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Current Usage (bytes)",
+                Self::admin_number(&value, "current_usage", "not measured yet"),
+            ),
+            (
+                "Quota Limit (bytes)",
+                Self::admin_number(&value, "quota_limit", "none (no quota set)"),
+            ),
+            (
+                "Remaining (bytes)",
+                Self::admin_number(&value, "remaining_quota", "unlimited"),
+            ),
+        ];
+        Self::admin_json_answer("Bucket quota check completed!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: migrate all buckets whose quota predates the sharded durable reservation protocol (v2) without changing limits or types, returning a per-bucket report. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_quota_migration(&self) -> String {
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.post_empty("/rustfs/admin/v3/quota-migration").await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to run the quota protocol migration", e),
+        };
+        let fields = vec![
+            (
+                "Target Protocol",
+                Self::admin_number(&value, "target_reservation_protocol", "?"),
+            ),
+            ("Migrated", Self::admin_number(&value, "migrated", "?")),
+            (
+                "Already Durable",
+                Self::admin_number(&value, "already_durable", "?"),
+            ),
+            ("No Quota", Self::admin_number(&value, "no_quota", "?")),
+            ("Skipped", Self::admin_number(&value, "skipped", "?")),
+            ("Failed", Self::admin_number(&value, "failed", "?")),
+        ];
+        Self::admin_json_answer("Quota protocol migration completed!", fields, &value)
+    }
+
+    #[tool(
         description = "Admin: list the remote replication targets configured on the server (the ARNs bucket replication rules point at). Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
     )]
@@ -9490,6 +9591,68 @@ impl RustfsMcpServer {
         let mut text = Self::admin_json_answer("Notification ARNs listed!", fields, &value);
         if !lines.is_empty() {
             text.push_str(&format!("\n**ARNs:**\n{lines}"));
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: list all bucket notification subscriptions delivering into a specific notification target (target_type and target_name). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_list_notification_subscriptions(
+        &self,
+        Parameters(req): Parameters<AdminTargetNameRequest>,
+    ) -> String {
+        let (target_type, target_name) =
+            match Self::admin_target_segments(&req.target_type, &req.target_name) {
+                Ok(segments) => segments,
+                Err(refusal) => return refusal,
+            };
+        let path = format!("/rustfs/admin/v3/target/{target_type}/{target_name}/subscriptions");
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to list subscriptions for {} target '{}'",
+                        req.target_type, req.target_name
+                    ),
+                    e,
+                );
+            }
+        };
+        let mut lines = String::new();
+        if let Some(subs) = value.as_array() {
+            for sub in subs {
+                let bucket = sub.get("bucket").and_then(|v| v.as_str()).unwrap_or("?");
+                let id = sub.get("id").and_then(|v| v.as_str()).unwrap_or("-");
+                let events = sub
+                    .get("events")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|e| e.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_else(|| "?".into());
+                lines.push_str(&format!("• {bucket} (id {id}): {events}\n"));
+            }
+        }
+        let fields = vec![
+            ("Target", format!("{}:{}", req.target_type, req.target_name)),
+            (
+                "Subscriptions",
+                value
+                    .as_array()
+                    .map(|a| a.len().to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+        ];
+        let mut text =
+            Self::admin_json_answer("Notification target subscriptions listed!", fields, &value);
+        if !lines.is_empty() {
+            text.push_str(&format!("\n**Subscriptions:**\n{lines}"));
         }
         text
     }
@@ -9794,6 +9957,95 @@ impl RustfsMcpServer {
             ),
         ];
         Self::admin_json_answer("Extension catalog retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: list extension instances (configured and running target plugin extensions) with status, operational state, diagnostics, and optional filtering/pagination. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_list_extension_instances(
+        &self,
+        Parameters(req): Parameters<AdminListPluginInstancesRequest>,
+    ) -> String {
+        let mut query = Vec::new();
+        if let Some(domain) = &req.domain {
+            query.push(format!("domain={}", urlencoding::encode(domain)));
+        }
+        if let Some(service) = &req.service {
+            query.push(format!("service={}", urlencoding::encode(service)));
+        }
+        if let Some(status) = &req.status {
+            query.push(format!("status={}", urlencoding::encode(status)));
+        }
+        if let Some(source) = &req.source {
+            query.push(format!("source={}", urlencoding::encode(source)));
+        }
+        if let Some(code) = &req.diagnostic_code {
+            query.push(format!("diagnostic_code={}", urlencoding::encode(code)));
+        }
+        if let Some(enabled) = req.enabled {
+            query.push(format!("enabled={enabled}"));
+        }
+        if let Some(q) = &req.q {
+            query.push(format!("q={}", urlencoding::encode(q)));
+        }
+        if let Some(limit) = req.limit {
+            query.push(format!("limit={limit}"));
+        }
+        if let Some(marker) = &req.marker {
+            query.push(format!("marker={}", urlencoding::encode(marker)));
+        }
+        let path = if query.is_empty() {
+            "/rustfs/admin/v4/extensions/instances".to_string()
+        } else {
+            format!("/rustfs/admin/v4/extensions/instances?{}", query.join("&"))
+        };
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to list the extension instances", e),
+        };
+        let mut lines = String::new();
+        if let Some(instances) = value.get("instances").and_then(|v| v.as_array()) {
+            for instance in instances {
+                let id = instance.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+                let ext = instance
+                    .get("extension_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                let status = instance
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                lines.push_str(&format!("• {id} ({ext}): {status}\n"));
+            }
+        }
+        let fields = vec![
+            (
+                "Instances",
+                value
+                    .get("instances")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len().to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Truncated",
+                value
+                    .get("truncated")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+        ];
+        let mut text = Self::admin_json_answer("Extension instances listed!", fields, &value);
+        if !lines.is_empty() {
+            text.push_str(&format!("\n**Instances:**\n{lines}"));
+        }
+        if let Some(next) = value.get("next_marker").and_then(|v| v.as_str()) {
+            text.push_str(&format!(
+                "\nPass `marker: \"{next}\"` to list the next page.\n"
+            ));
+        }
+        text
     }
 
     #[tool(
@@ -10209,6 +10461,236 @@ impl RustfsMcpServer {
     }
 
     #[tool(
+        description = "Admin: read the on-board diagnostics (OBD) host and storage telemetry via the legacy /v3/obdinfo alias (CPU, memory, OS, process, and per-drive metrics). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_obd_info(&self) -> String {
+        let value = match self.admin_get("/rustfs/admin/v3/obdinfo").await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to read the OBD info", e),
+        };
+        let text_at = |pointer: &str| -> String {
+            value
+                .pointer(pointer)
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "?".into())
+        };
+        let fields = vec![
+            ("Version", text_at("/version")),
+            ("Hostname", text_at("/os/hostname")),
+            (
+                "OS",
+                format!("{} ({})", text_at("/os/os"), text_at("/os/arch")),
+            ),
+            ("CPU Usage (%)", text_at("/cpu/usage_percent")),
+            (
+                "Memory (bytes)",
+                format!(
+                    "{} used of {}",
+                    text_at("/memory/used_bytes"),
+                    text_at("/memory/total_bytes")
+                ),
+            ),
+            (
+                "Drives",
+                value
+                    .get("drives")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len().to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+        ];
+        Self::admin_json_answer("OBD info retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: check the server's current version against the latest known release snapshot (current_version, latest_version, update_available). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_version_check(&self) -> String {
+        let value = match self.admin_get("/rustfs/admin/v3/version-check").await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to check the server version", e),
+        };
+        let text_at = |name: &str| -> String {
+            value
+                .get(name)
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .or_else(|| value.get(name).map(|v| v.to_string()))
+                .unwrap_or_else(|| "?".into())
+        };
+        let fields = vec![
+            ("Current Version", text_at("current_version")),
+            ("Latest Version", text_at("latest_version")),
+            ("Update Available", text_at("update_available")),
+        ];
+        Self::admin_json_answer("Version check retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: enumerate the longest-held namespace locks on the server (resource, type, owner, holder count, elapsed time, and remaining TTL). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_top_locks(
+        &self,
+        Parameters(req): Parameters<AdminTopLocksRequest>,
+    ) -> String {
+        if let Some(count) = req.count
+            && !(1..=10_000).contains(&count)
+        {
+            return format!(
+                "❌ **Invalid lock count {count}**\n\n\
+                 `count` must be between 1 and 10000."
+            );
+        }
+        let path = match req.count {
+            Some(count) => format!("/rustfs/admin/v3/top/locks?count={count}"),
+            None => "/rustfs/admin/v3/top/locks".to_string(),
+        };
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to list the top locks", e),
+        };
+        let mut lines = String::new();
+        if let Some(locks) = value.get("locks").and_then(|v| v.as_array()) {
+            for lock in locks {
+                let resource = lock.get("resource").and_then(|v| v.as_str()).unwrap_or("?");
+                let lock_type = lock.get("type").and_then(|v| v.as_str()).unwrap_or("?");
+                let owner = lock.get("owner").and_then(|v| v.as_str()).unwrap_or("?");
+                let elapsed = lock
+                    .get("elapsed_secs")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into());
+                lines.push_str(&format!(
+                    "• {resource} ({lock_type}, owner {owner}, held {elapsed}s)\n"
+                ));
+            }
+        }
+        let fields = vec![
+            ("Total Locks", Self::admin_number(&value, "total", "?")),
+            (
+                "Returned",
+                value
+                    .get("locks")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len().to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Truncated",
+                value
+                    .get("truncated")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+        ];
+        let mut text = Self::admin_json_answer("Top locks retrieved!", fields, &value);
+        if !lines.is_empty() {
+            text.push_str(&format!("\n**Locks:**\n{lines}"));
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: force-release held namespace locks on one or more resources (each 'bucket/object' or bucket name). Use only to clear wedged locks identified via admin_top_locks. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_force_unlock(
+        &self,
+        Parameters(req): Parameters<AdminForceUnlockRequest>,
+    ) -> String {
+        let mut resources = Vec::with_capacity(req.resources.len());
+        for raw in &req.resources {
+            let trimmed = raw.trim().trim_start_matches('/');
+            if trimmed.is_empty() {
+                return "❌ **Invalid lock resource**\n\n\
+                        Every entry in `resources` must be a non-empty 'bucket/object' path or bucket name."
+                    .to_string();
+            }
+            resources.push(trimmed.to_string());
+        }
+        if resources.is_empty() {
+            return "❌ **No lock resources specified**\n\n\
+                    Provide at least one 'bucket/object' or bucket name in `resources`."
+                .to_string();
+        }
+        let body = serde_json::json!({ "resources": resources });
+        let value = match self
+            .admin_post("/rustfs/admin/v3/force-unlock", &body)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to force-unlock the resources", e),
+        };
+        let fields = vec![
+            ("Requested Resources", resources.len().to_string()),
+            (
+                "Total Released Owners",
+                Self::admin_number(&value, "total_released", "?"),
+            ),
+        ];
+        Self::admin_json_answer("Force-unlock completed!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: run a server speedtest (optional mode: object, drive, net, or site; omitting mode runs /v3/speedtest). Drive reports live per-drive throughput and net probes inter-node peers. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = false, idempotent_hint = true)
+    )]
+    pub async fn admin_speedtest(
+        &self,
+        Parameters(req): Parameters<AdminSpeedtestRequest>,
+    ) -> String {
+        let path = match req.mode.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+            None => "/rustfs/admin/v3/speedtest".to_string(),
+            Some(mode) => {
+                let normalized = mode.to_ascii_lowercase();
+                if !matches!(normalized.as_str(), "object" | "drive" | "net" | "site") {
+                    return format!(
+                        "❌ **Invalid speedtest mode '{mode}'**\n\n\
+                         Supported modes are: object, drive, net, or site (or omit mode for the default endpoint)."
+                    );
+                }
+                format!("/rustfs/admin/v3/speedtest/{normalized}")
+            }
+        };
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.post_empty(&path).await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to run the speedtest", e),
+        };
+        let fields = vec![
+            (
+                "Kind",
+                value
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Measured",
+                value
+                    .get("measured")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Read Throughput (B/s)",
+                Self::admin_number(&value, "aggregate_read_throughput_bytes_per_sec", "-"),
+            ),
+            (
+                "Write Throughput (B/s)",
+                Self::admin_number(&value, "aggregate_write_throughput_bytes_per_sec", "-"),
+            ),
+        ];
+        Self::admin_json_answer("Speedtest completed!", fields, &value)
+    }
+
+    #[tool(
         description = "Admin: read the object data cache statistics (mode, entries against the cap, lookups, hits, fills, invalidations, memory pressure events). Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
     )]
@@ -10384,6 +10866,87 @@ impl RustfsMcpServer {
             ),
         ];
         Self::admin_json_answer("TLS certificate state retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: publish a new server TLS certificate and private key using optimistic concurrency (expected_target_revision from admin_list_tls_certificates and a fresh issuance_id UUID). The listener must run native TLS; the private key is sent once and never echoed back. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_publish_tls_certificate(
+        &self,
+        Parameters(req): Parameters<AdminPublishTlsCertificateRequest>,
+    ) -> String {
+        let expected_target_revision = req.expected_target_revision.trim();
+        if expected_target_revision.is_empty() {
+            return "❌ **Missing expected_target_revision**\n\n\
+                    Read the current `target_revision` with admin_list_tls_certificates and pass it as `expected_target_revision`."
+                .to_string();
+        }
+        let issuance_id = req.issuance_id.trim();
+        if !crate::admin_client::is_uuid_string(issuance_id) {
+            return format!(
+                "❌ **Invalid issuance_id '{issuance_id}'**\n\n\
+                 `issuance_id` must be a non-nil UUID (8-4-4-4-12 hex digits)."
+            );
+        }
+        if req.certificate_pem.trim().is_empty() {
+            return "❌ **Empty certificate_pem**\n\nProvide a PEM-encoded certificate."
+                .to_string();
+        }
+        if req.private_key_pem.trim().is_empty() {
+            return "❌ **Empty private_key_pem**\n\nProvide a PEM-encoded private key."
+                .to_string();
+        }
+        let schema_version = req
+            .schema_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("rustfs.tls-publish/v1alpha1");
+        let resource_id = req
+            .resource_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("server-default");
+        let body = serde_json::json!({
+            "schema_version": schema_version,
+            "resource_id": resource_id,
+            "expected_target_revision": expected_target_revision,
+            "issuance_id": issuance_id,
+            "certificate_pem": req.certificate_pem,
+            "private_key_pem": req.private_key_pem,
+        });
+        let value = match self
+            .admin_post("/rustfs/admin/v3/tls/certificate", &body)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to publish the TLS certificate", e),
+        };
+        let text_at = |name: &str| -> String {
+            value
+                .get(name)
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .or_else(|| value.get(name).map(|v| v.to_string()))
+                .unwrap_or_else(|| "?".into())
+        };
+        let fields = vec![
+            ("Resource", resource_id.to_string()),
+            ("Issuance ID", issuance_id.to_string()),
+            ("Target Revision", text_at("target_revision")),
+            (
+                "Certificate Fingerprint",
+                text_at("certificate_fingerprint"),
+            ),
+            ("Not After (unix)", text_at("not_after_unix")),
+        ];
+        let mut text = Self::admin_json_answer("TLS certificate published!", fields, &value);
+        text.push_str(
+            "\nℹ️ **Note:** The private key was sent to the server once and is not echoed back.",
+        );
+        text
     }
 
     /// The heal route for a target: `/v3/heal/{bucket}[/{prefix}]` for a
@@ -11509,6 +12072,83 @@ impl RustfsMcpServer {
     }
 
     #[tool(
+        description = "Admin: set the durability tier override of one bucket (strict, file-sync, relaxed, or none). System buckets cannot carry an override. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_set_bucket_durability(
+        &self,
+        Parameters(req): Parameters<AdminSetBucketDurabilityRequest>,
+    ) -> String {
+        let mode = req.mode.trim().to_ascii_lowercase();
+        if !matches!(mode.as_str(), "strict" | "file-sync" | "relaxed" | "none") {
+            return format!(
+                "❌ **Invalid durability mode '{}'**\n\n\
+                 Supported modes are: strict, file-sync, relaxed, or none.",
+                req.mode
+            );
+        }
+        let bucket = match Self::admin_bucket_segment(&req.bucket_name) {
+            Ok(bucket) => bucket,
+            Err(refusal) => return refusal,
+        };
+        let path = format!("/rustfs/admin/v3/bucket-durability/{bucket}");
+        let body = serde_json::json!({ "mode": mode });
+        let value = match self.admin_put(&path, &body).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to set the durability of bucket '{}'",
+                        req.bucket_name
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Bucket", req.bucket_name.clone()),
+            ("Mode", format!("{mode} (bucket override)")),
+        ];
+        Self::admin_json_answer("Bucket durability override set!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: clear the durability tier override of one bucket so it inherits the process-wide durability mode again. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_delete_bucket_durability(
+        &self,
+        Parameters(req): Parameters<AdminBucketRequest>,
+    ) -> String {
+        let bucket = match Self::admin_bucket_segment(&req.bucket_name) {
+            Ok(bucket) => bucket,
+            Err(refusal) => return refusal,
+        };
+        let path = format!("/rustfs/admin/v3/bucket-durability/{bucket}");
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.delete_json(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to clear the durability override of bucket '{}'",
+                        req.bucket_name
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Bucket", req.bucket_name.clone()),
+            ("Mode", "inherit (bucket override cleared)".to_string()),
+        ];
+        Self::admin_json_answer("Bucket durability override cleared!", fields, &value)
+    }
+
+    #[tool(
         description = "Admin: show the ETag algorithm of one bucket (md5 or xxh3; objects written without Content-MD5 get their ETag from it). Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
     )]
@@ -12126,6 +12766,170 @@ impl RustfsMcpServer {
         }
         text
     }
+
+    #[tool(
+        description = "Admin: replace the hourly lifecycle expiration rules of one bucket using optimistic concurrency (expected_revision UUID from admin_get_hourly_lifecycle, sent in the signed If-Match header). Pass an empty rules list to clear all hourly rules. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_put_hourly_lifecycle(
+        &self,
+        Parameters(req): Parameters<AdminPutHourlyLifecycleRequest>,
+    ) -> String {
+        let bucket = match Self::admin_bucket_segment(&req.bucket_name) {
+            Ok(bucket) => bucket,
+            Err(refusal) => return refusal,
+        };
+        let raw_revision = req
+            .expected_revision
+            .trim()
+            .trim_start_matches('"')
+            .trim_end_matches('"');
+        if !crate::admin_client::is_uuid_string(raw_revision) {
+            return format!(
+                "❌ **Invalid expected_revision '{}'\n\n\
+                 Read the current `revision` UUID with admin_get_hourly_lifecycle and pass it as `expected_revision`.",
+                req.expected_revision
+            );
+        }
+        if req.rules.len() > 1000 {
+            return "❌ **Too many hourly lifecycle rules**\n\n\
+                    A bucket may have at most 1000 hourly lifecycle rules."
+                .to_string();
+        }
+        let mut seen_ids = std::collections::HashSet::with_capacity(req.rules.len());
+        let mut wire_rules = Vec::with_capacity(req.rules.len());
+        for rule in &req.rules {
+            if rule.id.is_empty()
+                || rule.id.len() > 255
+                || rule
+                    .id
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '"' | '\\'))
+                || !seen_ids.insert(rule.id.as_str())
+            {
+                return format!(
+                    "❌ **Invalid or duplicate hourly lifecycle rule ID '{}'**\n\n\
+                     Rule IDs must be unique, 1-255 characters, and contain no control characters, quotes, or backslashes.",
+                    rule.id
+                );
+            }
+            let status = match rule.status.trim().to_ascii_lowercase().as_str() {
+                "enabled" => "Enabled",
+                "disabled" => "Disabled",
+                _ => {
+                    return format!(
+                        "❌ **Invalid hourly lifecycle rule status '{}'**\n\n\
+                         Rule status must be 'Enabled' or 'Disabled'.",
+                        rule.status
+                    );
+                }
+            };
+            if rule.hours == 0 || rule.hours > i32::MAX as u32 {
+                return format!(
+                    "❌ **Invalid hours {} for rule '{}'**\n\n\
+                     `hours` must be a positive 32-bit integer (1..=2147483647).",
+                    rule.hours, rule.id
+                );
+            }
+            let mut filter = serde_json::Map::new();
+            if let Some(prefix) = &rule.prefix {
+                if prefix.len() > 1024 {
+                    return format!(
+                        "❌ **Invalid prefix on rule '{}'**\n\nPrefix must be at most 1024 bytes.",
+                        rule.id
+                    );
+                }
+                filter.insert("prefix".to_string(), serde_json::json!(prefix));
+            }
+            if let Some(tags) = &rule.tags {
+                if tags.len() > 10 {
+                    return format!(
+                        "❌ **Too many filter tags on rule '{}'**\n\nAt most 10 filter tags are allowed.",
+                        rule.id
+                    );
+                }
+                let mut seen_keys = std::collections::HashSet::with_capacity(tags.len());
+                let mut wire_tags = Vec::with_capacity(tags.len());
+                for tag in tags {
+                    if tag.key.is_empty()
+                        || tag.key.chars().count() > 128
+                        || tag.value.chars().count() > 256
+                        || !seen_keys.insert(tag.key.as_str())
+                    {
+                        return format!(
+                            "❌ **Invalid or duplicate filter tag '{}' on rule '{}'**\n\n\
+                             Tag keys must be unique (1-128 chars) and values at most 256 chars.",
+                            tag.key, rule.id
+                        );
+                    }
+                    wire_tags.push(serde_json::json!({
+                        "key": tag.key,
+                        "value": tag.value,
+                    }));
+                }
+                if !wire_tags.is_empty() {
+                    filter.insert("tags".to_string(), serde_json::Value::Array(wire_tags));
+                }
+            }
+            if let Some(min) = rule.object_size_greater_than {
+                filter.insert("objectSizeGreaterThan".to_string(), serde_json::json!(min));
+            }
+            if let Some(max) = rule.object_size_less_than {
+                filter.insert("objectSizeLessThan".to_string(), serde_json::json!(max));
+            }
+            wire_rules.push(serde_json::json!({
+                "id": rule.id,
+                "status": status,
+                "hours": rule.hours,
+                "filter": filter,
+            }));
+        }
+        let body = serde_json::json!({
+            "version": 1,
+            "rules": wire_rules,
+        });
+        let path = format!("/rustfs/admin/v4/buckets/{bucket}/lifecycle/hourly");
+        let if_match = format!("\"{raw_revision}\"");
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin
+            .put_json_with_headers(&path, &body, &[("if-match", &if_match)])
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to update the hourly lifecycle of bucket '{}'",
+                        req.bucket_name
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Bucket", req.bucket_name.clone()),
+            (
+                "Rules",
+                value
+                    .get("rules")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len().to_string())
+                    .unwrap_or_else(|| req.rules.len().to_string()),
+            ),
+            (
+                "New Revision",
+                value
+                    .get("revision")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+        ];
+        Self::admin_json_answer("Hourly lifecycle updated!", fields, &value)
+    }
     #[tool(
         description = "Admin: show the remote tier statistics (cluster-wide stored inventory per tier, transitions of the last 24 hours, scanner and node coverage). Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
@@ -12415,6 +13219,192 @@ impl RustfsMcpServer {
              rule unless force was set - update those rules with put_bucket_lifecycle.",
         );
         text
+    }
+
+    #[tool(
+        description = "Admin: verify connectivity to one remote storage tier and read its configuration. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_get_tier(
+        &self,
+        Parameters(req): Parameters<AdminTierNameRequest>,
+    ) -> String {
+        let tier = match Self::admin_path_segment(&req.tier_name, "tier name") {
+            Ok(tier) => tier,
+            Err(refusal) => return refusal,
+        };
+        let path = format!("/rustfs/admin/v3/tier/{tier}");
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to verify or read tier '{}'", req.tier_name),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Tier", req.tier_name.clone()),
+            (
+                "Type",
+                value
+                    .get("type")
+                    .or_else(|| value.get("Type"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            ("Connectivity", "verified".to_string()),
+        ];
+        Self::admin_json_answer("Remote tier verified and retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: rotate or update credentials of an existing remote storage tier (access/secret keys or base64 GCS credentials JSON). Secrets are sent once and never echoed back. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_edit_tier(
+        &self,
+        Parameters(req): Parameters<AdminEditTierRequest>,
+    ) -> String {
+        let tier = match Self::admin_path_segment(&req.tier_name, "tier name") {
+            Ok(tier) => tier,
+            Err(refusal) => return refusal,
+        };
+        let access = req
+            .access_key
+            .as_deref()
+            .filter(|value| !value.trim().is_empty());
+        let secret = req
+            .secret_key
+            .as_deref()
+            .filter(|value| !value.trim().is_empty());
+        let creds = req
+            .creds_json_base64
+            .as_deref()
+            .filter(|value| !value.trim().is_empty());
+
+        let (body, updated_fields) = match (access, secret, creds) {
+            (Some(access), Some(secret), None) => (
+                serde_json::json!({ "access": access, "secret": secret }),
+                "access_key, secret_key",
+            ),
+            (None, None, Some(creds)) => (serde_json::json!({ "creds": creds }), "creds_json_base64"),
+            (Some(_), Some(_), Some(_)) => return "❌ **Conflicting tier credentials**. Provide either a static key pair or GCS credentials.".to_string(),
+            (None, None, None) => return "❌ **No tier credentials provided**. Provide a static key pair or GCS credentials.".to_string(),
+            _ => return "❌ **Incomplete tier credentials**. Provide both `access_key` and `secret_key` together.".to_string(),
+        };
+        let path = format!("/rustfs/admin/v3/tier/{tier}");
+        let value = match self.admin_post(&path, &body).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to update credentials of tier '{}'", req.tier_name),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Tier", req.tier_name.clone()),
+            ("Updated Fields", updated_fields.to_string()),
+        ];
+        let mut text = Self::admin_json_answer("Remote tier credentials updated!", fields, &value);
+        text.push_str(
+            "\nℹ️ **Note:** Secret values were sent to the server once and are not echoed back.",
+        );
+        text
+    }
+
+    #[tool(
+        description = "Admin: run a deletion-safety diagnostic check for one remote storage tier before removing it (reports referencing buckets/rules or pending cleanup). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_tier_deletion_check(
+        &self,
+        Parameters(req): Parameters<AdminTierNameRequest>,
+    ) -> String {
+        let tier = match Self::admin_path_segment(&req.tier_name, "tier name") {
+            Ok(tier) => tier,
+            Err(refusal) => return refusal,
+        };
+        let path = format!("/rustfs/admin/v3/tier/{tier}/deletion-check");
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to run deletion check for tier '{}'", req.tier_name),
+                    e,
+                );
+            }
+        };
+        let fields = vec![("Tier", req.tier_name.clone())];
+        Self::admin_json_answer("Tier deletion check completed!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: trigger a retry of deferred free-version cleanup on one remote storage tier. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_tier_cleanup_retry(
+        &self,
+        Parameters(req): Parameters<AdminTierNameRequest>,
+    ) -> String {
+        let tier = match Self::admin_path_segment(&req.tier_name, "tier name") {
+            Ok(tier) => tier,
+            Err(refusal) => return refusal,
+        };
+        let path = format!("/rustfs/admin/v3/tier/{tier}/cleanup-retry");
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.post_empty(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to retry cleanup for tier '{}'", req.tier_name),
+                    e,
+                );
+            }
+        };
+        let fields = vec![("Tier", req.tier_name.clone())];
+        Self::admin_json_answer("Tier cleanup retry accepted!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: clear ALL remote storage tier configurations from the cluster (requires the server's confirmation_token as the 'rand' query parameter; optionally set force=true). Destructive cluster-wide operation. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true)
+    )]
+    pub async fn admin_tier_clear(
+        &self,
+        Parameters(req): Parameters<AdminTierClearRequest>,
+    ) -> String {
+        let token = req.confirmation_token.trim();
+        if token.is_empty() {
+            return "❌ **Missing confirmation_token**\n\n\
+                    Clearing all tiers requires the server's confirmation token (sent as the `rand` query parameter)."
+                .to_string();
+        }
+        let mut path = format!(
+            "/rustfs/admin/v3/tier/clear?rand={}",
+            urlencoding::encode(token)
+        );
+        if let Some(force) = req.force {
+            path.push_str(&format!("&force={force}"));
+        }
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.post_empty(&path).await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to clear all remote tiers", e),
+        };
+        let fields = vec![
+            ("Cleared", "all remote tiers".to_string()),
+            ("Force", req.force.unwrap_or(false).to_string()),
+        ];
+        Self::admin_json_answer("All remote tiers cleared!", fields, &value)
     }
 
     #[tool(
@@ -14019,6 +15009,31 @@ impl RustfsMcpServer {
     }
 
     #[tool(
+        description = "Admin: export the full server configuration as plain-text directive lines (one subsystem/target per line; sensitive values are masked as *redacted*). Complements admin_set_config. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_get_config(&self) -> String {
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let text = match admin.get_text("/rustfs/admin/v3/config").await {
+            Ok(text) => text,
+            Err(e) => return Self::admin_error("Failed to export the server config", e),
+        };
+        let line_count = text.lines().filter(|line| !line.trim().is_empty()).count();
+        let mut fields = vec![("Config lines", line_count.to_string())];
+        if text.contains("*redacted*") {
+            fields.push((
+                "Redaction",
+                "The server masks sensitive values; this answer carries them only masked"
+                    .to_string(),
+            ));
+        }
+        Self::admin_text_answer("Server config retrieved!", fields, &text)
+    }
+
+    #[tool(
         description = "Admin: replace the ENTIRE server configuration with the given config lines (one subsystem per line, e.g. notify_webhook enable=off) - every subsystem the text does not name is reset to its defaults. Prefer admin_set_config_kv to change single entries. Needs --enable-admin and admin-grade credentials",
         annotations(destructive_hint = true, idempotent_hint = true)
     )]
@@ -15438,7 +16453,7 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 223);
+        assert_eq!(router.list_all().len(), 242);
 
         // The credential-minting tools are not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
@@ -21365,5 +22380,573 @@ mod tests {
             requests[2].target,
             "/rustfs/admin/v3/user/mfa?accessKey=jane%20doe"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_get_config_exports_redacted_text() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|_| {
+            Answer::ok(
+                "notify_webhook:primary auth_token=*redacted* endpoint=https://hooks.example\n\
+                 scanner speed=default\n",
+            )
+        });
+        let server = admin_server(&endpoint).await;
+
+        let out = server.admin_get_config().await;
+        assert!(out.contains("Server config retrieved!"), "{out}");
+        assert!(out.contains("**Config lines:** 2"), "{out}");
+        assert!(out.contains("**Redaction:**"), "{out}");
+        assert!(out.contains("scanner speed=default"), "{out}");
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].target, "/rustfs/admin/v3/config");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_bucket_durability_set_and_delete() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|req| match req.method.as_str() {
+            "PUT" => Answer::ok(r#"{"bucket":"logs","mode":"relaxed"}"#),
+            "DELETE" => Answer::ok(r#"{"bucket":"logs","mode":null}"#),
+            _ => Answer::ok("{}"),
+        });
+        let server = admin_server(&endpoint).await;
+
+        let bad = server
+            .admin_set_bucket_durability(Parameters(AdminSetBucketDurabilityRequest {
+                bucket_name: "logs".into(),
+                mode: "legacy-off".into(),
+            }))
+            .await;
+        assert!(bad.contains("Invalid durability mode"), "{bad}");
+        assert!(endpoint.requests().is_empty());
+
+        let set_out = server
+            .admin_set_bucket_durability(Parameters(AdminSetBucketDurabilityRequest {
+                bucket_name: "logs".into(),
+                mode: " RELAXED ".into(),
+            }))
+            .await;
+        assert!(
+            set_out.contains("Bucket durability override set!"),
+            "{set_out}"
+        );
+        assert!(set_out.contains("relaxed (bucket override)"), "{set_out}");
+
+        let del_out = server
+            .admin_delete_bucket_durability(Parameters(AdminBucketRequest {
+                bucket_name: "logs".into(),
+            }))
+            .await;
+        assert!(
+            del_out.contains("Bucket durability override cleared!"),
+            "{del_out}"
+        );
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method, "PUT");
+        assert_eq!(
+            requests[0].target,
+            "/rustfs/admin/v3/bucket-durability/logs"
+        );
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body, serde_json::json!({ "mode": "relaxed" }));
+        assert_eq!(requests[1].method, "DELETE");
+        assert_eq!(
+            requests[1].target,
+            "/rustfs/admin/v3/bucket-durability/logs"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_put_hourly_lifecycle_sends_signed_if_match_and_validates() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|_| {
+            Answer::ok(
+                r#"{"version":1,"revision":"22222222-2222-2222-2222-222222222222","rules":[{"id":"cache","status":"Enabled","hours":6,"filter":{"prefix":"tmp/"}}]}"#,
+            )
+        });
+        let server = admin_server(&endpoint).await;
+
+        let bad_rev = server
+            .admin_put_hourly_lifecycle(Parameters(AdminPutHourlyLifecycleRequest {
+                bucket_name: "cache".into(),
+                expected_revision: "not-a-uuid".into(),
+                rules: vec![],
+            }))
+            .await;
+        assert!(bad_rev.contains("Invalid expected_revision"), "{bad_rev}");
+
+        let bad_hours = server
+            .admin_put_hourly_lifecycle(Parameters(AdminPutHourlyLifecycleRequest {
+                bucket_name: "cache".into(),
+                expected_revision: "11111111-1111-1111-1111-111111111111".into(),
+                rules: vec![AdminHourlyLifecycleRuleInput {
+                    id: "r1".into(),
+                    status: "Enabled".into(),
+                    hours: 0,
+                    prefix: None,
+                    tags: None,
+                    object_size_greater_than: None,
+                    object_size_less_than: None,
+                }],
+            }))
+            .await;
+        assert!(bad_hours.contains("Invalid hours 0"), "{bad_hours}");
+        assert!(endpoint.requests().is_empty());
+
+        let out = server
+            .admin_put_hourly_lifecycle(Parameters(AdminPutHourlyLifecycleRequest {
+                bucket_name: "cache".into(),
+                expected_revision: "\"11111111-1111-1111-1111-111111111111\"".into(),
+                rules: vec![AdminHourlyLifecycleRuleInput {
+                    id: "cache".into(),
+                    status: "enabled".into(),
+                    hours: 6,
+                    prefix: Some("tmp/".into()),
+                    tags: Some(vec![AdminHourlyLifecycleTagInput {
+                        key: "env".into(),
+                        value: "dev".into(),
+                    }]),
+                    object_size_greater_than: Some(1024),
+                    object_size_less_than: None,
+                }],
+            }))
+            .await;
+        assert!(out.contains("Hourly lifecycle updated!"), "{out}");
+        assert!(
+            out.contains("22222222-2222-2222-2222-222222222222"),
+            "{out}"
+        );
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "PUT");
+        assert_eq!(
+            requests[0].target,
+            "/rustfs/admin/v4/buckets/cache/lifecycle/hourly"
+        );
+        assert_eq!(
+            requests[0].header("if-match"),
+            Some("\"11111111-1111-1111-1111-111111111111\"")
+        );
+        let auth = requests[0].header("authorization").unwrap();
+        assert!(auth.contains("if-match"), "if-match must be signed: {auth}");
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["version"], 1);
+        assert_eq!(body["rules"][0]["status"], "Enabled");
+        assert_eq!(body["rules"][0]["filter"]["prefix"], "tmp/");
+        assert_eq!(body["rules"][0]["filter"]["objectSizeGreaterThan"], 1024);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_tier_parity_tools_routes_bodies_and_validation() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|req| {
+            let path = req.target.split('?').next().unwrap_or("");
+            match (req.method.as_str(), path) {
+                ("GET", "/rustfs/admin/v3/tier/COLD-S3") => {
+                    Answer::ok(r#"{"name":"COLD-S3","type":"s3"}"#)
+                }
+                ("POST", "/rustfs/admin/v3/tier/COLD-S3") => Answer::ok(""),
+                ("GET", "/rustfs/admin/v3/tier/COLD-S3/deletion-check") => {
+                    Answer::ok(r#"{"tier":"COLD-S3","can_delete":true}"#)
+                }
+                ("POST", "/rustfs/admin/v3/tier/COLD-S3/cleanup-retry") => Answer::with_headers(
+                    202,
+                    r#"{"tier":"COLD-S3","queued":true}"#,
+                    [("content-type", "application/json")],
+                ),
+                ("POST", "/rustfs/admin/v3/tier/clear") => Answer::ok(""),
+                _ => Answer::ok("{}"),
+            }
+        });
+        let server = admin_server(&endpoint).await;
+
+        let get_out = server
+            .admin_get_tier(Parameters(AdminTierNameRequest {
+                tier_name: "COLD-S3".into(),
+            }))
+            .await;
+        assert!(
+            get_out.contains("Remote tier verified and retrieved!"),
+            "{get_out}"
+        );
+
+        for (access_key, secret_key, expected) in [
+            (None, None, "No tier credentials provided"),
+            (Some("access".into()), None, "Incomplete tier credentials"),
+            (None, Some("secret".into()), "Incomplete tier credentials"),
+        ] {
+            let output = server
+                .admin_edit_tier(Parameters(AdminEditTierRequest {
+                    tier_name: "COLD-S3".into(),
+                    access_key,
+                    secret_key,
+                    creds_json_base64: None,
+                }))
+                .await;
+            assert!(output.contains(expected), "{output}");
+        }
+        assert_eq!(
+            endpoint.requests().len(),
+            1,
+            "invalid edits must stay local"
+        );
+
+        let edit_out = server
+            .admin_edit_tier(Parameters(AdminEditTierRequest {
+                tier_name: "COLD-S3".into(),
+                access_key: Some("AKIA-NEW".into()),
+                secret_key: Some("SUPER-SECRET-TIER-KEY".into()),
+                creds_json_base64: None,
+            }))
+            .await;
+        assert!(
+            edit_out.contains("Remote tier credentials updated!"),
+            "{edit_out}"
+        );
+        assert!(
+            !edit_out.contains("SUPER-SECRET-TIER-KEY"),
+            "secret must never be echoed: {edit_out}"
+        );
+
+        let check_out = server
+            .admin_tier_deletion_check(Parameters(AdminTierNameRequest {
+                tier_name: "COLD-S3".into(),
+            }))
+            .await;
+        assert!(
+            check_out.contains("Tier deletion check completed!"),
+            "{check_out}"
+        );
+
+        let retry_out = server
+            .admin_tier_cleanup_retry(Parameters(AdminTierNameRequest {
+                tier_name: "COLD-S3".into(),
+            }))
+            .await;
+        assert!(
+            retry_out.contains("Tier cleanup retry accepted!"),
+            "{retry_out}"
+        );
+
+        let bad_clear = server
+            .admin_tier_clear(Parameters(AdminTierClearRequest {
+                confirmation_token: "  ".into(),
+                force: Some(true),
+            }))
+            .await;
+        assert!(
+            bad_clear.contains("Missing confirmation_token"),
+            "{bad_clear}"
+        );
+
+        let clear_out = server
+            .admin_tier_clear(Parameters(AdminTierClearRequest {
+                confirmation_token: "TOKEN123".into(),
+                force: Some(true),
+            }))
+            .await;
+        assert!(
+            clear_out.contains("All remote tiers cleared!"),
+            "{clear_out}"
+        );
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 5);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].target, "/rustfs/admin/v3/tier/COLD-S3");
+        assert_eq!(requests[1].method, "POST");
+        assert_eq!(requests[1].target, "/rustfs/admin/v3/tier/COLD-S3");
+        let edit_body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+        assert_eq!(edit_body["access"], "AKIA-NEW");
+        assert_eq!(edit_body["secret"], "SUPER-SECRET-TIER-KEY");
+        assert_eq!(requests[2].method, "GET");
+        assert_eq!(
+            requests[2].target,
+            "/rustfs/admin/v3/tier/COLD-S3/deletion-check"
+        );
+        assert_eq!(requests[3].method, "POST");
+        assert_eq!(
+            requests[3].target,
+            "/rustfs/admin/v3/tier/COLD-S3/cleanup-retry"
+        );
+        assert_eq!(requests[4].method, "POST");
+        assert_eq!(
+            requests[4].target,
+            "/rustfs/admin/v3/tier/clear?rand=TOKEN123&force=true"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_quota_check_migration_and_notification_subscriptions() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|req| match req.target.split('?').next().unwrap_or("") {
+            "/rustfs/admin/v3/quota-check/media" => Answer::ok(
+                r#"{"bucket":"media","operation_type":"PUT","operation_size":4096,"allowed":true,"current_usage":1024,"quota_limit":10240,"remaining_quota":9216}"#,
+            ),
+            "/rustfs/admin/v3/quota-migration" => Answer::ok(
+                r#"{"target_reservation_protocol":2,"migrated":1,"already_durable":2,"no_quota":0,"skipped":0,"failed":0,"buckets":[]}"#,
+            ),
+            "/rustfs/admin/v3/target/notify_webhook/primary/subscriptions" => Answer::ok(
+                r#"[{"bucket":"media","id":"sub-1","events":["s3:ObjectCreated:*"],"prefix":"uploads/","suffix":null}]"#,
+            ),
+            _ => Answer::ok("{}"),
+        });
+        let server = admin_server(&endpoint).await;
+
+        let bad_op = server
+            .admin_quota_check(Parameters(AdminQuotaCheckRequest {
+                bucket_name: "media".into(),
+                operation_type: "HEAD".into(),
+                operation_size: 100,
+            }))
+            .await;
+        assert!(bad_op.contains("Invalid quota check operation"), "{bad_op}");
+        assert!(endpoint.requests().is_empty());
+
+        let check_out = server
+            .admin_quota_check(Parameters(AdminQuotaCheckRequest {
+                bucket_name: "media".into(),
+                operation_type: "put".into(),
+                operation_size: 4096,
+            }))
+            .await;
+        assert!(
+            check_out.contains("Bucket quota check completed!"),
+            "{check_out}"
+        );
+        assert!(check_out.contains("**Allowed:** true"), "{check_out}");
+
+        let mig_out = server.admin_quota_migration().await;
+        assert!(
+            mig_out.contains("Quota protocol migration completed!"),
+            "{mig_out}"
+        );
+        assert!(mig_out.contains("**Migrated:** 1"), "{mig_out}");
+
+        let sub_out = server
+            .admin_list_notification_subscriptions(Parameters(AdminTargetNameRequest {
+                target_type: "notify_webhook".into(),
+                target_name: "primary".into(),
+            }))
+            .await;
+        assert!(
+            sub_out.contains("Notification target subscriptions listed!"),
+            "{sub_out}"
+        );
+        assert!(
+            sub_out.contains("media (id sub-1): s3:ObjectCreated:*"),
+            "{sub_out}"
+        );
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].target, "/rustfs/admin/v3/quota-check/media");
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({ "operation_type": "PUT", "operation_size": 4096 })
+        );
+        assert_eq!(requests[1].method, "POST");
+        assert_eq!(requests[1].target, "/rustfs/admin/v3/quota-migration");
+        assert_eq!(requests[2].method, "GET");
+        assert_eq!(
+            requests[2].target,
+            "/rustfs/admin/v3/target/notify_webhook/primary/subscriptions"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_tls_version_extensions_and_diagnostics_parity() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|req| match req.target.split('?').next().unwrap_or("") {
+            "/rustfs/admin/v3/tls/certificate" => Answer::ok(
+                r#"{"schema_version":"rustfs.tls-publish/v1alpha1","resource_id":"server-default","issuance_id":"11111111-1111-1111-1111-111111111111","target_revision":"rev-2","certificate_fingerprint":"aa:bb","not_after_unix":1900000000,"observed_certificate_fingerprint":"aa:bb"}"#,
+            ),
+            "/rustfs/admin/v3/version-check" => Answer::ok(
+                r#"{"current_version":"1.0.6","latest_version":"1.0.7","update_available":true}"#,
+            ),
+            "/rustfs/admin/v4/extensions/instances" => Answer::ok(
+                r#"{"instances":[{"id":"builtin:webhook:notify:primary","extension_id":"builtin:webhook","status":"online"}],"truncated":false,"next_marker":null}"#,
+            ),
+            "/rustfs/admin/v3/top/locks" => Answer::ok(
+                r#"{"total":1,"truncated":false,"locks":[{"resource":"logs/a.txt","bucket":"logs","object":"a.txt","type":"WRITE","owner":"node-1","holder_count":1,"priority":"NORMAL","elapsed_secs":12,"ttl_secs":30}]}"#,
+            ),
+            "/rustfs/admin/v3/force-unlock" => Answer::ok(
+                r#"{"results":[{"resource":"logs/a.txt","released_owners":1}],"total_released":1}"#,
+            ),
+            "/rustfs/admin/v3/obdinfo" => Answer::ok(
+                r#"{"version":"1.0.6","os":{"os":"linux","arch":"x86_64","hostname":"node-1"},"cpu":{"usage_percent":5.5},"memory":{"used_bytes":100,"total_bytes":1000},"drives":[]}"#,
+            ),
+            "/rustfs/admin/v3/speedtest" => {
+                Answer::ok(r#"{"kind":"object","measured":false,"capability_note":"use drive"}"#)
+            }
+            "/rustfs/admin/v3/speedtest/drive" => Answer::ok(
+                r#"{"kind":"drive","measured":true,"aggregate_read_throughput_bytes_per_sec":1000.0,"aggregate_write_throughput_bytes_per_sec":800.0,"drives":[]}"#,
+            ),
+            _ => Answer::ok("{}"),
+        });
+        let server = admin_server(&endpoint).await;
+
+        // Validation errors send no HTTP requests.
+        let bad_tls = server
+            .admin_publish_tls_certificate(Parameters(AdminPublishTlsCertificateRequest {
+                expected_target_revision: "rev-1".into(),
+                issuance_id: "00000000-0000-0000-0000-000000000000".into(),
+                certificate_pem: "CERT".into(),
+                private_key_pem: "KEY".into(),
+                schema_version: None,
+                resource_id: None,
+            }))
+            .await;
+        assert!(bad_tls.contains("Invalid issuance_id"), "{bad_tls}");
+
+        let bad_locks = server
+            .admin_top_locks(Parameters(AdminTopLocksRequest { count: Some(0) }))
+            .await;
+        assert!(bad_locks.contains("Invalid lock count"), "{bad_locks}");
+
+        let bad_unlock = server
+            .admin_force_unlock(Parameters(AdminForceUnlockRequest { resources: vec![] }))
+            .await;
+        assert!(
+            bad_unlock.contains("No lock resources specified"),
+            "{bad_unlock}"
+        );
+
+        let bad_speed = server
+            .admin_speedtest(Parameters(AdminSpeedtestRequest {
+                mode: Some("bogus".into()),
+            }))
+            .await;
+        assert!(bad_speed.contains("Invalid speedtest mode"), "{bad_speed}");
+        assert!(endpoint.requests().is_empty());
+
+        // Happy paths.
+        let tls_out = server
+            .admin_publish_tls_certificate(Parameters(AdminPublishTlsCertificateRequest {
+                expected_target_revision: "rev-1".into(),
+                issuance_id: "11111111-1111-1111-1111-111111111111".into(),
+                certificate_pem: "-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----"
+                    .into(),
+                private_key_pem: "SUPER-SECRET-TLS-PRIVATE-KEY".into(),
+                schema_version: None,
+                resource_id: None,
+            }))
+            .await;
+        assert!(tls_out.contains("TLS certificate published!"), "{tls_out}");
+        assert!(
+            !tls_out.contains("SUPER-SECRET-TLS-PRIVATE-KEY"),
+            "private key must never be echoed: {tls_out}"
+        );
+
+        let ver_out = server.admin_version_check().await;
+        assert!(ver_out.contains("Version check retrieved!"), "{ver_out}");
+        assert!(ver_out.contains("**Update Available:** true"), "{ver_out}");
+
+        let ext_out = server
+            .admin_list_extension_instances(Parameters(AdminListPluginInstancesRequest {
+                domain: Some("notify".into()),
+                service: Some("webhook".into()),
+                status: None,
+                source: None,
+                diagnostic_code: None,
+                enabled: Some(true),
+                q: None,
+                limit: Some(10),
+                marker: None,
+            }))
+            .await;
+        assert!(ext_out.contains("Extension instances listed!"), "{ext_out}");
+        assert!(
+            ext_out.contains("builtin:webhook:notify:primary (builtin:webhook): online"),
+            "{ext_out}"
+        );
+
+        let locks_out = server
+            .admin_top_locks(Parameters(AdminTopLocksRequest { count: Some(25) }))
+            .await;
+        assert!(locks_out.contains("Top locks retrieved!"), "{locks_out}");
+        assert!(locks_out.contains("logs/a.txt (WRITE"), "{locks_out}");
+
+        let unlock_out = server
+            .admin_force_unlock(Parameters(AdminForceUnlockRequest {
+                resources: vec!["/logs/a.txt".into()],
+            }))
+            .await;
+        assert!(
+            unlock_out.contains("Force-unlock completed!"),
+            "{unlock_out}"
+        );
+        assert!(
+            unlock_out.contains("**Total Released Owners:** 1"),
+            "{unlock_out}"
+        );
+
+        let obd_out = server.admin_obd_info().await;
+        assert!(obd_out.contains("OBD info retrieved!"), "{obd_out}");
+
+        let speed_default = server
+            .admin_speedtest(Parameters(AdminSpeedtestRequest { mode: None }))
+            .await;
+        assert!(
+            speed_default.contains("Speedtest completed!"),
+            "{speed_default}"
+        );
+        assert!(
+            speed_default.contains("**Kind:** object"),
+            "{speed_default}"
+        );
+
+        let speed_drive = server
+            .admin_speedtest(Parameters(AdminSpeedtestRequest {
+                mode: Some("drive".into()),
+            }))
+            .await;
+        assert!(speed_drive.contains("**Kind:** drive"), "{speed_drive}");
+        assert!(speed_drive.contains("**Measured:** true"), "{speed_drive}");
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 8);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].target, "/rustfs/admin/v3/tls/certificate");
+        let tls_body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(tls_body["schema_version"], "rustfs.tls-publish/v1alpha1");
+        assert_eq!(tls_body["resource_id"], "server-default");
+        assert_eq!(requests[1].method, "GET");
+        assert_eq!(requests[1].target, "/rustfs/admin/v3/version-check");
+        assert_eq!(requests[2].method, "GET");
+        assert_eq!(
+            requests[2].target,
+            "/rustfs/admin/v4/extensions/instances?domain=notify&service=webhook&enabled=true&limit=10"
+        );
+        assert_eq!(requests[3].method, "GET");
+        assert_eq!(requests[3].target, "/rustfs/admin/v3/top/locks?count=25");
+        assert_eq!(requests[4].method, "POST");
+        assert_eq!(requests[4].target, "/rustfs/admin/v3/force-unlock");
+        let unlock_body: serde_json::Value = serde_json::from_slice(&requests[4].body).unwrap();
+        assert_eq!(
+            unlock_body,
+            serde_json::json!({ "resources": ["logs/a.txt"] })
+        );
+        assert_eq!(requests[5].method, "GET");
+        assert_eq!(requests[5].target, "/rustfs/admin/v3/obdinfo");
+        assert_eq!(requests[6].method, "POST");
+        assert_eq!(requests[6].target, "/rustfs/admin/v3/speedtest");
+        assert_eq!(requests[7].method, "POST");
+        assert_eq!(requests[7].target, "/rustfs/admin/v3/speedtest/drive");
     }
 }

@@ -31,13 +31,14 @@ pub(super) const BUCKET_ARGUMENT_FIELDS: [&str; 4] = [
 ];
 
 /// Admin tools that only read but whose names carry no read verb prefix.
-const NAMED_ADMIN_READ_TOOLS: [&str; 34] = [
+const NAMED_ADMIN_READ_TOOLS: [&str; 39] = [
     "admin_server_info",
     "admin_storage_info",
     "admin_cluster_usage",
     "admin_runtime_capabilities",
     "admin_bucket_usage",
     "admin_bucket_quota_stats",
+    "admin_quota_check",
     "admin_account_info",
     "admin_is_admin",
     "admin_evaluate_account_permissions",
@@ -45,6 +46,7 @@ const NAMED_ADMIN_READ_TOOLS: [&str; 34] = [
     "admin_kms_describe_key",
     "admin_kms_key_status",
     "admin_tier_stats",
+    "admin_tier_deletion_check",
     "admin_replication_metrics",
     "admin_replication_diff",
     "admin_replication_mrf",
@@ -66,6 +68,9 @@ const NAMED_ADMIN_READ_TOOLS: [&str; 34] = [
     "admin_pools_list",
     "admin_pools_status",
     "admin_pools_maintenance_status",
+    "admin_version_check",
+    "admin_top_locks",
+    "admin_obd_info",
 ];
 
 /// Whether a tool only reads from the storage. The listing, reading, and
@@ -194,7 +199,10 @@ impl ToolGuard {
             Some("the archive can affect buckets outside the allowlist.")
         } else if matches!(
             name,
-            "admin_site_replication_metainfo" | "admin_site_replication_status"
+            "admin_site_replication_metainfo"
+                | "admin_site_replication_status"
+                | "admin_list_notification_subscriptions"
+                | "admin_top_locks"
         ) {
             Some("the site-wide response can include metadata for buckets outside the allowlist.")
         } else if matches!(
@@ -210,6 +218,10 @@ impl ToolGuard {
                 | "admin_delete_config_kv"
                 | "admin_clear_config_history"
                 | "admin_restore_config_history"
+                | "admin_tier_clear"
+                | "admin_quota_migration"
+                | "admin_publish_tls_certificate"
+                | "admin_force_unlock"
         ) {
             Some("this operation changes cluster-wide state outside the bucket allowlist.")
         } else if manages_credentials(name) {
@@ -593,7 +605,7 @@ mod tests {
     /// `admin_` prefix counts as a read for `--read-only`, so a tool that
     /// changes something has to be named here — or start with `add_`,
     /// `delete_`, or `set_`, which the guard reads as a change too.
-    const CHANGING_ADMIN_TOOLS: [&str; 67] = [
+    const CHANGING_ADMIN_TOOLS: [&str; 77] = [
         "admin_add_user",
         "admin_delete_user",
         "admin_set_user_policy",
@@ -603,6 +615,7 @@ mod tests {
         "admin_delete_service_account",
         "admin_set_bucket_quota",
         "admin_delete_bucket_quota",
+        "admin_quota_migration",
         "admin_set_user_status",
         "admin_set_user_secret_key",
         "admin_change_own_password",
@@ -614,7 +627,10 @@ mod tests {
         "admin_import_iam",
         "admin_export_iam",
         "admin_add_tier",
+        "admin_edit_tier",
         "admin_remove_tier",
+        "admin_tier_cleanup_retry",
+        "admin_tier_clear",
         "admin_set_remote_target",
         "admin_remove_remote_target",
         "admin_set_notification_target",
@@ -624,8 +640,11 @@ mod tests {
         "admin_export_bucket_metadata",
         "admin_import_bucket_metadata",
         "admin_recover_orphaned_bucket",
+        "admin_set_bucket_durability",
+        "admin_delete_bucket_durability",
         "admin_set_bucket_etag",
         "admin_delete_bucket_etag",
+        "admin_put_hourly_lifecycle",
         "admin_on_demand_migrate",
         "admin_on_demand_backfill",
         "admin_integrity_job_create",
@@ -661,6 +680,9 @@ mod tests {
         "admin_remove_plugin_instance",
         "admin_flush_object_data_cache",
         "admin_inspect_archive",
+        "admin_publish_tls_certificate",
+        "admin_force_unlock",
+        "admin_speedtest",
     ];
 
     /// Every admin tool is either a read or a change, and the guard, the
@@ -703,8 +725,8 @@ mod tests {
             );
         }
         // Reads and changes together: the admin surface of this release.
-        assert_eq!(admin_tools.len(), 139);
-        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 67);
+        assert_eq!(admin_tools.len(), 158);
+        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 77);
     }
 
     /// `--denied-tools` hides and refuses exactly the tools it names, in an
@@ -1277,6 +1299,95 @@ mod tests {
                 ))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn test_admin_parity_tools_enforce_allowlist_and_read_only() {
+        let allowlist = ToolGuard::new(false, true, vec!["prod-data".into()], Vec::new());
+        let router = RustfsMcpServer::tool_router();
+
+        // Cluster-wide destructive/sensitive tools and cross-bucket reads are hidden & refused under --allowed-buckets.
+        for tool_name in [
+            "admin_tier_clear",
+            "admin_quota_migration",
+            "admin_publish_tls_certificate",
+            "admin_force_unlock",
+            "admin_list_notification_subscriptions",
+            "admin_top_locks",
+        ] {
+            let tool = router.get(tool_name).expect(tool_name);
+            assert!(
+                !allowlist.is_tool_visible(tool),
+                "{tool_name} must be hidden under --allowed-buckets"
+            );
+            assert!(
+                allowlist.check_request(&request(tool_name, None)).is_err(),
+                "{tool_name} must be refused under --allowed-buckets"
+            );
+        }
+
+        // Bucket-scoped parity tools allow allowed buckets and refuse disallowed ones.
+        for tool_name in [
+            "admin_set_bucket_durability",
+            "admin_delete_bucket_durability",
+            "admin_put_hourly_lifecycle",
+            "admin_quota_check",
+        ] {
+            assert!(
+                allowlist
+                    .check_request(&request(
+                        tool_name,
+                        Some(arguments(&[("bucket_name", "prod-data")])),
+                    ))
+                    .is_ok(),
+                "{tool_name} should allow prod-data"
+            );
+            assert!(
+                allowlist
+                    .check_request(&request(
+                        tool_name,
+                        Some(arguments(&[("bucket_name", "other")])),
+                    ))
+                    .is_err(),
+                "{tool_name} should refuse other"
+            );
+        }
+
+        // Read-only mode allows all 9 parity reads and refuses all 10 parity writes.
+        let ro = ToolGuard::new(true, true, Vec::new(), Vec::new());
+        for read_tool in [
+            "admin_get_config",
+            "admin_get_tier",
+            "admin_tier_deletion_check",
+            "admin_quota_check",
+            "admin_list_notification_subscriptions",
+            "admin_version_check",
+            "admin_list_extension_instances",
+            "admin_top_locks",
+            "admin_obd_info",
+        ] {
+            assert!(
+                ro.check_request(&request(read_tool, None)).is_ok(),
+                "{read_tool} must be allowed under --read-only"
+            );
+        }
+        for write_tool in [
+            "admin_set_bucket_durability",
+            "admin_delete_bucket_durability",
+            "admin_put_hourly_lifecycle",
+            "admin_edit_tier",
+            "admin_tier_cleanup_retry",
+            "admin_tier_clear",
+            "admin_quota_migration",
+            "admin_publish_tls_certificate",
+            "admin_force_unlock",
+            "admin_speedtest",
+        ] {
+            assert!(
+                ro.check_request(&request(write_tool, None)).is_err(),
+                "{write_tool} must be refused under --read-only"
+            );
+        }
     }
 
     #[test]
