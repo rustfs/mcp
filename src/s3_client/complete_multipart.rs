@@ -13,7 +13,8 @@
 // limitations under the License.
 
 use anyhow::{Context, Result};
-use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
+use aws_sdk_s3::types::{ChecksumType, CompletedMultipartUpload, CompletedPart};
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
@@ -52,6 +53,7 @@ impl S3Client {
             upload_id,
             parts.into_iter().map(|(number, etag)| (number, etag, None)),
             (None, None),
+            None,
         )
         .await
     }
@@ -82,8 +84,30 @@ impl S3Client {
         bucket_name: &str,
         object_key: &str,
         upload_id: &str,
+        parts: Vec<(i32, String, Option<Checksum>)>,
+        sse: (Option<&str>, Option<&str>),
+    ) -> Result<CompletedMultipartResult> {
+        self.complete_multipart_upload_with_expected_checksum(
+            bucket_name,
+            object_key,
+            upload_id,
+            parts,
+            sse,
+            None,
+        )
+        .await
+    }
+
+    /// Complete a FULL_OBJECT multipart upload with an independently expected CRC.
+    /// Existing callers can omit the expected digest.
+    pub async fn complete_multipart_upload_with_expected_checksum(
+        &self,
+        bucket_name: &str,
+        object_key: &str,
+        upload_id: &str,
         mut parts: Vec<(i32, String, Option<Checksum>)>,
         sse: (Option<&str>, Option<&str>),
+        expected_checksum: Option<&Checksum>,
     ) -> Result<CompletedMultipartResult> {
         parts.sort_unstable_by_key(|(number, _, _)| *number);
         self.complete_sorted_multipart_parts(
@@ -92,6 +116,7 @@ impl S3Client {
             upload_id,
             parts.into_iter(),
             sse,
+            expected_checksum,
         )
         .await
     }
@@ -104,6 +129,7 @@ impl S3Client {
         upload_id: &str,
         parts: impl ExactSizeIterator<Item = (i32, String, Option<Checksum>)> + Send,
         sse: (Option<&str>, Option<&str>),
+        expected_checksum: Option<&Checksum>,
     ) -> Result<CompletedMultipartResult> {
         let sse = super::validate_sse_pair("sse_customer", sse.0, sse.1)?;
         if sse.is_some() {
@@ -134,6 +160,28 @@ impl S3Client {
                 .sse_customer_algorithm(sse.algorithm)
                 .sse_customer_key(sse.key)
                 .sse_customer_key_md5(sse.key_md5.as_str());
+        }
+        if let Some(checksum) = expected_checksum {
+            let value_len = match checksum.algorithm.as_str() {
+                "CRC32" | "CRC32C" => 4,
+                "CRC64NVME" => 8,
+                _ => {
+                    anyhow::bail!("expected_checksum algorithm must be CRC32, CRC32C or CRC64NVME")
+                }
+            };
+            anyhow::ensure!(
+                base64::engine::general_purpose::STANDARD
+                    .decode(&checksum.value)
+                    .is_ok_and(|raw| raw.len() == value_len),
+                "expected_checksum value must be the standard Base64 encoding of {value_len} bytes"
+            );
+            request = request.checksum_type(ChecksumType::FullObject);
+            request = match checksum.algorithm.as_str() {
+                "CRC32" => request.checksum_crc32(&checksum.value),
+                "CRC32C" => request.checksum_crc32_c(&checksum.value),
+                "CRC64NVME" => request.checksum_crc64_nvme(&checksum.value),
+                _ => unreachable!("algorithm validated above"),
+            };
         }
         let response = request.send().await.with_context(|| {
             format!("Failed to complete multipart upload for s3://{bucket_name}/{object_key}")
