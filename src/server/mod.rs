@@ -7516,6 +7516,403 @@ impl RustfsMcpServer {
         ];
         Self::admin_json_answer("Account info retrieved!", fields, &value)
     }
+
+    #[tool(
+        description = "Admin: check whether the authenticated caller has administrator privileges. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_is_admin(&self) -> String {
+        let value = match self.admin_get("/rustfs/admin/v3/is-admin").await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to check admin status", e),
+        };
+        let fields = vec![
+            (
+                "Is Admin",
+                value
+                    .get("is_admin")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Access Key",
+                value
+                    .get("access_key")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Message",
+                value
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+        ];
+        Self::admin_json_answer("Admin status retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: evaluate effective S3, Admin, or KMS permissions for 1 to 128 advisory caller-bound checks without executing any operation. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_evaluate_account_permissions(
+        &self,
+        Parameters(req): Parameters<AdminEvaluateAccountPermissionsRequest>,
+    ) -> String {
+        if req.checks.is_empty() || req.checks.len() > 128 {
+            return "❌ **Invalid permission checks**\n\n\
+                    Provide between 1 and 128 permission checks."
+                .to_string();
+        }
+        let mut seen_ids = std::collections::HashSet::with_capacity(req.checks.len());
+        let mut wire_checks = Vec::with_capacity(req.checks.len());
+        for check in &req.checks {
+            if check.id.is_empty() || check.id.len() > 128 || !seen_ids.insert(check.id.as_str()) {
+                return "❌ **Invalid permission check ID**\n\n\
+                        Every check needs a unique, non-empty `id` of at most 128 characters."
+                    .to_string();
+            }
+            if check.action.is_empty() || check.action.contains(['*', '?']) {
+                return format!(
+                    "❌ **Invalid permission action for check '{}'**\n\n\
+                     Permission checks require a concrete action without wildcards ('*' or '?').",
+                    check.id
+                );
+            }
+            let mut obj = serde_json::Map::new();
+            obj.insert(
+                "id".to_string(),
+                serde_json::Value::String(check.id.clone()),
+            );
+            obj.insert(
+                "action".to_string(),
+                serde_json::Value::String(check.action.clone()),
+            );
+            if let Some(bucket) = &check.bucket {
+                obj.insert(
+                    "bucket".to_string(),
+                    serde_json::Value::String(bucket.clone()),
+                );
+            }
+            if let Some(object) = &check.object {
+                obj.insert(
+                    "object".to_string(),
+                    serde_json::Value::String(object.clone()),
+                );
+            }
+            if let Some(version_id) = &check.version_id {
+                obj.insert(
+                    "versionId".to_string(),
+                    serde_json::Value::String(version_id.clone()),
+                );
+            }
+            if let Some(key_id) = &check.key_id {
+                obj.insert(
+                    "keyId".to_string(),
+                    serde_json::Value::String(key_id.clone()),
+                );
+            }
+            if let Some(prefix) = &check.prefix {
+                obj.insert(
+                    "prefix".to_string(),
+                    serde_json::Value::String(prefix.clone()),
+                );
+            }
+            if let Some(retain_until_date) = &check.retain_until_date {
+                obj.insert(
+                    "retainUntilDate".to_string(),
+                    serde_json::Value::String(retain_until_date.clone()),
+                );
+            }
+            if let Some(retention_mode) = &check.retention_mode {
+                obj.insert(
+                    "retentionMode".to_string(),
+                    serde_json::Value::String(retention_mode.clone()),
+                );
+            }
+            if let Some(legal_hold_status) = &check.legal_hold_status {
+                obj.insert(
+                    "legalHoldStatus".to_string(),
+                    serde_json::Value::String(legal_hold_status.clone()),
+                );
+            }
+            if let Some(request_tags) = &check.request_tags {
+                let tags = request_tags
+                    .iter()
+                    .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+                    .collect();
+                obj.insert("requestTags".to_string(), serde_json::Value::Object(tags));
+            }
+            if let Some(auth_type) = &check.auth_type {
+                obj.insert(
+                    "authType".to_string(),
+                    serde_json::Value::String(auth_type.clone()),
+                );
+            }
+            if let Some(copy_source) = &check.copy_source {
+                let mut src = serde_json::Map::new();
+                src.insert(
+                    "bucket".to_string(),
+                    serde_json::Value::String(copy_source.bucket.clone()),
+                );
+                src.insert(
+                    "object".to_string(),
+                    serde_json::Value::String(copy_source.object.clone()),
+                );
+                if let Some(version_id) = &copy_source.version_id {
+                    src.insert(
+                        "versionId".to_string(),
+                        serde_json::Value::String(version_id.clone()),
+                    );
+                }
+                obj.insert("copySource".to_string(), serde_json::Value::Object(src));
+            }
+            if let Some(if_match) = &check.if_match {
+                obj.insert(
+                    "ifMatch".to_string(),
+                    serde_json::Value::String(if_match.clone()),
+                );
+            }
+            if let Some(if_none_match) = &check.if_none_match {
+                obj.insert(
+                    "ifNoneMatch".to_string(),
+                    serde_json::Value::String(if_none_match.clone()),
+                );
+            }
+            if let Some(operation) = &check.operation {
+                obj.insert(
+                    "operation".to_string(),
+                    serde_json::Value::String(operation.clone()),
+                );
+            }
+            wire_checks.push(serde_json::Value::Object(obj));
+        }
+
+        let body = serde_json::json!({ "checks": wire_checks });
+        let value = match self
+            .admin_post("/rustfs/admin/v4/account/permissions", &body)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to evaluate account permissions", e),
+        };
+        let results = value
+            .get("results")
+            .and_then(|v| v.as_array())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let allowed = results
+            .iter()
+            .filter(|r| r.get("decision").and_then(|d| d.as_str()) == Some("allowed"))
+            .count();
+        let denied = results
+            .iter()
+            .filter(|r| r.get("decision").and_then(|d| d.as_str()) == Some("denied"))
+            .count();
+        let unknown = results
+            .iter()
+            .filter(|r| r.get("decision").and_then(|d| d.as_str()) == Some("unknown"))
+            .count();
+        let fields = vec![
+            ("Checks Evaluated", results.len().to_string()),
+            ("Allowed", allowed.to_string()),
+            ("Denied", denied.to_string()),
+            ("Unknown", unknown.to_string()),
+        ];
+        Self::admin_json_answer("Account permissions evaluated!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: rotate the authenticated account's own secret key (password). Existing sessions are revoked by the server; root credentials provisioned from the environment cannot be rotated at runtime. Both secrets travel in the tool call - share them carefully. Needs --enable-admin and admin-grade credentials. Unavailable with --allowed-buckets",
+        annotations(destructive_hint = true, idempotent_hint = false)
+    )]
+    pub async fn admin_change_own_password(
+        &self,
+        Parameters(req): Parameters<AdminChangeOwnPasswordRequest>,
+    ) -> String {
+        if req.current_secret_key.is_empty() {
+            return "❌ **Invalid current secret key**\n\n\
+                    Provide the account's current secret key as proof of possession."
+                .to_string();
+        }
+        if req.new_secret_key.len() < 8 {
+            return "❌ **Invalid new secret key**\n\n\
+                    The new secret key is too short: it needs at least 8 characters."
+                .to_string();
+        }
+        if req.current_secret_key == req.new_secret_key {
+            return "❌ **Invalid new secret key**\n\n\
+                    The new secret key must differ from the current secret key."
+                .to_string();
+        }
+        let body = serde_json::json!({
+            "current_secret_key": req.current_secret_key,
+            "new_secret_key": req.new_secret_key,
+        });
+        let value = match self
+            .admin_post("/rustfs/admin/v3/account/password", &body)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to change the account password", e),
+        };
+        let fields = vec![(
+            "Sessions Revoked",
+            value
+                .get("sessions_revoked")
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "?".into()),
+        )];
+        let mut text = Self::admin_json_answer("Account password changed!", fields, &value);
+        text.push_str(
+            "\n⚠️ **Note:** Existing sessions were revoked and the old secret key is no longer \
+             valid. Update this server's configured credentials to the new secret key.",
+        );
+        text
+    }
+
+    #[tool(
+        description = "Admin: inspect the authenticated caller's own MFA (two-factor authentication) status, enrollment availability, and remaining recovery codes. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_get_account_mfa(&self) -> String {
+        let value = match self.admin_get("/rustfs/admin/v3/account/mfa").await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to read account MFA status", e),
+        };
+        let mut fields = vec![
+            (
+                "Enabled",
+                value
+                    .get("enabled")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Pending",
+                value
+                    .get("pending")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Recovery Codes Remaining",
+                value
+                    .get("recovery_codes_remaining")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Enrollment Available",
+                value
+                    .get("enrollment_available")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+        ];
+        if let Some(activated_at) = value.get("activated_at").and_then(|v| v.as_str()) {
+            fields.push(("Activated At", activated_at.to_string()));
+        }
+        Self::admin_json_answer("Account MFA status retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: inspect an IAM user's MFA (two-factor authentication) status and remaining recovery codes. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_get_user_mfa(
+        &self,
+        Parameters(req): Parameters<AdminAccessKeyRequest>,
+    ) -> String {
+        if req.access_key.trim().is_empty() {
+            return "❌ **Invalid access key**\n\n\
+                    Provide a non-empty `access_key`."
+                .to_string();
+        }
+        let path = format!(
+            "/rustfs/admin/v3/user/mfa?accessKey={}",
+            urlencoding::encode(&req.access_key)
+        );
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to read MFA status for user '{}'", req.access_key),
+                    e,
+                );
+            }
+        };
+        let mut fields = vec![
+            (
+                "Access Key",
+                value
+                    .get("access_key")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&req.access_key)
+                    .to_string(),
+            ),
+            (
+                "Enabled",
+                value
+                    .get("enabled")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Recovery Codes Remaining",
+                value
+                    .get("recovery_codes_remaining")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+        ];
+        if let Some(activated_at) = value.get("activated_at").and_then(|v| v.as_str()) {
+            fields.push(("Activated At", activated_at.to_string()));
+        }
+        Self::admin_json_answer("User MFA status retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: break-glass reset of an IAM user's MFA (two-factor authentication), clearing their TOTP secret and recovery codes so they can re-enroll. Needs --enable-admin and admin-grade credentials. Unavailable with --allowed-buckets",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_reset_user_mfa(
+        &self,
+        Parameters(req): Parameters<AdminAccessKeyRequest>,
+    ) -> String {
+        if req.access_key.trim().is_empty() {
+            return "❌ **Invalid access key**\n\n\
+                    Provide a non-empty `access_key`."
+                .to_string();
+        }
+        let path = format!(
+            "/rustfs/admin/v3/user/mfa?accessKey={}",
+            urlencoding::encode(&req.access_key)
+        );
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.delete_json(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to reset MFA for user '{}'", req.access_key),
+                    e,
+                );
+            }
+        };
+        let fields = vec![("Access Key", req.access_key.clone())];
+        let mut text = Self::admin_json_answer("User MFA reset!", fields, &value);
+        text.push_str(
+            "\n⚠️ **Note:** The user's TOTP factor and recovery codes have been cleared; they \
+             can enroll a new second factor on their next login.",
+        );
+        text
+    }
     #[tool(
         description = "Admin: list the IAM users with their status and attached policy. Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
@@ -15041,7 +15438,7 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 217);
+        assert_eq!(router.list_all().len(), 223);
 
         // The credential-minting tools are not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
@@ -15060,6 +15457,10 @@ mod tests {
             "admin_runtime_capabilities",
             "admin_bucket_usage",
             "admin_account_info",
+            "admin_is_admin",
+            "admin_evaluate_account_permissions",
+            "admin_get_account_mfa",
+            "admin_get_user_mfa",
             "admin_list_users",
             "admin_get_user",
             "admin_list_groups",
@@ -20662,6 +21063,307 @@ mod tests {
             endpoint.requests()[1]
                 .header("x-amz-checksum-mode")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn test_admin_change_own_password_request_redacts_secrets_in_debug() {
+        let req = AdminChangeOwnPasswordRequest {
+            current_secret_key: "super-old-secret-123".to_string(),
+            new_secret_key: "brand-new-secret-456".to_string(),
+        };
+        let shown = format!("{req:?}");
+        assert!(!shown.contains("super-old-secret-123"), "{shown}");
+        assert!(!shown.contains("brand-new-secret-456"), "{shown}");
+        assert!(shown.contains("[redacted]"), "{shown}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_is_admin_hits_v3_is_admin_and_formats_response() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|req| {
+            assert_eq!(req.method, "GET");
+            assert_eq!(req.target, "/rustfs/admin/v3/is-admin");
+            Answer::ok(
+                r#"{"is_admin":true,"access_key":"rootadmin","message":"User is an administrator"}"#,
+            )
+        });
+        let server = admin_server(&endpoint).await;
+
+        let output = server.admin_is_admin().await;
+        assert!(output.contains("Admin status retrieved!"), "{output}");
+        assert!(output.contains("**Is Admin:** true"), "{output}");
+        assert!(output.contains("**Access Key:** rootadmin"), "{output}");
+        assert!(
+            output.contains("**Message:** User is an administrator"),
+            "{output}"
+        );
+        assert_eq!(endpoint.requests().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_evaluate_account_permissions_validates_and_sends_camel_case_wire_body() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|_| {
+            Answer::ok(
+                r#"{"results":[{"id":"read","decision":"allowed"},{"id":"write","decision":"denied"},{"id":"discover","decision":"unknown","potential":true}]}"#,
+            )
+        });
+        let server = admin_server(&endpoint).await;
+
+        // Empty checks list is refused locally.
+        let output = server
+            .admin_evaluate_account_permissions(Parameters(
+                AdminEvaluateAccountPermissionsRequest { checks: Vec::new() },
+            ))
+            .await;
+        assert!(output.contains("between 1 and 128"), "{output}");
+
+        // Duplicate check IDs are refused locally.
+        let dup_check = |id: &str, action: &str| AdminPermissionCheck {
+            id: id.to_string(),
+            action: action.to_string(),
+            bucket: None,
+            object: None,
+            version_id: None,
+            key_id: None,
+            prefix: None,
+            retain_until_date: None,
+            retention_mode: None,
+            legal_hold_status: None,
+            request_tags: None,
+            auth_type: None,
+            copy_source: None,
+            if_match: None,
+            if_none_match: None,
+            operation: None,
+        };
+        let output = server
+            .admin_evaluate_account_permissions(Parameters(
+                AdminEvaluateAccountPermissionsRequest {
+                    checks: vec![
+                        dup_check("c1", "s3:GetObject"),
+                        dup_check("c1", "s3:PutObject"),
+                    ],
+                },
+            ))
+            .await;
+        assert!(output.contains("unique, non-empty `id`"), "{output}");
+
+        // Wildcard action is refused locally.
+        let output = server
+            .admin_evaluate_account_permissions(Parameters(
+                AdminEvaluateAccountPermissionsRequest {
+                    checks: vec![dup_check("wild", "s3:*")],
+                },
+            ))
+            .await;
+        assert!(output.contains("without wildcards"), "{output}");
+        assert!(endpoint.requests().is_empty());
+
+        // Valid request serializes camelCase wire fields and summarizes counts.
+        let mut tags = std::collections::BTreeMap::new();
+        tags.insert("env".to_string(), "prod".to_string());
+        let output = server
+            .admin_evaluate_account_permissions(Parameters(
+                AdminEvaluateAccountPermissionsRequest {
+                    checks: vec![AdminPermissionCheck {
+                        id: "copy-check".to_string(),
+                        action: "s3:PutObject".to_string(),
+                        bucket: Some("dest-bucket".to_string()),
+                        object: Some("logs/app.log".to_string()),
+                        version_id: None,
+                        key_id: None,
+                        prefix: None,
+                        retain_until_date: None,
+                        retention_mode: None,
+                        legal_hold_status: None,
+                        request_tags: Some(tags),
+                        auth_type: Some("REST-HEADER".to_string()),
+                        copy_source: Some(AdminPermissionCopySource {
+                            bucket: "src-bucket".to_string(),
+                            object: "raw/app.log".to_string(),
+                            version_id: Some("v1".to_string()),
+                        }),
+                        if_match: Some("\"etag1\"".to_string()),
+                        if_none_match: Some("*".to_string()),
+                        operation: Some("CopyObject".to_string()),
+                    }],
+                },
+            ))
+            .await;
+        assert!(
+            output.contains("Account permissions evaluated!"),
+            "{output}"
+        );
+        assert!(output.contains("**Checks Evaluated:** 3"), "{output}");
+        assert!(output.contains("**Allowed:** 1"), "{output}");
+        assert!(output.contains("**Denied:** 1"), "{output}");
+        assert!(output.contains("**Unknown:** 1"), "{output}");
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].target, "/rustfs/admin/v4/account/permissions");
+        let sent: serde_json::Value = serde_json::from_str(&requests[0].body_text()).unwrap();
+        let check = &sent["checks"][0];
+        assert_eq!(check["id"], "copy-check");
+        assert_eq!(check["action"], "s3:PutObject");
+        assert_eq!(check["bucket"], "dest-bucket");
+        assert_eq!(check["object"], "logs/app.log");
+        assert_eq!(check["requestTags"]["env"], "prod");
+        assert_eq!(check["authType"], "REST-HEADER");
+        assert_eq!(check["copySource"]["bucket"], "src-bucket");
+        assert_eq!(check["copySource"]["object"], "raw/app.log");
+        assert_eq!(check["copySource"]["versionId"], "v1");
+        assert_eq!(check["ifMatch"], "\"etag1\"");
+        assert_eq!(check["ifNoneMatch"], "*");
+        assert_eq!(check["operation"], "CopyObject");
+        assert!(check.get("versionId").is_none());
+        assert!(check.get("keyId").is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_change_own_password_validates_locally_and_posts_json() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|_| Answer::ok(r#"{"sessions_revoked":2}"#));
+        let server = admin_server(&endpoint).await;
+
+        // Empty current secret is refused locally.
+        let output = server
+            .admin_change_own_password(Parameters(AdminChangeOwnPasswordRequest {
+                current_secret_key: String::new(),
+                new_secret_key: "new-secret-key-123".to_string(),
+            }))
+            .await;
+        assert!(output.contains("current secret key"), "{output}");
+
+        // Too-short new secret is refused locally.
+        let output = server
+            .admin_change_own_password(Parameters(AdminChangeOwnPasswordRequest {
+                current_secret_key: "old-secret-key-123".to_string(),
+                new_secret_key: "short".to_string(),
+            }))
+            .await;
+        assert!(output.contains("too short"), "{output}");
+
+        // Identical secrets are refused locally.
+        let output = server
+            .admin_change_own_password(Parameters(AdminChangeOwnPasswordRequest {
+                current_secret_key: "same-secret-key-123".to_string(),
+                new_secret_key: "same-secret-key-123".to_string(),
+            }))
+            .await;
+        assert!(output.contains("must differ"), "{output}");
+        assert!(endpoint.requests().is_empty());
+
+        // Valid rotation sends POST /rustfs/admin/v3/account/password and never echoes secrets.
+        let output = server
+            .admin_change_own_password(Parameters(AdminChangeOwnPasswordRequest {
+                current_secret_key: "old-secret-key-123".to_string(),
+                new_secret_key: "new-secret-key-456".to_string(),
+            }))
+            .await;
+        assert!(output.contains("Account password changed!"), "{output}");
+        assert!(output.contains("**Sessions Revoked:** 2"), "{output}");
+        assert!(!output.contains("old-secret-key-123"), "{output}");
+        assert!(!output.contains("new-secret-key-456"), "{output}");
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].target, "/rustfs/admin/v3/account/password");
+        assert_eq!(
+            requests[0].body_text(),
+            r#"{"current_secret_key":"old-secret-key-123","new_secret_key":"new-secret-key-456"}"#
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_mfa_tools_cover_account_status_user_status_and_reset() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3, OK};
+
+        let endpoint = FakeS3::start(|req| match (req.method.as_str(), req.target.as_str()) {
+            ("GET", "/rustfs/admin/v3/account/mfa") => Answer::ok(
+                r#"{"enabled":true,"pending":false,"algorithm":"SHA1","digits":6,"period_seconds":30,"activated_at":"2026-04-01T10:00:00Z","recovery_codes_remaining":8,"enrollment_available":true}"#,
+            ),
+            ("GET", "/rustfs/admin/v3/user/mfa?accessKey=jane%20doe") => Answer::ok(
+                r#"{"access_key":"jane doe","enabled":true,"activated_at":"2026-04-02T12:00:00Z","recovery_codes_remaining":5}"#,
+            ),
+            ("DELETE", "/rustfs/admin/v3/user/mfa?accessKey=jane%20doe") => OK,
+            _ => Answer::error(404, "NotFound", "unexpected route"),
+        });
+        let server = admin_server(&endpoint).await;
+
+        let output = server.admin_get_account_mfa().await;
+        assert!(output.contains("Account MFA status retrieved!"), "{output}");
+        assert!(output.contains("**Enabled:** true"), "{output}");
+        assert!(output.contains("**Pending:** false"), "{output}");
+        assert!(
+            output.contains("**Recovery Codes Remaining:** 8"),
+            "{output}"
+        );
+        assert!(
+            output.contains("**Enrollment Available:** true"),
+            "{output}"
+        );
+        assert!(
+            output.contains("**Activated At:** 2026-04-01T10:00:00Z"),
+            "{output}"
+        );
+
+        // Blank access keys are refused locally for both user MFA tools.
+        let output = server
+            .admin_get_user_mfa(Parameters(AdminAccessKeyRequest {
+                access_key: "   ".to_string(),
+            }))
+            .await;
+        assert!(output.contains("non-empty `access_key`"), "{output}");
+
+        let output = server
+            .admin_reset_user_mfa(Parameters(AdminAccessKeyRequest {
+                access_key: String::new(),
+            }))
+            .await;
+        assert!(output.contains("non-empty `access_key`"), "{output}");
+
+        let output = server
+            .admin_get_user_mfa(Parameters(AdminAccessKeyRequest {
+                access_key: "jane doe".to_string(),
+            }))
+            .await;
+        assert!(output.contains("User MFA status retrieved!"), "{output}");
+        assert!(output.contains("**Access Key:** jane doe"), "{output}");
+        assert!(output.contains("**Enabled:** true"), "{output}");
+        assert!(
+            output.contains("**Recovery Codes Remaining:** 5"),
+            "{output}"
+        );
+
+        let output = server
+            .admin_reset_user_mfa(Parameters(AdminAccessKeyRequest {
+                access_key: "jane doe".to_string(),
+            }))
+            .await;
+        assert!(output.contains("User MFA reset!"), "{output}");
+        assert!(output.contains("**Access Key:** jane doe"), "{output}");
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].target, "/rustfs/admin/v3/account/mfa");
+        assert_eq!(requests[1].method, "GET");
+        assert_eq!(
+            requests[1].target,
+            "/rustfs/admin/v3/user/mfa?accessKey=jane%20doe"
+        );
+        assert_eq!(requests[2].method, "DELETE");
+        assert_eq!(
+            requests[2].target,
+            "/rustfs/admin/v3/user/mfa?accessKey=jane%20doe"
         );
     }
 }

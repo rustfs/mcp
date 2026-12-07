@@ -31,7 +31,7 @@ pub(super) const BUCKET_ARGUMENT_FIELDS: [&str; 4] = [
 ];
 
 /// Admin tools that only read but whose names carry no read verb prefix.
-const NAMED_ADMIN_READ_TOOLS: [&str; 32] = [
+const NAMED_ADMIN_READ_TOOLS: [&str; 34] = [
     "admin_server_info",
     "admin_storage_info",
     "admin_cluster_usage",
@@ -39,6 +39,8 @@ const NAMED_ADMIN_READ_TOOLS: [&str; 32] = [
     "admin_bucket_usage",
     "admin_bucket_quota_stats",
     "admin_account_info",
+    "admin_is_admin",
+    "admin_evaluate_account_permissions",
     "admin_kms_status",
     "admin_kms_describe_key",
     "admin_kms_key_status",
@@ -110,6 +112,8 @@ fn manages_credentials(name: &str) -> bool {
             | "admin_add_service_account"
             | "admin_add_user"
             | "admin_set_user_secret_key"
+            | "admin_change_own_password"
+            | "admin_reset_user_mfa"
             | "admin_update_service_account"
             | "admin_export_iam"
             | "admin_import_iam"
@@ -589,7 +593,7 @@ mod tests {
     /// `admin_` prefix counts as a read for `--read-only`, so a tool that
     /// changes something has to be named here — or start with `add_`,
     /// `delete_`, or `set_`, which the guard reads as a change too.
-    const CHANGING_ADMIN_TOOLS: [&str; 65] = [
+    const CHANGING_ADMIN_TOOLS: [&str; 67] = [
         "admin_add_user",
         "admin_delete_user",
         "admin_set_user_policy",
@@ -601,6 +605,8 @@ mod tests {
         "admin_delete_bucket_quota",
         "admin_set_user_status",
         "admin_set_user_secret_key",
+        "admin_change_own_password",
+        "admin_reset_user_mfa",
         "admin_update_service_account",
         "admin_remove_group",
         "admin_update_group_members",
@@ -697,8 +703,8 @@ mod tests {
             );
         }
         // Reads and changes together: the admin surface of this release.
-        assert_eq!(admin_tools.len(), 133);
-        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 65);
+        assert_eq!(admin_tools.len(), 139);
+        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 67);
     }
 
     /// `--denied-tools` hides and refuses exactly the tools it names, in an
@@ -1030,6 +1036,8 @@ mod tests {
             "admin_add_service_account",
             "admin_add_user",
             "admin_set_user_secret_key",
+            "admin_change_own_password",
+            "admin_reset_user_mfa",
             "admin_update_service_account",
             "admin_export_iam",
             "admin_import_iam",

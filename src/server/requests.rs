@@ -4222,3 +4222,111 @@ pub struct AdminIntegrityJobControlRequest {
     #[schemars(description = "Control to run: pause, resume, or cancel")]
     pub operation: String,
 }
+
+/// Copy source facts for an `s3:PutObject` permission check.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AdminPermissionCopySource {
+    #[schemars(description = "Source bucket name for a planned copy operation")]
+    pub bucket: String,
+    #[schemars(description = "Source object key for a planned copy operation")]
+    pub object: String,
+    #[serde(default)]
+    #[schemars(description = "Optional source object version ID")]
+    pub version_id: Option<String>,
+}
+
+/// One permission check evaluated by `admin_evaluate_account_permissions`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AdminPermissionCheck {
+    #[schemars(
+        description = "Unique non-empty caller-chosen identifier for this check (1 to 128 characters)"
+    )]
+    pub id: String,
+    #[schemars(
+        description = "Concrete S3, Admin, or KMS action to evaluate (e.g., s3:GetObject, s3:PutObject, admin:ServerInfo, kms:ListKeys); wildcards are not allowed"
+    )]
+    pub action: String,
+    #[serde(default)]
+    #[schemars(description = "Target bucket name, when applicable")]
+    pub bucket: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Target object key (or table/namespace target), when applicable")]
+    pub object: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Target object version ID (only for version-specific S3 actions)")]
+    pub version_id: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Target KMS key ID (only for KMS actions)")]
+    pub key_id: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "List prefix for s3:ListBucket or s3:ListBucketVersions")]
+    pub prefix: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Planned RFC 3339 retention date for s3:PutObjectRetention")]
+    pub retain_until_date: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Planned retention mode for s3:PutObjectRetention: GOVERNANCE or COMPLIANCE"
+    )]
+    pub retention_mode: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Planned legal hold status for s3:PutObjectLegalHold: ON or OFF")]
+    pub legal_hold_status: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Planned object tags for s3:PutObject, s3:PutObjectTagging, or s3:PutObjectVersionTagging (at most 10 tags)"
+    )]
+    pub request_tags: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default)]
+    #[schemars(description = "Planned S3 authentication type: REST-HEADER or REST-QUERY-STRING")]
+    pub auth_type: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Planned copy source facts for s3:PutObject")]
+    pub copy_source: Option<AdminPermissionCopySource>,
+    #[serde(default)]
+    #[schemars(
+        description = "Planned If-Match conditional header value for supported S3 object actions"
+    )]
+    pub if_match: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Planned If-None-Match conditional header value for supported S3 object actions"
+    )]
+    pub if_none_match: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Planned S3 operation shape for s3:PutObject: PutObject, CopyObject, CreateMultipartUpload, UploadPart, UploadPartCopy, or CompleteMultipartUpload"
+    )]
+    pub operation: Option<String>,
+}
+
+/// Request payload for evaluating effective permissions of the calling account.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AdminEvaluateAccountPermissionsRequest {
+    #[schemars(
+        description = "List of 1 to 128 permission checks with unique IDs to evaluate for the authenticated caller"
+    )]
+    pub checks: Vec<AdminPermissionCheck>,
+}
+
+/// Request payload for rotating the calling account's own secret key (password).
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminChangeOwnPasswordRequest {
+    #[schemars(
+        description = "Current secret key (password) of the authenticated account as proof of possession"
+    )]
+    pub current_secret_key: String,
+    #[schemars(
+        description = "New secret key (at least 8 characters and different from the current secret key); shown in this call only"
+    )]
+    pub new_secret_key: String,
+}
+
+impl std::fmt::Debug for AdminChangeOwnPasswordRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminChangeOwnPasswordRequest")
+            .field("current_secret_key", &"[redacted]")
+            .field("new_secret_key", &"[redacted]")
+            .finish()
+    }
+}
