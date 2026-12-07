@@ -31,7 +31,7 @@ pub(super) const BUCKET_ARGUMENT_FIELDS: [&str; 4] = [
 ];
 
 /// Admin tools that only read but whose names carry no read verb prefix.
-const NAMED_ADMIN_READ_TOOLS: [&str; 52] = [
+const NAMED_ADMIN_READ_TOOLS: [&str; 54] = [
     "admin_server_info",
     "admin_storage_info",
     "admin_cluster_usage",
@@ -84,6 +84,8 @@ const NAMED_ADMIN_READ_TOOLS: [&str; 52] = [
     "admin_ilm_list_recovery_records",
     "admin_ilm_get_recovery_record",
     "admin_ilm_get_recovery_export",
+    "admin_idp_ldap_list_access_keys",
+    "admin_idp_ldap_list_policy_entities",
 ];
 
 /// Whether a tool only reads from the storage. The listing, reading, and
@@ -128,6 +130,7 @@ fn manages_credentials(name: &str) -> bool {
         "assume_role"
             | "assume_role_with_web_identity"
             | "admin_add_service_account"
+            | "admin_idp_ldap_add_service_account"
             | "admin_add_user"
             | "admin_set_user_secret_key"
             | "admin_change_own_password"
@@ -210,6 +213,8 @@ impl ToolGuard {
             Some("this whole-site operation cannot be restricted to allowed buckets.")
         } else if name == "admin_import_bucket_metadata" {
             Some("the archive can affect buckets outside the allowlist.")
+        } else if name == "admin_validate_oidc_config" {
+            Some("the outbound OIDC provider check cannot be restricted to allowed buckets.")
         } else if matches!(
             name,
             "admin_site_replication_metainfo"
@@ -258,6 +263,14 @@ impl ToolGuard {
                 | "admin_kms_restore_dry_run"
                 | "admin_kms_restore"
                 | "admin_kms_restore_abort"
+                | "admin_put_oidc_config"
+                | "admin_delete_oidc_config"
+                | "admin_put_idp_config"
+                | "admin_delete_idp_config"
+                | "admin_revoke_tokens"
+                | "admin_idp_ldap_policy_action"
+                | "admin_attach_builtin_policy"
+                | "admin_detach_builtin_policy"
         ) {
             Some("this operation changes cluster-wide state outside the bucket allowlist.")
         } else if manages_credentials(name) {
@@ -641,7 +654,7 @@ mod tests {
     /// `admin_` prefix counts as a read for `--read-only`, so a tool that
     /// changes something has to be named here — or start with `add_`,
     /// `delete_`, or `set_`, which the guard reads as a change too.
-    const CHANGING_ADMIN_TOOLS: [&str; 96] = [
+    const CHANGING_ADMIN_TOOLS: [&str; 106] = [
         "admin_add_user",
         "admin_delete_user",
         "admin_set_user_policy",
@@ -738,6 +751,16 @@ mod tests {
         "admin_ilm_transition_reconcile",
         "admin_ilm_transition_state_reconcile",
         "admin_ilm_action_recovery_record",
+        "admin_put_oidc_config",
+        "admin_delete_oidc_config",
+        "admin_validate_oidc_config",
+        "admin_put_idp_config",
+        "admin_delete_idp_config",
+        "admin_revoke_tokens",
+        "admin_idp_ldap_add_service_account",
+        "admin_idp_ldap_policy_action",
+        "admin_attach_builtin_policy",
+        "admin_detach_builtin_policy",
     ];
 
     /// Every admin tool is either a read or a change, and the guard, the
@@ -780,8 +803,8 @@ mod tests {
             );
         }
         // Reads and changes together: the admin surface of this release.
-        assert_eq!(admin_tools.len(), 190);
-        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 96);
+        assert_eq!(admin_tools.len(), 206);
+        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 106);
     }
 
     /// `--denied-tools` hides and refuses exactly the tools it names, in an
@@ -1110,6 +1133,15 @@ mod tests {
             "admin_kms_restore_dry_run",
             "admin_kms_restore",
             "admin_kms_restore_abort",
+            "admin_put_oidc_config",
+            "admin_delete_oidc_config",
+            "admin_validate_oidc_config",
+            "admin_put_idp_config",
+            "admin_delete_idp_config",
+            "admin_revoke_tokens",
+            "admin_idp_ldap_policy_action",
+            "admin_attach_builtin_policy",
+            "admin_detach_builtin_policy",
         ] {
             let tool = router.get(name).unwrap();
             let call = request(name, None);
@@ -1134,6 +1166,7 @@ mod tests {
             "assume_role",
             "assume_role_with_web_identity",
             "admin_add_service_account",
+            "admin_idp_ldap_add_service_account",
             "admin_add_user",
             "admin_set_user_secret_key",
             "admin_change_own_password",
