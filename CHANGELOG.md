@@ -54,6 +54,7 @@ This release adds **125 new RustFS Admin and Iceberg / S3 Tables REST Catalog to
 
 - Update `serde_json` to `1.0.157` for RUSTSEC-2026-0649 and RUSTSEC-2026-0650. ([#147](https://github.com/rustfs/mcp/pull/147))
 - `get_object_attributes` reports per-part checksums when provided and labels repeated object-level composite checksums on RustFS 1.0.7. It rejects inconsistent part markers, missing continuation data, and conflicting version IDs. ([#129](https://github.com/rustfs/mcp/pull/129), [#130](https://github.com/rustfs/mcp/pull/130))
+- Reject object-attribute pages with conflicting ETags or part totals, check the ZIP response media type before replacing a local file, and preserve explicitly absent account permission facts. Tighten admin read-only and bucket-allowlist checks and keep credential fields out of RPC and signing diagnostics. ([#148](https://github.com/rustfs/mcp/pull/148))
 
 ### Documentation
 
