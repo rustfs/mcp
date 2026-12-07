@@ -278,6 +278,8 @@ Copy an object server-side within the same bucket or across buckets, without dow
 - `copy_source_sse_customer_algorithm` (string, optional): Read an SSE-C-encrypted source object: `AES256` (exact spelling); goes together with `copy_source_sse_customer_key` — a source written with a customer key answers `400` without the pair. It can travel with `server_side_encryption`: it decrypts what is read and does not choose how the copy is stored
 - `copy_source_sse_customer_key` (string, optional): The base64-encoded 32-byte key the source object was written with. A copy that overrides metadata reads the source's metadata first, with this key
 
+The response reports the source version when returned by the backend, even if the request copied the latest version without specifying an ID. This is separate from `Version ID`, which identifies the destination. If only the request names a source version, the receipt labels it as requested rather than confirmed.
+
 The response reports the Base64 checksum values and checksum type (`FULL_OBJECT` or `COMPOSITE`) when the storage backend returns them. The ETag is separate. Copy validates the checksum algorithm, encryption and SSE-C pairs, tag pairs and directives, and conditional timestamps before sending a request. Destination SSE-C requires a customer key by itself. Source SSE-C can be used with server-managed destination encryption.
 
 ### `head_object`
@@ -485,7 +487,9 @@ Upload one part of a multipart upload by copying an existing object server-side.
 - `sse_customer_algorithm` (string, optional): `AES256` for the SSE-C destination; provide together with `sse_customer_key`
 - `sse_customer_key` (string, optional): The destination's base64-encoded 32-byte customer key; its MD5 is computed locally
 
-Use the same `source_version_id` on every part when versioning is available, or reuse the original ETag with `copy_source_if_match` to detect an ETag change. These conditions apply to the source, not the destination. If the source condition fails, stop instead of combining parts from different revisions. The backend decides how combined conditions are evaluated.
+The receipt shows the source version returned by the copy response. A non-`null` ID returned by the first part can be reused as `source_version_id` on all remaining parts. A literal `null` differs from a missing version, but can be overwritten in a suspended bucket, so it is not an immutable pin. When copying a mutable source, get its ETag with `head_object` and pass it as `copy_source_if_match` on every part, including the first. Do not use the copied part's ETag as the source ETag. A source version sent in the request but not confirmed by the backend is labeled as requested.
+
+These conditions apply to the source, not the destination. If the source condition fails, stop instead of combining parts from different revisions. The backend decides how combined conditions are evaluated.
 
 ### `list_parts`
 

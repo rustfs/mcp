@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Fixed
+
+- `copy_object` and `upload_part_copy` report the source version returned by the backend separately from a requested source version or the destination version.
+
 ## 0.9.5 - 2026-12-07
 
 This release adds **125 new RustFS Admin and Iceberg / S3 Tables REST Catalog tools** — expanding the surface from 217 tools across 28 domains to **342 tools across 33 domains** — alongside full S3 checksum reporting/verification across upload, copy, HEAD, GET, and multipart completion, URL encoding parity for V1/version/multipart listings, and conditional multipart copy and completion. The new admin and Iceberg tools require `--enable-admin`. See the [tool reference](docs/tools.md#v095-admin-tool-parameters) for input schemas and operational restrictions.

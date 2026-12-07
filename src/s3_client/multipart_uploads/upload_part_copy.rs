@@ -124,6 +124,12 @@ fn copied_part(part_number: i32, response: &UploadPartCopyOutput) -> Result<Copi
     })
 }
 
+pub(crate) struct PartCopyReceipt {
+    pub(crate) part: CopiedPart,
+    pub(crate) checksum: Option<Checksum>,
+    pub(crate) source_version_id: Option<String>,
+}
+
 /// Conditions evaluated against the selected source revision by S3.
 #[derive(Default)]
 pub(crate) struct PartCopySourceConditions<'a> {
@@ -259,6 +265,7 @@ impl S3Client {
             PartCopySourceConditions::default(),
         )
         .await
+        .map(|receipt| (receipt.part, receipt.checksum))
     }
 
     /// Copy a part with source conditions on the same request as version, range and SSE-C.
@@ -277,7 +284,7 @@ impl S3Client {
         copy_source_sse_customer_key: Option<&str>,
         destination_sse: (Option<&str>, Option<&str>),
         conditions: PartCopySourceConditions<'_>,
-    ) -> Result<(CopiedPart, Option<Checksum>)> {
+    ) -> Result<PartCopyReceipt> {
         info!(
             "Copying part {} for multipart upload '{}': s3://{}/{} -> s3://{}/{}",
             part_number, upload_id, source_bucket, source_key, bucket_name, object_key
@@ -371,7 +378,11 @@ impl S3Client {
                 ],
             )
         });
-        Ok((result, checksum))
+        Ok(PartCopyReceipt {
+            part: result,
+            checksum,
+            source_version_id: response.copy_source_version_id,
+        })
     }
 }
 
