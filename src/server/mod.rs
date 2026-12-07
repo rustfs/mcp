@@ -20138,6 +20138,1587 @@ impl RustfsMcpServer {
         )
     }
 
+    // -------------------------------------------------------------------------
+    // Iceberg / S3 Tables REST Catalog admin tools (/iceberg/v1/...)
+    // -------------------------------------------------------------------------
+
+    /// Validate one Iceberg identifier segment (table, view, ref, or a single
+    /// namespace level) and return its percent-encoded path form.
+    fn admin_iceberg_identifier_segment(value: &str, label: &str) -> Result<String, String> {
+        if value.is_empty()
+            || value.len() > 64
+            || value != value.trim()
+            || matches!(value, "." | "..")
+            || value
+                .chars()
+                .any(|ch| ch.is_control() || matches!(ch, '/' | '\\' | '?' | '#' | '%'))
+        {
+            return Err(format!(
+                "❌ **Invalid {label} '{value}'**\n\n\
+                 It must be a non-empty identifier segment (at most 64 bytes) without leading/trailing \
+                 whitespace, control characters, '.', '..', '/', '\\', '?', '#', or '%'."
+            ));
+        }
+        Ok(urlencoding::encode(value).into_owned())
+    }
+
+    /// Parse a single- or multi-level Iceberg namespace (`"db"`, `"db.sub"`, or
+    /// `"db\u{1f}sub"`) and return its `%1F`-delimited URL form.
+    fn admin_iceberg_namespace_segment(namespace: &str) -> Result<String, String> {
+        let levels: Vec<&str> = if namespace.contains('\u{1f}') {
+            namespace.split('\u{1f}').collect()
+        } else {
+            namespace.split('.').collect()
+        };
+        if levels.is_empty() {
+            return Err("❌ **Invalid namespace ''**\n\nNamespace must not be empty.".to_string());
+        }
+        let mut encoded = Vec::with_capacity(levels.len());
+        for level in levels {
+            encoded.push(Self::admin_iceberg_identifier_segment(
+                level,
+                "namespace segment",
+            )?);
+        }
+        Ok(encoded.join("%1F"))
+    }
+
+    /// Validate a non-empty list of namespace levels for JSON request bodies.
+    fn admin_iceberg_namespace_levels(
+        levels: &[String],
+        label: &str,
+    ) -> Result<Vec<String>, String> {
+        if levels.is_empty() {
+            return Err(format!(
+                "❌ **Invalid {label}**\n\nNamespace must contain at least one level."
+            ));
+        }
+        for level in levels {
+            Self::admin_iceberg_identifier_segment(level, label)?;
+        }
+        Ok(levels.to_vec())
+    }
+
+    /// Validate and format Iceberg REST pagination query parameters.
+    fn admin_iceberg_pagination_query(
+        page_token: Option<&str>,
+        page_size: Option<usize>,
+    ) -> Result<Vec<String>, String> {
+        let mut params = Vec::new();
+        if let Some(size) = page_size {
+            if size == 0 {
+                return Err(
+                    "❌ **Invalid page_size '0'**\n\npage_size must be a positive integer."
+                        .to_string(),
+                );
+            }
+            params.push(format!("pageSize={size}"));
+        }
+        if let Some(token) = page_token
+            && !token.is_empty()
+        {
+            params.push(format!("pageToken={}", urlencoding::encode(token)));
+        }
+        Ok(params)
+    }
+
+    #[tool(
+        description = "Admin: fetch the RustFS Iceberg REST Catalog configuration (defaults, overrides, supported endpoints, and admin discovery routes), optionally scoped to a warehouse. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_iceberg_get_config(
+        &self,
+        Parameters(req): Parameters<AdminIcebergGetConfigRequest>,
+    ) -> String {
+        let mut path = "/iceberg/v1/config".to_string();
+        if let Some(warehouse) = req.warehouse.as_deref() {
+            let encoded = match Self::admin_bucket_segment(warehouse) {
+                Ok(w) => w,
+                Err(refusal) => return refusal,
+            };
+            path.push_str("?warehouse=");
+            path.push_str(&encoded);
+        }
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error("Failed to fetch the Iceberg catalog configuration", e);
+            }
+        };
+        let mut fields = Vec::new();
+        if let Some(warehouse) = req.warehouse {
+            fields.push(("Warehouse", warehouse));
+        }
+        let endpoint_count = value
+            .get("endpoints")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        fields.push(("Endpoints", endpoint_count.to_string()));
+        Self::admin_json_answer("Iceberg catalog configuration retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: inspect an Iceberg warehouse (table bucket), including whether table-bucket mode is enabled, warehouse location, catalog URI, and credential vending metadata. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_iceberg_get_warehouse(
+        &self,
+        Parameters(req): Parameters<AdminIcebergWarehouseRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let path = format!("/iceberg/v1/buckets/{warehouse}");
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to get Iceberg warehouse '{}'", req.warehouse),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            (
+                "Enabled",
+                Self::admin_bool_word(&value, "enabled", "yes", "no"),
+            ),
+            (
+                "Catalog URI",
+                value
+                    .get("catalog-uri")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+        ];
+        Self::admin_json_answer("Iceberg warehouse retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: enable an existing S3 bucket as an Iceberg warehouse (table bucket) in the RustFS REST Catalog. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_iceberg_create_warehouse(
+        &self,
+        Parameters(req): Parameters<AdminIcebergWarehouseRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let path = format!("/iceberg/v1/buckets/{warehouse}");
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.put_empty(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to enable Iceberg warehouse '{}'", req.warehouse),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            (
+                "Enabled",
+                Self::admin_bool_word(&value, "enabled", "yes", "no"),
+            ),
+        ];
+        Self::admin_json_answer("Iceberg warehouse enabled!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: disable an Iceberg warehouse (table bucket), optionally cleaning up empty table-catalog metadata objects when cleanup is true. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_iceberg_delete_warehouse(
+        &self,
+        Parameters(req): Parameters<AdminIcebergDeleteWarehouseRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let mut path = format!("/iceberg/v1/buckets/{warehouse}");
+        if let Some(cleanup) = req.cleanup {
+            path.push_str(if cleanup {
+                "?cleanup=true"
+            } else {
+                "?cleanup=false"
+            });
+        }
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.delete_json(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to disable Iceberg warehouse '{}'", req.warehouse),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            (
+                "Cleanup",
+                req.cleanup
+                    .map(|c| if c { "yes" } else { "no" })
+                    .unwrap_or("no")
+                    .to_string(),
+            ),
+            (
+                "Enabled",
+                Self::admin_bool_word(&value, "enabled", "yes", "no"),
+            ),
+        ];
+        Self::admin_json_answer("Iceberg warehouse disabled!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: list Iceberg namespaces in a warehouse, optionally under a parent namespace and with pagination. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_iceberg_list_namespaces(
+        &self,
+        Parameters(req): Parameters<AdminIcebergListNamespacesRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let mut query_parts =
+            match Self::admin_iceberg_pagination_query(req.page_token.as_deref(), req.page_size) {
+                Ok(parts) => parts,
+                Err(refusal) => return refusal,
+            };
+        if let Some(parent) = req.parent.as_deref()
+            && !parent.is_empty()
+        {
+            let encoded_parent = match Self::admin_iceberg_namespace_segment(parent) {
+                Ok(p) => p,
+                Err(refusal) => return refusal,
+            };
+            query_parts.insert(0, format!("parent={encoded_parent}"));
+        }
+        let mut path = format!("/iceberg/v1/{warehouse}/namespaces");
+        if !query_parts.is_empty() {
+            path.push('?');
+            path.push_str(&query_parts.join("&"));
+        }
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to list Iceberg namespaces in warehouse '{}'",
+                        req.warehouse
+                    ),
+                    e,
+                );
+            }
+        };
+        let count = value
+            .get("namespaces")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let mut fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            ("Namespaces", count.to_string()),
+        ];
+        if let Some(next) = value.get("next-page-token").and_then(|v| v.as_str()) {
+            fields.push(("Next Page Token", next.to_string()));
+        }
+        Self::admin_json_answer("Iceberg namespaces listed!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: create a new Iceberg namespace (single or multi-level) in a warehouse with optional properties. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = false)
+    )]
+    pub async fn admin_iceberg_create_namespace(
+        &self,
+        Parameters(req): Parameters<AdminIcebergCreateNamespaceRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let namespace = match Self::admin_iceberg_namespace_levels(&req.namespace, "namespace") {
+            Ok(ns) => ns,
+            Err(refusal) => return refusal,
+        };
+        let mut body = serde_json::Map::new();
+        body.insert("namespace".to_string(), serde_json::json!(namespace));
+        if let Some(properties) = req.properties {
+            body.insert("properties".to_string(), serde_json::json!(properties));
+        }
+        let path = format!("/iceberg/v1/{warehouse}/namespaces");
+        let value = match self
+            .admin_post(&path, &serde_json::Value::Object(body))
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to create Iceberg namespace '{}' in warehouse '{}'",
+                        namespace.join("."),
+                        req.warehouse
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            ("Namespace", namespace.join(".")),
+        ];
+        Self::admin_json_answer("Iceberg namespace created!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: load an Iceberg namespace's metadata and properties. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_iceberg_get_namespace(
+        &self,
+        Parameters(req): Parameters<AdminIcebergNamespaceRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let namespace = match Self::admin_iceberg_namespace_segment(&req.namespace) {
+            Ok(ns) => ns,
+            Err(refusal) => return refusal,
+        };
+        let path = format!("/iceberg/v1/{warehouse}/namespaces/{namespace}");
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to get Iceberg namespace '{}' in warehouse '{}'",
+                        req.namespace, req.warehouse
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            ("Namespace", req.namespace.clone()),
+        ];
+        Self::admin_json_answer("Iceberg namespace retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: update and/or remove properties on an Iceberg namespace. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_iceberg_update_namespace_properties(
+        &self,
+        Parameters(req): Parameters<AdminIcebergUpdateNamespacePropertiesRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let namespace = match Self::admin_iceberg_namespace_segment(&req.namespace) {
+            Ok(ns) => ns,
+            Err(refusal) => return refusal,
+        };
+        let mut body = serde_json::Map::new();
+        if let Some(removals) = req.removals {
+            body.insert("removals".to_string(), serde_json::json!(removals));
+        }
+        if let Some(updates) = req.updates {
+            body.insert("updates".to_string(), serde_json::json!(updates));
+        }
+        let path = format!("/iceberg/v1/{warehouse}/namespaces/{namespace}/properties");
+        let value = match self
+            .admin_post(&path, &serde_json::Value::Object(body))
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to update properties of Iceberg namespace '{}' in warehouse '{}'",
+                        req.namespace, req.warehouse
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            ("Namespace", req.namespace.clone()),
+        ];
+        Self::admin_json_answer("Iceberg namespace properties updated!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: delete an empty Iceberg namespace from a warehouse. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true)
+    )]
+    pub async fn admin_iceberg_delete_namespace(
+        &self,
+        Parameters(req): Parameters<AdminIcebergNamespaceRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let namespace = match Self::admin_iceberg_namespace_segment(&req.namespace) {
+            Ok(ns) => ns,
+            Err(refusal) => return refusal,
+        };
+        let path = format!("/iceberg/v1/{warehouse}/namespaces/{namespace}");
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.delete_json(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to delete Iceberg namespace '{}' in warehouse '{}'",
+                        req.namespace, req.warehouse
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            ("Namespace", req.namespace.clone()),
+        ];
+        Self::admin_json_answer("Iceberg namespace deleted!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: list Iceberg tables in a namespace with optional pagination. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_iceberg_list_tables(
+        &self,
+        Parameters(req): Parameters<AdminIcebergListTablesRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let namespace = match Self::admin_iceberg_namespace_segment(&req.namespace) {
+            Ok(ns) => ns,
+            Err(refusal) => return refusal,
+        };
+        let query_parts =
+            match Self::admin_iceberg_pagination_query(req.page_token.as_deref(), req.page_size) {
+                Ok(parts) => parts,
+                Err(refusal) => return refusal,
+            };
+        let mut path = format!("/iceberg/v1/{warehouse}/namespaces/{namespace}/tables");
+        if !query_parts.is_empty() {
+            path.push('?');
+            path.push_str(&query_parts.join("&"));
+        }
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to list Iceberg tables in '{}.{}'",
+                        req.warehouse, req.namespace
+                    ),
+                    e,
+                );
+            }
+        };
+        let count = value
+            .get("identifiers")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let mut fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            ("Namespace", req.namespace.clone()),
+            ("Tables", count.to_string()),
+        ];
+        if let Some(next) = value.get("next-page-token").and_then(|v| v.as_str()) {
+            fields.push(("Next Page Token", next.to_string()));
+        }
+        Self::admin_json_answer("Iceberg tables listed!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: create an Iceberg table in a namespace with the given schema and optional location, partition spec, write order, stage-create flag, and properties. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = false)
+    )]
+    pub async fn admin_iceberg_create_table(
+        &self,
+        Parameters(req): Parameters<AdminIcebergCreateTableRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let namespace = match Self::admin_iceberg_namespace_segment(&req.namespace) {
+            Ok(ns) => ns,
+            Err(refusal) => return refusal,
+        };
+        if let Err(refusal) = Self::admin_iceberg_identifier_segment(&req.name, "table name") {
+            return refusal;
+        }
+        let mut body = serde_json::Map::new();
+        body.insert("name".to_string(), serde_json::json!(req.name));
+        body.insert("schema".to_string(), req.schema);
+        if let Some(location) = req.location {
+            body.insert("location".to_string(), serde_json::json!(location));
+        }
+        if let Some(partition_spec) = req.partition_spec {
+            body.insert("partition-spec".to_string(), partition_spec);
+        }
+        if let Some(write_order) = req.write_order {
+            body.insert("write-order".to_string(), write_order);
+        }
+        if let Some(stage_create) = req.stage_create {
+            body.insert("stage-create".to_string(), serde_json::json!(stage_create));
+        }
+        if let Some(properties) = req.properties {
+            body.insert("properties".to_string(), serde_json::json!(properties));
+        }
+        let path = format!("/iceberg/v1/{warehouse}/namespaces/{namespace}/tables");
+        let value = match self
+            .admin_post(&path, &serde_json::Value::Object(body))
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to create Iceberg table '{}.{}.{}'",
+                        req.warehouse, req.namespace, req.name
+                    ),
+                    e,
+                );
+            }
+        };
+        let mut fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            ("Namespace", req.namespace.clone()),
+            ("Table", req.name.clone()),
+        ];
+        if let Some(loc) = value.get("metadata-location").and_then(|v| v.as_str()) {
+            fields.push(("Metadata Location", loc.to_string()));
+        }
+        Self::admin_json_answer("Iceberg table created!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: load an Iceberg table's metadata, config, and storage credentials; optionally filter snapshots with snapshots='all' or 'refs'. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_iceberg_get_table(
+        &self,
+        Parameters(req): Parameters<AdminIcebergGetTableRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let namespace = match Self::admin_iceberg_namespace_segment(&req.namespace) {
+            Ok(ns) => ns,
+            Err(refusal) => return refusal,
+        };
+        let table = match Self::admin_iceberg_identifier_segment(&req.table, "table name") {
+            Ok(t) => t,
+            Err(refusal) => return refusal,
+        };
+        let mut path = format!("/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}");
+        if let Some(snapshots) = req.snapshots.as_deref() {
+            if snapshots != "all" && snapshots != "refs" {
+                return format!(
+                    "❌ **Invalid snapshots filter '{snapshots}'**\n\n\
+                     The snapshots parameter must be 'all' or 'refs'."
+                );
+            }
+            path.push_str("?snapshots=");
+            path.push_str(snapshots);
+        }
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to load Iceberg table '{}.{}.{}'",
+                        req.warehouse, req.namespace, req.table
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            ("Namespace", req.namespace.clone()),
+            ("Table", req.table.clone()),
+            (
+                "Metadata Location",
+                value
+                    .get("metadata-location")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+        ];
+        Self::admin_json_answer("Iceberg table retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: commit atomic metadata updates (requirements and updates) or a legacy metadata-location pointer update to an Iceberg table. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true)
+    )]
+    pub async fn admin_iceberg_commit_table(
+        &self,
+        Parameters(req): Parameters<AdminIcebergCommitTableRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let namespace = match Self::admin_iceberg_namespace_segment(&req.namespace) {
+            Ok(ns) => ns,
+            Err(refusal) => return refusal,
+        };
+        let table = match Self::admin_iceberg_identifier_segment(&req.table, "table name") {
+            Ok(t) => t,
+            Err(refusal) => return refusal,
+        };
+        let mut body = serde_json::Map::new();
+        if let Some(new_metadata_location) = req.new_metadata_location {
+            if req
+                .requirements
+                .as_ref()
+                .is_some_and(|items| !items.is_empty())
+                || req.updates.as_ref().is_some_and(|items| !items.is_empty())
+            {
+                return "❌ **Invalid Iceberg table commit**\n\n\
+                        'new_metadata_location' cannot be combined with non-empty 'requirements' or 'updates'."
+                    .to_string();
+            }
+            body.insert(
+                "new-metadata-location".to_string(),
+                serde_json::json!(new_metadata_location),
+            );
+        } else {
+            body.insert(
+                "requirements".to_string(),
+                serde_json::Value::Array(req.requirements.unwrap_or_default()),
+            );
+            body.insert(
+                "updates".to_string(),
+                serde_json::Value::Array(req.updates.unwrap_or_default()),
+            );
+        }
+        if let Some(commit_id) = req.commit_id {
+            body.insert("commit-id".to_string(), serde_json::json!(commit_id));
+        }
+        if let Some(idempotency_key) = req.idempotency_key {
+            body.insert(
+                "idempotency-key".to_string(),
+                serde_json::json!(idempotency_key),
+            );
+        }
+        if let Some(operation) = req.operation {
+            body.insert("operation".to_string(), serde_json::json!(operation));
+        }
+        if let Some(expected_version_token) = req.expected_version_token {
+            body.insert(
+                "expected-version-token".to_string(),
+                serde_json::json!(expected_version_token),
+            );
+        }
+        if let Some(expected_metadata_location) = req.expected_metadata_location {
+            body.insert(
+                "expected-metadata-location".to_string(),
+                serde_json::json!(expected_metadata_location),
+            );
+        }
+        if let Some(writer) = req.writer {
+            body.insert("writer".to_string(), serde_json::json!(writer));
+        }
+        let path = format!("/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}");
+        let value = match self
+            .admin_post(&path, &serde_json::Value::Object(body))
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to commit Iceberg table '{}.{}.{}'",
+                        req.warehouse, req.namespace, req.table
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            ("Namespace", req.namespace.clone()),
+            ("Table", req.table.clone()),
+            (
+                "Metadata Location",
+                value
+                    .get("metadata-location")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Version Token",
+                value
+                    .get("version-token")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+        ];
+        Self::admin_json_answer("Iceberg table committed!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: drop an Iceberg table from a namespace. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true)
+    )]
+    pub async fn admin_iceberg_delete_table(
+        &self,
+        Parameters(req): Parameters<AdminIcebergDeleteTableRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let namespace = match Self::admin_iceberg_namespace_segment(&req.namespace) {
+            Ok(ns) => ns,
+            Err(refusal) => return refusal,
+        };
+        let table = match Self::admin_iceberg_identifier_segment(&req.table, "table name") {
+            Ok(t) => t,
+            Err(refusal) => return refusal,
+        };
+        let mut path = format!("/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}");
+        if let Some(purge) = req.purge_requested {
+            path.push_str(if purge {
+                "?purgeRequested=true"
+            } else {
+                "?purgeRequested=false"
+            });
+        }
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.delete_json(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to delete Iceberg table '{}.{}.{}'",
+                        req.warehouse, req.namespace, req.table
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            ("Namespace", req.namespace.clone()),
+            ("Table", req.table.clone()),
+        ];
+        Self::admin_json_answer("Iceberg table deleted!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: rename or move an Iceberg table to another name or namespace within the same warehouse. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true)
+    )]
+    pub async fn admin_iceberg_rename_table(
+        &self,
+        Parameters(req): Parameters<AdminIcebergRenameTableRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let source_ns =
+            match Self::admin_iceberg_namespace_levels(&req.source_namespace, "source namespace") {
+                Ok(ns) => ns,
+                Err(refusal) => return refusal,
+            };
+        let dest_ns = match Self::admin_iceberg_namespace_levels(
+            &req.destination_namespace,
+            "destination namespace",
+        ) {
+            Ok(ns) => ns,
+            Err(refusal) => return refusal,
+        };
+        if let Err(refusal) =
+            Self::admin_iceberg_identifier_segment(&req.source_table, "source table")
+        {
+            return refusal;
+        }
+        if let Err(refusal) =
+            Self::admin_iceberg_identifier_segment(&req.destination_table, "destination table")
+        {
+            return refusal;
+        }
+        let body = serde_json::json!({
+            "source": {
+                "namespace": source_ns,
+                "name": req.source_table,
+            },
+            "destination": {
+                "namespace": dest_ns,
+                "name": req.destination_table,
+            },
+        });
+        let path = format!("/iceberg/v1/{warehouse}/tables/rename");
+        let value = match self.admin_post(&path, &body).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to rename Iceberg table '{}.{}' to '{}.{}' in warehouse '{}'",
+                        source_ns.join("."),
+                        req.source_table,
+                        dest_ns.join("."),
+                        req.destination_table,
+                        req.warehouse
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            (
+                "Source",
+                format!("{}.{}", source_ns.join("."), req.source_table),
+            ),
+            (
+                "Destination",
+                format!("{}.{}", dest_ns.join("."), req.destination_table),
+            ),
+        ];
+        Self::admin_json_answer("Iceberg table renamed!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: register an existing Iceberg table metadata file into a namespace. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true)
+    )]
+    pub async fn admin_iceberg_register_table(
+        &self,
+        Parameters(req): Parameters<AdminIcebergRegisterTableRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let namespace = match Self::admin_iceberg_namespace_segment(&req.namespace) {
+            Ok(ns) => ns,
+            Err(refusal) => return refusal,
+        };
+        if let Err(refusal) = Self::admin_iceberg_identifier_segment(&req.name, "table name") {
+            return refusal;
+        }
+        if req.metadata_location.trim().is_empty() {
+            return "❌ **Invalid metadata_location ''**\n\nmetadata_location must not be empty."
+                .to_string();
+        }
+        let mut body = serde_json::Map::new();
+        body.insert("name".to_string(), serde_json::json!(req.name));
+        body.insert(
+            "metadata-location".to_string(),
+            serde_json::json!(req.metadata_location),
+        );
+        if let Some(overwrite) = req.overwrite {
+            body.insert("overwrite".to_string(), serde_json::json!(overwrite));
+        }
+        let path = format!("/iceberg/v1/{warehouse}/namespaces/{namespace}/register");
+        let value = match self
+            .admin_post(&path, &serde_json::Value::Object(body))
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to register Iceberg table '{}.{}.{}'",
+                        req.warehouse, req.namespace, req.name
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            ("Namespace", req.namespace.clone()),
+            ("Table", req.name.clone()),
+            ("Metadata Location", req.metadata_location.clone()),
+        ];
+        Self::admin_json_answer("Iceberg table registered!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: list Iceberg views in a namespace with optional pagination. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_iceberg_list_views(
+        &self,
+        Parameters(req): Parameters<AdminIcebergListViewsRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let namespace = match Self::admin_iceberg_namespace_segment(&req.namespace) {
+            Ok(ns) => ns,
+            Err(refusal) => return refusal,
+        };
+        let query_parts =
+            match Self::admin_iceberg_pagination_query(req.page_token.as_deref(), req.page_size) {
+                Ok(parts) => parts,
+                Err(refusal) => return refusal,
+            };
+        let mut path = format!("/iceberg/v1/{warehouse}/namespaces/{namespace}/views");
+        if !query_parts.is_empty() {
+            path.push('?');
+            path.push_str(&query_parts.join("&"));
+        }
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to list Iceberg views in '{}.{}'",
+                        req.warehouse, req.namespace
+                    ),
+                    e,
+                );
+            }
+        };
+        let count = value
+            .get("identifiers")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let mut fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            ("Namespace", req.namespace.clone()),
+            ("Views", count.to_string()),
+        ];
+        if let Some(next) = value.get("next-page-token").and_then(|v| v.as_str()) {
+            fields.push(("Next Page Token", next.to_string()));
+        }
+        Self::admin_json_answer("Iceberg views listed!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: create an Iceberg view in a namespace with the given schema, initial view-version, and optional location and properties. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = false)
+    )]
+    pub async fn admin_iceberg_create_view(
+        &self,
+        Parameters(req): Parameters<AdminIcebergCreateViewRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let namespace = match Self::admin_iceberg_namespace_segment(&req.namespace) {
+            Ok(ns) => ns,
+            Err(refusal) => return refusal,
+        };
+        if let Err(refusal) = Self::admin_iceberg_identifier_segment(&req.name, "view name") {
+            return refusal;
+        }
+        let mut body = serde_json::Map::new();
+        body.insert("name".to_string(), serde_json::json!(req.name));
+        body.insert("schema".to_string(), req.schema);
+        body.insert("view-version".to_string(), req.view_version);
+        if let Some(location) = req.location {
+            body.insert("location".to_string(), serde_json::json!(location));
+        }
+        if let Some(properties) = req.properties {
+            body.insert("properties".to_string(), serde_json::json!(properties));
+        }
+        let path = format!("/iceberg/v1/{warehouse}/namespaces/{namespace}/views");
+        let value = match self
+            .admin_post(&path, &serde_json::Value::Object(body))
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to create Iceberg view '{}.{}.{}'",
+                        req.warehouse, req.namespace, req.name
+                    ),
+                    e,
+                );
+            }
+        };
+        let mut fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            ("Namespace", req.namespace.clone()),
+            ("View", req.name.clone()),
+        ];
+        if let Some(loc) = value.get("metadata-location").and_then(|v| v.as_str()) {
+            fields.push(("Metadata Location", loc.to_string()));
+        }
+        Self::admin_json_answer("Iceberg view created!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: load an Iceberg view's metadata and config. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_iceberg_get_view(
+        &self,
+        Parameters(req): Parameters<AdminIcebergViewRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let namespace = match Self::admin_iceberg_namespace_segment(&req.namespace) {
+            Ok(ns) => ns,
+            Err(refusal) => return refusal,
+        };
+        let view = match Self::admin_iceberg_identifier_segment(&req.view, "view name") {
+            Ok(v) => v,
+            Err(refusal) => return refusal,
+        };
+        let path = format!("/iceberg/v1/{warehouse}/namespaces/{namespace}/views/{view}");
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to load Iceberg view '{}.{}.{}'",
+                        req.warehouse, req.namespace, req.view
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            ("Namespace", req.namespace.clone()),
+            ("View", req.view.clone()),
+            (
+                "Metadata Location",
+                value
+                    .get("metadata-location")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+        ];
+        Self::admin_json_answer("Iceberg view retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: drop an Iceberg view from a namespace. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true)
+    )]
+    pub async fn admin_iceberg_delete_view(
+        &self,
+        Parameters(req): Parameters<AdminIcebergViewRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let namespace = match Self::admin_iceberg_namespace_segment(&req.namespace) {
+            Ok(ns) => ns,
+            Err(refusal) => return refusal,
+        };
+        let view = match Self::admin_iceberg_identifier_segment(&req.view, "view name") {
+            Ok(v) => v,
+            Err(refusal) => return refusal,
+        };
+        let path = format!("/iceberg/v1/{warehouse}/namespaces/{namespace}/views/{view}");
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.delete_json(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to delete Iceberg view '{}.{}.{}'",
+                        req.warehouse, req.namespace, req.view
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            ("Namespace", req.namespace.clone()),
+            ("View", req.view.clone()),
+        ];
+        Self::admin_json_answer("Iceberg view deleted!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: list all branches and tags (snapshot references) of an Iceberg table. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_iceberg_list_table_refs(
+        &self,
+        Parameters(req): Parameters<AdminIcebergTableRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let namespace = match Self::admin_iceberg_namespace_segment(&req.namespace) {
+            Ok(ns) => ns,
+            Err(refusal) => return refusal,
+        };
+        let table = match Self::admin_iceberg_identifier_segment(&req.table, "table name") {
+            Ok(t) => t,
+            Err(refusal) => return refusal,
+        };
+        let path = format!("/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/refs");
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to list refs for Iceberg table '{}.{}.{}'",
+                        req.warehouse, req.namespace, req.table
+                    ),
+                    e,
+                );
+            }
+        };
+        let ref_count = value
+            .get("refs")
+            .and_then(|v| v.as_object())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            ("Namespace", req.namespace.clone()),
+            ("Table", req.table.clone()),
+            ("Refs", ref_count.to_string()),
+        ];
+        Self::admin_json_answer("Iceberg table refs listed!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: create or update a branch or tag reference on an Iceberg table pointing to a snapshot ID. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_iceberg_put_table_ref(
+        &self,
+        Parameters(req): Parameters<AdminIcebergPutTableRefRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let namespace = match Self::admin_iceberg_namespace_segment(&req.namespace) {
+            Ok(ns) => ns,
+            Err(refusal) => return refusal,
+        };
+        let table = match Self::admin_iceberg_identifier_segment(&req.table, "table name") {
+            Ok(t) => t,
+            Err(refusal) => return refusal,
+        };
+        let ref_name = match Self::admin_iceberg_identifier_segment(&req.ref_name, "ref name") {
+            Ok(r) => r,
+            Err(refusal) => return refusal,
+        };
+        if req.ref_type != "branch" && req.ref_type != "tag" {
+            return format!(
+                "❌ **Invalid ref_type '{}'**\n\nref_type must be 'branch' or 'tag'.",
+                req.ref_type
+            );
+        }
+        let mut body = serde_json::Map::new();
+        body.insert(
+            "snapshot-id".to_string(),
+            serde_json::json!(req.snapshot_id),
+        );
+        body.insert("type".to_string(), serde_json::json!(req.ref_type));
+        if let Some(expected_snapshot_id) = req.expected_snapshot_id {
+            body.insert("expected-snapshot-id".to_string(), expected_snapshot_id);
+        }
+        if let Some(min_snapshots_to_keep) = req.min_snapshots_to_keep {
+            body.insert(
+                "min-snapshots-to-keep".to_string(),
+                serde_json::json!(min_snapshots_to_keep),
+            );
+        }
+        if let Some(max_snapshot_age_ms) = req.max_snapshot_age_ms {
+            body.insert(
+                "max-snapshot-age-ms".to_string(),
+                serde_json::json!(max_snapshot_age_ms),
+            );
+        }
+        if let Some(max_ref_age_ms) = req.max_ref_age_ms {
+            body.insert(
+                "max-ref-age-ms".to_string(),
+                serde_json::json!(max_ref_age_ms),
+            );
+        }
+        if let Some(commit_id) = req.commit_id {
+            body.insert("commit-id".to_string(), serde_json::json!(commit_id));
+        }
+        if let Some(idempotency_key) = req.idempotency_key {
+            body.insert(
+                "idempotency-key".to_string(),
+                serde_json::json!(idempotency_key),
+            );
+        }
+        if let Some(writer) = req.writer {
+            body.insert("writer".to_string(), serde_json::json!(writer));
+        }
+        let path = format!(
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/refs/{ref_name}"
+        );
+        let value = match self
+            .admin_put(&path, &serde_json::Value::Object(body))
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to put ref '{}' on Iceberg table '{}.{}.{}'",
+                        req.ref_name, req.warehouse, req.namespace, req.table
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            ("Namespace", req.namespace.clone()),
+            ("Table", req.table.clone()),
+            ("Ref", req.ref_name.clone()),
+            ("Type", req.ref_type.clone()),
+            ("Snapshot ID", req.snapshot_id.to_string()),
+        ];
+        Self::admin_json_answer("Iceberg table ref updated!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: delete a branch or tag reference from an Iceberg table. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true)
+    )]
+    pub async fn admin_iceberg_delete_table_ref(
+        &self,
+        Parameters(req): Parameters<AdminIcebergDeleteTableRefRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let namespace = match Self::admin_iceberg_namespace_segment(&req.namespace) {
+            Ok(ns) => ns,
+            Err(refusal) => return refusal,
+        };
+        let table = match Self::admin_iceberg_identifier_segment(&req.table, "table name") {
+            Ok(t) => t,
+            Err(refusal) => return refusal,
+        };
+        let ref_name = match Self::admin_iceberg_identifier_segment(&req.ref_name, "ref name") {
+            Ok(r) => r,
+            Err(refusal) => return refusal,
+        };
+        let mut body = serde_json::Map::new();
+        if let Some(expected_snapshot_id) = req.expected_snapshot_id {
+            body.insert("expected-snapshot-id".to_string(), expected_snapshot_id);
+        }
+        if let Some(force) = req.force {
+            body.insert("force".to_string(), serde_json::json!(force));
+        }
+        if let Some(commit_id) = req.commit_id {
+            body.insert("commit-id".to_string(), serde_json::json!(commit_id));
+        }
+        if let Some(idempotency_key) = req.idempotency_key {
+            body.insert(
+                "idempotency-key".to_string(),
+                serde_json::json!(idempotency_key),
+            );
+        }
+        if let Some(writer) = req.writer {
+            body.insert("writer".to_string(), serde_json::json!(writer));
+        }
+        let path = format!(
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/refs/{ref_name}"
+        );
+        let value = if body.is_empty() {
+            let admin = match self.admin() {
+                Ok(admin) => admin,
+                Err(e) => return Self::admin_error("The admin API is not available", e),
+            };
+            match admin.delete_json(&path).await {
+                Ok(v) => v,
+                Err(e) => {
+                    return Self::admin_error(
+                        &format!(
+                            "Failed to delete ref '{}' on Iceberg table '{}.{}.{}'",
+                            req.ref_name, req.warehouse, req.namespace, req.table
+                        ),
+                        e,
+                    );
+                }
+            }
+        } else {
+            match self
+                .admin_delete_with_body(&path, &serde_json::Value::Object(body))
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    return Self::admin_error(
+                        &format!(
+                            "Failed to delete ref '{}' on Iceberg table '{}.{}.{}'",
+                            req.ref_name, req.warehouse, req.namespace, req.table
+                        ),
+                        e,
+                    );
+                }
+            }
+        };
+        let fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            ("Namespace", req.namespace.clone()),
+            ("Table", req.table.clone()),
+            ("Ref", req.ref_name.clone()),
+        ];
+        Self::admin_json_answer("Iceberg table ref deleted!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: read the current metadata-location, version-token, generation, and warehouse-location of an Iceberg table. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_iceberg_get_table_metadata_location(
+        &self,
+        Parameters(req): Parameters<AdminIcebergTableRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let namespace = match Self::admin_iceberg_namespace_segment(&req.namespace) {
+            Ok(ns) => ns,
+            Err(refusal) => return refusal,
+        };
+        let table = match Self::admin_iceberg_identifier_segment(&req.table, "table name") {
+            Ok(t) => t,
+            Err(refusal) => return refusal,
+        };
+        let path = format!(
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/metadata-location"
+        );
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to get metadata location for Iceberg table '{}.{}.{}'",
+                        req.warehouse, req.namespace, req.table
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            ("Namespace", req.namespace.clone()),
+            ("Table", req.table.clone()),
+            (
+                "Metadata Location",
+                value
+                    .get("metadata-location")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Version Token",
+                value
+                    .get("version-token")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            ("Generation", Self::admin_number(&value, "generation", "?")),
+        ];
+        Self::admin_json_answer("Iceberg table metadata location retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: inspect the maintenance configuration (snapshot expiration, compaction, metadata cleanup) of an Iceberg table. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_iceberg_get_table_maintenance_config(
+        &self,
+        Parameters(req): Parameters<AdminIcebergTableRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let namespace = match Self::admin_iceberg_namespace_segment(&req.namespace) {
+            Ok(ns) => ns,
+            Err(refusal) => return refusal,
+        };
+        let table = match Self::admin_iceberg_identifier_segment(&req.table, "table name") {
+            Ok(t) => t,
+            Err(refusal) => return refusal,
+        };
+        let path = format!(
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/config"
+        );
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to get maintenance config for Iceberg table '{}.{}.{}'",
+                        req.warehouse, req.namespace, req.table
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            ("Namespace", req.namespace.clone()),
+            ("Table", req.table.clone()),
+        ];
+        Self::admin_json_answer(
+            "Iceberg table maintenance config retrieved!",
+            fields,
+            &value,
+        )
+    }
+
+    #[tool(
+        description = "Admin: replace the maintenance configuration of an Iceberg table. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_iceberg_put_table_maintenance_config(
+        &self,
+        Parameters(req): Parameters<AdminIcebergPutTableMaintenanceConfigRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let namespace = match Self::admin_iceberg_namespace_segment(&req.namespace) {
+            Ok(ns) => ns,
+            Err(refusal) => return refusal,
+        };
+        let table = match Self::admin_iceberg_identifier_segment(&req.table, "table name") {
+            Ok(t) => t,
+            Err(refusal) => return refusal,
+        };
+        let body = serde_json::Value::Object(
+            req.config
+                .into_iter()
+                .collect::<serde_json::Map<String, serde_json::Value>>(),
+        );
+        let path = format!(
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/config"
+        );
+        let value = match self.admin_put(&path, &body).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to update maintenance config for Iceberg table '{}.{}.{}'",
+                        req.warehouse, req.namespace, req.table
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            ("Namespace", req.namespace.clone()),
+            ("Table", req.table.clone()),
+        ];
+        Self::admin_json_answer("Iceberg table maintenance config updated!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: run catalog diagnostics for an Iceberg table (metadata consistency, orphan metadata files, and commit health). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_iceberg_get_table_diagnostics(
+        &self,
+        Parameters(req): Parameters<AdminIcebergTableRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let namespace = match Self::admin_iceberg_namespace_segment(&req.namespace) {
+            Ok(ns) => ns,
+            Err(refusal) => return refusal,
+        };
+        let table = match Self::admin_iceberg_identifier_segment(&req.table, "table name") {
+            Ok(t) => t,
+            Err(refusal) => return refusal,
+        };
+        let path = format!(
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/diagnostics"
+        );
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to get diagnostics for Iceberg table '{}.{}.{}'",
+                        req.warehouse, req.namespace, req.table
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            ("Namespace", req.namespace.clone()),
+            ("Table", req.table.clone()),
+        ];
+        Self::admin_json_answer("Iceberg table diagnostics retrieved!", fields, &value)
+    }
+
     /// POST one `{key_id}` body to a key-state route and render the common
     /// `{success, message, key_id, key_metadata}` answer: cancel-deletion,
     /// enable, disable, and rotate differ only in their route and wording.
@@ -21178,7 +22759,7 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 315);
+        assert_eq!(router.list_all().len(), 342);
 
         // The credential-minting tools are not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
@@ -30587,6 +32168,679 @@ mod tests {
             endpoint.requests().len(),
             3,
             "no invalid requests were sent"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_admin_iceberg_config_and_warehouse_tools() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            let path = request.target.split('?').next().unwrap_or("");
+            match (request.method.as_str(), path) {
+                ("GET", "/iceberg/v1/config") => Answer::ok(
+                    r#"{"defaults":{"warehouse":"default","prefix":"lakehouse"},"overrides":{"namespace-separator":"%1F"},"endpoints":["GET /v1/{prefix}/namespaces"]}"#,
+                ),
+                ("GET", "/iceberg/v1/buckets/lakehouse") => Answer::ok(
+                    r#"{"table-bucket":"lakehouse","enabled":true,"catalog-type":"iceberg-rest","catalog-uri":"/iceberg/v1/lakehouse"}"#,
+                ),
+                ("PUT", "/iceberg/v1/buckets/lakehouse") => Answer::ok(
+                    r#"{"table-bucket":"lakehouse","enabled":true,"catalog-type":"iceberg-rest"}"#,
+                ),
+                ("DELETE", "/iceberg/v1/buckets/lakehouse") => Answer::ok(
+                    r#"{"table-bucket":"lakehouse","enabled":false,"catalog-type":"iceberg-rest"}"#,
+                ),
+                _ => Answer::with_headers(404, "unexpected route", []),
+            }
+        });
+        let server = admin_server(&endpoint).await;
+
+        let cfg = server
+            .admin_iceberg_get_config(Parameters(AdminIcebergGetConfigRequest { warehouse: None }))
+            .await;
+        assert!(
+            cfg.contains("Iceberg catalog configuration retrieved!"),
+            "{cfg}"
+        );
+        assert!(cfg.contains("**Endpoints:** 1"), "{cfg}");
+
+        let cfg_wh = server
+            .admin_iceberg_get_config(Parameters(AdminIcebergGetConfigRequest {
+                warehouse: Some("lakehouse".into()),
+            }))
+            .await;
+        assert!(cfg_wh.contains("**Warehouse:** lakehouse"), "{cfg_wh}");
+
+        let wh = server
+            .admin_iceberg_get_warehouse(Parameters(AdminIcebergWarehouseRequest {
+                warehouse: "lakehouse".into(),
+            }))
+            .await;
+        assert!(wh.contains("Iceberg warehouse retrieved!"), "{wh}");
+        assert!(wh.contains("**Enabled:** yes"), "{wh}");
+
+        let created = server
+            .admin_iceberg_create_warehouse(Parameters(AdminIcebergWarehouseRequest {
+                warehouse: "lakehouse".into(),
+            }))
+            .await;
+        assert!(created.contains("Iceberg warehouse enabled!"), "{created}");
+
+        let deleted = server
+            .admin_iceberg_delete_warehouse(Parameters(AdminIcebergDeleteWarehouseRequest {
+                warehouse: "lakehouse".into(),
+                cleanup: Some(true),
+            }))
+            .await;
+        assert!(deleted.contains("Iceberg warehouse disabled!"), "{deleted}");
+        assert!(deleted.contains("**Cleanup:** yes"), "{deleted}");
+
+        let reqs = endpoint.requests();
+        assert_eq!(reqs.len(), 5);
+        assert_eq!(reqs[0].target, "/iceberg/v1/config");
+        assert!(reqs[0].query("warehouse").is_none());
+        assert_eq!(reqs[1].target, "/iceberg/v1/config?warehouse=lakehouse");
+        assert_eq!(reqs[1].query("warehouse"), Some("lakehouse"));
+        assert_eq!(reqs[2].method, "GET");
+        assert_eq!(reqs[2].target, "/iceberg/v1/buckets/lakehouse");
+        assert_eq!(reqs[3].method, "PUT");
+        assert!(reqs[3].body.is_empty());
+        assert_eq!(reqs[4].method, "DELETE");
+        assert_eq!(reqs[4].query("cleanup"), Some("true"));
+    }
+
+    #[tokio::test]
+    async fn test_admin_iceberg_namespace_tools() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            let path = request.target.split('?').next().unwrap_or("");
+            match (request.method.as_str(), path) {
+                ("GET", "/iceberg/v1/lakehouse/namespaces") => Answer::ok(
+                    r#"{"namespaces":[["analytics","daily"]],"next-page-token":"tok-2"}"#,
+                ),
+                ("POST", "/iceberg/v1/lakehouse/namespaces") => Answer::ok(
+                    r#"{"namespace":["analytics","daily"],"properties":{"owner":"data"}}"#,
+                ),
+                ("GET", "/iceberg/v1/lakehouse/namespaces/analytics%1Fdaily") => Answer::ok(
+                    r#"{"namespace":["analytics","daily"],"properties":{"owner":"data"}}"#,
+                ),
+                ("POST", "/iceberg/v1/lakehouse/namespaces/analytics%1Fdaily/properties") => {
+                    Answer::ok(r#"{"updated":["env"],"removed":["old"],"missing":[]}"#)
+                }
+                ("DELETE", "/iceberg/v1/lakehouse/namespaces/analytics%1Fdaily") => {
+                    Answer::with_headers(204, "", [])
+                }
+                _ => Answer::with_headers(404, "unexpected route", []),
+            }
+        });
+        let server = admin_server(&endpoint).await;
+
+        let listed = server
+            .admin_iceberg_list_namespaces(Parameters(AdminIcebergListNamespacesRequest {
+                warehouse: "lakehouse".into(),
+                parent: Some("analytics.sub".into()),
+                page_token: Some("tok-1".into()),
+                page_size: Some(25),
+            }))
+            .await;
+        assert!(listed.contains("Iceberg namespaces listed!"), "{listed}");
+        assert!(listed.contains("**Namespaces:** 1"), "{listed}");
+        assert!(listed.contains("**Next Page Token:** tok-2"), "{listed}");
+
+        let created = server
+            .admin_iceberg_create_namespace(Parameters(AdminIcebergCreateNamespaceRequest {
+                warehouse: "lakehouse".into(),
+                namespace: vec!["analytics".into(), "daily".into()],
+                properties: Some(std::collections::BTreeMap::from([(
+                    "owner".into(),
+                    "data".into(),
+                )])),
+            }))
+            .await;
+        assert!(created.contains("Iceberg namespace created!"), "{created}");
+
+        let got = server
+            .admin_iceberg_get_namespace(Parameters(AdminIcebergNamespaceRequest {
+                warehouse: "lakehouse".into(),
+                namespace: "analytics.daily".into(),
+            }))
+            .await;
+        assert!(got.contains("Iceberg namespace retrieved!"), "{got}");
+
+        let updated = server
+            .admin_iceberg_update_namespace_properties(Parameters(
+                AdminIcebergUpdateNamespacePropertiesRequest {
+                    warehouse: "lakehouse".into(),
+                    namespace: "analytics\u{1f}daily".into(),
+                    removals: Some(vec!["old".into()]),
+                    updates: Some(std::collections::BTreeMap::from([(
+                        "env".into(),
+                        "prod".into(),
+                    )])),
+                },
+            ))
+            .await;
+        assert!(
+            updated.contains("Iceberg namespace properties updated!"),
+            "{updated}"
+        );
+
+        let deleted = server
+            .admin_iceberg_delete_namespace(Parameters(AdminIcebergNamespaceRequest {
+                warehouse: "lakehouse".into(),
+                namespace: "analytics.daily".into(),
+            }))
+            .await;
+        assert!(deleted.contains("Iceberg namespace deleted!"), "{deleted}");
+
+        let reqs = endpoint.requests();
+        assert_eq!(reqs.len(), 5);
+        assert_eq!(reqs[0].query("parent"), Some("analytics\u{1f}sub"));
+        assert_eq!(reqs[0].query("pageSize"), Some("25"));
+        assert_eq!(reqs[0].query("pageToken"), Some("tok-1"));
+        let create_body: serde_json::Value = serde_json::from_slice(&reqs[1].body).unwrap();
+        assert_eq!(
+            create_body["namespace"],
+            serde_json::json!(["analytics", "daily"])
+        );
+        assert_eq!(create_body["properties"]["owner"], "data");
+        assert_eq!(
+            reqs[2].target,
+            "/iceberg/v1/lakehouse/namespaces/analytics%1Fdaily"
+        );
+        let update_body: serde_json::Value = serde_json::from_slice(&reqs[3].body).unwrap();
+        assert_eq!(update_body["removals"], serde_json::json!(["old"]));
+        assert_eq!(update_body["updates"]["env"], "prod");
+        assert_eq!(reqs[4].method, "DELETE");
+    }
+
+    #[tokio::test]
+    async fn test_admin_iceberg_table_and_view_tools() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            let path = request.target.split('?').next().unwrap_or("");
+            match (request.method.as_str(), path) {
+                ("GET", "/iceberg/v1/lakehouse/namespaces/analytics/tables") => Answer::ok(
+                    r#"{"identifiers":[{"namespace":["analytics"],"name":"events"}],"next-page-token":null}"#,
+                ),
+                ("POST", "/iceberg/v1/lakehouse/namespaces/analytics/tables") => Answer::ok(
+                    r#"{"metadata-location":"s3://lakehouse/events/metadata/v1.json","metadata":{},"config":{},"storage-credentials":[]}"#,
+                ),
+                ("GET", "/iceberg/v1/lakehouse/namespaces/analytics/tables/events") => Answer::ok(
+                    r#"{"metadata-location":"s3://lakehouse/events/metadata/v1.json","metadata":{},"config":{},"storage-credentials":[]}"#,
+                ),
+                ("POST", "/iceberg/v1/lakehouse/namespaces/analytics/tables/events") => Answer::ok(
+                    r#"{"metadata-location":"s3://lakehouse/events/metadata/v2.json","metadata":{},"version-token":"vt-2","generation":2,"commit-id":"c-1"}"#,
+                ),
+                ("DELETE", "/iceberg/v1/lakehouse/namespaces/analytics/tables/events") => {
+                    Answer::with_headers(204, "", [])
+                }
+                ("POST", "/iceberg/v1/lakehouse/tables/rename") => {
+                    Answer::with_headers(204, "", [])
+                }
+                ("POST", "/iceberg/v1/lakehouse/namespaces/analytics/register") => Answer::ok(
+                    r#"{"metadata-location":"s3://lakehouse/ext/v1.json","metadata":{},"config":{},"storage-credentials":[]}"#,
+                ),
+                ("GET", "/iceberg/v1/lakehouse/namespaces/analytics/views") => Answer::ok(
+                    r#"{"identifiers":[{"namespace":["analytics"],"name":"daily_summary"}],"next-page-token":null}"#,
+                ),
+                ("POST", "/iceberg/v1/lakehouse/namespaces/analytics/views") => Answer::ok(
+                    r#"{"metadata-location":"s3://lakehouse/views/v1.json","metadata":{},"config":{}}"#,
+                ),
+                ("GET", "/iceberg/v1/lakehouse/namespaces/analytics/views/daily_summary") => {
+                    Answer::ok(
+                        r#"{"metadata-location":"s3://lakehouse/views/v1.json","metadata":{},"config":{}}"#,
+                    )
+                }
+                ("DELETE", "/iceberg/v1/lakehouse/namespaces/analytics/views/daily_summary") => {
+                    Answer::with_headers(204, "", [])
+                }
+                _ => Answer::with_headers(404, "unexpected route", []),
+            }
+        });
+        let server = admin_server(&endpoint).await;
+
+        let tables = server
+            .admin_iceberg_list_tables(Parameters(AdminIcebergListTablesRequest {
+                warehouse: "lakehouse".into(),
+                namespace: "analytics".into(),
+                page_token: None,
+                page_size: Some(50),
+            }))
+            .await;
+        assert!(tables.contains("Iceberg tables listed!"), "{tables}");
+        assert!(tables.contains("**Tables:** 1"), "{tables}");
+
+        let created = server
+            .admin_iceberg_create_table(Parameters(AdminIcebergCreateTableRequest {
+                warehouse: "lakehouse".into(),
+                namespace: "analytics".into(),
+                name: "events".into(),
+                schema: serde_json::json!({"type": "struct", "schema-id": 0, "fields": []}),
+                location: None,
+                partition_spec: None,
+                write_order: None,
+                stage_create: Some(false),
+                properties: None,
+            }))
+            .await;
+        assert!(created.contains("Iceberg table created!"), "{created}");
+
+        let loaded = server
+            .admin_iceberg_get_table(Parameters(AdminIcebergGetTableRequest {
+                warehouse: "lakehouse".into(),
+                namespace: "analytics".into(),
+                table: "events".into(),
+                snapshots: Some("refs".into()),
+            }))
+            .await;
+        assert!(loaded.contains("Iceberg table retrieved!"), "{loaded}");
+
+        let committed = server
+            .admin_iceberg_commit_table(Parameters(AdminIcebergCommitTableRequest {
+                warehouse: "lakehouse".into(),
+                namespace: "analytics".into(),
+                table: "events".into(),
+                requirements: Some(vec![
+                    serde_json::json!({"type": "assert-table-uuid", "uuid": "u1"}),
+                ]),
+                updates: Some(vec![
+                    serde_json::json!({"action": "set-properties", "updates": {"k": "v"}}),
+                ]),
+                commit_id: Some("c-1".into()),
+                idempotency_key: Some("idem-1".into()),
+                operation: None,
+                expected_version_token: Some("vt-1".into()),
+                expected_metadata_location: None,
+                new_metadata_location: None,
+                writer: Some("mcp".into()),
+            }))
+            .await;
+        assert!(
+            committed.contains("Iceberg table committed!"),
+            "{committed}"
+        );
+        assert!(committed.contains("**Version Token:** vt-2"), "{committed}");
+
+        let deleted = server
+            .admin_iceberg_delete_table(Parameters(AdminIcebergDeleteTableRequest {
+                warehouse: "lakehouse".into(),
+                namespace: "analytics".into(),
+                table: "events".into(),
+                purge_requested: Some(false),
+            }))
+            .await;
+        assert!(deleted.contains("Iceberg table deleted!"), "{deleted}");
+
+        let renamed = server
+            .admin_iceberg_rename_table(Parameters(AdminIcebergRenameTableRequest {
+                warehouse: "lakehouse".into(),
+                source_namespace: vec!["analytics".into()],
+                source_table: "events".into(),
+                destination_namespace: vec!["archive".into()],
+                destination_table: "events_v1".into(),
+            }))
+            .await;
+        assert!(renamed.contains("Iceberg table renamed!"), "{renamed}");
+
+        let registered = server
+            .admin_iceberg_register_table(Parameters(AdminIcebergRegisterTableRequest {
+                warehouse: "lakehouse".into(),
+                namespace: "analytics".into(),
+                name: "ext_events".into(),
+                metadata_location: "s3://lakehouse/ext/v1.json".into(),
+                overwrite: Some(true),
+            }))
+            .await;
+        assert!(
+            registered.contains("Iceberg table registered!"),
+            "{registered}"
+        );
+
+        let views = server
+            .admin_iceberg_list_views(Parameters(AdminIcebergListViewsRequest {
+                warehouse: "lakehouse".into(),
+                namespace: "analytics".into(),
+                page_token: None,
+                page_size: Some(10),
+            }))
+            .await;
+        assert!(views.contains("Iceberg views listed!"), "{views}");
+
+        let created_view = server
+            .admin_iceberg_create_view(Parameters(AdminIcebergCreateViewRequest {
+                warehouse: "lakehouse".into(),
+                namespace: "analytics".into(),
+                name: "daily_summary".into(),
+                schema: serde_json::json!({"type": "struct", "schema-id": 0, "fields": []}),
+                view_version: serde_json::json!({"version-id": 1, "timestamp-ms": 1, "schema-id": 0, "summary": {}, "representations": []}),
+                location: None,
+                properties: None,
+            }))
+            .await;
+        assert!(
+            created_view.contains("Iceberg view created!"),
+            "{created_view}"
+        );
+
+        let got_view = server
+            .admin_iceberg_get_view(Parameters(AdminIcebergViewRequest {
+                warehouse: "lakehouse".into(),
+                namespace: "analytics".into(),
+                view: "daily_summary".into(),
+            }))
+            .await;
+        assert!(got_view.contains("Iceberg view retrieved!"), "{got_view}");
+
+        let deleted_view = server
+            .admin_iceberg_delete_view(Parameters(AdminIcebergViewRequest {
+                warehouse: "lakehouse".into(),
+                namespace: "analytics".into(),
+                view: "daily_summary".into(),
+            }))
+            .await;
+        assert!(
+            deleted_view.contains("Iceberg view deleted!"),
+            "{deleted_view}"
+        );
+
+        let reqs = endpoint.requests();
+        assert_eq!(reqs.len(), 11);
+        assert_eq!(reqs[0].query("pageSize"), Some("50"));
+        assert_eq!(reqs[2].query("snapshots"), Some("refs"));
+        let commit_body: serde_json::Value = serde_json::from_slice(&reqs[3].body).unwrap();
+        assert_eq!(commit_body["commit-id"], "c-1");
+        assert_eq!(commit_body["idempotency-key"], "idem-1");
+        assert_eq!(commit_body["expected-version-token"], "vt-1");
+        assert_eq!(reqs[4].query("purgeRequested"), Some("false"));
+        let rename_body: serde_json::Value = serde_json::from_slice(&reqs[5].body).unwrap();
+        assert_eq!(rename_body["source"]["name"], "events");
+        assert_eq!(
+            rename_body["destination"]["namespace"],
+            serde_json::json!(["archive"])
+        );
+        let reg_body: serde_json::Value = serde_json::from_slice(&reqs[6].body).unwrap();
+        assert_eq!(reg_body["metadata-location"], "s3://lakehouse/ext/v1.json");
+        assert_eq!(reg_body["overwrite"], true);
+    }
+
+    #[tokio::test]
+    async fn test_admin_iceberg_refs_metadata_maintenance_and_diagnostics_tools() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            let path = request.target.split('?').next().unwrap_or("");
+            match (request.method.as_str(), path) {
+                ("GET", "/iceberg/v1/lakehouse/namespaces/analytics/tables/events/refs") => {
+                    Answer::ok(
+                        r#"{"table-bucket":"lakehouse","namespace":"analytics","table":"events","refs":{"main":{"snapshot-id":42,"type":"branch"}}}"#,
+                    )
+                }
+                (
+                    "PUT",
+                    "/iceberg/v1/lakehouse/namespaces/analytics/tables/events/refs/release-1",
+                ) => {
+                    Answer::ok(r#"{"metadata-location":"s3://lakehouse/events/metadata/v3.json"}"#)
+                }
+                (
+                    "DELETE",
+                    "/iceberg/v1/lakehouse/namespaces/analytics/tables/events/refs/release-1",
+                ) => {
+                    Answer::ok(r#"{"metadata-location":"s3://lakehouse/events/metadata/v4.json"}"#)
+                }
+                (
+                    "GET",
+                    "/iceberg/v1/lakehouse/namespaces/analytics/tables/events/metadata-location",
+                ) => Answer::ok(
+                    r#"{"metadata-location":"s3://lakehouse/events/metadata/v4.json","version-token":"vt-4","generation":4,"warehouse-location":"s3://lakehouse/"}"#,
+                ),
+                (
+                    "GET",
+                    "/iceberg/v1/lakehouse/namespaces/analytics/tables/events/maintenance/config",
+                ) => Answer::ok(r#"{"version":1,"enabled":true}"#),
+                (
+                    "PUT",
+                    "/iceberg/v1/lakehouse/namespaces/analytics/tables/events/maintenance/config",
+                ) => Answer::ok(r#"{"version":1,"enabled":false}"#),
+                (
+                    "GET",
+                    "/iceberg/v1/lakehouse/namespaces/analytics/tables/events/catalog/diagnostics",
+                ) => Answer::ok(r#"{"healthy":true,"orphan-metadata-files":0}"#),
+                _ => Answer::with_headers(404, "unexpected route", []),
+            }
+        });
+        let server = admin_server(&endpoint).await;
+
+        let refs = server
+            .admin_iceberg_list_table_refs(Parameters(AdminIcebergTableRequest {
+                warehouse: "lakehouse".into(),
+                namespace: "analytics".into(),
+                table: "events".into(),
+            }))
+            .await;
+        assert!(refs.contains("Iceberg table refs listed!"), "{refs}");
+        assert!(refs.contains("**Refs:** 1"), "{refs}");
+
+        let put_ref = server
+            .admin_iceberg_put_table_ref(Parameters(AdminIcebergPutTableRefRequest {
+                warehouse: "lakehouse".into(),
+                namespace: "analytics".into(),
+                table: "events".into(),
+                ref_name: "release-1".into(),
+                snapshot_id: 42,
+                ref_type: "tag".into(),
+                expected_snapshot_id: None,
+                min_snapshots_to_keep: None,
+                max_snapshot_age_ms: None,
+                max_ref_age_ms: Some(86_400_000),
+                commit_id: None,
+                idempotency_key: None,
+                writer: None,
+            }))
+            .await;
+        assert!(put_ref.contains("Iceberg table ref updated!"), "{put_ref}");
+
+        let del_ref_empty = server
+            .admin_iceberg_delete_table_ref(Parameters(AdminIcebergDeleteTableRefRequest {
+                warehouse: "lakehouse".into(),
+                namespace: "analytics".into(),
+                table: "events".into(),
+                ref_name: "release-1".into(),
+                expected_snapshot_id: None,
+                force: None,
+                commit_id: None,
+                idempotency_key: None,
+                writer: None,
+            }))
+            .await;
+        assert!(
+            del_ref_empty.contains("Iceberg table ref deleted!"),
+            "{del_ref_empty}"
+        );
+
+        let del_ref_body = server
+            .admin_iceberg_delete_table_ref(Parameters(AdminIcebergDeleteTableRefRequest {
+                warehouse: "lakehouse".into(),
+                namespace: "analytics".into(),
+                table: "events".into(),
+                ref_name: "release-1".into(),
+                expected_snapshot_id: Some(serde_json::json!(42)),
+                force: Some(true),
+                commit_id: Some("c-del".into()),
+                idempotency_key: None,
+                writer: None,
+            }))
+            .await;
+        assert!(
+            del_ref_body.contains("Iceberg table ref deleted!"),
+            "{del_ref_body}"
+        );
+
+        let loc = server
+            .admin_iceberg_get_table_metadata_location(Parameters(AdminIcebergTableRequest {
+                warehouse: "lakehouse".into(),
+                namespace: "analytics".into(),
+                table: "events".into(),
+            }))
+            .await;
+        assert!(
+            loc.contains("Iceberg table metadata location retrieved!"),
+            "{loc}"
+        );
+        assert!(loc.contains("**Generation:** 4"), "{loc}");
+
+        let get_maint = server
+            .admin_iceberg_get_table_maintenance_config(Parameters(AdminIcebergTableRequest {
+                warehouse: "lakehouse".into(),
+                namespace: "analytics".into(),
+                table: "events".into(),
+            }))
+            .await;
+        assert!(
+            get_maint.contains("Iceberg table maintenance config retrieved!"),
+            "{get_maint}"
+        );
+
+        let put_maint = server
+            .admin_iceberg_put_table_maintenance_config(Parameters(
+                AdminIcebergPutTableMaintenanceConfigRequest {
+                    warehouse: "lakehouse".into(),
+                    namespace: "analytics".into(),
+                    table: "events".into(),
+                    config: std::collections::BTreeMap::from([(
+                        "enabled".into(),
+                        serde_json::json!(false),
+                    )]),
+                },
+            ))
+            .await;
+        assert!(
+            put_maint.contains("Iceberg table maintenance config updated!"),
+            "{put_maint}"
+        );
+
+        let diag = server
+            .admin_iceberg_get_table_diagnostics(Parameters(AdminIcebergTableRequest {
+                warehouse: "lakehouse".into(),
+                namespace: "analytics".into(),
+                table: "events".into(),
+            }))
+            .await;
+        assert!(
+            diag.contains("Iceberg table diagnostics retrieved!"),
+            "{diag}"
+        );
+
+        let reqs = endpoint.requests();
+        assert_eq!(reqs.len(), 8);
+        let put_ref_body: serde_json::Value = serde_json::from_slice(&reqs[1].body).unwrap();
+        assert_eq!(put_ref_body["snapshot-id"], 42);
+        assert_eq!(put_ref_body["type"], "tag");
+        assert_eq!(put_ref_body["max-ref-age-ms"], 86_400_000);
+        assert!(reqs[2].body.is_empty());
+        let del_body: serde_json::Value = serde_json::from_slice(&reqs[3].body).unwrap();
+        assert_eq!(del_body["expected-snapshot-id"], 42);
+        assert_eq!(del_body["force"], true);
+        assert_eq!(del_body["commit-id"], "c-del");
+    }
+
+    #[tokio::test]
+    async fn test_admin_iceberg_local_validation_rejects_bad_inputs_before_sending() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|_| Answer::with_headers(500, "must not be called", []));
+        let server = admin_server(&endpoint).await;
+
+        let bad_wh = server
+            .admin_iceberg_get_warehouse(Parameters(AdminIcebergWarehouseRequest {
+                warehouse: "Bad_Warehouse".into(),
+            }))
+            .await;
+        assert!(bad_wh.contains("Invalid bucket name"), "{bad_wh}");
+
+        let bad_ns = server
+            .admin_iceberg_get_namespace(Parameters(AdminIcebergNamespaceRequest {
+                warehouse: "lakehouse".into(),
+                namespace: "../escape".into(),
+            }))
+            .await;
+        assert!(bad_ns.contains("Invalid namespace segment"), "{bad_ns}");
+
+        let bad_table = server
+            .admin_iceberg_get_table(Parameters(AdminIcebergGetTableRequest {
+                warehouse: "lakehouse".into(),
+                namespace: "analytics".into(),
+                table: "a/b".into(),
+                snapshots: None,
+            }))
+            .await;
+        assert!(bad_table.contains("Invalid table name"), "{bad_table}");
+
+        let bad_snap = server
+            .admin_iceberg_get_table(Parameters(AdminIcebergGetTableRequest {
+                warehouse: "lakehouse".into(),
+                namespace: "analytics".into(),
+                table: "events".into(),
+                snapshots: Some("latest".into()),
+            }))
+            .await;
+        assert!(bad_snap.contains("Invalid snapshots filter"), "{bad_snap}");
+
+        let bad_ref_type = server
+            .admin_iceberg_put_table_ref(Parameters(AdminIcebergPutTableRefRequest {
+                warehouse: "lakehouse".into(),
+                namespace: "analytics".into(),
+                table: "events".into(),
+                ref_name: "main".into(),
+                snapshot_id: 1,
+                ref_type: "head".into(),
+                expected_snapshot_id: None,
+                min_snapshots_to_keep: None,
+                max_snapshot_age_ms: None,
+                max_ref_age_ms: None,
+                commit_id: None,
+                idempotency_key: None,
+                writer: None,
+            }))
+            .await;
+        assert!(bad_ref_type.contains("Invalid ref_type"), "{bad_ref_type}");
+
+        let bad_page = server
+            .admin_iceberg_list_namespaces(Parameters(AdminIcebergListNamespacesRequest {
+                warehouse: "lakehouse".into(),
+                parent: None,
+                page_token: None,
+                page_size: Some(0),
+            }))
+            .await;
+        assert!(bad_page.contains("Invalid page_size"), "{bad_page}");
+
+        let bad_commit = server
+            .admin_iceberg_commit_table(Parameters(AdminIcebergCommitTableRequest {
+                warehouse: "lakehouse".into(),
+                namespace: "analytics".into(),
+                table: "events".into(),
+                requirements: Some(vec![serde_json::json!({"type": "assert-create"})]),
+                updates: None,
+                commit_id: None,
+                idempotency_key: None,
+                operation: None,
+                expected_version_token: None,
+                expected_metadata_location: None,
+                new_metadata_location: Some("s3://lakehouse/v2.json".into()),
+                writer: None,
+            }))
+            .await;
+        assert!(
+            bad_commit.contains("Invalid Iceberg table commit"),
+            "{bad_commit}"
+        );
+
+        assert!(
+            endpoint.requests().is_empty(),
+            "local validation must refuse without contacting the backend"
         );
     }
 }
