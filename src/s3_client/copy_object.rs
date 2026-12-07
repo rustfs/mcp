@@ -660,7 +660,8 @@ mod tests {
 
         let requests = endpoint.requests();
         assert_eq!(requests.len(), 5);
-        for (pair, expected_expires) in requests[..4].chunks_exact(2).zip([Some(EXPIRES), None]) {
+        let (copy_pairs, _) = requests[..4].as_chunks::<2>();
+        for (pair, expected_expires) in copy_pairs.iter().zip([Some(EXPIRES), None]) {
             assert_eq!(pair[0].method, "HEAD");
             assert_eq!(pair[1].method, "PUT");
             assert_eq!(pair[1].header("x-amz-metadata-directive"), Some("REPLACE"));
