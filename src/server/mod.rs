@@ -12930,6 +12930,1088 @@ impl RustfsMcpServer {
         ];
         Self::admin_json_answer("Hourly lifecycle updated!", fields, &value)
     }
+
+    #[tool(
+        description = "Admin: show the scanner status (enabled state, freshness, cycle schedule, runtime config, cycle recovery, bitrot, disk I/O budget, data movement pause, backlog, catch-up estimate, and heal observation). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_scanner_status(&self) -> String {
+        let value = match self.admin_get("/rustfs/admin/v3/scanner/status").await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to read the scanner status", e),
+        };
+        let fields = vec![
+            (
+                "Enabled",
+                value
+                    .get("enabled")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Freshness",
+                value
+                    .pointer("/freshness/state")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Paused",
+                value
+                    .pointer("/data_movement_pause/paused")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+        ];
+        Self::admin_json_answer("Scanner status retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: reset the scanner cycle recovery state to trigger a full rescan (mode must be 'full-rescan'). Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = false)
+    )]
+    pub async fn admin_scanner_reset_cycle_state(
+        &self,
+        Parameters(req): Parameters<AdminScannerResetCycleStateRequest>,
+    ) -> String {
+        let mode = req
+            .mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .unwrap_or("full-rescan");
+        if mode != "full-rescan" {
+            return format!(
+                "❌ **Invalid reset mode '{}'**\n\n\
+                 Scanner cycle state reset only accepts mode 'full-rescan'.",
+                mode
+            );
+        }
+        let body = serde_json::json!({ "mode": mode });
+        let value = match self
+            .admin_post("/rustfs/admin/v3/scanner/cycle-state/reset", &body)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error("Failed to reset the scanner cycle state", e);
+            }
+        };
+        let fields = vec![
+            (
+                "Status",
+                value
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            ("Mode", mode.to_string()),
+        ];
+        Self::admin_json_answer("Scanner cycle state reset!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: reset the scanner usage state for a full rebuild (mode must be 'full-rebuild'). Set async_mode=true with an idempotency_key to submit an asynchronous durable recovery intent, or omit both for a synchronous reset. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = false)
+    )]
+    pub async fn admin_scanner_reset_usage_state(
+        &self,
+        Parameters(req): Parameters<AdminScannerResetUsageStateRequest>,
+    ) -> String {
+        let mode = req
+            .mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .unwrap_or("full-rebuild");
+        if mode != "full-rebuild" {
+            return format!(
+                "❌ **Invalid reset mode '{}'**\n\n\
+                 Scanner usage state reset only accepts mode 'full-rebuild'.",
+                mode
+            );
+        }
+        let async_intent = req.async_mode.unwrap_or(false);
+        let idempotency_key = req
+            .idempotency_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty());
+        if async_intent && idempotency_key.is_none() {
+            return "❌ **Missing idempotency_key**\n\n\
+                 An async scanner usage state reset requires a non-empty `idempotency_key`."
+                .to_string();
+        }
+        if !async_intent && req.idempotency_key.is_some() {
+            return "❌ **Unexpected idempotency_key**\n\n\
+                 `idempotency_key` is only allowed when `async_mode` is true."
+                .to_string();
+        }
+        let mut body = serde_json::Map::new();
+        body.insert("mode".to_string(), serde_json::json!(mode));
+        if let Some(async_flag) = req.async_mode {
+            body.insert("async".to_string(), serde_json::json!(async_flag));
+        }
+        if let Some(key) = idempotency_key {
+            body.insert("idempotency_key".to_string(), serde_json::json!(key));
+        }
+        let value = match self
+            .admin_post(
+                "/rustfs/admin/v3/scanner/usage-state/reset",
+                &serde_json::Value::Object(body),
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error("Failed to reset the scanner usage state", e);
+            }
+        };
+        let mut fields = vec![("Mode", mode.to_string())];
+        if let Some(status) = value.get("status").and_then(|v| v.as_str()) {
+            fields.push(("Status", status.to_string()));
+        }
+        if let Some(intent_id) = value.get("intent_id").and_then(|v| v.as_str()) {
+            fields.push(("Intent", intent_id.to_string()));
+        }
+        if let Some(state) = value.get("state").and_then(|v| v.as_str()) {
+            fields.push(("State", state.to_string()));
+        }
+        Self::admin_json_answer("Scanner usage state reset!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: check the status of one asynchronous scanner usage-state recovery intent by its 64-character lowercase hex SHA-256 intent_id. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_scanner_usage_recovery_intent(
+        &self,
+        Parameters(req): Parameters<AdminScannerUsageRecoveryIntentRequest>,
+    ) -> String {
+        if !crate::admin_client::is_lowercase_sha256(&req.intent_id) {
+            return format!(
+                "❌ **Invalid intent id '{}'**\n\n\
+                 The intent id must be a 64-character lowercase hexadecimal SHA-256 digest.",
+                req.intent_id
+            );
+        }
+        let path = format!(
+            "/rustfs/admin/v3/scanner/usage-state/recovery-intents/{}",
+            req.intent_id
+        );
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to read scanner usage recovery intent '{}'",
+                        req.intent_id
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Intent", req.intent_id.clone()),
+            (
+                "State",
+                value
+                    .get("state")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+        ];
+        Self::admin_json_answer("Scanner usage recovery intent retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: show the ILM lifecycle expiry status (scanner enabled state, freshness, lifecycle expiry queue/action counters, maintenance control, pause status, and catch-up estimate). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_ilm_expiry_status(&self) -> String {
+        let value = match self.admin_get("/rustfs/admin/v3/ilm/expiry/status").await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to read the ILM expiry status", e),
+        };
+        let fields = vec![
+            (
+                "Enabled",
+                value
+                    .get("enabled")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Freshness",
+                value
+                    .pointer("/freshness/state")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Current Cycle Actions",
+                value
+                    .get("current_cycle_lifecycle_expiry_actions")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+        ];
+        Self::admin_json_answer("ILM expiry status retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: trigger a manual ILM transition scan/enqueue run for one bucket (bounded synchronous enqueue_only by default, or async durable job with async_mode=true / mode='async'). Supports prefix, tier, dry_run, pagination markers/continuation_token, max_objects (1..100000), and max_duration_seconds (1..3600). Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = false)
+    )]
+    pub async fn admin_ilm_transition_run(
+        &self,
+        Parameters(req): Parameters<AdminIlmTransitionRunRequest>,
+    ) -> String {
+        let bucket = match Self::admin_bucket_segment(&req.bucket_name) {
+            Ok(bucket) => bucket,
+            Err(refusal) => return refusal,
+        };
+        let mode = req.mode.as_deref().map(str::trim).filter(|m| !m.is_empty());
+        if let Some(m) = mode
+            && m != "enqueue_only"
+            && m != "async"
+        {
+            return format!(
+                "❌ **Invalid transition mode '{}'**\n\n\
+                 Supported modes are 'enqueue_only' and 'async'.",
+                m
+            );
+        }
+        if matches!(
+            (req.async_mode, mode),
+            (Some(true), Some("enqueue_only")) | (Some(false), Some("async"))
+        ) {
+            return "❌ **Conflicting transition mode options**\n\n\
+                 `async_mode` and `mode` disagree; set only one or make them match."
+                .to_string();
+        }
+        if req.continuation_token.is_some()
+            && (req.marker.is_some() || req.version_marker.is_some())
+        {
+            return "❌ **Conflicting pagination options**\n\n\
+                 `continuation_token` cannot be combined with `marker` or `version_marker`."
+                .to_string();
+        }
+        if let Some(max_objects) = req.max_objects
+            && (max_objects == 0 || max_objects > 100_000)
+        {
+            return format!(
+                "❌ **Invalid max_objects {}**\n\n\
+                 `max_objects` must be between 1 and 100000.",
+                max_objects
+            );
+        }
+        if let Some(max_duration) = req.max_duration_seconds
+            && (max_duration == 0 || max_duration > 3600)
+        {
+            return format!(
+                "❌ **Invalid max_duration_seconds {}**\n\n\
+                 `max_duration_seconds` must be between 1 and 3600.",
+                max_duration
+            );
+        }
+        let mut query = vec![format!("bucket={bucket}")];
+        if let Some(prefix) = &req.prefix {
+            query.push(format!("prefix={}", urlencoding::encode(prefix)));
+        }
+        if let Some(marker) = &req.marker {
+            query.push(format!("marker={}", urlencoding::encode(marker)));
+        }
+        if let Some(version_marker) = &req.version_marker {
+            query.push(format!(
+                "versionMarker={}",
+                urlencoding::encode(version_marker)
+            ));
+        }
+        if let Some(continuation_token) = &req.continuation_token {
+            query.push(format!(
+                "continuationToken={}",
+                urlencoding::encode(continuation_token)
+            ));
+        }
+        if let Some(tier) = req.tier.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            query.push(format!("tier={}", urlencoding::encode(tier)));
+        }
+        if let Some(async_flag) = req.async_mode {
+            query.push(format!("async={async_flag}"));
+        }
+        if let Some(m) = mode {
+            query.push(format!("mode={}", urlencoding::encode(m)));
+        }
+        if let Some(dry_run) = req.dry_run {
+            query.push(format!("dryRun={dry_run}"));
+        }
+        if let Some(max_objects) = req.max_objects {
+            query.push(format!("maxObjects={max_objects}"));
+        }
+        if let Some(max_duration) = req.max_duration_seconds {
+            query.push(format!("maxDurationSeconds={max_duration}"));
+        }
+        let path = format!("/rustfs/admin/v3/ilm/transition/run?{}", query.join("&"));
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.post_empty(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to run manual ILM transition for bucket '{}'",
+                        req.bucket_name
+                    ),
+                    e,
+                );
+            }
+        };
+        let mut fields = vec![
+            ("Bucket", req.bucket_name.clone()),
+            (
+                "State",
+                value
+                    .get("state")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Mode",
+                value
+                    .get("mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+        ];
+        if let Some(job_id) = value.get("job_id").and_then(|v| v.as_str()) {
+            fields.push(("Job", job_id.to_string()));
+        }
+        Self::admin_json_answer("ILM manual transition run submitted!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: show the status and progress report of a durable manual ILM transition job by its UUID job_id. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_ilm_transition_job_status(
+        &self,
+        Parameters(req): Parameters<AdminIlmTransitionJobRequest>,
+    ) -> String {
+        if !crate::admin_client::is_uuid_string(&req.job_id) {
+            return format!(
+                "❌ **Invalid job id '{}'**\n\n\
+                 The job id must be a non-nil UUID, e.g. 7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c.",
+                req.job_id
+            );
+        }
+        let path = format!("/rustfs/admin/v3/ilm/transition/jobs/{}", req.job_id);
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to read ILM transition job '{}'", req.job_id),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Job", req.job_id.clone()),
+            (
+                "Status",
+                value
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Bucket",
+                value
+                    .get("bucket")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+        ];
+        Self::admin_json_answer("ILM transition job status retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: request cancellation of a running durable manual ILM transition job by its UUID job_id. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_ilm_transition_job_cancel(
+        &self,
+        Parameters(req): Parameters<AdminIlmTransitionJobRequest>,
+    ) -> String {
+        if !crate::admin_client::is_uuid_string(&req.job_id) {
+            return format!(
+                "❌ **Invalid job id '{}'**\n\n\
+                 The job id must be a non-nil UUID, e.g. 7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c.",
+                req.job_id
+            );
+        }
+        let path = format!("/rustfs/admin/v3/ilm/transition/jobs/{}", req.job_id);
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.delete_json(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to cancel ILM transition job '{}'", req.job_id),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Job", req.job_id.clone()),
+            (
+                "Status",
+                value
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Cancel Requested",
+                value
+                    .get("cancel_requested")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+        ];
+        Self::admin_json_answer("ILM transition job cancel requested!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: inspect an ILM transition transaction for operator reconciliation by its UUID transaction_id. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_ilm_transition_reconcile_status(
+        &self,
+        Parameters(req): Parameters<AdminIlmTransitionReconcileStatusRequest>,
+    ) -> String {
+        if !crate::admin_client::is_uuid_string(&req.transaction_id) {
+            return format!(
+                "❌ **Invalid transaction id '{}'**\n\n\
+                 The transaction id must be a non-nil UUID, e.g. 7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c.",
+                req.transaction_id
+            );
+        }
+        let path = format!(
+            "/rustfs/admin/v3/ilm/transition/reconcile/{}",
+            req.transaction_id
+        );
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to inspect ILM transition transaction '{}'",
+                        req.transaction_id
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![("Transaction", req.transaction_id.clone())];
+        Self::admin_json_answer(
+            "ILM transition transaction status retrieved!",
+            fields,
+            &value,
+        )
+    }
+
+    #[tool(
+        description = "Admin: apply an operator reconciliation action ('delete_candidate' with remote_version_id, or 'finalize_missing' without remote_version_id) to an ILM transition transaction. Requires confirm=true. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = false)
+    )]
+    pub async fn admin_ilm_transition_reconcile(
+        &self,
+        Parameters(req): Parameters<AdminIlmTransitionReconcileRequest>,
+    ) -> String {
+        if !crate::admin_client::is_uuid_string(&req.transaction_id) {
+            return format!(
+                "❌ **Invalid transaction id '{}'**\n\n\
+                 The transaction id must be a non-nil UUID, e.g. 7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c.",
+                req.transaction_id
+            );
+        }
+        if !req.confirm {
+            return "❌ **Confirmation required**\n\n\
+                 Transition reconciliation requires `confirm: true`. Use \
+                 `admin_ilm_transition_reconcile_status` to inspect without making changes."
+                .to_string();
+        }
+        let action = req.action.trim();
+        let body = match action {
+            "delete_candidate" => {
+                let Some(remote_version_id) =
+                    req.remote_version_id.as_deref().filter(|v| !v.is_empty())
+                else {
+                    return "❌ **Missing remote_version_id**\n\n\
+                         Action 'delete_candidate' requires a non-empty `remote_version_id`."
+                        .to_string();
+                };
+                serde_json::json!({
+                    "action": "delete_candidate",
+                    "confirm": true,
+                    "remote_version_id": remote_version_id,
+                })
+            }
+            "finalize_missing" => {
+                if req.remote_version_id.is_some() {
+                    return "❌ **Unexpected remote_version_id**\n\n\
+                         Action 'finalize_missing' must not include `remote_version_id`."
+                        .to_string();
+                }
+                serde_json::json!({
+                    "action": "finalize_missing",
+                    "confirm": true,
+                })
+            }
+            other => {
+                return format!(
+                    "❌ **Invalid reconcile action '{}'**\n\n\
+                     Supported actions are 'delete_candidate' and 'finalize_missing'.",
+                    other
+                );
+            }
+        };
+        let path = format!(
+            "/rustfs/admin/v3/ilm/transition/reconcile/{}",
+            req.transaction_id
+        );
+        let value = match self.admin_post(&path, &body).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to reconcile ILM transition transaction '{}'",
+                        req.transaction_id
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Transaction", req.transaction_id.clone()),
+            ("Action", action.to_string()),
+            (
+                "Outcome",
+                value
+                    .get("outcome")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+        ];
+        Self::admin_json_answer("ILM transition transaction reconciled!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: inspect legacy ILM transition state metadata for one exact object version (bucket_name, object_key, and version_id as a non-nil UUID or 'null'). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_ilm_transition_state_reconcile_status(
+        &self,
+        Parameters(req): Parameters<AdminIlmTransitionStateReconcileStatusRequest>,
+    ) -> String {
+        let bucket = match Self::admin_bucket_segment(&req.bucket_name) {
+            Ok(bucket) => bucket,
+            Err(refusal) => return refusal,
+        };
+        if req.object_key.is_empty()
+            || req.object_key.contains('\n')
+            || req.object_key.contains('\r')
+        {
+            return "❌ **Invalid object key**\n\n\
+                 `object_key` must be non-empty and must not contain newline characters."
+                .to_string();
+        }
+        if req.version_id != "null" && !crate::admin_client::is_uuid_string(&req.version_id) {
+            return format!(
+                "❌ **Invalid version id '{}'**\n\n\
+                 `version_id` must be a non-nil UUID or the literal 'null' for an unversioned object.",
+                req.version_id
+            );
+        }
+        let version_id = req.version_id.to_ascii_lowercase();
+        let path = format!(
+            "/rustfs/admin/v3/ilm/transition/state/reconcile?bucket={bucket}&object={}&versionId={}",
+            urlencoding::encode(&req.object_key),
+            version_id
+        );
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to inspect legacy ILM transition state for '{}/{}'",
+                        req.bucket_name, req.object_key
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Bucket", req.bucket_name.clone()),
+            ("Object", req.object_key.clone()),
+            ("Version", version_id),
+            (
+                "Outcome",
+                value
+                    .get("outcome")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+        ];
+        Self::admin_json_answer("Legacy ILM transition state inspected!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: apply generation-conditional reconciliation to legacy ILM transition state metadata for one exact object version. Requires confirm=true and the source, original_sets, target, and reconciliation_digest returned by admin_ilm_transition_state_reconcile_status. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = false)
+    )]
+    pub async fn admin_ilm_transition_state_reconcile(
+        &self,
+        Parameters(req): Parameters<AdminIlmTransitionStateReconcileRequest>,
+    ) -> String {
+        let bucket = match Self::admin_bucket_segment(&req.bucket_name) {
+            Ok(bucket) => bucket,
+            Err(refusal) => return refusal,
+        };
+        if req.object_key.is_empty()
+            || req.object_key.contains('\n')
+            || req.object_key.contains('\r')
+        {
+            return "❌ **Invalid object key**\n\n\
+                 `object_key` must be non-empty and must not contain newline characters."
+                .to_string();
+        }
+        if req.version_id != "null" && !crate::admin_client::is_uuid_string(&req.version_id) {
+            return format!(
+                "❌ **Invalid version id '{}'**\n\n\
+                 `version_id` must be a non-nil UUID or the literal 'null' for an unversioned object.",
+                req.version_id
+            );
+        }
+        if !req.confirm {
+            return "❌ **Confirmation required**\n\n\
+                 Legacy transition-state reconciliation requires `confirm: true`. Use \
+                 `admin_ilm_transition_state_reconcile_status` to inspect without making changes."
+                .to_string();
+        }
+        if req.reconciliation_digest.trim().is_empty() {
+            return "❌ **Missing reconciliation_digest**\n\n\
+                 Provide the `reconciliation_digest` returned by `admin_ilm_transition_state_reconcile_status`."
+                .to_string();
+        }
+        let version_id = req.version_id.to_ascii_lowercase();
+        let path = format!(
+            "/rustfs/admin/v3/ilm/transition/state/reconcile?bucket={bucket}&object={}&versionId={}",
+            urlencoding::encode(&req.object_key),
+            version_id
+        );
+        let body = serde_json::json!({
+            "confirm": true,
+            "selector": {
+                "bucket": req.bucket_name,
+                "object": req.object_key,
+                "version_id": version_id,
+            },
+            "source": req.source,
+            "original_sets": req.original_sets,
+            "target": req.target,
+            "reconciliation_digest": req.reconciliation_digest,
+        });
+        let value = match self.admin_post(&path, &body).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to reconcile legacy ILM transition state for '{}/{}'",
+                        req.bucket_name, req.object_key
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Bucket", req.bucket_name.clone()),
+            ("Object", req.object_key.clone()),
+            ("Version", version_id),
+            (
+                "Outcome",
+                value
+                    .get("outcome")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+        ];
+        Self::admin_json_answer("Legacy ILM transition state reconciled!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: list ILM recovery control records for a protocol ('transition_transaction', 'tier_delete_journal', or 'tier_delete_manifest'), optionally filtered by classification, limit (1..1000), and marker. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_ilm_list_recovery_records(
+        &self,
+        Parameters(req): Parameters<AdminIlmListRecoveryRecordsRequest>,
+    ) -> String {
+        let protocol = req.protocol.trim();
+        if !matches!(
+            protocol,
+            "transition_transaction" | "tier_delete_journal" | "tier_delete_manifest"
+        ) {
+            return format!(
+                "❌ **Invalid recovery protocol '{}'**\n\n\
+                 Supported protocols are 'transition_transaction', 'tier_delete_journal', and 'tier_delete_manifest'.",
+                protocol
+            );
+        }
+        let classification = req
+            .classification
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty());
+        if let Some(c) = classification
+            && !matches!(
+                c,
+                "retrying"
+                    | "retained_ambiguous"
+                    | "corrupt"
+                    | "operator_required"
+                    | "abandoned"
+                    | "terminal"
+            )
+        {
+            return format!(
+                "❌ **Invalid recovery classification '{}'**\n\n\
+                 Supported classifications are 'retrying', 'retained_ambiguous', 'corrupt', \
+                 'operator_required', 'abandoned', and 'terminal'.",
+                c
+            );
+        }
+        if let Some(limit) = req.limit
+            && !(1..=1_000).contains(&limit)
+        {
+            return format!(
+                "❌ **Invalid limit {}**\n\n\
+                 `limit` must be between 1 and 1000.",
+                limit
+            );
+        }
+        if req.marker.as_deref().is_some_and(str::is_empty) {
+            return "❌ **Invalid marker**\n\n\
+                 `marker` must not be empty."
+                .to_string();
+        }
+        let mut query = vec![format!("protocol={}", urlencoding::encode(protocol))];
+        if let Some(c) = classification {
+            query.push(format!("classification={}", urlencoding::encode(c)));
+        }
+        if let Some(limit) = req.limit {
+            query.push(format!("limit={limit}"));
+        }
+        if let Some(marker) = &req.marker {
+            query.push(format!("marker={}", urlencoding::encode(marker)));
+        }
+        let path = format!("/rustfs/admin/v3/ilm/recovery/records?{}", query.join("&"));
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to list ILM recovery records", e),
+        };
+        let fields = vec![("Protocol", protocol.to_string())];
+        Self::admin_json_answer("ILM recovery records listed!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: inspect one ILM recovery control record by its 64-character lowercase hex SHA-256 control_id (includes export readiness, observation receipts, and transition retry status). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_ilm_get_recovery_record(
+        &self,
+        Parameters(req): Parameters<AdminIlmRecoveryRecordRequest>,
+    ) -> String {
+        if !crate::admin_client::is_lowercase_sha256(&req.control_id) {
+            return format!(
+                "❌ **Invalid control id '{}'**\n\n\
+                 The control id must be a 64-character lowercase hexadecimal SHA-256 digest.",
+                req.control_id
+            );
+        }
+        let path = format!("/rustfs/admin/v3/ilm/recovery/records/{}", req.control_id);
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to inspect ILM recovery record '{}'", req.control_id),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Control", req.control_id.clone()),
+            (
+                "Export Ready",
+                value
+                    .get("export_ready")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+        ];
+        Self::admin_json_answer("ILM recovery record retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: run an operator recovery action on one ILM recovery control record by its 64-character lowercase hex SHA-256 control_id: 'export' (with observation_receipt), 'abandon_remote_cleanup' (dry_run or execute with confirm+acknowledge_remote_cleanup_abandoned), or 'retry_transition_recovery' (dry_run or execute with confirm). Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = false)
+    )]
+    pub async fn admin_ilm_action_recovery_record(
+        &self,
+        Parameters(req): Parameters<AdminIlmActionRecoveryRecordRequest>,
+    ) -> String {
+        if !crate::admin_client::is_lowercase_sha256(&req.control_id) {
+            return format!(
+                "❌ **Invalid control id '{}'**\n\n\
+                 The control id must be a 64-character lowercase hexadecimal SHA-256 digest.",
+                req.control_id
+            );
+        }
+        let action = req.action.trim();
+        let body = match action {
+            "export" => {
+                let Some(receipt) = req.observation_receipt.as_deref().filter(|r| !r.is_empty())
+                else {
+                    return "❌ **Missing observation_receipt**\n\n\
+                         Action 'export' requires a non-empty `observation_receipt`."
+                        .to_string();
+                };
+                serde_json::json!({
+                    "action": "export",
+                    "observation_receipt": receipt,
+                })
+            }
+            "abandon_remote_cleanup" => {
+                let mode = match req.mode.as_deref().map(str::trim) {
+                    Some("dry_run") => "dry_run",
+                    Some("execute") => "execute",
+                    other => {
+                        return format!(
+                            "❌ **Invalid mode '{}'**\n\n\
+                             Action 'abandon_remote_cleanup' requires `mode` to be 'dry_run' or 'execute'.",
+                            other.unwrap_or("")
+                        );
+                    }
+                };
+                let Some(receipt) = req.observation_receipt.as_deref().filter(|r| !r.is_empty())
+                else {
+                    return "❌ **Missing observation_receipt**\n\n\
+                         Action 'abandon_remote_cleanup' requires a non-empty `observation_receipt`."
+                        .to_string();
+                };
+                let Some(export_id) = req
+                    .export_id
+                    .as_deref()
+                    .filter(|id| crate::admin_client::is_lowercase_sha256(id))
+                else {
+                    return "❌ **Invalid export_id**\n\n\
+                         Action 'abandon_remote_cleanup' requires a 64-character lowercase hex SHA-256 `export_id`."
+                        .to_string();
+                };
+                let Some(export_sha256) = req
+                    .export_sha256
+                    .as_deref()
+                    .filter(|sha| crate::admin_client::is_lowercase_sha256(sha))
+                else {
+                    return "❌ **Invalid export_sha256**\n\n\
+                         Action 'abandon_remote_cleanup' requires a 64-character lowercase hex SHA-256 `export_sha256`."
+                        .to_string();
+                };
+                let Some(reason_code) = req
+                    .reason_code
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                else {
+                    return "❌ **Missing reason_code**\n\n\
+                         Action 'abandon_remote_cleanup' requires `reason_code` (e.g. 'legacy_remote_cleanup_abandoned')."
+                        .to_string();
+                };
+                if mode == "dry_run" {
+                    if req.confirm.is_some() || req.acknowledge_remote_cleanup_abandoned.is_some() {
+                        return "❌ **Invalid dry-run confirmation fields**\n\n\
+                             `abandon_remote_cleanup` with `mode: 'dry_run'` must omit `confirm` and `acknowledge_remote_cleanup_abandoned`."
+                            .to_string();
+                    }
+                    serde_json::json!({
+                        "action": "abandon_remote_cleanup",
+                        "mode": "dry_run",
+                        "observation_receipt": receipt,
+                        "export_id": export_id,
+                        "export_sha256": export_sha256,
+                        "reason_code": reason_code,
+                    })
+                } else {
+                    if req.confirm != Some(true)
+                        || req.acknowledge_remote_cleanup_abandoned != Some(true)
+                    {
+                        return "❌ **Confirmation required**\n\n\
+                             `abandon_remote_cleanup` with `mode: 'execute'` requires both `confirm: true` and `acknowledge_remote_cleanup_abandoned: true`."
+                            .to_string();
+                    }
+                    serde_json::json!({
+                        "action": "abandon_remote_cleanup",
+                        "mode": "execute",
+                        "observation_receipt": receipt,
+                        "export_id": export_id,
+                        "export_sha256": export_sha256,
+                        "reason_code": reason_code,
+                        "confirm": true,
+                        "acknowledge_remote_cleanup_abandoned": true,
+                    })
+                }
+            }
+            "retry_transition_recovery" => {
+                let mode = match req.mode.as_deref().map(str::trim) {
+                    Some("dry_run") => "dry_run",
+                    Some("execute") => "execute",
+                    other => {
+                        return format!(
+                            "❌ **Invalid mode '{}'**\n\n\
+                             Action 'retry_transition_recovery' requires `mode` to be 'dry_run' or 'execute'.",
+                            other.unwrap_or("")
+                        );
+                    }
+                };
+                let Some(revision) = req.expected_control_revision.filter(|&r| r > 0) else {
+                    return "❌ **Invalid expected_control_revision**\n\n\
+                         Action 'retry_transition_recovery' requires a nonzero `expected_control_revision`."
+                        .to_string();
+                };
+                let Some(source_sha) = req
+                    .expected_source_generation_sha256
+                    .as_deref()
+                    .filter(|sha| crate::admin_client::is_lowercase_sha256(sha))
+                else {
+                    return "❌ **Invalid expected_source_generation_sha256**\n\n\
+                         Action 'retry_transition_recovery' requires a 64-character lowercase hex SHA-256 `expected_source_generation_sha256`."
+                        .to_string();
+                };
+                if mode == "dry_run" {
+                    if req.confirm.is_some() {
+                        return "❌ **Invalid dry-run confirmation field**\n\n\
+                             `retry_transition_recovery` with `mode: 'dry_run'` must omit `confirm`."
+                            .to_string();
+                    }
+                    serde_json::json!({
+                        "action": "retry_transition_recovery",
+                        "mode": "dry_run",
+                        "expected_control_revision": revision,
+                        "expected_source_generation_sha256": source_sha,
+                    })
+                } else {
+                    if req.confirm != Some(true) {
+                        return "❌ **Confirmation required**\n\n\
+                             `retry_transition_recovery` with `mode: 'execute'` requires `confirm: true`."
+                            .to_string();
+                    }
+                    serde_json::json!({
+                        "action": "retry_transition_recovery",
+                        "mode": "execute",
+                        "expected_control_revision": revision,
+                        "expected_source_generation_sha256": source_sha,
+                        "confirm": true,
+                    })
+                }
+            }
+            other => {
+                return format!(
+                    "❌ **Invalid recovery action '{}'**\n\n\
+                     Supported actions are 'export', 'abandon_remote_cleanup', and 'retry_transition_recovery'.",
+                    other
+                );
+            }
+        };
+        let path = format!("/rustfs/admin/v3/ilm/recovery/records/{}", req.control_id);
+        let value = match self.admin_post(&path, &body).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to run '{}' on ILM recovery record '{}'",
+                        action, req.control_id
+                    ),
+                    e,
+                );
+            }
+        };
+        let mut fields = vec![
+            ("Control", req.control_id.clone()),
+            ("Action", action.to_string()),
+        ];
+        if let Some(outcome) = value.get("outcome").and_then(|v| v.as_str()) {
+            fields.push(("Outcome", outcome.to_string()));
+        }
+        Self::admin_json_answer("ILM recovery record action completed!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: fetch an ILM recovery export JSON document by its 64-character lowercase hex SHA-256 export_id. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_ilm_get_recovery_export(
+        &self,
+        Parameters(req): Parameters<AdminIlmRecoveryExportRequest>,
+    ) -> String {
+        if !crate::admin_client::is_lowercase_sha256(&req.export_id) {
+            return format!(
+                "❌ **Invalid export id '{}'**\n\n\
+                 The export id must be a 64-character lowercase hexadecimal SHA-256 digest.",
+                req.export_id
+            );
+        }
+        let path = format!("/rustfs/admin/v3/ilm/recovery/exports/{}", req.export_id);
+        let export = async {
+            // RustFS serves the persisted export as a JSON attachment capped at 128 KiB.
+            // Keep the original JSON so the export can be saved and checked as received.
+            let export = self.admin()?.get_text(&path).await?;
+            anyhow::ensure!(
+                export.len() <= 128 * 1024,
+                "The ILM recovery export exceeds 128 KiB"
+            );
+            serde_json::from_str::<serde::de::IgnoredAny>(&export)
+                .context("The ILM recovery export is not valid JSON")?;
+            Ok(export)
+        }
+        .await;
+        match export {
+            Ok(export) => format!(
+                "✅ **ILM recovery export retrieved!**\n\n**Export:** {}\n\n**Raw JSON:**\n```json\n{export}\n```",
+                req.export_id
+            ),
+            Err(e) => Self::admin_error(
+                &format!("Failed to fetch ILM recovery export '{}'", req.export_id),
+                e,
+            ),
+        }
+    }
     #[tool(
         description = "Admin: show the remote tier statistics (cluster-wide stored inventory per tier, transitions of the last 24 hours, scanner and node coverage). Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
@@ -16453,7 +17535,7 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 242);
+        assert_eq!(router.list_all().len(), 258);
 
         // The credential-minting tools are not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
@@ -22948,5 +24030,679 @@ mod tests {
         assert_eq!(requests[6].target, "/rustfs/admin/v3/speedtest");
         assert_eq!(requests[7].method, "POST");
         assert_eq!(requests[7].target, "/rustfs/admin/v3/speedtest/drive");
+    }
+
+    #[test]
+    fn test_scanner_and_ilm_admin_tools_annotations() {
+        for name in [
+            "admin_scanner_status",
+            "admin_scanner_usage_recovery_intent",
+            "admin_ilm_expiry_status",
+            "admin_ilm_transition_job_status",
+            "admin_ilm_transition_reconcile_status",
+            "admin_ilm_transition_state_reconcile_status",
+            "admin_ilm_list_recovery_records",
+            "admin_ilm_get_recovery_record",
+            "admin_ilm_get_recovery_export",
+        ] {
+            assert_eq!(hints(name), (Some(true), None, None), "{name}");
+        }
+        for name in [
+            "admin_scanner_reset_cycle_state",
+            "admin_scanner_reset_usage_state",
+            "admin_ilm_transition_run",
+            "admin_ilm_transition_reconcile",
+            "admin_ilm_transition_state_reconcile",
+            "admin_ilm_action_recovery_record",
+        ] {
+            assert_eq!(hints(name), (None, Some(true), Some(false)), "{name}");
+        }
+        assert_eq!(
+            hints("admin_ilm_transition_job_cancel"),
+            (None, Some(true), Some(true))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_scanner_tools_cover_status_resets_and_recovery_intent() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let intent_id = "ab".repeat(32);
+        let intent_path =
+            format!("/rustfs/admin/v3/scanner/usage-state/recovery-intents/{intent_id}");
+        let intent_path_expected = intent_path.clone();
+        let intent_id_for_server = intent_id.clone();
+        let endpoint = FakeS3::start(move |request| match request.target.as_str() {
+            "/rustfs/admin/v3/scanner/status" => Answer::ok(
+                r#"{"enabled":true,"freshness":{"state":"fresh"},"data_movement_pause":{"paused":false}}"#,
+            ),
+            "/rustfs/admin/v3/scanner/cycle-state/reset" => {
+                Answer::ok(r#"{"status":"reset","mode":"full-rescan"}"#)
+            }
+            "/rustfs/admin/v3/scanner/usage-state/reset" => {
+                if request.body_text().contains(r#""async":true"#) {
+                    Answer::with_headers(
+                        202,
+                        format!(
+                            r#"{{"status":"accepted","mode":"full-rebuild","intent_id":"{intent_id_for_server}","state":"accepted"}}"#
+                        ),
+                        [("content-type", "application/json")],
+                    )
+                } else {
+                    Answer::ok(r#"{"status":"reset","mode":"full-rebuild"}"#)
+                }
+            }
+            path if path == intent_path_expected => Answer::ok(format!(
+                r#"{{"status":"found","intent_id":"{intent_id_for_server}","state":"completed"}}"#
+            )),
+            other => unreachable!("unexpected target {other}"),
+        });
+        let server = admin_server(&endpoint).await;
+
+        let output = server.admin_scanner_status().await;
+        assert!(output.contains("Scanner status retrieved!"), "{output}");
+        assert!(output.contains("**Enabled:** true"), "{output}");
+        assert!(output.contains("**Freshness:** fresh"), "{output}");
+        assert!(output.contains("**Paused:** false"), "{output}");
+        assert_eq!(endpoint.requests()[0].method, "GET");
+        assert_eq!(
+            endpoint.requests()[0].target,
+            "/rustfs/admin/v3/scanner/status"
+        );
+
+        // Invalid cycle reset mode is rejected before sending.
+        let sent = endpoint.requests().len();
+        let output = server
+            .admin_scanner_reset_cycle_state(Parameters(AdminScannerResetCycleStateRequest {
+                mode: Some("cursor".to_string()),
+            }))
+            .await;
+        assert!(output.contains("Invalid reset mode"), "{output}");
+        assert_eq!(endpoint.requests().len(), sent);
+
+        let output = server
+            .admin_scanner_reset_cycle_state(Parameters(AdminScannerResetCycleStateRequest {
+                mode: None,
+            }))
+            .await;
+        assert!(output.contains("Scanner cycle state reset!"), "{output}");
+        assert_eq!(endpoint.requests()[sent].method, "POST");
+        assert_eq!(
+            endpoint.requests()[sent].target,
+            "/rustfs/admin/v3/scanner/cycle-state/reset"
+        );
+        assert_eq!(
+            endpoint.requests()[sent].body_text(),
+            r#"{"mode":"full-rescan"}"#
+        );
+
+        // Invalid usage reset combinations are rejected locally.
+        let sent = endpoint.requests().len();
+        let output = server
+            .admin_scanner_reset_usage_state(Parameters(AdminScannerResetUsageStateRequest {
+                mode: Some("full-rescan".to_string()),
+                async_mode: None,
+                idempotency_key: None,
+            }))
+            .await;
+        assert!(output.contains("Invalid reset mode"), "{output}");
+        let output = server
+            .admin_scanner_reset_usage_state(Parameters(AdminScannerResetUsageStateRequest {
+                mode: None,
+                async_mode: Some(true),
+                idempotency_key: None,
+            }))
+            .await;
+        assert!(output.contains("Missing idempotency_key"), "{output}");
+        let output = server
+            .admin_scanner_reset_usage_state(Parameters(AdminScannerResetUsageStateRequest {
+                mode: None,
+                async_mode: Some(false),
+                idempotency_key: Some("k1".to_string()),
+            }))
+            .await;
+        assert!(output.contains("Unexpected idempotency_key"), "{output}");
+        assert_eq!(endpoint.requests().len(), sent);
+
+        // Sync usage state reset.
+        let output = server
+            .admin_scanner_reset_usage_state(Parameters(AdminScannerResetUsageStateRequest {
+                mode: None,
+                async_mode: None,
+                idempotency_key: None,
+            }))
+            .await;
+        assert!(output.contains("Scanner usage state reset!"), "{output}");
+        assert_eq!(
+            endpoint.requests()[sent].body_text(),
+            r#"{"mode":"full-rebuild"}"#
+        );
+
+        // Async usage state reset with 202 Accepted.
+        let sent = endpoint.requests().len();
+        let output = server
+            .admin_scanner_reset_usage_state(Parameters(AdminScannerResetUsageStateRequest {
+                mode: Some("full-rebuild".to_string()),
+                async_mode: Some(true),
+                idempotency_key: Some("reset-key-0001".to_string()),
+            }))
+            .await;
+        assert!(output.contains("Scanner usage state reset!"), "{output}");
+        assert!(
+            output.contains(&format!("**Intent:** {intent_id}")),
+            "{output}"
+        );
+        assert!(
+            endpoint.requests()[sent]
+                .body_text()
+                .contains(r#""async":true"#)
+        );
+        assert!(
+            endpoint.requests()[sent]
+                .body_text()
+                .contains(r#""idempotency_key":"reset-key-0001""#)
+        );
+
+        // Invalid intent_id (traversal, uppercase, empty) is rejected locally.
+        let sent = endpoint.requests().len();
+        for bad_id in ["", "../status", &"AB".repeat(32)] {
+            let output = server
+                .admin_scanner_usage_recovery_intent(Parameters(
+                    AdminScannerUsageRecoveryIntentRequest {
+                        intent_id: bad_id.to_string(),
+                    },
+                ))
+                .await;
+            assert!(output.contains("Invalid intent id"), "{bad_id}: {output}");
+        }
+        assert_eq!(endpoint.requests().len(), sent);
+
+        let output = server
+            .admin_scanner_usage_recovery_intent(Parameters(
+                AdminScannerUsageRecoveryIntentRequest {
+                    intent_id: intent_id.clone(),
+                },
+            ))
+            .await;
+        assert!(
+            output.contains("Scanner usage recovery intent retrieved!"),
+            "{output}"
+        );
+        assert!(output.contains("**State:** completed"), "{output}");
+        assert_eq!(endpoint.requests()[sent].method, "GET");
+        assert_eq!(endpoint.requests()[sent].target, intent_path);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_ilm_expiry_and_transition_job_tools() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        const JOB_ID: &str = "7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c";
+        let job_path = format!("/rustfs/admin/v3/ilm/transition/jobs/{JOB_ID}");
+        let job_path_expected = job_path.clone();
+        let endpoint = FakeS3::start(move |request| {
+            match (request.method.as_str(), request.target.as_str()) {
+                ("GET", "/rustfs/admin/v3/ilm/expiry/status") => Answer::ok(
+                    r#"{"enabled":true,"freshness":{"state":"fresh"},"current_cycle_lifecycle_expiry_actions":12}"#,
+                ),
+                (
+                    "POST",
+                    "/rustfs/admin/v3/ilm/transition/run?bucket=prod-data&prefix=logs%2F&tier=WARM&async=true&dryRun=true&maxObjects=500&maxDurationSeconds=60",
+                ) => Answer::with_headers(
+                    202,
+                    format!(r#"{{"state":"accepted","mode":"durable_job","job_id":"{JOB_ID}"}}"#),
+                    [("content-type", "application/json")],
+                ),
+                ("GET", path) if path == job_path_expected => Answer::ok(format!(
+                    r#"{{"status":"running","mode":"durable_job","job_id":"{JOB_ID}","bucket":"prod-data","cancel_requested":false}}"#
+                )),
+                ("DELETE", path) if path == job_path_expected => Answer::ok(format!(
+                    r#"{{"status":"running","mode":"durable_job","job_id":"{JOB_ID}","bucket":"prod-data","cancel_requested":true}}"#
+                )),
+                (method, other) => unreachable!("unexpected {method} {other}"),
+            }
+        });
+        let server = admin_server(&endpoint).await;
+
+        let output = server.admin_ilm_expiry_status().await;
+        assert!(output.contains("ILM expiry status retrieved!"), "{output}");
+        assert!(output.contains("**Current Cycle Actions:** 12"), "{output}");
+
+        // Local validation checks for transition run.
+        let sent = endpoint.requests().len();
+        let output = server
+            .admin_ilm_transition_run(Parameters(AdminIlmTransitionRunRequest {
+                bucket_name: "prod-data".to_string(),
+                prefix: None,
+                marker: Some("a".to_string()),
+                version_marker: None,
+                continuation_token: Some("tok".to_string()),
+                tier: None,
+                async_mode: None,
+                mode: None,
+                dry_run: None,
+                max_objects: None,
+                max_duration_seconds: None,
+            }))
+            .await;
+        assert!(
+            output.contains("Conflicting pagination options"),
+            "{output}"
+        );
+        let output = server
+            .admin_ilm_transition_run(Parameters(AdminIlmTransitionRunRequest {
+                bucket_name: "prod-data".to_string(),
+                prefix: None,
+                marker: None,
+                version_marker: None,
+                continuation_token: None,
+                tier: None,
+                async_mode: Some(true),
+                mode: Some("enqueue_only".to_string()),
+                dry_run: None,
+                max_objects: None,
+                max_duration_seconds: None,
+            }))
+            .await;
+        assert!(output.contains("Conflicting transition mode"), "{output}");
+        let output = server
+            .admin_ilm_transition_run(Parameters(AdminIlmTransitionRunRequest {
+                bucket_name: "prod-data".to_string(),
+                prefix: None,
+                marker: None,
+                version_marker: None,
+                continuation_token: None,
+                tier: None,
+                async_mode: None,
+                mode: None,
+                dry_run: None,
+                max_objects: Some(0),
+                max_duration_seconds: None,
+            }))
+            .await;
+        assert!(output.contains("Invalid max_objects"), "{output}");
+        assert_eq!(endpoint.requests().len(), sent);
+
+        let output = server
+            .admin_ilm_transition_run(Parameters(AdminIlmTransitionRunRequest {
+                bucket_name: "prod-data".to_string(),
+                prefix: Some("logs/".to_string()),
+                marker: None,
+                version_marker: None,
+                continuation_token: None,
+                tier: Some("WARM".to_string()),
+                async_mode: Some(true),
+                mode: None,
+                dry_run: Some(true),
+                max_objects: Some(500),
+                max_duration_seconds: Some(60),
+            }))
+            .await;
+        assert!(
+            output.contains("ILM manual transition run submitted!"),
+            "{output}"
+        );
+        assert!(output.contains(&format!("**Job:** {JOB_ID}")), "{output}");
+        assert!(endpoint.requests()[sent].body.is_empty());
+
+        // Invalid job_id rejected locally for status and cancel.
+        let sent = endpoint.requests().len();
+        for bad_id in ["", "../info", "00000000-0000-0000-0000-000000000000"] {
+            let s = server
+                .admin_ilm_transition_job_status(Parameters(AdminIlmTransitionJobRequest {
+                    job_id: bad_id.to_string(),
+                }))
+                .await;
+            assert!(s.contains("Invalid job id"), "{bad_id}: {s}");
+            let c = server
+                .admin_ilm_transition_job_cancel(Parameters(AdminIlmTransitionJobRequest {
+                    job_id: bad_id.to_string(),
+                }))
+                .await;
+            assert!(c.contains("Invalid job id"), "{bad_id}: {c}");
+        }
+        assert_eq!(endpoint.requests().len(), sent);
+
+        let output = server
+            .admin_ilm_transition_job_status(Parameters(AdminIlmTransitionJobRequest {
+                job_id: JOB_ID.to_string(),
+            }))
+            .await;
+        assert!(
+            output.contains("ILM transition job status retrieved!"),
+            "{output}"
+        );
+        assert_eq!(endpoint.requests()[sent].method, "GET");
+        assert_eq!(endpoint.requests()[sent].target, job_path);
+
+        let output = server
+            .admin_ilm_transition_job_cancel(Parameters(AdminIlmTransitionJobRequest {
+                job_id: JOB_ID.to_string(),
+            }))
+            .await;
+        assert!(
+            output.contains("ILM transition job cancel requested!"),
+            "{output}"
+        );
+        assert!(output.contains("**Cancel Requested:** true"), "{output}");
+        assert_eq!(endpoint.requests()[sent + 1].method, "DELETE");
+        assert_eq!(endpoint.requests()[sent + 1].target, job_path);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_ilm_transition_reconcile_and_state_reconcile_tools() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+        use std::collections::BTreeMap;
+
+        const TX_ID: &str = "11111111-2222-3333-4444-555555555555";
+        let tx_path = format!("/rustfs/admin/v3/ilm/transition/reconcile/{TX_ID}");
+        let tx_path_expected = tx_path.clone();
+        let state_path = "/rustfs/admin/v3/ilm/transition/state/reconcile?bucket=prod-data&object=logs%2F2026%20report&versionId=a1b2c3d4-e5f6-4012-8abc-1234567890ab";
+        let endpoint = FakeS3::start(move |request| {
+            match (request.method.as_str(), request.target.as_str()) {
+                ("GET", path) if path == tx_path_expected => {
+                    Answer::ok(format!(r#"{{"transaction_id":"{TX_ID}","eligible":true}}"#))
+                }
+                ("POST", path) if path == tx_path_expected => Answer::ok(
+                    r#"{"outcome":"exact_delete_completed_journal_observed","result":{"deleted":true}}"#,
+                ),
+                ("GET", path) if path == state_path => Answer::ok(
+                    r#"{"outcome":"ready-to-migrate","reconciliation_digest":"digest-1"}"#,
+                ),
+                ("POST", path) if path == state_path => Answer::ok(r#"{"outcome":"migrated"}"#),
+                (method, other) => unreachable!("unexpected {method} {other}"),
+            }
+        });
+        let server = admin_server(&endpoint).await;
+
+        // Invalid transaction_id and invalid reconcile bodies are rejected locally.
+        let sent = endpoint.requests().len();
+        let output = server
+            .admin_ilm_transition_reconcile_status(Parameters(
+                AdminIlmTransitionReconcileStatusRequest {
+                    transaction_id: "../bad".to_string(),
+                },
+            ))
+            .await;
+        assert!(output.contains("Invalid transaction id"), "{output}");
+        let output = server
+            .admin_ilm_transition_reconcile(Parameters(AdminIlmTransitionReconcileRequest {
+                transaction_id: TX_ID.to_string(),
+                action: "delete_candidate".to_string(),
+                confirm: false,
+                remote_version_id: Some("v1".to_string()),
+            }))
+            .await;
+        assert!(output.contains("Confirmation required"), "{output}");
+        let output = server
+            .admin_ilm_transition_reconcile(Parameters(AdminIlmTransitionReconcileRequest {
+                transaction_id: TX_ID.to_string(),
+                action: "finalize_missing".to_string(),
+                confirm: true,
+                remote_version_id: Some("v1".to_string()),
+            }))
+            .await;
+        assert!(output.contains("Unexpected remote_version_id"), "{output}");
+        assert_eq!(endpoint.requests().len(), sent);
+
+        let output = server
+            .admin_ilm_transition_reconcile_status(Parameters(
+                AdminIlmTransitionReconcileStatusRequest {
+                    transaction_id: TX_ID.to_string(),
+                },
+            ))
+            .await;
+        assert!(
+            output.contains("ILM transition transaction status retrieved!"),
+            "{output}"
+        );
+        assert_eq!(endpoint.requests()[sent].target, tx_path);
+
+        let output = server
+            .admin_ilm_transition_reconcile(Parameters(AdminIlmTransitionReconcileRequest {
+                transaction_id: TX_ID.to_string(),
+                action: "delete_candidate".to_string(),
+                confirm: true,
+                remote_version_id: Some("opaque-v1".to_string()),
+            }))
+            .await;
+        assert!(
+            output.contains("ILM transition transaction reconciled!"),
+            "{output}"
+        );
+        let req = &endpoint.requests()[sent + 1];
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.target, tx_path);
+        let parsed: serde_json::Value = serde_json::from_str(&req.body_text()).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({
+                "action": "delete_candidate",
+                "confirm": true,
+                "remote_version_id": "opaque-v1",
+            })
+        );
+
+        // Legacy transition state inspect + apply.
+        let sent = endpoint.requests().len();
+        let output = server
+            .admin_ilm_transition_state_reconcile_status(Parameters(
+                AdminIlmTransitionStateReconcileStatusRequest {
+                    bucket_name: "prod-data".to_string(),
+                    object_key: "bad\nkey".to_string(),
+                    version_id: "null".to_string(),
+                },
+            ))
+            .await;
+        assert!(output.contains("Invalid object key"), "{output}");
+        let output = server
+            .admin_ilm_transition_state_reconcile_status(Parameters(
+                AdminIlmTransitionStateReconcileStatusRequest {
+                    bucket_name: "prod-data".to_string(),
+                    object_key: "logs/2026 report".to_string(),
+                    version_id: "not-a-uuid".to_string(),
+                },
+            ))
+            .await;
+        assert!(output.contains("Invalid version id"), "{output}");
+        assert_eq!(endpoint.requests().len(), sent);
+
+        let output = server
+            .admin_ilm_transition_state_reconcile_status(Parameters(
+                AdminIlmTransitionStateReconcileStatusRequest {
+                    bucket_name: "prod-data".to_string(),
+                    object_key: "logs/2026 report".to_string(),
+                    version_id: "A1b2C3d4-E5F6-4012-8AbC-1234567890AB".to_string(),
+                },
+            ))
+            .await;
+        assert!(
+            output.contains("Legacy ILM transition state inspected!"),
+            "{output}"
+        );
+        assert_eq!(endpoint.requests()[sent].target, state_path);
+
+        let output = server
+            .admin_ilm_transition_state_reconcile(Parameters(
+                AdminIlmTransitionStateReconcileRequest {
+                    bucket_name: "prod-data".to_string(),
+                    object_key: "logs/2026 report".to_string(),
+                    version_id: "A1b2C3d4-E5F6-4012-8AbC-1234567890AB".to_string(),
+                    confirm: true,
+                    source: BTreeMap::from([("tier".to_string(), serde_json::json!("WARM"))]),
+                    original_sets: vec![serde_json::json!({"pool_index": 0})],
+                    target: BTreeMap::from([("tier_generation".to_string(), serde_json::json!(1))]),
+                    reconciliation_digest: "digest-1".to_string(),
+                },
+            ))
+            .await;
+        assert!(
+            output.contains("Legacy ILM transition state reconciled!"),
+            "{output}"
+        );
+        let req = &endpoint.requests()[sent + 1];
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.target, state_path);
+        let parsed: serde_json::Value = serde_json::from_str(&req.body_text()).unwrap();
+        assert_eq!(parsed["confirm"], true);
+        assert_eq!(parsed["selector"]["bucket"], "prod-data");
+        assert_eq!(parsed["selector"]["object"], "logs/2026 report");
+        assert_eq!(
+            parsed["selector"]["version_id"],
+            "a1b2c3d4-e5f6-4012-8abc-1234567890ab"
+        );
+        assert_eq!(parsed["reconciliation_digest"], "digest-1");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_ilm_recovery_record_and_export_tools() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let control_id = "ab".repeat(32);
+        let export_id = "cd".repeat(32);
+        let export_sha256 = "ef".repeat(32);
+        let record_path = format!("/rustfs/admin/v3/ilm/recovery/records/{control_id}");
+        let export_path = format!("/rustfs/admin/v3/ilm/recovery/exports/{export_id}");
+        let record_path_expected = record_path.clone();
+        let export_path_expected = export_path.clone();
+        let export_id_resp = export_id.clone();
+        let export_json = format!(
+            "{{\"export_id\": \"{export_id}\", \"source_base64\": \"{}\", \"records\": []}}",
+            "YQ".repeat(40 * 1024)
+        );
+        let export_json_response = export_json.clone();
+        let endpoint = FakeS3::start(move |request| {
+            match (request.method.as_str(), request.target.as_str()) {
+                (
+                    "GET",
+                    "/rustfs/admin/v3/ilm/recovery/records?protocol=tier_delete_journal&classification=retained_ambiguous&limit=50&marker=m1",
+                ) => Answer::ok(r#"{"records":[],"truncated":false}"#),
+                ("GET", path) if path == record_path_expected => {
+                    Answer::ok(r#"{"export_ready":true,"observation_receipt":"opaque-receipt"}"#)
+                }
+                ("POST", path) if path == record_path_expected => Answer::ok(format!(
+                    r#"{{"export_id":"{export_id_resp}","outcome":"created"}}"#
+                )),
+                ("GET", path) if path == export_path_expected => {
+                    Answer::ok(export_json_response.clone())
+                }
+                (method, other) => unreachable!("unexpected {method} {other}"),
+            }
+        });
+        let server = admin_server(&endpoint).await;
+
+        // Invalid query / IDs / dry-run confirm rejected locally.
+        let sent = endpoint.requests().len();
+        let output = server
+            .admin_ilm_list_recovery_records(Parameters(AdminIlmListRecoveryRecordsRequest {
+                protocol: "unknown".to_string(),
+                classification: None,
+                limit: None,
+                marker: None,
+            }))
+            .await;
+        assert!(output.contains("Invalid recovery protocol"), "{output}");
+        let output = server
+            .admin_ilm_get_recovery_record(Parameters(AdminIlmRecoveryRecordRequest {
+                control_id: "../etc/passwd".to_string(),
+            }))
+            .await;
+        assert!(output.contains("Invalid control id"), "{output}");
+        let output = server
+            .admin_ilm_action_recovery_record(Parameters(AdminIlmActionRecoveryRecordRequest {
+                control_id: control_id.clone(),
+                action: "abandon_remote_cleanup".to_string(),
+                mode: Some("dry_run".to_string()),
+                observation_receipt: Some("opaque".to_string()),
+                export_id: Some(export_id.clone()),
+                export_sha256: Some(export_sha256.clone()),
+                reason_code: Some("legacy_remote_cleanup_abandoned".to_string()),
+                expected_control_revision: None,
+                expected_source_generation_sha256: None,
+                confirm: Some(false),
+                acknowledge_remote_cleanup_abandoned: None,
+            }))
+            .await;
+        assert!(
+            output.contains("Invalid dry-run confirmation fields"),
+            "{output}"
+        );
+        let output = server
+            .admin_ilm_get_recovery_export(Parameters(AdminIlmRecoveryExportRequest {
+                export_id: "CD".repeat(32),
+            }))
+            .await;
+        assert!(output.contains("Invalid export id"), "{output}");
+        assert_eq!(endpoint.requests().len(), sent);
+
+        let output = server
+            .admin_ilm_list_recovery_records(Parameters(AdminIlmListRecoveryRecordsRequest {
+                protocol: "tier_delete_journal".to_string(),
+                classification: Some("retained_ambiguous".to_string()),
+                limit: Some(50),
+                marker: Some("m1".to_string()),
+            }))
+            .await;
+        assert!(output.contains("ILM recovery records listed!"), "{output}");
+
+        let output = server
+            .admin_ilm_get_recovery_record(Parameters(AdminIlmRecoveryRecordRequest {
+                control_id: control_id.clone(),
+            }))
+            .await;
+        assert!(
+            output.contains("ILM recovery record retrieved!"),
+            "{output}"
+        );
+        assert!(output.contains("**Export Ready:** true"), "{output}");
+
+        let output = server
+            .admin_ilm_action_recovery_record(Parameters(AdminIlmActionRecoveryRecordRequest {
+                control_id: control_id.clone(),
+                action: "export".to_string(),
+                mode: None,
+                observation_receipt: Some("opaque-receipt".to_string()),
+                export_id: None,
+                export_sha256: None,
+                reason_code: None,
+                expected_control_revision: None,
+                expected_source_generation_sha256: None,
+                confirm: None,
+                acknowledge_remote_cleanup_abandoned: None,
+            }))
+            .await;
+        assert!(
+            output.contains("ILM recovery record action completed!"),
+            "{output}"
+        );
+        let action_req = &endpoint.requests()[sent + 2];
+        assert_eq!(action_req.method, "POST");
+        assert_eq!(action_req.target, record_path);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&action_req.body_text()).unwrap(),
+            serde_json::json!({
+                "action": "export",
+                "observation_receipt": "opaque-receipt",
+            })
+        );
+
+        let output = server
+            .admin_ilm_get_recovery_export(Parameters(AdminIlmRecoveryExportRequest {
+                export_id: export_id.clone(),
+            }))
+            .await;
+        assert!(
+            output.contains("ILM recovery export retrieved!"),
+            "{output}"
+        );
+        assert_eq!(endpoint.requests()[sent + 3].method, "GET");
+        assert_eq!(endpoint.requests()[sent + 3].target, export_path);
+        let exported_json = output
+            .split_once("```json\n")
+            .unwrap()
+            .1
+            .strip_suffix("\n```")
+            .unwrap();
+        assert_eq!(exported_json, export_json);
     }
 }

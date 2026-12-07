@@ -598,6 +598,17 @@ pub fn is_uuid_string(value: &str) -> bool {
     hex.chars().all(|c| c.is_ascii_hexdigit()) && hex.chars().any(|c| c != '0')
 }
 
+/// Whether `value` is a canonical 64-character lowercase hexadecimal SHA-256
+/// digest: scanner recovery intent IDs, ILM recovery control IDs, export IDs,
+/// and recovery checksums use this format and reject anything else (including
+/// uppercase hex, empty strings, or path-traversal segments).
+pub fn is_lowercase_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1335,5 +1346,26 @@ mod tests {
             signed.iter().any(|h| h == "x-amz-content-sha256"),
             "x-amz-content-sha256 must be signed: {signed:?}"
         );
+    }
+
+    #[test]
+    fn test_is_lowercase_sha256_accepts_canonical_digests_only() {
+        assert!(is_lowercase_sha256(&"0".repeat(64)));
+        assert!(is_lowercase_sha256(&"ab".repeat(32)));
+        assert!(is_lowercase_sha256(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        ));
+        for invalid in [
+            "",
+            "abc",
+            &"0".repeat(63),
+            &"0".repeat(65),
+            &"AB".repeat(32),
+            &format!("{}g", "0".repeat(63)),
+            "../info",
+            &format!("{}/{}", "a".repeat(31), "b".repeat(32)),
+        ] {
+            assert!(!is_lowercase_sha256(invalid), "{invalid}");
+        }
     }
 }

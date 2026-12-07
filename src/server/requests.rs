@@ -4498,3 +4498,275 @@ pub struct AdminSpeedtestRequest {
     )]
     pub mode: Option<String>,
 }
+
+/// Request payload for resetting the scanner cycle recovery state.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminScannerResetCycleStateRequest {
+    #[serde(default)]
+    #[schemars(
+        description = "Reset mode to execute; only 'full-rescan' is accepted by RustFS (default: 'full-rescan')"
+    )]
+    pub mode: Option<String>,
+}
+
+/// Request payload for resetting the scanner usage state.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminScannerResetUsageStateRequest {
+    #[serde(default)]
+    #[schemars(
+        description = "Reset mode to execute; only 'full-rebuild' is accepted by RustFS (default: 'full-rebuild')"
+    )]
+    pub mode: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Set true to submit an asynchronous durable recovery intent (returns 202 with an intent_id); requires idempotency_key"
+    )]
+    pub async_mode: Option<bool>,
+    #[serde(default)]
+    #[schemars(
+        description = "Idempotency key for async usage state reset; required when async_mode is true and forbidden when async_mode is false or omitted"
+    )]
+    pub idempotency_key: Option<String>,
+}
+
+/// Request payload for checking one scanner usage recovery intent.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminScannerUsageRecoveryIntentRequest {
+    #[schemars(
+        description = "64-character lowercase hexadecimal SHA-256 intent ID returned by an async scanner usage state reset"
+    )]
+    pub intent_id: String,
+}
+
+/// Request payload for triggering a manual ILM transition run on a bucket.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIlmTransitionRunRequest {
+    #[schemars(description = "Name of the S3 bucket to scan for eligible ILM transition objects")]
+    pub bucket_name: String,
+    #[serde(default)]
+    #[schemars(description = "Optional object key prefix to scope the manual transition run")]
+    pub prefix: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional key marker to resume scanning from (cannot be combined with continuation_token)"
+    )]
+    pub marker: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional version marker paired with marker (cannot be combined with continuation_token)"
+    )]
+    pub version_marker: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional opaque continuation token from a previous truncated run (cannot be combined with marker or version_marker)"
+    )]
+    pub continuation_token: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional remote tier name filter")]
+    pub tier: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Set true to run as a durable background job (returns 202 with job_id); must not conflict with mode"
+    )]
+    pub async_mode: Option<bool>,
+    #[serde(default)]
+    #[schemars(
+        description = "Execution mode: 'enqueue_only' (default synchronous bounded run) or 'async' (durable background job)"
+    )]
+    pub mode: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Set true to evaluate eligibility without enqueuing or moving objects"
+    )]
+    pub dry_run: Option<bool>,
+    #[serde(default)]
+    #[schemars(
+        description = "Maximum objects to scan in this run (1 to 100000; server default 10000)"
+    )]
+    pub max_objects: Option<u64>,
+    #[serde(default)]
+    #[schemars(description = "Maximum run duration in seconds (1 to 3600)")]
+    pub max_duration_seconds: Option<u64>,
+}
+
+/// Request payload naming one durable ILM manual transition job.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIlmTransitionJobRequest {
+    #[schemars(
+        description = "UUID of the manual ILM transition job, e.g. 7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c"
+    )]
+    pub job_id: String,
+}
+
+/// Request payload for inspecting one ILM transition transaction.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIlmTransitionReconcileStatusRequest {
+    #[schemars(
+        description = "UUID of the ILM transition transaction, e.g. 7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c"
+    )]
+    pub transaction_id: String,
+}
+
+/// Request payload for applying an operator reconciliation action to an ILM transition transaction.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIlmTransitionReconcileRequest {
+    #[schemars(
+        description = "UUID of the ILM transition transaction, e.g. 7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c"
+    )]
+    pub transaction_id: String,
+    #[schemars(
+        description = "Operator reconciliation action: 'delete_candidate' (requires remote_version_id) or 'finalize_missing' (must omit remote_version_id)"
+    )]
+    pub action: String,
+    #[schemars(
+        description = "Must be true to confirm applying the reconciliation action; use admin_ilm_transition_reconcile_status to inspect without changes"
+    )]
+    pub confirm: bool,
+    #[serde(default)]
+    #[schemars(
+        description = "Exact non-empty remote version ID to delete; required for 'delete_candidate' and forbidden for 'finalize_missing'"
+    )]
+    pub remote_version_id: Option<String>,
+}
+
+/// Request payload for inspecting legacy ILM transition state for one object version.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIlmTransitionStateReconcileStatusRequest {
+    #[schemars(description = "Name of the S3 bucket containing the object")]
+    pub bucket_name: String,
+    #[schemars(description = "Exact object key to inspect")]
+    pub object_key: String,
+    #[schemars(
+        description = "Exact local version ID: a non-nil UUID or the literal 'null' for an unversioned object"
+    )]
+    pub version_id: String,
+}
+
+/// Request payload for applying legacy ILM transition state reconciliation for one object version.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIlmTransitionStateReconcileRequest {
+    #[schemars(description = "Name of the S3 bucket containing the object")]
+    pub bucket_name: String,
+    #[schemars(description = "Exact object key to reconcile")]
+    pub object_key: String,
+    #[schemars(
+        description = "Exact local version ID: a non-nil UUID or the literal 'null' for an unversioned object"
+    )]
+    pub version_id: String,
+    #[schemars(
+        description = "Must be true to confirm applying the reconciliation; use admin_ilm_transition_state_reconcile_status to inspect first"
+    )]
+    pub confirm: bool,
+    #[schemars(
+        description = "The 'source' JSON object returned by admin_ilm_transition_state_reconcile_status"
+    )]
+    pub source: std::collections::BTreeMap<String, serde_json::Value>,
+    #[schemars(
+        description = "The 'original_sets' JSON array returned by admin_ilm_transition_state_reconcile_status"
+    )]
+    pub original_sets: Vec<serde_json::Value>,
+    #[schemars(
+        description = "The 'target' JSON object returned by admin_ilm_transition_state_reconcile_status"
+    )]
+    pub target: std::collections::BTreeMap<String, serde_json::Value>,
+    #[schemars(
+        description = "The 'reconciliation_digest' string returned by admin_ilm_transition_state_reconcile_status"
+    )]
+    pub reconciliation_digest: String,
+}
+
+/// Request payload for listing ILM recovery control records.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIlmListRecoveryRecordsRequest {
+    #[schemars(
+        description = "Recovery protocol to list: 'transition_transaction', 'tier_delete_journal', or 'tier_delete_manifest'"
+    )]
+    pub protocol: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional classification filter: 'retrying', 'retained_ambiguous', 'corrupt', 'operator_required', 'abandoned', or 'terminal'"
+    )]
+    pub classification: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional maximum records to return (1 to 1000; server default 100)")]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    #[schemars(description = "Optional non-empty pagination marker from a previous page")]
+    pub marker: Option<String>,
+}
+
+/// Request payload for inspecting one ILM recovery control record.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIlmRecoveryRecordRequest {
+    #[schemars(
+        description = "64-character lowercase hexadecimal SHA-256 control ID of the ILM recovery record"
+    )]
+    pub control_id: String,
+}
+
+/// Request payload for acting on an ILM recovery control record (export, abandon_remote_cleanup, or retry_transition_recovery).
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIlmActionRecoveryRecordRequest {
+    #[schemars(
+        description = "64-character lowercase hexadecimal SHA-256 control ID of the ILM recovery record"
+    )]
+    pub control_id: String,
+    #[schemars(
+        description = "Action to run: 'export', 'abandon_remote_cleanup', or 'retry_transition_recovery'"
+    )]
+    pub action: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Mode for 'abandon_remote_cleanup' and 'retry_transition_recovery': 'dry_run' or 'execute'"
+    )]
+    pub mode: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Opaque observation receipt token (required for 'export' and 'abandon_remote_cleanup')"
+    )]
+    pub observation_receipt: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "64-character lowercase hex SHA-256 export ID (required for 'abandon_remote_cleanup')"
+    )]
+    pub export_id: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "64-character lowercase hex SHA-256 export content checksum (required for 'abandon_remote_cleanup')"
+    )]
+    pub export_sha256: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Disposition reason code (required for 'abandon_remote_cleanup', e.g. 'legacy_remote_cleanup_abandoned')"
+    )]
+    pub reason_code: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Nonzero expected control revision (required for 'retry_transition_recovery')"
+    )]
+    pub expected_control_revision: Option<u64>,
+    #[serde(default)]
+    #[schemars(
+        description = "64-character lowercase hex SHA-256 expected source generation checksum (required for 'retry_transition_recovery')"
+    )]
+    pub expected_source_generation_sha256: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Terminal confirmation flag: must be true for mode='execute' and omitted for mode='dry_run'"
+    )]
+    pub confirm: Option<bool>,
+    #[serde(default)]
+    #[schemars(
+        description = "Abandonment acknowledgement flag: must be true for 'abandon_remote_cleanup' with mode='execute' and omitted for mode='dry_run'"
+    )]
+    pub acknowledge_remote_cleanup_abandoned: Option<bool>,
+}
+
+/// Request payload for fetching an ILM recovery export by export ID.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIlmRecoveryExportRequest {
+    #[schemars(
+        description = "64-character lowercase hexadecimal SHA-256 export ID returned when creating a recovery export"
+    )]
+    pub export_id: String,
+}
