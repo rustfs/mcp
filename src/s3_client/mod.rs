@@ -32,7 +32,7 @@ mod encryption;
 #[cfg(test)]
 pub(crate) mod fake_s3;
 mod get_object;
-pub(crate) use get_object::InlineObjectContent;
+pub(crate) use get_object::{GetChecksumReceipt, InlineObjectContent};
 mod get_object_torrent;
 mod head_object;
 mod health_check;

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::s3_client::InlineObjectContent;
+use crate::s3_client::{GetChecksumReceipt, InlineObjectContent};
 use std::fmt::Write as _;
 use tracing::{debug, error};
 
@@ -23,6 +23,21 @@ use super::requests::GetObjectRequest;
 /// asks for: the content is buffered in this process and handed to the
 /// caller as text.
 const MAX_READ_BYTES: usize = 100 * 1024 * 1024;
+
+pub(super) fn append_get_checksum(receipt: &mut String, checksum: Option<&GetChecksumReceipt>) {
+    if let Some(checksum) = checksum {
+        if let Some(ref version_id) = checksum.version_id {
+            let _ = writeln!(receipt, "**Version ID:** {version_id}");
+        }
+        receipt.push_str("**Object Checksums (reported by S3):**\n");
+        for digest in &checksum.checksums {
+            let _ = writeln!(receipt, "• {}: `{}`", digest.algorithm, digest.value);
+        }
+        if let Some(ref kind) = checksum.checksum_type {
+            let _ = writeln!(receipt, "• Type: {kind}");
+        }
+    }
+}
 
 impl RustfsMcpServer {
     pub(super) async fn handle_read_mode(&self, mut req: GetObjectRequest) -> String {
@@ -64,11 +79,12 @@ impl RustfsMcpServer {
                         write!(
                             result_text,
                             "**File Size:** {} bytes\n\
-                                 **Content Type:** {}\n\n\
-                                 **Content:**\n```\n",
+                                 **Content Type:** {}\n",
                             result.size, result.content_type
                         )
                         .expect("writing to a String cannot fail");
+                        append_get_checksum(&mut result_text, result.checksum.as_ref());
+                        result_text.push_str("\n**Content:**\n```\n");
                         let closing_fence = "\n```";
                         result_text.reserve(text_content.len() + closing_fence.len());
                         result_text.push_str(&text_content);
@@ -185,6 +201,81 @@ mod tests {
         assert!(output.contains("s3://bucket/docs/hello.txt"), "{output}");
         assert!(output.contains("hello world"), "{output}");
         assert_eq!(endpoint.requests().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn both_get_modes_report_checksums_only_for_requested_full_reads() {
+        const DIGEST: &str = "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=";
+        let endpoint = FakeS3::start(|request| {
+            let mut headers = vec![("x-amz-version-id", "v1")];
+            if request.key != "omitted.txt" {
+                headers.push(("x-amz-checksum-sha256", DIGEST));
+                headers.push(("x-amz-checksum-type", "FULL_OBJECT"));
+            }
+            if request.header("range").is_some() || request.key == "partial-response.txt" {
+                headers.push(("content-range", "bytes 0-2/6"));
+                Answer::with_headers(206, "abc", headers)
+            } else {
+                Answer::with_headers(200, "abc", headers)
+            }
+        });
+        let server = server(&endpoint).await;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("download.txt");
+
+        for (key, mode, range, part, shown) in [
+            ("full.txt", true, None, None, true),
+            ("full.txt", false, None, None, false),
+            ("omitted.txt", true, None, None, false),
+            ("full.txt", true, Some("bytes=0-2"), None, false),
+            ("full.txt", true, None, Some(1), false),
+            ("partial-response.txt", true, None, None, false),
+        ] {
+            let request = || {
+                let mut req = read_request("bucket", key, 100);
+                req.version_id = Some("v1".to_string());
+                req.checksum_mode = mode;
+                req.range = range.map(str::to_string);
+                req.part_number = part;
+                req
+            };
+            let read = server.handle_read_mode(request()).await;
+            assert!(read.contains("Text file content retrieved!"), "{read}");
+            assert!(read.contains("```\nabc\n```"), "{read}");
+            let mut download = request();
+            download.mode = GetObjectMode::Download;
+            download.local_path = Some(path.to_string_lossy().into_owned());
+            let download = server.handle_download_mode(download).await;
+            assert!(
+                download.contains("File downloaded successfully!"),
+                "{download}"
+            );
+            assert_eq!(tokio::fs::read(&path).await.unwrap(), b"abc");
+            for reply in [read, download] {
+                assert_eq!(
+                    reply.contains("**Object Checksums (reported by S3):**"),
+                    shown,
+                    "{reply}"
+                );
+                assert_eq!(
+                    reply.contains(&format!("• SHA256: `{DIGEST}`")),
+                    shown,
+                    "{reply}"
+                );
+                assert_eq!(reply.contains("• Type: FULL_OBJECT"), shown, "{reply}");
+                assert_eq!(reply.contains("**Version ID:** v1"), shown, "{reply}");
+            }
+        }
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 12);
+        assert!(requests.iter().all(|r| r.query("versionId") == Some("v1")));
+        for (i, request) in requests.iter().enumerate() {
+            // When the tool does not ask, SDK defaults may still request
+            // validation; the tool must not display those checksums.
+            if !(2..4).contains(&i) {
+                assert_eq!(request.header("x-amz-checksum-mode"), Some("ENABLED"));
+            }
+        }
     }
 
     /// An allowance no object can fit in, or one that would buffer the
