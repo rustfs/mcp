@@ -184,6 +184,8 @@ Requires a backend that serves torrents, credentials with `s3:GetObjectTorrent` 
 
 Upload a local file to S3 with automatic MIME type detection.
 
+The upload receipt includes the Base64 checksums and checksum type from the PutObject response when the backend returns them, separately from the ETag. If the response omits the digest, use `head_object` with `checksum_mode: true` and the returned version ID, if available.
+
 **Parameters:**
 
 - `local_file_path` (string): Path to the local file
@@ -213,6 +215,8 @@ Upload a local file to S3 with automatic MIME type detection.
 ### `upload_content`
 
 Upload text content held in memory — notes, JSON, code — straight to S3 without creating a local file. Creates or replaces the object. The content type is detected from the object key's extension and falls back to `text/plain`.
+
+The upload receipt includes the Base64 checksums and checksum type from the PutObject response when the backend returns them, separately from the ETag. If the response omits the digest, use `head_object` with `checksum_mode: true` and the returned version ID, if available.
 
 **Parameters:**
 

@@ -71,24 +71,18 @@ impl S3Client {
             "Failed to upload content to s3://{bucket_name}/{object_key}"
         ))?;
 
-        let etag = response.e_tag().unwrap_or("unknown").to_string();
-        let version_id = response.version_id().map(|v| v.to_string());
-
         info!(
             "Inline content uploaded successfully: {} bytes to s3://{}/{}",
             size, bucket_name, object_key
         );
 
-        Ok(UploadResult {
-            bucket: bucket_name.to_string(),
-            key: object_key.to_string(),
-            etag,
-            location: format!("s3://{bucket_name}/{object_key}"),
-            version_id,
-            file_size: size as u64,
+        Ok(UploadResult::from_put_object(
+            bucket_name,
+            object_key,
+            size as u64,
             content_type,
-            upload_id: None,
-        })
+            &response,
+        ))
     }
 }
 
