@@ -522,8 +522,12 @@ The receipt includes the assembled object's checksum values and checksum type wh
 - `upload_id` (string): Upload ID from initiate_multipart_upload
 - `parts` (array): Objects with `part_number` and `etag`, plus an optional `checksum` object containing `algorithm` and the Base64 `value` returned by `upload_part`, `upload_part_copy`, or `list_parts`. Include the checksum of each part for an Amazon S3 composite-checksum upload.
 - `expected_checksum` (object, optional): The independently computed checksum of the assembled bytes, with `algorithm` (CRC32, CRC32C, or CRC64NVME) and standard Base64 `value` (4 bytes for CRC32/CRC32C, 8 for CRC64NVME before encoding). Use it only with an upload started as `FULL_OBJECT` with the same algorithm. Do not reuse a part checksum or append a part-count suffix. A backend that supports full-object checksum validation checks this value before committing the object. RustFS 1.0.7 can return HTTP 500 `InternalError` rather than `BadDigest` on a mismatch; verify the expected digest before retrying
+- `if_match` (string, optional): Complete only if the destination's current ETag matches. Pass the ETag as S3 returned it. This condition applies to the destination, not an uploaded part
+- `if_none_match` (string, optional): `"*"` only. Complete only if no current object exists at the destination. Do not combine with `if_match`
 - `sse_customer_algorithm` (string, optional): `AES256` for the SSE-C destination; provide together with `sse_customer_key`
 - `sse_customer_key` (string, optional): The destination's base64-encoded 32-byte customer key; its MD5 is computed locally
+
+The backend checks these conditions at completion, not when the upload is initiated. A failed condition returns HTTP 412. A concurrent conflict can return HTTP 409 on S3; do not assume the same upload ID can be retried after a 409.
 
 ### `abort_multipart_upload`
 

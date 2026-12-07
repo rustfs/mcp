@@ -6091,8 +6091,7 @@ impl RustfsMcpServer {
             req.parts
                 .into_iter()
                 .map(|part| (part.part_number, part.etag, None)),
-            (None, None),
-            None,
+            crate::s3_client::MultipartCompletionOptions::default(),
         )
         .await
     }
@@ -6108,7 +6107,7 @@ impl RustfsMcpServer {
 
     #[tool(
         name = "complete_multipart_upload",
-        description = "Assemble a multipart upload from part numbers and ETags. For composite-checksum uploads, include the checksum returned for every part. Parts are sorted by part number.",
+        description = "Assemble a multipart upload from part numbers and ETags. Optionally require a matching destination ETag or create only when no current object exists. For composite-checksum uploads, include the checksum returned for every part. Parts are sorted by part number.",
         annotations(destructive_hint = true)
     )]
     async fn complete_multipart_upload_sse_tool(
@@ -6120,11 +6119,16 @@ impl RustfsMcpServer {
                     sse_customer_algorithm,
                     sse_customer_key,
                 },
-            extra: MultipartCompleteChecksumInput { expected_checksum },
+            extra:
+                MultipartCompleteOptionsInput {
+                    expected_checksum,
+                    if_match,
+                    if_none_match,
+                },
         }): Parameters<
             MultipartToolRequest<
                 CompleteMultipartUploadRequest<CompletedPartWithChecksum>,
-                MultipartCompleteChecksumInput,
+                MultipartCompleteOptionsInput,
             >,
         >,
     ) -> String {
@@ -6136,11 +6140,15 @@ impl RustfsMcpServer {
             req.parts
                 .into_iter()
                 .map(|part| (part.part.part_number, part.part.etag, part.checksum)),
-            (
-                sse_customer_algorithm.as_deref(),
-                sse_customer_key.as_deref(),
-            ),
-            expected_checksum.as_ref(),
+            crate::s3_client::MultipartCompletionOptions {
+                sse: (
+                    sse_customer_algorithm.as_deref(),
+                    sse_customer_key.as_deref(),
+                ),
+                expected_checksum: expected_checksum.as_ref(),
+                if_match: if_match.as_deref(),
+                if_none_match: if_none_match.as_deref(),
+            },
         )
         .await
     }
@@ -6151,8 +6159,7 @@ impl RustfsMcpServer {
         object_key: &str,
         upload_id: &str,
         parts: impl ExactSizeIterator<Item = (i32, String, Option<crate::s3_client::Checksum>)> + Send,
-        sse: (Option<&str>, Option<&str>),
-        expected_checksum: Option<&crate::s3_client::Checksum>,
+        options: crate::s3_client::MultipartCompletionOptions<'_>,
     ) -> String {
         let part_count = parts.len();
         info!(
@@ -6166,14 +6173,7 @@ impl RustfsMcpServer {
 
         match self
             .s3_client
-            .complete_sorted_multipart_parts(
-                bucket_name,
-                object_key,
-                upload_id,
-                parts,
-                sse,
-                expected_checksum,
-            )
+            .complete_sorted_multipart_parts(bucket_name, object_key, upload_id, parts, options)
             .await
         {
             Ok(result) => {
@@ -19841,6 +19841,99 @@ mod tests {
             requests[3].header("x-amz-copy-source-server-side-encryption-customer-key"),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn test_multipart_completion_sends_destination_conditions_only_on_post() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+        use serde_json::json;
+
+        let endpoint = FakeS3::start(|request| {
+            assert_eq!(request.method, "POST");
+            if request.header("if-match") == Some("\"stale\"") {
+                Answer::with_headers(412, "", [])
+            } else if request.key == "conflict" {
+                Answer::error(409, "ConditionalRequestConflict", "Concurrent write")
+            } else {
+                Answer::ok(
+                    "<CompleteMultipartUploadResult><ETag>completed</ETag></CompleteMultipartUploadResult>",
+                )
+            }
+        });
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".into()),
+            secret_access_key: Some("secret".into()),
+            endpoint_url: Some(endpoint.endpoint().to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let tool = server.tool_router.get("complete_multipart_upload").unwrap();
+        for name in ["if_match", "if_none_match"] {
+            assert!(tool.input_schema["properties"].get(name).is_some());
+            assert!(
+                !tool.input_schema["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(name))
+            );
+        }
+
+        for (fields, expected) in [
+            (json!({"if_none_match":"tag"}), "if_none_match must be"),
+            (json!({"if_match":"  "}), "if_match must not be empty"),
+            (json!({"if_match":"x","if_none_match":"*"}), "Set only one"),
+            (json!({"if_match":"\"stale\""}), "HTTP 412"),
+            (
+                json!({"object_key":"conflict","if_none_match":"*"}),
+                "HTTP 409",
+            ),
+            (
+                json!({"if_match":"\"current\"","expected_checksum":{"algorithm":"CRC32C","value":"AQIDBA=="}}),
+                "Multipart upload completed",
+            ),
+            (json!({}), "Multipart upload completed"),
+        ] {
+            let mut input = json!({
+                "bucket_name":"bucket", "object_key":"target", "upload_id":"u1",
+                "parts":[{"part_number":1,"etag":"part-etag"}],
+            });
+            input
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let out = server
+                .complete_multipart_upload_sse_tool(Parameters(
+                    serde_json::from_value(input).unwrap(),
+                ))
+                .await;
+            assert!(out.contains(expected), "{out}");
+            if expected == "HTTP 409" {
+                assert!(out.contains("ConditionalRequestConflict"), "{out}");
+            }
+        }
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 4);
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.query("uploadId") == Some("u1"))
+        );
+        assert_eq!(requests[0].header("if-match"), Some("\"stale\""));
+        assert_eq!(requests[1].header("if-none-match"), Some("*"));
+        assert_eq!(requests[2].header("if-match"), Some("\"current\""));
+        assert_eq!(
+            requests[2].header("x-amz-checksum-crc32c"),
+            Some("AQIDBA==")
+        );
+        assert_eq!(
+            requests[2].header("x-amz-checksum-type"),
+            Some("FULL_OBJECT")
+        );
+        assert!(requests[2].body_text().contains("<ETag>part-etag</ETag>"));
+        assert_eq!(requests[3].header("if-match"), None);
+        assert_eq!(requests[3].header("if-none-match"), None);
     }
 
     #[tokio::test]
