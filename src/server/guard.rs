@@ -31,7 +31,7 @@ pub(super) const BUCKET_ARGUMENT_FIELDS: [&str; 4] = [
 ];
 
 /// Admin tools that only read but whose names carry no read verb prefix.
-const NAMED_ADMIN_READ_TOOLS: [&str; 39] = [
+const NAMED_ADMIN_READ_TOOLS: [&str; 48] = [
     "admin_server_info",
     "admin_storage_info",
     "admin_cluster_usage",
@@ -71,6 +71,15 @@ const NAMED_ADMIN_READ_TOOLS: [&str; 39] = [
     "admin_version_check",
     "admin_top_locks",
     "admin_obd_info",
+    "admin_scanner_status",
+    "admin_scanner_usage_recovery_intent",
+    "admin_ilm_expiry_status",
+    "admin_ilm_transition_job_status",
+    "admin_ilm_transition_reconcile_status",
+    "admin_ilm_transition_state_reconcile_status",
+    "admin_ilm_list_recovery_records",
+    "admin_ilm_get_recovery_record",
+    "admin_ilm_get_recovery_export",
 ];
 
 /// Whether a tool only reads from the storage. The listing, reading, and
@@ -222,6 +231,11 @@ impl ToolGuard {
                 | "admin_quota_migration"
                 | "admin_publish_tls_certificate"
                 | "admin_force_unlock"
+                | "admin_scanner_reset_cycle_state"
+                | "admin_scanner_reset_usage_state"
+                | "admin_ilm_transition_job_cancel"
+                | "admin_ilm_transition_reconcile"
+                | "admin_ilm_action_recovery_record"
         ) {
             Some("this operation changes cluster-wide state outside the bucket allowlist.")
         } else if manages_credentials(name) {
@@ -605,7 +619,7 @@ mod tests {
     /// `admin_` prefix counts as a read for `--read-only`, so a tool that
     /// changes something has to be named here — or start with `add_`,
     /// `delete_`, or `set_`, which the guard reads as a change too.
-    const CHANGING_ADMIN_TOOLS: [&str; 77] = [
+    const CHANGING_ADMIN_TOOLS: [&str; 84] = [
         "admin_add_user",
         "admin_delete_user",
         "admin_set_user_policy",
@@ -683,6 +697,13 @@ mod tests {
         "admin_publish_tls_certificate",
         "admin_force_unlock",
         "admin_speedtest",
+        "admin_scanner_reset_cycle_state",
+        "admin_scanner_reset_usage_state",
+        "admin_ilm_transition_run",
+        "admin_ilm_transition_job_cancel",
+        "admin_ilm_transition_reconcile",
+        "admin_ilm_transition_state_reconcile",
+        "admin_ilm_action_recovery_record",
     ];
 
     /// Every admin tool is either a read or a change, and the guard, the
@@ -725,8 +746,8 @@ mod tests {
             );
         }
         // Reads and changes together: the admin surface of this release.
-        assert_eq!(admin_tools.len(), 158);
-        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 77);
+        assert_eq!(admin_tools.len(), 174);
+        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 84);
     }
 
     /// `--denied-tools` hides and refuses exactly the tools it names, in an
@@ -1032,6 +1053,11 @@ mod tests {
             "admin_delete_config_kv",
             "admin_clear_config_history",
             "admin_restore_config_history",
+            "admin_scanner_reset_cycle_state",
+            "admin_scanner_reset_usage_state",
+            "admin_ilm_transition_job_cancel",
+            "admin_ilm_transition_reconcile",
+            "admin_ilm_action_recovery_record",
         ] {
             let tool = router.get(name).unwrap();
             let call = request(name, None);
@@ -1423,6 +1449,82 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_scanner_and_ilm_tools_respect_read_only_and_bucket_allowlist() {
+        let router = RustfsMcpServer::tool_router();
+        let readonly = ToolGuard::new(true, true, Vec::new(), Vec::new());
+        let restricted = ToolGuard::new(false, true, vec!["prod-data".into()], Vec::new());
+
+        for name in [
+            "admin_scanner_status",
+            "admin_scanner_usage_recovery_intent",
+            "admin_ilm_expiry_status",
+            "admin_ilm_transition_job_status",
+            "admin_ilm_transition_reconcile_status",
+            "admin_ilm_transition_state_reconcile_status",
+            "admin_ilm_list_recovery_records",
+            "admin_ilm_get_recovery_record",
+            "admin_ilm_get_recovery_export",
+        ] {
+            let tool = router.get(name).unwrap();
+            assert!(readonly.is_tool_visible(tool), "{name}");
+            assert!(
+                readonly.check_request(&request(name, None)).is_ok(),
+                "{name}"
+            );
+            assert!(restricted.is_tool_visible(tool), "{name}");
+        }
+
+        for name in [
+            "admin_scanner_reset_cycle_state",
+            "admin_scanner_reset_usage_state",
+            "admin_ilm_transition_run",
+            "admin_ilm_transition_job_cancel",
+            "admin_ilm_transition_reconcile",
+            "admin_ilm_transition_state_reconcile",
+            "admin_ilm_action_recovery_record",
+        ] {
+            let tool = router.get(name).unwrap();
+            assert!(!readonly.is_tool_visible(tool), "{name}");
+            assert!(
+                readonly.check_request(&request(name, None)).is_err(),
+                "{name}"
+            );
+        }
+
+        // Bucket-scoped ILM tools enforce --allowed-buckets on bucket_name.
+        for name in [
+            "admin_ilm_transition_run",
+            "admin_ilm_transition_state_reconcile_status",
+            "admin_ilm_transition_state_reconcile",
+        ] {
+            assert!(
+                restricted.is_tool_visible(router.get(name).unwrap()),
+                "{name}"
+            );
+            assert!(
+                restricted
+                    .check_request(&request(
+                        name,
+                        Some(arguments(&[("bucket_name", "prod-data")])),
+                    ))
+                    .is_ok(),
+                "{name}"
+            );
+            let error = restricted
+                .check_request(&request(
+                    name,
+                    Some(arguments(&[("bucket_name", "outside-scope")])),
+                ))
+                .unwrap_err()
+                .message;
+            assert!(
+                error.contains("The bucket 'outside-scope' is not allowed"),
+                "{name}: {error}"
+            );
         }
     }
 }
