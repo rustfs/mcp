@@ -213,6 +213,8 @@ impl ToolGuard {
             Some("this whole-site operation cannot be restricted to allowed buckets.")
         } else if name == "admin_import_bucket_metadata" {
             Some("the archive can affect buckets outside the allowlist.")
+        } else if name == "admin_validate_oidc_config" {
+            Some("the outbound OIDC provider check cannot be restricted to allowed buckets.")
         } else if matches!(
             name,
             "admin_site_replication_metainfo"
@@ -1133,6 +1135,7 @@ mod tests {
             "admin_kms_restore_abort",
             "admin_put_oidc_config",
             "admin_delete_oidc_config",
+            "admin_validate_oidc_config",
             "admin_put_idp_config",
             "admin_delete_idp_config",
             "admin_revoke_tokens",

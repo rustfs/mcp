@@ -17853,7 +17853,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: validate a candidate OIDC provider configuration by probing its OpenID discovery endpoint without saving changes. Causes the server to make an outbound HTTP request, so it is not served under --read-only. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: validate a candidate OIDC provider configuration by probing its OpenID discovery endpoint without saving changes. Makes an outbound HTTP request and is unavailable with --read-only or --allowed-buckets. Needs --enable-admin and admin-grade credentials",
         annotations(destructive_hint = false, idempotent_hint = true)
     )]
     pub async fn admin_validate_oidc_config(
