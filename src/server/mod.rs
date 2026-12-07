@@ -6990,6 +6990,7 @@ impl RustfsMcpServer {
         path: &str,
         file_path: &str,
         request: Option<&serde_json::Value>,
+        expected_media_type: Option<&str>,
     ) -> anyhow::Result<(String, u64)> {
         let admin = self.admin()?;
         let destination = std::path::PathBuf::from(file_path);
@@ -7003,7 +7004,9 @@ impl RustfsMcpServer {
         let (file, staged_path) = staged.into_parts();
         let mut file =
             tokio::io::BufWriter::with_capacity(64 * 1024, tokio::fs::File::from_std(file));
-        let size = admin.stream_archive(path, request, &mut file).await?;
+        let size = admin
+            .stream_archive(path, request, expected_media_type, &mut file)
+            .await?;
         drop(file.into_inner());
         let absolute = destination.to_string_lossy().into_owned();
         tokio::task::spawn_blocking(move || {
@@ -7560,7 +7563,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: evaluate effective S3, Admin, or KMS permissions for 1 to 128 advisory caller-bound checks without executing any operation. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: evaluate effective S3, Admin, or KMS permissions for 1 to 128 advisory caller-bound checks without executing any operation. Disabled with --allowed-buckets. Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
     )]
     pub async fn admin_evaluate_account_permissions(
@@ -7658,34 +7661,26 @@ impl RustfsMcpServer {
                 );
             }
             if let Some(copy_source) = &check.copy_source {
-                let mut src = serde_json::Map::new();
-                src.insert(
-                    "bucket".to_string(),
-                    serde_json::Value::String(copy_source.bucket.clone()),
+                let source = copy_source.as_ref().map(|source| {
+                    let mut value = serde_json::json!({
+                        "bucket": source.bucket,
+                        "object": source.object,
+                    });
+                    if let Some(version_id) = &source.version_id {
+                        value["versionId"] = serde_json::json!(version_id);
+                    }
+                    value
+                });
+                obj.insert(
+                    "copySource".to_string(),
+                    source.unwrap_or(serde_json::Value::Null),
                 );
-                src.insert(
-                    "object".to_string(),
-                    serde_json::Value::String(copy_source.object.clone()),
-                );
-                if let Some(version_id) = &copy_source.version_id {
-                    src.insert(
-                        "versionId".to_string(),
-                        serde_json::Value::String(version_id.clone()),
-                    );
-                }
-                obj.insert("copySource".to_string(), serde_json::Value::Object(src));
             }
             if let Some(if_match) = &check.if_match {
-                obj.insert(
-                    "ifMatch".to_string(),
-                    serde_json::Value::String(if_match.clone()),
-                );
+                obj.insert("ifMatch".to_string(), serde_json::json!(if_match));
             }
             if let Some(if_none_match) = &check.if_none_match {
-                obj.insert(
-                    "ifNoneMatch".to_string(),
-                    serde_json::Value::String(if_none_match.clone()),
-                );
+                obj.insert("ifNoneMatch".to_string(), serde_json::json!(if_none_match));
             }
             if let Some(operation) = &check.operation {
                 obj.insert(
@@ -9076,7 +9071,7 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminExportIamRequest>,
     ) -> String {
         let (absolute, size) = match self
-            .save_admin_archive("/rustfs/admin/v3/export-iam", &req.file_path, None)
+            .save_admin_archive("/rustfs/admin/v3/export-iam", &req.file_path, None, None)
             .await
         {
             Ok(saved) => saved,
@@ -10383,6 +10378,7 @@ impl RustfsMcpServer {
                 "/rustfs/admin/v4/inspect/archive",
                 &req.file_path,
                 Some(&body),
+                None,
             )
             .await
         {
@@ -11766,7 +11762,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: list the storage pools with their usage, status, and decommission/rebalance state. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: list the storage pools with their usage, status, and decommission/rebalance state. Disabled with --allowed-buckets. Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
     )]
     pub async fn admin_pools_list(&self) -> String {
@@ -11811,7 +11807,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: show the status of one storage pool (endpoint layout, total/used size, availability, decommission and rebalance state). Needs --enable-admin and admin-grade credentials",
+        description = "Admin: show the status of one storage pool (endpoint layout, total/used size, availability, decommission and rebalance state). Disabled with --allowed-buckets. Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
     )]
     pub async fn admin_pools_status(
@@ -11879,7 +11875,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: show storage pool decommission status for all pools or one pool (by endpoint string or zero-based index when by_id is true). Needs --enable-admin and admin-grade credentials",
+        description = "Admin: show storage pool decommission status for all pools or one pool (by endpoint string or zero-based index when by_id is true). Disabled with --allowed-buckets. Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
     )]
     pub async fn admin_pools_decommission_status(
@@ -12388,7 +12384,10 @@ impl RustfsMcpServer {
             path.push('?');
             path.push_str(&query.join("&"));
         }
-        let (absolute, size) = match self.save_admin_archive(&path, &req.file_path, None).await {
+        let (absolute, size) = match self
+            .save_admin_archive(&path, &req.file_path, None, None)
+            .await
+        {
             Ok(saved) => saved,
             Err(e) => {
                 return Self::admin_error(
@@ -14800,8 +14799,8 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: verify connectivity to one remote storage tier and read its configuration. Needs --enable-admin and admin-grade credentials",
-        annotations(read_only_hint = true)
+        description = "Admin: verify connectivity to one remote storage tier and read its configuration. Writes and cleans up a temporary remote probe object. Disabled with --read-only or --allowed-buckets. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = false)
     )]
     pub async fn admin_get_tier(
         &self,
@@ -14838,7 +14837,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: rotate or update credentials of an existing remote storage tier (access/secret keys or base64 GCS credentials JSON). Secrets are sent once and never echoed back. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: rotate or update credentials of an existing remote storage tier (access/secret keys or base64 GCS credentials JSON). Secrets are sent once and never echoed back. Disabled with --allowed-buckets. Needs --enable-admin and admin-grade credentials",
         annotations(destructive_hint = true, idempotent_hint = true)
     )]
     pub async fn admin_edit_tier(
@@ -14920,7 +14919,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: trigger a retry of deferred free-version cleanup on one remote storage tier. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: trigger a retry of deferred free-version cleanup across buckets on one remote storage tier. Disabled with --allowed-buckets. Needs --enable-admin and admin-grade credentials",
         annotations(destructive_hint = true, idempotent_hint = true)
     )]
     pub async fn admin_tier_cleanup_retry(
@@ -20114,7 +20113,10 @@ impl RustfsMcpServer {
             "/rustfs/admin/v3/object-zip-downloads/{id}.zip?token={}",
             urlencoding::encode(token)
         );
-        let (destination, size) = match self.save_admin_archive(&path, &req.file_path, None).await {
+        let (destination, size) = match self
+            .save_admin_archive(&path, &req.file_path, None, Some("application/zip"))
+            .await
+        {
             Ok(saved) => saved,
             Err(e) => {
                 return Self::admin_error(
@@ -20726,7 +20728,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: load an Iceberg table's metadata, config, and storage credentials; optionally filter snapshots with snapshots='all' or 'refs'. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: load an Iceberg table's metadata and config. Set snapshots to 'all' or 'refs' to select a snapshot view. Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
     )]
     pub async fn admin_iceberg_get_table(
@@ -29783,28 +29785,39 @@ mod tests {
         let output = server
             .admin_evaluate_account_permissions(Parameters(
                 AdminEvaluateAccountPermissionsRequest {
-                    checks: vec![AdminPermissionCheck {
-                        id: "copy-check".to_string(),
-                        action: "s3:PutObject".to_string(),
-                        bucket: Some("dest-bucket".to_string()),
-                        object: Some("logs/app.log".to_string()),
-                        version_id: None,
-                        key_id: None,
-                        prefix: None,
-                        retain_until_date: None,
-                        retention_mode: None,
-                        legal_hold_status: None,
-                        request_tags: Some(tags),
-                        auth_type: Some("REST-HEADER".to_string()),
-                        copy_source: Some(AdminPermissionCopySource {
-                            bucket: "src-bucket".to_string(),
-                            object: "raw/app.log".to_string(),
-                            version_id: Some("v1".to_string()),
-                        }),
-                        if_match: Some("\"etag1\"".to_string()),
-                        if_none_match: Some("*".to_string()),
-                        operation: Some("CopyObject".to_string()),
-                    }],
+                    checks: vec![
+                        AdminPermissionCheck {
+                            id: "copy-check".to_string(),
+                            action: "s3:PutObject".to_string(),
+                            bucket: Some("dest-bucket".to_string()),
+                            object: Some("logs/app.log".to_string()),
+                            version_id: None,
+                            key_id: None,
+                            prefix: None,
+                            retain_until_date: None,
+                            retention_mode: None,
+                            legal_hold_status: None,
+                            request_tags: Some(tags),
+                            auth_type: Some("REST-HEADER".to_string()),
+                            copy_source: Some(Some(AdminPermissionCopySource {
+                                bucket: "src-bucket".to_string(),
+                                object: "raw/app.log".to_string(),
+                                version_id: Some("v1".to_string()),
+                            })),
+                            if_match: Some(Some("\"etag1\"".to_string())),
+                            if_none_match: Some(Some("*".to_string())),
+                            operation: Some("CopyObject".to_string()),
+                        },
+                        serde_json::from_value(serde_json::json!({
+                            "id": "known-absent",
+                            "action": "s3:PutObject",
+                            "copy_source": null,
+                            "if_match": null,
+                            "if_none_match": null,
+                        }))
+                        .unwrap(),
+                        dup_check("unknown", "s3:PutObject"),
+                    ],
                 },
             ))
             .await;
@@ -29837,6 +29850,17 @@ mod tests {
         assert_eq!(check["operation"], "CopyObject");
         assert!(check.get("versionId").is_none());
         assert!(check.get("keyId").is_none());
+        for name in ["copySource", "ifMatch", "ifNoneMatch"] {
+            assert_eq!(
+                sent["checks"][1].get(name),
+                Some(&serde_json::Value::Null),
+                "{name} should be explicitly absent"
+            );
+            assert!(
+                sent["checks"][2].get(name).is_none(),
+                "{name} should be omitted when unknown"
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -32061,9 +32085,8 @@ mod tests {
 
         let zip_id = "550e8400-e29b-41d4-a716-446655440000";
         let token = "nonce_part.cipher_part+with/chars";
-        let archive = b"PK\x03\x04fake-zip-payload".to_vec();
+        let archive = "PK\x03\x04fake-zip-payload";
         let endpoint = FakeS3::start({
-            let archive = archive.clone();
             move |request| match (request.method.as_str(), request.target.as_str()) {
                 ("POST", "/rustfs/admin/v3/object-zip-downloads") => Answer::ok(format!(
                     r#"{{"download_url":"/rustfs/admin/v3/object-zip-downloads/{zip_id}.zip?token={token}","expires_at":"2026-12-07T15:00:00Z"}}"#
@@ -32073,7 +32096,14 @@ mod tests {
                         "/rustfs/admin/v3/object-zip-downloads/{zip_id}.zip?token="
                     )) =>
                 {
-                    Answer::binary(archive.clone())
+                    Answer::with_headers(200, archive, [("content-type", "application/zip")])
+                }
+                ("GET", "/rustfs/admin/v3/object-zip-downloads/invalid-content.zip?token=tok") => {
+                    Answer::with_headers(
+                        200,
+                        "<html>not a ZIP</html>",
+                        [("content-type", "text/html")],
+                    )
                 }
                 ("GET", "/rustfs/admin/v3/object-zip-downloads/missing.zip?token=tok") => {
                     Answer::error(403, "AccessDenied", "invalid or expired download token")
@@ -32105,7 +32135,10 @@ mod tests {
             }))
             .await;
         assert!(out.contains("Object ZIP archive downloaded!"), "{out}");
-        assert_eq!(tokio::fs::read(&file_path).await.unwrap(), archive);
+        assert_eq!(
+            tokio::fs::read(&file_path).await.unwrap(),
+            archive.as_bytes()
+        );
 
         // Failed download leaves an existing file intact.
         let err = server
@@ -32116,10 +32149,28 @@ mod tests {
             }))
             .await;
         assert!(err.contains("Failed to download object ZIP"), "{err}");
-        assert_eq!(tokio::fs::read(&file_path).await.unwrap(), archive);
+        assert_eq!(
+            tokio::fs::read(&file_path).await.unwrap(),
+            archive.as_bytes()
+        );
 
+        let err = server
+            .admin_download_object_zip(Parameters(AdminDownloadObjectZipRequest {
+                download_id: "invalid-content".into(),
+                token: "tok".into(),
+                file_path: file_path.display().to_string(),
+            }))
+            .await;
+        assert!(
+            err.contains("did not have content type application/zip"),
+            "{err}"
+        );
+        assert_eq!(
+            tokio::fs::read(&file_path).await.unwrap(),
+            archive.as_bytes()
+        );
         let requests = endpoint.requests();
-        assert_eq!(requests.len(), 3);
+        assert_eq!(requests.len(), 4);
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&requests[0].body).unwrap(),
             serde_json::json!({
@@ -32170,7 +32221,7 @@ mod tests {
         assert!(err.contains("Invalid download token"), "{err}");
         assert_eq!(
             endpoint.requests().len(),
-            3,
+            4,
             "no invalid requests were sent"
         );
     }
