@@ -31,7 +31,7 @@ pub(super) const BUCKET_ARGUMENT_FIELDS: [&str; 4] = [
 ];
 
 /// Admin tools that only read but whose names carry no read verb prefix.
-const NAMED_ADMIN_READ_TOOLS: [&str; 58] = [
+const NAMED_ADMIN_READ_TOOLS: [&str; 61] = [
     "admin_server_info",
     "admin_storage_info",
     "admin_cluster_usage",
@@ -90,6 +90,9 @@ const NAMED_ADMIN_READ_TOOLS: [&str; 58] = [
     "admin_ilm_get_recovery_export",
     "admin_idp_ldap_list_access_keys",
     "admin_idp_ldap_list_policy_entities",
+    "admin_query_plugin_delegation_runs",
+    "admin_plugin_delegation_runs_history",
+    "admin_plugin_delegation_runs_page",
 ];
 
 /// Whether a tool only reads from the storage. The listing, reading, and
@@ -288,6 +291,11 @@ impl ToolGuard {
                 | "admin_idp_ldap_policy_action"
                 | "admin_attach_builtin_policy"
                 | "admin_detach_builtin_policy"
+                | "admin_create_plugin_delegation"
+                | "admin_revoke_plugin_delegation"
+                | "admin_submit_plugin_delegation_job"
+                | "admin_cancel_plugin_delegation_run"
+                | "admin_replay_plugin_delegation_run"
         ) {
             Some("this operation changes cluster-wide state outside the bucket allowlist.")
         } else if manages_credentials(name) {
@@ -671,7 +679,7 @@ mod tests {
     /// `admin_` prefix counts as a read for `--read-only`, so a tool that
     /// changes something has to be named here — or start with `add_`,
     /// `delete_`, or `set_`, which the guard reads as a change too.
-    const CHANGING_ADMIN_TOOLS: [&str; 116] = [
+    const CHANGING_ADMIN_TOOLS: [&str; 123] = [
         "admin_add_user",
         "admin_delete_user",
         "admin_set_user_policy",
@@ -788,6 +796,13 @@ mod tests {
         "admin_idp_ldap_policy_action",
         "admin_attach_builtin_policy",
         "admin_detach_builtin_policy",
+        "admin_create_plugin_delegation",
+        "admin_revoke_plugin_delegation",
+        "admin_submit_plugin_delegation_job",
+        "admin_cancel_plugin_delegation_run",
+        "admin_replay_plugin_delegation_run",
+        "admin_create_object_zip_download",
+        "admin_download_object_zip",
     ];
 
     /// Every admin tool is either a read or a change, and the guard, the
@@ -830,8 +845,8 @@ mod tests {
             );
         }
         // Reads and changes together: the admin surface of this release.
-        assert_eq!(admin_tools.len(), 220);
-        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 116);
+        assert_eq!(admin_tools.len(), 231);
+        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 123);
     }
 
     /// `--denied-tools` hides and refuses exactly the tools it names, in an
@@ -1540,6 +1555,90 @@ mod tests {
                 "{write_tool} must be refused under --read-only"
             );
         }
+    }
+
+    #[test]
+    fn test_plugin_delegations_and_object_zip_respect_read_only_and_bucket_allowlist() {
+        let router = RustfsMcpServer::tool_router();
+        let readonly = ToolGuard::new(true, true, Vec::new(), Vec::new());
+
+        for name in [
+            "admin_get_plugin_delegation",
+            "admin_query_plugin_delegation_runs",
+            "admin_plugin_delegation_runs_history",
+            "admin_plugin_delegation_runs_page",
+        ] {
+            let tool = router.get(name).unwrap();
+            assert!(readonly.is_tool_visible(tool), "{name}");
+            assert!(
+                readonly.check_request(&request(name, None)).is_ok(),
+                "{name}"
+            );
+        }
+
+        for name in [
+            "admin_create_plugin_delegation",
+            "admin_revoke_plugin_delegation",
+            "admin_submit_plugin_delegation_job",
+            "admin_cancel_plugin_delegation_run",
+            "admin_replay_plugin_delegation_run",
+            "admin_create_object_zip_download",
+            "admin_download_object_zip",
+        ] {
+            let tool = router.get(name).unwrap();
+            assert!(!readonly.is_tool_visible(tool), "{name}");
+            let error = readonly
+                .check_request(&request(name, None))
+                .unwrap_err()
+                .message;
+            assert!(error.contains("--read-only"), "{name}: {error}");
+        }
+
+        let restricted = ToolGuard::new(false, true, vec!["prod-data".into()], Vec::new());
+        for name in [
+            "admin_create_plugin_delegation",
+            "admin_revoke_plugin_delegation",
+            "admin_submit_plugin_delegation_job",
+            "admin_cancel_plugin_delegation_run",
+            "admin_replay_plugin_delegation_run",
+        ] {
+            let tool = router.get(name).unwrap();
+            assert!(!restricted.is_tool_visible(tool), "{name}");
+            let error = restricted
+                .check_request(&request(name, None))
+                .unwrap_err()
+                .message;
+            assert!(error.contains("--allowed-buckets"), "{name}: {error}");
+        }
+
+        let create_zip = router.get("admin_create_object_zip_download").unwrap();
+        let download_zip = router.get("admin_download_object_zip").unwrap();
+        assert!(restricted.is_tool_visible(create_zip));
+        assert!(restricted.is_tool_visible(download_zip));
+        assert!(
+            restricted
+                .check_request(&request(
+                    "admin_create_object_zip_download",
+                    Some(arguments(&[("bucket_name", "prod-data")])),
+                ))
+                .is_ok()
+        );
+        let error = restricted
+            .check_request(&request(
+                "admin_create_object_zip_download",
+                Some(arguments(&[("bucket_name", "other")])),
+            ))
+            .unwrap_err()
+            .message;
+        assert!(
+            error.contains("The bucket 'other' is not allowed"),
+            "{error}"
+        );
+        assert!(
+            restricted
+                .check_request(&request("admin_download_object_zip", None))
+                .is_ok()
+        );
     }
 
     #[test]
