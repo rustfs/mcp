@@ -31,7 +31,7 @@ pub(super) const BUCKET_ARGUMENT_FIELDS: [&str; 4] = [
 ];
 
 /// Admin tools that only read but whose names carry no read verb prefix.
-const NAMED_ADMIN_READ_TOOLS: [&str; 48] = [
+const NAMED_ADMIN_READ_TOOLS: [&str; 52] = [
     "admin_server_info",
     "admin_storage_info",
     "admin_cluster_usage",
@@ -43,8 +43,12 @@ const NAMED_ADMIN_READ_TOOLS: [&str; 48] = [
     "admin_is_admin",
     "admin_evaluate_account_permissions",
     "admin_kms_status",
+    "admin_kms_get_config",
+    "admin_kms_service_status",
     "admin_kms_describe_key",
     "admin_kms_key_status",
+    "admin_kms_rekey_status",
+    "admin_kms_backup_status",
     "admin_tier_stats",
     "admin_tier_deletion_check",
     "admin_replication_metrics",
@@ -241,6 +245,18 @@ impl ToolGuard {
                 | "admin_ilm_transition_job_cancel"
                 | "admin_ilm_transition_reconcile"
                 | "admin_ilm_action_recovery_record"
+                | "admin_kms_configure"
+                | "admin_kms_reconfigure"
+                | "admin_kms_start"
+                | "admin_kms_stop"
+                | "admin_kms_reload"
+                | "admin_kms_clear_cache"
+                | "admin_kms_rekey_start"
+                | "admin_kms_rekey_cancel"
+                | "admin_kms_backup_create"
+                | "admin_kms_restore_dry_run"
+                | "admin_kms_restore"
+                | "admin_kms_restore_abort"
         ) {
             Some("this operation changes cluster-wide state outside the bucket allowlist.")
         } else if manages_credentials(name) {
@@ -624,7 +640,7 @@ mod tests {
     /// `admin_` prefix counts as a read for `--read-only`, so a tool that
     /// changes something has to be named here — or start with `add_`,
     /// `delete_`, or `set_`, which the guard reads as a change too.
-    const CHANGING_ADMIN_TOOLS: [&str; 84] = [
+    const CHANGING_ADMIN_TOOLS: [&str; 96] = [
         "admin_add_user",
         "admin_delete_user",
         "admin_set_user_policy",
@@ -680,6 +696,18 @@ mod tests {
         "admin_kms_tag_key",
         "admin_kms_untag_key",
         "admin_kms_update_key_description",
+        "admin_kms_configure",
+        "admin_kms_reconfigure",
+        "admin_kms_start",
+        "admin_kms_stop",
+        "admin_kms_reload",
+        "admin_kms_clear_cache",
+        "admin_kms_rekey_start",
+        "admin_kms_rekey_cancel",
+        "admin_kms_backup_create",
+        "admin_kms_restore_dry_run",
+        "admin_kms_restore",
+        "admin_kms_restore_abort",
         "admin_set_config_kv",
         "admin_delete_config_kv",
         "admin_clear_config_history",
@@ -751,8 +779,8 @@ mod tests {
             );
         }
         // Reads and changes together: the admin surface of this release.
-        assert_eq!(admin_tools.len(), 174);
-        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 84);
+        assert_eq!(admin_tools.len(), 190);
+        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 96);
     }
 
     /// `--denied-tools` hides and refuses exactly the tools it names, in an
@@ -1068,6 +1096,18 @@ mod tests {
             "admin_ilm_list_recovery_records",
             "admin_ilm_get_recovery_record",
             "admin_ilm_get_recovery_export",
+            "admin_kms_configure",
+            "admin_kms_reconfigure",
+            "admin_kms_start",
+            "admin_kms_stop",
+            "admin_kms_reload",
+            "admin_kms_clear_cache",
+            "admin_kms_rekey_start",
+            "admin_kms_rekey_cancel",
+            "admin_kms_backup_create",
+            "admin_kms_restore_dry_run",
+            "admin_kms_restore",
+            "admin_kms_restore_abort",
         ] {
             let tool = router.get(name).unwrap();
             let call = request(name, None);
@@ -1447,9 +1487,14 @@ mod tests {
             for field in properties.keys() {
                 // This field names the external destination of a tier, not a local bucket.
                 let remote_tier_bucket = tool.name == "admin_add_tier" && field == "tier_bucket";
+                // `admin_kms_rekey_start` is unconditionally refused under `--allowed-buckets`
+                // before bucket fields are inspected.
+                let blocked_rekey_buckets =
+                    tool.name == "admin_kms_rekey_start" && field == "buckets";
                 if field.contains("bucket")
                     && !NON_BUCKET_NAME_FIELDS.contains(&field.as_str())
                     && !remote_tier_bucket
+                    && !blocked_rekey_buckets
                 {
                     assert!(
                         BUCKET_ARGUMENT_FIELDS.contains(&field.as_str()),
