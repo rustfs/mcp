@@ -11317,6 +11317,313 @@ impl RustfsMcpServer {
     }
 
     #[tool(
+        description = "Admin: list legacy MRF responsibilities across cluster nodes with cursor pagination (up to 256 entries per page across a bounded node budget per call). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_heal_mrf_cluster_responsibilities(
+        &self,
+        Parameters(req): Parameters<AdminHealMrfRequest>,
+    ) -> String {
+        if let Some(limit) = req.limit
+            && !(1..=256).contains(&limit)
+        {
+            return format!(
+                "❌ **Invalid limit {}**\n\nThe cluster MRF responsibilities listing pages between 1 and 256 entries per call.",
+                limit
+            );
+        }
+        let cursor = req.cursor.as_deref().filter(|c| !c.is_empty());
+        if let Some(cursor) = cursor
+            && cursor.len() > 1024
+        {
+            return "❌ **Invalid cursor**\n\nThe cluster MRF cursor cannot exceed 1024 bytes."
+                .to_string();
+        }
+        let mut path = "/rustfs/admin/v4/heal/mrf/cluster/responsibilities".to_string();
+        let mut query = Vec::new();
+        if let Some(cursor) = cursor {
+            query.push(format!("cursor={}", urlencoding::encode(cursor)));
+        }
+        if let Some(limit) = req.limit {
+            query.push(format!("limit={limit}"));
+        }
+        if !query.is_empty() {
+            path.push('?');
+            path.push_str(&query.join("&"));
+        }
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error("Failed to list the cluster MRF responsibilities", e);
+            }
+        };
+        let fields = vec![
+            (
+                "Expected nodes",
+                Self::admin_number(&value, "expectedNodes", "?"),
+            ),
+            (
+                "Observed nodes",
+                value
+                    .get("nodes")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len().to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Page complete",
+                value
+                    .get("pageComplete")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Next cursor",
+                value
+                    .get("nextCursor")
+                    .filter(|v| !v.is_null())
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "none (last page)".to_string()),
+            ),
+        ];
+        Self::admin_json_answer("Cluster MRF responsibilities listed!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: inspect one legacy MRF responsibility on a specific cluster node by node ID and responsibility UUID. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_heal_mrf_cluster_responsibility_detail(
+        &self,
+        Parameters(req): Parameters<AdminHealMrfClusterResponsibilityDetailRequest>,
+    ) -> String {
+        let node_id = req.node_id.trim();
+        if node_id.is_empty() {
+            return "❌ **Missing node ID**\n\nPass the nodeId reported by admin_heal_mrf_cluster_responsibilities."
+                .to_string();
+        }
+        let id = req.id.trim();
+        if !crate::admin_client::is_uuid_string(id) {
+            return format!("❌ **Invalid responsibility ID '{id}'**\n\nPass a non-nil UUID.");
+        }
+        let path = format!(
+            "/rustfs/admin/v4/heal/mrf/cluster/responsibilities/{}/{}",
+            urlencoding::encode(node_id),
+            id
+        );
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to inspect MRF responsibility '{id}' on node '{node_id}'"),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Node ID", node_id.to_string()),
+            ("Responsibility ID", id.to_string()),
+            (
+                "Page complete",
+                value
+                    .get("pageComplete")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+        ];
+        Self::admin_json_answer("Cluster MRF responsibility retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: run a lifecycle control action ('refresh', 'recheck', or 'acceptUnverifiedRisk') on one legacy MRF responsibility on a specific cluster node. 'recheck' requires expected_bucket_incarnation_id; 'acceptUnverifiedRisk' additionally requires acknowledge_unverified_data_risk=true, both source-incarnation acknowledgment flags, reason, reference, and a caller-generated request_id UUID. Requires --enable-admin and admin-grade credentials. Disabled when --allowed-buckets is configured",
+        annotations(destructive_hint = true)
+    )]
+    pub async fn admin_heal_mrf_cluster_responsibility_action(
+        &self,
+        Parameters(req): Parameters<AdminHealMrfClusterResponsibilityActionRequest>,
+    ) -> String {
+        let node_id = req.node_id.trim();
+        if node_id.is_empty() {
+            return "❌ **Missing node ID**\n\nPass the nodeId that owns the responsibility."
+                .to_string();
+        }
+        let action = req.action.trim();
+        if !matches!(action, "refresh" | "recheck" | "acceptUnverifiedRisk") {
+            return format!(
+                "❌ **Unsupported MRF action '{action}'**\n\nUse 'refresh', 'recheck', or 'acceptUnverifiedRisk'."
+            );
+        }
+        let responsibility_id = req.responsibility_id.trim();
+        if !crate::admin_client::is_uuid_string(responsibility_id) {
+            return format!(
+                "❌ **Invalid responsibility_id '{responsibility_id}'**\n\nPass a non-nil UUID."
+            );
+        }
+        let expected_incarnation = req
+            .expected_bucket_incarnation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        if let Some(incarnation) = expected_incarnation
+            && !crate::admin_client::is_uuid_string(incarnation)
+        {
+            return format!(
+                "❌ **Invalid expected_bucket_incarnation_id '{incarnation}'**\n\nPass a non-nil UUID."
+            );
+        }
+        if expected_incarnation.is_none() && action != "refresh" {
+            return format!(
+                "❌ **Missing expected_bucket_incarnation_id**\n\nAction '{action}' requires a known non-nil bucket incarnation UUID."
+            );
+        }
+        let mut inner = serde_json::json!({
+            "action": action,
+            "responsibilityId": responsibility_id,
+        });
+        if let Some(incarnation) = expected_incarnation {
+            inner["expectedBucketIncarnationId"] =
+                serde_json::Value::String(incarnation.to_string());
+        }
+        if matches!(action, "refresh" | "recheck") {
+            if req.acknowledge_unverified_data_risk.is_some()
+                || req.acknowledge_unknown_source_incarnation.is_some()
+                || req.acknowledge_bucket_incarnation_mismatch.is_some()
+                || req.reason.is_some()
+                || req.reference.is_some()
+            {
+                return format!(
+                    "❌ **Risk-acknowledgment fields are not accepted by '{action}'**\n\n\
+                     Omit acknowledge_*, reason, and reference unless action is 'acceptUnverifiedRisk'."
+                );
+            }
+            if let Some(request_id) = req
+                .request_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                if !crate::admin_client::is_uuid_string(request_id) {
+                    return format!(
+                        "❌ **Invalid request_id '{request_id}'**\n\nPass a non-nil UUID."
+                    );
+                }
+                inner["requestId"] = serde_json::Value::String(request_id.to_string());
+            }
+        } else {
+            if req.acknowledge_unverified_data_risk != Some(true) {
+                return "❌ **acknowledge_unverified_data_risk must be true**\n\n\
+                     Explicitly set acknowledge_unverified_data_risk=true for 'acceptUnverifiedRisk'."
+                    .to_string();
+            }
+            let (Some(ack_unknown), Some(ack_mismatch)) = (
+                req.acknowledge_unknown_source_incarnation,
+                req.acknowledge_bucket_incarnation_mismatch,
+            ) else {
+                return "❌ **Missing source-incarnation acknowledgment flags**\n\n\
+                     Both acknowledge_unknown_source_incarnation and acknowledge_bucket_incarnation_mismatch are required for 'acceptUnverifiedRisk'."
+                    .to_string();
+            };
+            let Some(reason) = req
+                .reason
+                .as_deref()
+                .filter(|v| !v.trim().is_empty() && v.len() <= 1024)
+            else {
+                return "❌ **Invalid reason**\n\n\
+                     'acceptUnverifiedRisk' requires a non-empty reason (at most 1024 UTF-8 bytes)."
+                    .to_string();
+            };
+            let Some(reference) = req
+                .reference
+                .as_deref()
+                .filter(|v| !v.trim().is_empty() && v.len() <= 256)
+            else {
+                return "❌ **Invalid reference**\n\n\
+                     'acceptUnverifiedRisk' requires a non-empty reference (at most 256 UTF-8 bytes)."
+                    .to_string();
+            };
+            let Some(request_id) = req
+                .request_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| crate::admin_client::is_uuid_string(v))
+            else {
+                return "❌ **Invalid or missing request_id**\n\n\
+                     'acceptUnverifiedRisk' requires a non-nil UUID request_id."
+                    .to_string();
+            };
+            inner["acknowledgeUnverifiedDataRisk"] = serde_json::Value::Bool(true);
+            inner["acknowledgeUnknownSourceIncarnation"] = serde_json::Value::Bool(ack_unknown);
+            inner["acknowledgeBucketIncarnationMismatch"] = serde_json::Value::Bool(ack_mismatch);
+            inner["reason"] = serde_json::Value::String(reason.to_string());
+            inner["reference"] = serde_json::Value::String(reference.to_string());
+            inner["requestId"] = serde_json::Value::String(request_id.to_string());
+        }
+
+        let body = serde_json::json!({
+            "nodeId": node_id,
+            "request": inner,
+        });
+        let value = match self
+            .admin_post(
+                "/rustfs/admin/v4/heal/mrf/cluster/responsibilities/actions",
+                &body,
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to run MRF action '{action}' on responsibility '{responsibility_id}'"
+                    ),
+                    e,
+                );
+            }
+        };
+        let state = value
+            .get("nodes")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|nodes| {
+                nodes.iter().find(|node| {
+                    node.get("nodeId").and_then(serde_json::Value::as_str) == Some(node_id)
+                })
+            })
+            .and_then(|node| node.get("state"))
+            .and_then(serde_json::Value::as_str);
+        if state != Some("ok") {
+            let outcome = if state == Some("error") {
+                "Cluster MRF responsibility action failed"
+            } else {
+                "Cluster MRF responsibility action outcome unconfirmed"
+            };
+            return Self::admin_error(
+                outcome,
+                anyhow::anyhow!(
+                    "Target node {node_id} reported {}. Response: {value}",
+                    state.unwrap_or("no state"),
+                ),
+            );
+        }
+        let fields = vec![
+            ("Node ID", node_id.to_string()),
+            ("Responsibility ID", responsibility_id.to_string()),
+            ("Action", action.to_string()),
+            (
+                "Page complete",
+                value
+                    .get("pageComplete")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+        ];
+        Self::admin_json_answer(
+            "Cluster MRF responsibility action executed!",
+            fields,
+            &value,
+        )
+    }
+
+    #[tool(
         description = "Admin: show the replacement-recovery status - what the cluster knows about shards left behind after disk replacement, per survivor disk, with the local blocks and diagnostics. Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
     )]
@@ -11569,6 +11876,135 @@ impl RustfsMcpServer {
             ),
         ];
         Self::admin_json_answer("Pool status read!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: show storage pool decommission status for all pools or one pool (by endpoint string or zero-based index when by_id is true). Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_pools_decommission_status(
+        &self,
+        Parameters(req): Parameters<AdminPoolStatusRequest>,
+    ) -> String {
+        let pool = req.pool.as_deref().map(str::trim).filter(|p| !p.is_empty());
+        let mut path = "/rustfs/admin/v3/decommission/status".to_string();
+        if let Some(pool) = pool {
+            let mut query = vec![format!("pool={}", urlencoding::encode(pool))];
+            if req.by_id {
+                query.push("by-id=true".to_string());
+            }
+            path.push('?');
+            path.push_str(&query.join("&"));
+        }
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to read pool decommission status", e),
+        };
+        let fields = vec![("Pool requested", pool.unwrap_or("all").to_string())];
+        Self::admin_json_answer("Pool decommission status read!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: start decommissioning one or more storage pools (drains objects off the selected pool(s) onto remaining active pools). Refused while a rebalance or pool-expansion maintenance window is active. Requires --enable-admin and admin-grade credentials. Disabled when --allowed-buckets is configured",
+        annotations(destructive_hint = true)
+    )]
+    pub async fn admin_pools_decommission_start(
+        &self,
+        Parameters(req): Parameters<AdminPoolDecommissionStartRequest>,
+    ) -> String {
+        let mut pools = Vec::with_capacity(req.pools.len());
+        for entry in &req.pools {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                return "❌ **Empty pool entry**\n\nEvery entry in pools must be a non-empty pool endpoint string or index."
+                    .to_string();
+            }
+            if trimmed.contains(',') {
+                return format!(
+                    "❌ **Invalid pool entry '{trimmed}'**\n\nPass each pool as its own element in the pools array instead of comma-separating."
+                );
+            }
+            pools.push(trimmed);
+        }
+        if pools.is_empty() {
+            return "❌ **Missing pools**\n\nPass at least one pool endpoint string or index to decommission."
+                .to_string();
+        }
+        let joined = pools.join(",");
+        let mut path = format!(
+            "/rustfs/admin/v3/pools/decommission?pool={}",
+            urlencoding::encode(&joined)
+        );
+        if req.by_id {
+            path.push_str("&by-id=true");
+        }
+        let value = match self.admin_post_empty(&path).await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to start pool decommission", e),
+        };
+        let fields = vec![("Pools", joined), ("By ID", req.by_id.to_string())];
+        let mut text = Self::admin_json_answer("Pool decommission started!", fields, &value);
+        text.push_str(
+            "\nℹ️ **Note:** Watch progress with admin_pools_decommission_status; cancel with \
+             admin_pools_decommission_cancel if needed.\n",
+        );
+        text
+    }
+
+    #[tool(
+        description = "Admin: cancel an in-progress storage pool decommission for one pool (by endpoint string or zero-based index when by_id is true). Already moved objects stay on their destination pools. Requires --enable-admin and admin-grade credentials. Disabled when --allowed-buckets is configured",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_pools_decommission_cancel(
+        &self,
+        Parameters(req): Parameters<AdminPoolDecommissionTargetRequest>,
+    ) -> String {
+        let pool = req.pool.trim();
+        if pool.is_empty() {
+            return "❌ **Missing pool**\n\nPass the pool endpoint string or index to cancel decommission for."
+                .to_string();
+        }
+        let mut path = format!(
+            "/rustfs/admin/v3/pools/cancel?pool={}",
+            urlencoding::encode(pool)
+        );
+        if req.by_id {
+            path.push_str("&by-id=true");
+        }
+        let value = match self.admin_post_empty(&path).await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to cancel pool decommission", e),
+        };
+        let fields = vec![("Pool", pool.to_string()), ("By ID", req.by_id.to_string())];
+        Self::admin_json_answer("Pool decommission canceled!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: clear failed or canceled decommission metadata for one storage pool so it can accept writes again (already moved data is not rolled back). Requires --enable-admin and admin-grade credentials. Disabled when --allowed-buckets is configured",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_pools_decommission_clear(
+        &self,
+        Parameters(req): Parameters<AdminPoolDecommissionTargetRequest>,
+    ) -> String {
+        let pool = req.pool.trim();
+        if pool.is_empty() {
+            return "❌ **Missing pool**\n\nPass the pool endpoint string or index to clear decommission metadata for."
+                .to_string();
+        }
+        let mut path = format!(
+            "/rustfs/admin/v3/pools/clear?pool={}",
+            urlencoding::encode(pool)
+        );
+        if req.by_id {
+            path.push_str("&by-id=true");
+        }
+        let value = match self.admin_post_empty(&path).await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to clear pool decommission", e),
+        };
+        let fields = vec![("Pool", pool.to_string()), ("By ID", req.by_id.to_string())];
+        Self::admin_json_answer("Pool decommission metadata cleared!", fields, &value)
     }
 
     #[tool(
@@ -11840,6 +12276,61 @@ impl RustfsMcpServer {
             ),
         ];
         Self::admin_json_answer("Pool reload preflight finished!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: trigger a live storage pool hot-reload to apply a candidate pool topology (volumes, volumes_spec, or server-side config file) across the cluster. Run admin_pools_config_check and admin_pools_preflight first. Requires --enable-admin and admin-grade credentials. Disabled when --allowed-buckets is configured",
+        annotations(destructive_hint = true)
+    )]
+    pub async fn admin_pools_reload(
+        &self,
+        Parameters(req): Parameters<AdminPoolReloadRequest>,
+    ) -> String {
+        let mode = match req.mode {
+            Some(AdminTopologyReloadMode::Expand) => Some("expand"),
+            Some(AdminTopologyReloadMode::Decommission) => Some("decommission"),
+            None => None,
+        };
+        let mut body = serde_json::json!({});
+        if let Some(mode) = mode {
+            body["mode"] = serde_json::Value::String(mode.to_string());
+        }
+        if let Some(volumes) = req.volumes.as_ref().filter(|v| !v.is_empty()) {
+            body["volumes"] = serde_json::json!(volumes);
+        }
+        if let Some(spec) = req.volumes_spec.as_deref().filter(|s| !s.is_empty()) {
+            body["volumesSpec"] = serde_json::Value::String(spec.to_string());
+        }
+        if let Some(config) = req.config_file_path.as_deref().filter(|c| !c.is_empty()) {
+            body["configFilePath"] = serde_json::Value::String(config.to_string());
+        }
+        if let Some(require_maintenance) = req.require_maintenance {
+            body["requireMaintenance"] = serde_json::Value::Bool(require_maintenance);
+        }
+        let value = match self
+            .admin_post("/rustfs/admin/v3/pools/reload", &body)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to reload storage pools", e),
+        };
+        let fields = vec![
+            (
+                "Reloaded",
+                value
+                    .get("reloaded")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Topology generation",
+                value
+                    .get("newGeneration")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+        ];
+        Self::admin_json_answer("Storage pools reloaded!", fields, &value)
     }
 
     /// The candidate-topology body both pool evaluation reads take; an
@@ -15663,6 +16154,554 @@ impl RustfsMcpServer {
         }
         text
     }
+
+    #[tool(
+        description = "Admin: add one or more sites to site replication (configures peer topology, service accounts, and initial bucket/metadata backfill). Requires --enable-admin and admin-grade credentials. Disabled when --allowed-buckets is configured",
+        annotations(destructive_hint = true)
+    )]
+    pub async fn admin_site_replication_add(
+        &self,
+        Parameters(req): Parameters<AdminSiteReplicationAddRequest>,
+    ) -> String {
+        if req.sites.is_empty() {
+            return "❌ **Missing sites**\n\nPass at least one site entry with its endpoint URL."
+                .to_string();
+        }
+        let mut wire_sites = Vec::with_capacity(req.sites.len());
+        for site in &req.sites {
+            let endpoint = site.endpoint.trim();
+            if endpoint.is_empty() {
+                return "❌ **Empty site endpoint**\n\nEvery site entry must specify a non-empty endpoint URL."
+                    .to_string();
+            }
+            wire_sites.push(serde_json::json!({
+                "name": site.name.trim(),
+                "endpoints": endpoint,
+                "accessKey": site.access_key.as_deref().unwrap_or_default(),
+                "secretKey": site.secret_key.as_deref().unwrap_or_default(),
+                "skipTlsVerify": site.skip_tls_verify,
+                "caCertPem": site.ca_cert_pem.as_deref().unwrap_or_default(),
+            }));
+        }
+        let path = if req.replicate_ilm_expiry {
+            "/rustfs/admin/v3/site-replication/add?replicateILMExpiry=true"
+        } else {
+            "/rustfs/admin/v3/site-replication/add"
+        };
+        let body = serde_json::Value::Array(wire_sites);
+        let value = match self.admin_put(path, &body).await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to add sites to site replication", e),
+        };
+        let mut fields = vec![
+            ("Sites submitted", req.sites.len().to_string()),
+            (
+                "Success",
+                value
+                    .get("success")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Status",
+                value
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+        ];
+        if let Some(sync_err) = value
+            .get("initialSyncErrorMessage")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            fields.push(("Initial Sync Errors", sync_err.to_string()));
+        }
+        Self::admin_json_answer("Site replication add answered!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: edit an existing site's replication settings by deployment_id or current endpoint. Reads the current peer before applying the supplied changes. To change the endpoint, identify the peer by deployment_id. For a cluster-wide ILM expiry toggle alone, omit all peer fields. Requires --enable-admin and admin-grade credentials. Disabled when --allowed-buckets is configured",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_site_replication_edit(
+        &self,
+        Parameters(req): Parameters<AdminSiteReplicationEditRequest>,
+    ) -> String {
+        let deployment_id = req
+            .deployment_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let name = req.name.as_deref().map(str::trim).filter(|v| !v.is_empty());
+        let endpoint = req
+            .endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let sync = req.sync.as_deref().map(str::trim).filter(|v| !v.is_empty());
+        if let Some(sync) = sync
+            && !matches!(sync, "enable" | "disable")
+        {
+            return format!("❌ **Unsupported sync state '{sync}'**\n\nUse 'enable' or 'disable'.");
+        }
+        let object_naming_mode = req.object_naming_mode.as_deref().map(str::trim);
+        let has_peer_fields = name.is_some()
+            || sync.is_some()
+            || req.default_bandwidth_limit.is_some()
+            || object_naming_mode.is_some()
+            || req.skip_tls_verify.is_some()
+            || req.ca_cert_pem.is_some();
+        let mut body = if deployment_id.is_some() || endpoint.is_some() {
+            let info = match self
+                .admin_get("/rustfs/admin/v3/site-replication/info")
+                .await
+            {
+                Ok(value) => value,
+                Err(e) => {
+                    return Self::admin_error(
+                        "Failed to read the current site replication peer",
+                        e,
+                    );
+                }
+            };
+            let site = info
+                .get("sites")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|sites| {
+                    sites.iter().find(|site| match deployment_id {
+                        Some(id) => {
+                            site.get("deploymentID").and_then(serde_json::Value::as_str) == Some(id)
+                        }
+                        None => {
+                            site.get("endpoint").and_then(serde_json::Value::as_str) == endpoint
+                        }
+                    })
+                });
+            match site {
+                Some(site) if site.get("endpoint").and_then(serde_json::Value::as_str).is_some_and(|url| !url.trim().is_empty()) => site.clone(),
+                _ => return "❌ **Site replication peer not found**. Use a deployment ID or current endpoint from admin_site_replication_info.".into(),
+            }
+        } else if req.ilm_expiry_replication.is_some() && !has_peer_fields {
+            serde_json::json!({})
+        } else {
+            return "❌ **Missing target peer or setting**. Provide deployment_id or the current endpoint, or set ilm_expiry_replication alone.".into();
+        };
+        if let Some(name) = name {
+            body["name"] = serde_json::json!(name);
+        }
+        if let Some(endpoint) = endpoint {
+            body["endpoint"] = serde_json::json!(endpoint);
+        }
+        if let Some(sync) = sync {
+            body["sync"] = serde_json::json!(sync);
+        }
+        if let Some(limit) = req.default_bandwidth_limit {
+            body["defaultbandwidth"] = serde_json::json!({
+                "bandwidthLimitPerBucket": limit,
+                "set": true,
+            });
+        }
+        if let Some(mode) = object_naming_mode {
+            body["objectNamingMode"] = serde_json::json!(mode);
+        }
+        if let Some(skip_tls_verify) = req.skip_tls_verify {
+            body["skipTlsVerify"] = serde_json::json!(skip_tls_verify);
+        }
+        if let Some(ca_cert_pem) = req.ca_cert_pem {
+            body["caCertPem"] = serde_json::json!(ca_cert_pem);
+        }
+        let path = match req.ilm_expiry_replication {
+            Some(true) => "/rustfs/admin/v3/site-replication/edit?enableILMExpiryReplication=true",
+            Some(false) => {
+                "/rustfs/admin/v3/site-replication/edit?disableILMExpiryReplication=true"
+            }
+            None => "/rustfs/admin/v3/site-replication/edit",
+        };
+        let value = match self.admin_put(path, &body).await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to edit site replication peer", e),
+        };
+        let fields = vec![
+            (
+                "Success",
+                value
+                    .get("success")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Status",
+                value
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+        ];
+        Self::admin_json_answer("Site replication peer edited!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: remove one or more sites (or all sites) from site replication. Omit mode for legacy removal (/remove), or set mode='dry-run' then mode='execute' (with operation_id and preflight_token from dry-run) for durable two-phase removal (/remove-v2). Check admin_site_replication_remove_capabilities first for remove-v2 support. Requires --enable-admin and admin-grade credentials. Disabled when --allowed-buckets is configured",
+        annotations(destructive_hint = true)
+    )]
+    pub async fn admin_site_replication_remove(
+        &self,
+        Parameters(req): Parameters<AdminSiteReplicationRemoveRequest>,
+    ) -> String {
+        let mode = req.mode.as_deref().map(str::trim).filter(|m| !m.is_empty());
+        let sites: Vec<String> = req
+            .sites
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        let decommissioned_sites: Vec<String> = req
+            .decommissioned_sites
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        let operation_id = req
+            .operation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let preflight_token = req
+            .preflight_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+
+        match mode {
+            None => {
+                if !decommissioned_sites.is_empty()
+                    || operation_id.is_some()
+                    || preflight_token.is_some()
+                {
+                    return "❌ **remove-v2 fields require mode ('dry-run' or 'execute')**\n\n\
+                         decommissioned_sites, operation_id, and preflight_token are only accepted when using durable remove-v2."
+                        .to_string();
+                }
+                if !req.all && sites.is_empty() {
+                    return "❌ **No sites specified**\n\n\
+                         Provide at least one site name in sites or set all=true."
+                        .to_string();
+                }
+                let body = serde_json::json!({
+                    "sites": sites,
+                    "all": req.all,
+                });
+                let value = match self
+                    .admin_put("/rustfs/admin/v3/site-replication/remove", &body)
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return Self::admin_error(
+                            "Failed to remove site(s) from site replication",
+                            e,
+                        );
+                    }
+                };
+                let fields = vec![
+                    ("Protocol", "legacy (v1)".to_string()),
+                    (
+                        "Status",
+                        value
+                            .get("status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("?")
+                            .to_string(),
+                    ),
+                ];
+                Self::admin_json_answer("Site replication remove answered!", fields, &value)
+            }
+            Some(mode @ ("dry-run" | "execute")) => {
+                if !req.all && sites.is_empty() && decommissioned_sites.is_empty() {
+                    return "❌ **No sites specified**\n\n\
+                         Provide sites, decommissioned_sites, or set all=true."
+                        .to_string();
+                }
+                if mode == "dry-run" && preflight_token.is_some() {
+                    return "❌ **dry-run does not accept preflight_token**\n\n\
+                         Omit preflight_token for dry-run, then pass the returned preflightToken and operationId to execute."
+                        .to_string();
+                }
+                if mode == "execute" && (operation_id.is_none() || preflight_token.is_none()) {
+                    return "❌ **execute requires both operation_id and preflight_token**\n\n\
+                         Run mode 'dry-run' first and pass both the returned operationId and preflightToken."
+                        .to_string();
+                }
+                let mut body = serde_json::json!({
+                    "mode": mode,
+                    "sites": sites,
+                    "all": req.all,
+                    "decommissionedSites": decommissioned_sites,
+                });
+                if let Some(op_id) = operation_id {
+                    body["operationId"] = serde_json::Value::String(op_id.to_string());
+                }
+                if let Some(token) = preflight_token {
+                    body["preflightToken"] = serde_json::Value::String(token.to_string());
+                }
+                let value = match self
+                    .admin_put("/rustfs/admin/v3/site-replication/remove-v2", &body)
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return Self::admin_error(
+                            &format!("Failed to run site replication remove-v2 ({mode})"),
+                            e,
+                        );
+                    }
+                };
+                let mut fields = vec![
+                    ("Protocol", format!("durable v2 ({mode})")),
+                    (
+                        "Status",
+                        value
+                            .get("status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("?")
+                            .to_string(),
+                    ),
+                ];
+                if let Some(op_id) = value.get("operationId").and_then(|v| v.as_str()) {
+                    fields.push(("Operation ID", op_id.to_string()));
+                }
+                if let Some(token) = value.get("preflightToken").and_then(|v| v.as_str()) {
+                    fields.push(("Preflight Token", token.to_string()));
+                }
+                let mut text =
+                    Self::admin_json_answer("Site replication remove-v2 answered!", fields, &value);
+                if mode == "dry-run" {
+                    text.push_str(
+                        "\nℹ️ **Note:** Nothing was removed yet. Repeat with mode 'execute' and \
+                         the returned operationId and preflightToken to commit the removal.\n",
+                    );
+                }
+                text
+            }
+            Some(other) => format!(
+                "❌ **Unsupported removal mode '{other}'**\n\n\
+                 Omit mode for legacy removal, or use 'dry-run' or 'execute' for durable remove-v2."
+            ),
+        }
+    }
+
+    #[tool(
+        description = "Admin: check whether this site (and optionally all local cluster nodes) supports durable site-replication removal v2. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_site_replication_remove_capabilities(
+        &self,
+        Parameters(req): Parameters<AdminSiteReplicationRemoveCapabilitiesRequest>,
+    ) -> String {
+        let path = if req.local {
+            "/rustfs/admin/v3/site-replication/remove-v2/capabilities?local=true"
+        } else {
+            "/rustfs/admin/v3/site-replication/remove-v2/capabilities"
+        };
+        let value = match self.admin_get(path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    "Failed to check site replication remove-v2 capabilities",
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            (
+                "Contract Version",
+                Self::admin_number(&value, "contractVersion", "?"),
+            ),
+            (
+                "Durable Cleanup",
+                value
+                    .get("durableCleanup")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Scope",
+                if req.local {
+                    "local node"
+                } else {
+                    "all local nodes"
+                }
+                .to_string(),
+            ),
+        ];
+        Self::admin_json_answer(
+            "Site replication remove-v2 capabilities retrieved!",
+            fields,
+            &value,
+        )
+    }
+
+    #[tool(
+        description = "Admin: apply explicit per-peer ILM expiry settings with a newer RFC3339 updated_at timestamp. For an existing deployment, the server updates only replicate_ilm_expiry. Use admin_site_replication_edit for other peer settings. Omit endpoint for an existing deployment to use its current value. Supply the peer configuration, including endpoint, for a new deployment. Requires --enable-admin and admin-grade credentials. Disabled when --allowed-buckets is configured",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_site_replication_state_edit(
+        &self,
+        Parameters(req): Parameters<AdminSiteReplicationStateEditRequest>,
+    ) -> String {
+        let updated_at = req.updated_at.trim();
+        if updated_at.is_empty() {
+            return "❌ **Missing updated_at**\n\n\
+                 Pass an RFC3339 timestamp newer than the site's current updatedAt (e.g. '2026-07-22T01:00:00Z')."
+                .to_string();
+        }
+        if req.peers.is_empty() {
+            return "❌ **Missing peers**\n\nPass at least one deployment ID -> peer entry in peers."
+                .to_string();
+        }
+        let info = if req
+            .peers
+            .values()
+            .any(|peer| peer.endpoint.trim().is_empty())
+        {
+            match self
+                .admin_get("/rustfs/admin/v3/site-replication/info")
+                .await
+            {
+                Ok(info) => info,
+                Err(e) => {
+                    return Self::admin_error("Failed to read current site replication peers", e);
+                }
+            }
+        } else {
+            serde_json::Value::Null
+        };
+        let sites = info.get("sites").and_then(serde_json::Value::as_array);
+        let mut wire_peers = serde_json::Map::new();
+        for (dep_id, peer) in &req.peers {
+            let key = dep_id.trim();
+            if key.is_empty() {
+                return "❌ **Empty deployment ID key in peers**.".to_string();
+            }
+            if let Some(sync) = peer
+                .sync
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && !matches!(sync, "enable" | "disable")
+            {
+                return format!(
+                    "❌ **Unsupported sync state '{sync}' for peer '{key}'**\n\nUse 'enable' or 'disable'."
+                );
+            }
+            let endpoint = peer.endpoint.trim();
+            let endpoint = if endpoint.is_empty() {
+                let Some(endpoint) = sites
+                    .and_then(|sites| {
+                        sites.iter().find(|site| {
+                            site.get("deploymentID").and_then(serde_json::Value::as_str)
+                                == Some(key)
+                        })
+                    })
+                    .and_then(|site| site.get("endpoint"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|endpoint| !endpoint.is_empty())
+                else {
+                    return format!(
+                        "❌ **Missing endpoint for deployment '{key}'**. Supply the endpoint when adding a deployment or use an existing deployment ID from admin_site_replication_info."
+                    );
+                };
+                endpoint
+            } else {
+                endpoint
+            };
+            let mut obj = serde_json::json!({
+                "endpoint": endpoint,
+                "name": peer.name.trim(),
+                "deploymentID": if peer.deployment_id.trim().is_empty() { key } else { peer.deployment_id.trim() },
+                "replicate-ilm-expiry": peer.replicate_ilm_expiry,
+                "skipTlsVerify": peer.skip_tls_verify,
+                "caCertPem": peer.ca_cert_pem.as_deref().unwrap_or_default(),
+            });
+            if let Some(sync) = peer
+                .sync
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                obj["sync"] = serde_json::Value::String(sync.to_string());
+            }
+            if let Some(mode) = peer
+                .object_naming_mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                obj["objectNamingMode"] = serde_json::Value::String(mode.to_string());
+            }
+            wire_peers.insert(key.to_string(), obj);
+        }
+        let body = serde_json::json!({
+            "peers": wire_peers,
+            "updatedAt": updated_at,
+        });
+        let value = match self
+            .admin_put("/rustfs/admin/v3/site-replication/state/edit", &body)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to edit site replication state", e),
+        };
+        let fields = vec![
+            ("Peers", req.peers.len().to_string()),
+            ("Updated At", updated_at.to_string()),
+        ];
+        Self::admin_json_answer("Site replication state edit submitted!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: rotate the internal site-replicator service account secret locally and push the new credentials to every remote peer (a retry resumes a partial rotation; another call after completion starts a new rotation). Requires --enable-admin and admin-grade credentials. Disabled when --allowed-buckets is configured",
+        annotations(destructive_hint = true, idempotent_hint = false)
+    )]
+    pub async fn admin_site_replication_rotate_service_account(&self) -> String {
+        let value = match self
+            .admin_post_empty("/rustfs/admin/v3/site-replication/rotate-svc-acct")
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    "Failed to rotate the site replication service account",
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            (
+                "Success",
+                value
+                    .get("success")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "Status",
+                value
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+        ];
+        Self::admin_json_answer("Site replication service account rotated!", fields, &value)
+    }
+
     #[tool(
         description = "Admin: read the current server config entries of one subsystem, optionally of one named target (key like notify_webhook or notify_webhook:primary). The server shows sensitive values as *redacted*. Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
@@ -19486,7 +20525,7 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 290);
+        assert_eq!(router.list_all().len(), 304);
 
         // The credential-minting tools are not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
@@ -19543,6 +20582,7 @@ mod tests {
             "admin_site_replication_status",
             "admin_site_replication_metainfo",
             "admin_site_replication_repair_status",
+            "admin_site_replication_remove_capabilities",
             "admin_bucket_durability",
             "admin_get_bucket_etag",
             "admin_on_demand_migration_status",
@@ -19597,10 +20637,13 @@ mod tests {
             "admin_background_heal_status",
             "admin_heal_mrf",
             "admin_heal_mrf_responsibilities",
+            "admin_heal_mrf_cluster_responsibilities",
+            "admin_heal_mrf_cluster_responsibility_detail",
             "admin_heal_replacement_recovery_status",
             "admin_rebalance_status",
             "admin_pools_list",
             "admin_pools_status",
+            "admin_pools_decommission_status",
             "admin_pools_maintenance_status",
         ] {
             assert_eq!(hints(name), (Some(true), None, None), "{name}");
@@ -19608,10 +20651,20 @@ mod tests {
         // The ops writes change cluster state and say so.
         for name in [
             "admin_heal",
+            "admin_heal_mrf_cluster_responsibility_action",
             "admin_rebalance_start",
             "admin_rebalance_stop",
+            "admin_pools_decommission_start",
+            "admin_pools_decommission_cancel",
+            "admin_pools_decommission_clear",
+            "admin_pools_reload",
             "admin_pools_maintenance_enter",
             "admin_pools_maintenance_exit",
+            "admin_site_replication_add",
+            "admin_site_replication_edit",
+            "admin_site_replication_remove",
+            "admin_site_replication_state_edit",
+            "admin_site_replication_rotate_service_account",
         ] {
             let (read_only, destructive, _) = hints(name);
             assert_eq!(read_only, None, "{name}");
@@ -22454,6 +23507,818 @@ mod tests {
             );
         }
         assert_eq!(endpoint.requests().len(), 2, "nothing extra was sent");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_pools_decommission_and_reload_routes() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3, OK};
+
+        let endpoint =
+            FakeS3::start(
+                |request| match (request.method.as_str(), request.target.as_str()) {
+                    ("GET", "/rustfs/admin/v3/decommission/status") => {
+                        Answer::ok(r#"[{"id":0,"decommissionStatus":"none"}]"#)
+                    }
+                    ("GET", "/rustfs/admin/v3/decommission/status?pool=1&by-id=true") => {
+                        Answer::ok(r#"{"id":1,"decommissionStatus":"active"}"#)
+                    }
+                    ("POST", "/rustfs/admin/v3/pools/decommission?pool=1%2C2&by-id=true") => OK,
+                    ("POST", "/rustfs/admin/v3/pools/cancel?pool=1&by-id=true") => OK,
+                    ("POST", "/rustfs/admin/v3/pools/clear?pool=http%3A%2F%2Fs1%2Fd1") => OK,
+                    ("POST", "/rustfs/admin/v3/pools/reload") => {
+                        Answer::ok(r#"{"reloaded":true,"newGeneration":3}"#)
+                    }
+                    (method, target) => unreachable!("unexpected pool request {method} {target}"),
+                },
+            );
+        let server = admin_server(&endpoint).await;
+
+        let all = server
+            .admin_pools_decommission_status(Parameters(AdminPoolStatusRequest {
+                pool: None,
+                by_id: false,
+            }))
+            .await;
+        assert!(all.contains("Pool decommission status read!"), "{all}");
+        assert!(all.contains("**Pool requested:** all"), "{all}");
+
+        let one = server
+            .admin_pools_decommission_status(Parameters(AdminPoolStatusRequest {
+                pool: Some("1".into()),
+                by_id: true,
+            }))
+            .await;
+        assert!(one.contains("**Pool requested:** 1"), "{one}");
+
+        let started = server
+            .admin_pools_decommission_start(Parameters(AdminPoolDecommissionStartRequest {
+                pools: vec!["1".into(), "2".into()],
+                by_id: true,
+            }))
+            .await;
+        assert!(started.contains("Pool decommission started!"), "{started}");
+        assert!(started.contains("**Pools:** 1,2"), "{started}");
+
+        let canceled = server
+            .admin_pools_decommission_cancel(Parameters(AdminPoolDecommissionTargetRequest {
+                pool: "1".into(),
+                by_id: true,
+            }))
+            .await;
+        assert!(
+            canceled.contains("Pool decommission canceled!"),
+            "{canceled}"
+        );
+
+        let cleared = server
+            .admin_pools_decommission_clear(Parameters(AdminPoolDecommissionTargetRequest {
+                pool: "http://s1/d1".into(),
+                by_id: false,
+            }))
+            .await;
+        assert!(
+            cleared.contains("Pool decommission metadata cleared!"),
+            "{cleared}"
+        );
+
+        let reloaded = server
+            .admin_pools_reload(Parameters(AdminPoolReloadRequest {
+                mode: Some(AdminTopologyReloadMode::Expand),
+                volumes: Some(vec!["http://s1/d{1...4}".into()]),
+                volumes_spec: Some("http://s1/d{1...4}".into()),
+                config_file_path: Some("/etc/default/rustfs".into()),
+                require_maintenance: Some(true),
+            }))
+            .await;
+        assert!(reloaded.contains("Storage pools reloaded!"), "{reloaded}");
+        assert!(reloaded.contains("**Reloaded:** true"), "{reloaded}");
+        assert!(
+            reloaded.contains("**Topology generation:** 3"),
+            "{reloaded}"
+        );
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 6);
+        assert!(requests[2].body.is_empty());
+        assert!(requests[3].body.is_empty());
+        assert!(requests[4].body.is_empty());
+        let reload_body: serde_json::Value =
+            serde_json::from_str(&requests[5].body_text()).unwrap();
+        assert_eq!(reload_body["mode"], "expand");
+        assert_eq!(
+            reload_body["volumes"],
+            serde_json::json!(["http://s1/d{1...4}"])
+        );
+        assert_eq!(reload_body["volumesSpec"], "http://s1/d{1...4}");
+        assert_eq!(reload_body["configFilePath"], "/etc/default/rustfs");
+        assert_eq!(reload_body["requireMaintenance"], true);
+
+        // Input validation refuses bad pool arguments before signing.
+        assert!(
+            server
+                .admin_pools_decommission_start(Parameters(AdminPoolDecommissionStartRequest {
+                    pools: vec![],
+                    by_id: false,
+                }))
+                .await
+                .contains("Missing pools")
+        );
+        assert!(
+            server
+                .admin_pools_decommission_start(Parameters(AdminPoolDecommissionStartRequest {
+                    pools: vec!["0,1".into()],
+                    by_id: true,
+                }))
+                .await
+                .contains("Invalid pool entry")
+        );
+        assert!(
+            server
+                .admin_pools_decommission_cancel(Parameters(AdminPoolDecommissionTargetRequest {
+                    pool: " ".into(),
+                    by_id: false,
+                }))
+                .await
+                .contains("Missing pool")
+        );
+        assert!(
+            server
+                .admin_pools_decommission_clear(Parameters(AdminPoolDecommissionTargetRequest {
+                    pool: "".into(),
+                    by_id: false,
+                }))
+                .await
+                .contains("Missing pool")
+        );
+        assert_eq!(endpoint.requests().len(), 6, "nothing extra was sent");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_site_replication_topology_tools() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3, OK};
+
+        let endpoint = FakeS3::start(|request| {
+            match (request.method.as_str(), request.target.as_str()) {
+                ("PUT", "/rustfs/admin/v3/site-replication/add?replicateILMExpiry=true") => {
+                    Answer::ok(
+                        r#"{"success":true,"status":"Requested sites were configured for replication successfully."}"#,
+                    )
+                }
+                ("GET", "/rustfs/admin/v3/site-replication/info") => Answer::ok(
+                    r#"{"sites":[{"deploymentID":"dep-b","endpoint":"https://site-b.example.com:9000","name":"site-b","sync":"disable","defaultbandwidth":{"bandwidthLimitPerBucket":2097152,"set":true,"updatedAt":"2026-07-01T00:00:00Z"},"replicate-ilm-expiry":true,"objectNamingMode":"strict","skipTlsVerify":false,"caCertPem":"configured-ca"}]}"#,
+                ),
+                (
+                    "PUT",
+                    "/rustfs/admin/v3/site-replication/edit?enableILMExpiryReplication=true",
+                ) => Answer::ok(
+                    r#"{"success":true,"status":"Requested site was updated successfully."}"#,
+                ),
+                ("PUT", "/rustfs/admin/v3/site-replication/remove") => Answer::ok(
+                    r#"{"status":"Requested site(s) were removed from cluster replication successfully."}"#,
+                ),
+                ("PUT", "/rustfs/admin/v3/site-replication/remove-v2") => {
+                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                    match body["mode"].as_str() {
+                        Some("dry-run") => Answer::ok(
+                            r#"{"contractVersion":2,"operationId":"op-123","status":"planned","preflightToken":"tok-abc","removedDeploymentIds":["dep-b"],"decommissionedDeploymentIds":[],"pendingPeers":[],"localCleanupComplete":false,"errors":[]}"#,
+                        ),
+                        Some("execute") => Answer::ok(
+                            r#"{"contractVersion":2,"operationId":"op-123","status":"complete","preflightToken":"tok-abc","removedDeploymentIds":["dep-b"],"decommissionedDeploymentIds":[],"pendingPeers":[],"localCleanupComplete":true,"errors":[]}"#,
+                        ),
+                        other => unreachable!("unexpected remove-v2 mode {other:?}"),
+                    }
+                }
+                ("GET", "/rustfs/admin/v3/site-replication/remove-v2/capabilities") => {
+                    Answer::ok(r#"{"contractVersion":2,"durableCleanup":true}"#)
+                }
+                ("GET", "/rustfs/admin/v3/site-replication/remove-v2/capabilities?local=true") => {
+                    Answer::ok(r#"{"contractVersion":2,"durableCleanup":true}"#)
+                }
+                ("PUT", "/rustfs/admin/v3/site-replication/state/edit") => OK,
+                ("POST", "/rustfs/admin/v3/site-replication/rotate-svc-acct") => {
+                    Answer::ok(r#"{"success":true,"status":"Success"}"#)
+                }
+                (method, target) => {
+                    unreachable!("unexpected site replication request {method} {target}")
+                }
+            }
+        });
+        let server = admin_server(&endpoint).await;
+
+        let added = server
+            .admin_site_replication_add(Parameters(AdminSiteReplicationAddRequest {
+                sites: vec![AdminSiteReplicationPeerSite {
+                    name: "site-b".into(),
+                    endpoint: "https://site-b.example.com:9000".into(),
+                    access_key: Some("ak-b".into()),
+                    secret_key: Some("sk-b".into()),
+                    skip_tls_verify: true,
+                    ca_cert_pem: None,
+                }],
+                replicate_ilm_expiry: true,
+            }))
+            .await;
+        assert!(added.contains("Site replication add answered!"), "{added}");
+        assert!(added.contains("**Success:** true"), "{added}");
+
+        let edited = server
+            .admin_site_replication_edit(Parameters(AdminSiteReplicationEditRequest {
+                deployment_id: Some("dep-b".into()),
+                name: Some("site-b-new".into()),
+                endpoint: None,
+                sync: Some("enable".into()),
+                default_bandwidth_limit: None,
+                object_naming_mode: None,
+                skip_tls_verify: None,
+                ca_cert_pem: None,
+                ilm_expiry_replication: Some(true),
+            }))
+            .await;
+        assert!(edited.contains("Site replication peer edited!"), "{edited}");
+
+        let removed_v1 = server
+            .admin_site_replication_remove(Parameters(AdminSiteReplicationRemoveRequest {
+                mode: None,
+                sites: vec!["site-b".into()],
+                all: false,
+                decommissioned_sites: vec![],
+                operation_id: None,
+                preflight_token: None,
+            }))
+            .await;
+        assert!(
+            removed_v1.contains("Site replication remove answered!"),
+            "{removed_v1}"
+        );
+
+        let removed_v2_dry = server
+            .admin_site_replication_remove(Parameters(AdminSiteReplicationRemoveRequest {
+                mode: Some("dry-run".into()),
+                sites: vec!["site-b".into()],
+                all: false,
+                decommissioned_sites: vec![],
+                operation_id: None,
+                preflight_token: None,
+            }))
+            .await;
+        assert!(
+            removed_v2_dry.contains("Site replication remove-v2 answered!"),
+            "{removed_v2_dry}"
+        );
+        assert!(
+            removed_v2_dry.contains("Nothing was removed yet"),
+            "{removed_v2_dry}"
+        );
+
+        let removed_v2_exec = server
+            .admin_site_replication_remove(Parameters(AdminSiteReplicationRemoveRequest {
+                mode: Some("execute".into()),
+                sites: vec!["site-b".into()],
+                all: false,
+                decommissioned_sites: vec![],
+                operation_id: Some("op-123".into()),
+                preflight_token: Some("tok-abc".into()),
+            }))
+            .await;
+        assert!(
+            removed_v2_exec.contains("**Status:** complete"),
+            "{removed_v2_exec}"
+        );
+
+        let caps_all = server
+            .admin_site_replication_remove_capabilities(Parameters(
+                AdminSiteReplicationRemoveCapabilitiesRequest { local: false },
+            ))
+            .await;
+        assert!(caps_all.contains("**Contract Version:** 2"), "{caps_all}");
+        assert!(
+            caps_all.contains("**Scope:** all local nodes"),
+            "{caps_all}"
+        );
+
+        let caps_local = server
+            .admin_site_replication_remove_capabilities(Parameters(
+                AdminSiteReplicationRemoveCapabilitiesRequest { local: true },
+            ))
+            .await;
+        assert!(caps_local.contains("**Scope:** local node"), "{caps_local}");
+
+        let mut peers = std::collections::BTreeMap::new();
+        peers.insert(
+            "dep-b".to_string(),
+            AdminSiteReplicationStatePeer {
+                endpoint: "https://site-b.example.com:9000".into(),
+                name: "site-b".into(),
+                deployment_id: String::new(),
+                sync: Some("enable".into()),
+                replicate_ilm_expiry: true,
+                object_naming_mode: None,
+                skip_tls_verify: false,
+                ca_cert_pem: None,
+            },
+        );
+        let state_edit = server
+            .admin_site_replication_state_edit(Parameters(AdminSiteReplicationStateEditRequest {
+                peers,
+                updated_at: "2026-07-22T01:00:00Z".into(),
+            }))
+            .await;
+        assert!(
+            state_edit.contains("Site replication state edit submitted!"),
+            "{state_edit}"
+        );
+
+        let rotated = server.admin_site_replication_rotate_service_account().await;
+        assert!(
+            rotated.contains("Site replication service account rotated!"),
+            "{rotated}"
+        );
+        assert!(rotated.contains("**Status:** Success"), "{rotated}");
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 10);
+        let add_body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(add_body[0]["endpoints"], "https://site-b.example.com:9000");
+        assert_eq!(add_body[0]["accessKey"], "ak-b");
+        assert_eq!(add_body[0]["secretKey"], "sk-b");
+        assert_eq!(add_body[0]["skipTlsVerify"], true);
+
+        // A name/sync edit keeps the endpoint and unrelated fields from the current peer.
+        let edit_body: serde_json::Value = serde_json::from_slice(&requests[2].body).unwrap();
+        assert_eq!(edit_body["deploymentID"], "dep-b");
+        assert_eq!(
+            edit_body["defaultbandwidth"]["bandwidthLimitPerBucket"],
+            2097152
+        );
+        assert_eq!(edit_body["defaultbandwidth"]["set"], true);
+        assert_eq!(edit_body["endpoint"], "https://site-b.example.com:9000");
+        assert_eq!(edit_body["sync"], "enable");
+        assert_eq!(
+            edit_body["defaultbandwidth"]["updatedAt"],
+            "2026-07-01T00:00:00Z"
+        );
+        assert_eq!(edit_body["objectNamingMode"], "strict");
+        assert_eq!(edit_body["replicate-ilm-expiry"], true);
+        assert_eq!(edit_body["skipTlsVerify"], false);
+        assert_eq!(edit_body["caCertPem"], "configured-ca");
+        assert!(
+            serde_json::from_value::<AdminSiteReplicationStatePeer>(serde_json::json!({})).is_err()
+        );
+
+        let state_body: serde_json::Value = serde_json::from_slice(&requests[8].body).unwrap();
+        assert_eq!(state_body["updatedAt"], "2026-07-22T01:00:00Z");
+        assert_eq!(state_body["peers"]["dep-b"]["deploymentID"], "dep-b");
+        assert_eq!(state_body["peers"]["dep-b"]["replicate-ilm-expiry"], true);
+
+        assert!(requests[9].body.is_empty());
+
+        // Validation refusals happen before anything is sent.
+        assert!(
+            server
+                .admin_site_replication_add(Parameters(AdminSiteReplicationAddRequest {
+                    sites: vec![],
+                    replicate_ilm_expiry: false,
+                }))
+                .await
+                .contains("Missing sites")
+        );
+        assert!(
+            server
+                .admin_site_replication_edit(Parameters(AdminSiteReplicationEditRequest {
+                    deployment_id: None,
+                    name: None,
+                    endpoint: None,
+                    sync: Some("invalid".into()),
+                    default_bandwidth_limit: None,
+                    object_naming_mode: None,
+                    skip_tls_verify: None,
+                    ca_cert_pem: None,
+                    ilm_expiry_replication: None,
+                }))
+                .await
+                .contains("Unsupported sync state")
+        );
+        assert!(
+            server
+                .admin_site_replication_remove(Parameters(AdminSiteReplicationRemoveRequest {
+                    mode: None,
+                    sites: vec!["site-b".into()],
+                    all: false,
+                    decommissioned_sites: vec!["site-c".into()],
+                    operation_id: None,
+                    preflight_token: None,
+                }))
+                .await
+                .contains("remove-v2 fields require mode")
+        );
+        assert!(
+            server
+                .admin_site_replication_remove(Parameters(AdminSiteReplicationRemoveRequest {
+                    mode: Some("dry-run".into()),
+                    sites: vec!["site-b".into()],
+                    all: false,
+                    decommissioned_sites: vec![],
+                    operation_id: None,
+                    preflight_token: Some("tok".into()),
+                }))
+                .await
+                .contains("dry-run does not accept preflight_token")
+        );
+        assert!(
+            server
+                .admin_site_replication_remove(Parameters(AdminSiteReplicationRemoveRequest {
+                    mode: Some("execute".into()),
+                    sites: vec!["site-b".into()],
+                    all: false,
+                    decommissioned_sites: vec![],
+                    operation_id: Some("op-1".into()),
+                    preflight_token: None,
+                }))
+                .await
+                .contains("execute requires both operation_id and preflight_token")
+        );
+        assert!(
+            server
+                .admin_site_replication_state_edit(Parameters(
+                    AdminSiteReplicationStateEditRequest {
+                        peers: std::collections::BTreeMap::new(),
+                        updated_at: "2026-07-22T01:00:00Z".into(),
+                    }
+                ))
+                .await
+                .contains("Missing peers")
+        );
+        assert_eq!(endpoint.requests().len(), 10, "nothing extra was sent");
+
+        let ilm_only = server
+            .admin_site_replication_edit(Parameters(
+                serde_json::from_value(serde_json::json!({"ilm_expiry_replication": true}))
+                    .unwrap(),
+            ))
+            .await;
+        assert!(
+            ilm_only.contains("Site replication peer edited!"),
+            "{ilm_only}"
+        );
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 11, "the ILM-only path needs no peer lookup");
+        assert_eq!(requests[10].body_text(), "{}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_site_replication_state_edit_resolves_only_known_omitted_endpoints() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            match (request.method.as_str(), request.target.as_str()) {
+                ("GET", "/rustfs/admin/v3/site-replication/info") => Answer::ok(
+                    r#"{"sites":[{"deploymentID":"known","endpoint":"https://site.example.com:9000"}]}"#,
+                ),
+                ("PUT", "/rustfs/admin/v3/site-replication/state/edit") => Answer::ok("{}"),
+                (method, target) => unreachable!("unexpected request {method} {target}"),
+            }
+        });
+        let server = admin_server(&endpoint).await;
+        let params = |peers| {
+            Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "updated_at": "2026-07-22T01:00:00Z",
+                    "peers": peers
+                }))
+                .unwrap(),
+            )
+        };
+
+        let existing = server
+            .admin_site_replication_state_edit(params(serde_json::json!({
+                "known": {"replicate_ilm_expiry": true}
+            })))
+            .await;
+        assert!(
+            existing.contains("Site replication state edit submitted!"),
+            "{existing}"
+        );
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method, "GET");
+        let body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+        assert_eq!(
+            body["peers"]["known"]["endpoint"],
+            "https://site.example.com:9000"
+        );
+
+        let invalid = server
+            .admin_site_replication_state_edit(params(serde_json::json!({
+                "known": {"replicate_ilm_expiry": true},
+                "knwon": {"replicate_ilm_expiry": false}
+            })))
+            .await;
+        assert!(
+            invalid.contains("Missing endpoint for deployment 'knwon'"),
+            "{invalid}"
+        );
+        let requests = endpoint.requests();
+        assert_eq!(
+            requests.len(),
+            3,
+            "a failed lookup must prevent the entire write"
+        );
+        assert_eq!(requests[2].method, "GET");
+
+        let new = server
+            .admin_site_replication_state_edit(params(serde_json::json!({
+                "new": {"endpoint": "https://new.example.com:9000", "replicate_ilm_expiry": false}
+            })))
+            .await;
+        assert!(
+            new.contains("Site replication state edit submitted!"),
+            "{new}"
+        );
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 4, "an explicit endpoint requires no lookup");
+        assert_eq!(requests[3].method, "PUT");
+        let body: serde_json::Value = serde_json::from_slice(&requests[3].body).unwrap();
+        assert_eq!(
+            body["peers"]["new"]["endpoint"],
+            "https://new.example.com:9000"
+        );
+    }
+
+    #[test]
+    fn test_admin_site_replication_requests_redact_secrets_in_debug() {
+        let add = AdminSiteReplicationAddRequest {
+            sites: vec![AdminSiteReplicationPeerSite {
+                name: "site-b".into(),
+                endpoint: "https://site-b.example.com".into(),
+                access_key: Some("SUPER_SECRET_AK".into()),
+                secret_key: Some("SUPER_SECRET_SK".into()),
+                skip_tls_verify: false,
+                ca_cert_pem: Some(
+                    "-----BEGIN CERTIFICATE-----\nSECRET_CA\n-----END CERTIFICATE-----".into(),
+                ),
+            }],
+            replicate_ilm_expiry: false,
+        };
+        let add_debug = format!("{add:?}");
+        assert!(!add_debug.contains("SUPER_SECRET_AK"), "{add_debug}");
+        assert!(!add_debug.contains("SUPER_SECRET_SK"), "{add_debug}");
+        assert!(!add_debug.contains("SECRET_CA"), "{add_debug}");
+        assert!(add_debug.contains("[redacted]"), "{add_debug}");
+        assert!(add_debug.contains("has_custom_ca: true"), "{add_debug}");
+
+        let edit = AdminSiteReplicationEditRequest {
+            deployment_id: Some("dep-b".into()),
+            name: None,
+            endpoint: None,
+            sync: None,
+            default_bandwidth_limit: None,
+            object_naming_mode: None,
+            skip_tls_verify: None,
+            ca_cert_pem: Some(
+                "-----BEGIN CERTIFICATE-----\nEDIT_SECRET_CA\n-----END CERTIFICATE-----".into(),
+            ),
+            ilm_expiry_replication: None,
+        };
+        let edit_debug = format!("{edit:?}");
+        assert!(!edit_debug.contains("EDIT_SECRET_CA"), "{edit_debug}");
+        assert!(edit_debug.contains("[redacted]"), "{edit_debug}");
+
+        let mut peers = std::collections::BTreeMap::new();
+        peers.insert(
+            "dep-b".to_string(),
+            AdminSiteReplicationStatePeer {
+                endpoint: "https://site-b.example.com".into(),
+                name: "site-b".into(),
+                deployment_id: "dep-b".into(),
+                sync: None,
+                replicate_ilm_expiry: false,
+                object_naming_mode: None,
+                skip_tls_verify: false,
+                ca_cert_pem: Some("STATE_SECRET_CA".into()),
+            },
+        );
+        let state = AdminSiteReplicationStateEditRequest {
+            peers,
+            updated_at: "2026-07-22T01:00:00Z".into(),
+        };
+        let state_debug = format!("{state:?}");
+        assert!(!state_debug.contains("STATE_SECRET_CA"), "{state_debug}");
+        assert!(state_debug.contains("[redacted]"), "{state_debug}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_heal_mrf_cluster_responsibility_tools() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let resp_id = "11111111-1111-1111-1111-111111111111";
+        let inc_id = "22222222-2222-2222-2222-222222222222";
+        let req_id = "33333333-3333-3333-3333-333333333333";
+
+        let endpoint = FakeS3::start(move |request| {
+            match (request.method.as_str(), request.target.as_str()) {
+                (
+                    "GET",
+                    "/rustfs/admin/v4/heal/mrf/cluster/responsibilities?cursor=abc&limit=50",
+                ) => Answer::ok(
+                    r#"{"expectedNodes":2,"pageComplete":true,"nodes":[{"nodeId":"node-a","state":"ok"}],"nextCursor":null}"#,
+                ),
+                (
+                    "GET",
+                    "/rustfs/admin/v4/heal/mrf/cluster/responsibilities/node-a/11111111-1111-1111-1111-111111111111",
+                ) => Answer::ok(
+                    r#"{"expectedNodes":2,"pageComplete":true,"nodes":[{"nodeId":"node-a","state":"ok"}]}"#,
+                ),
+                ("POST", "/rustfs/admin/v4/heal/mrf/cluster/responsibilities/actions") => {
+                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                    let node = body["nodeId"].as_str().unwrap();
+                    let state = match node {
+                        "node-error" => "error",
+                        "node-timeout" => "timed_out",
+                        _ => "ok",
+                    };
+                    Answer::ok(serde_json::json!({
+                        "expectedNodes":2, "pageComplete":state == "ok", "nodes":[{"nodeId":node,"state":state}],
+                    }).to_string())
+                }
+                (method, target) => unreachable!("unexpected MRF request {method} {target}"),
+            }
+        });
+        let server = admin_server(&endpoint).await;
+
+        let listed = server
+            .admin_heal_mrf_cluster_responsibilities(Parameters(AdminHealMrfRequest {
+                cursor: Some("abc".into()),
+                limit: Some(50),
+            }))
+            .await;
+        assert!(
+            listed.contains("Cluster MRF responsibilities listed!"),
+            "{listed}"
+        );
+        assert!(listed.contains("**Observed nodes:** 1"), "{listed}");
+
+        let detail = server
+            .admin_heal_mrf_cluster_responsibility_detail(Parameters(
+                AdminHealMrfClusterResponsibilityDetailRequest {
+                    node_id: "node-a".into(),
+                    id: resp_id.into(),
+                },
+            ))
+            .await;
+        assert!(
+            detail.contains("Cluster MRF responsibility retrieved!"),
+            "{detail}"
+        );
+
+        let refreshed = server
+            .admin_heal_mrf_cluster_responsibility_action(Parameters(
+                AdminHealMrfClusterResponsibilityActionRequest {
+                    node_id: "node-a".into(),
+                    action: "refresh".into(),
+                    responsibility_id: resp_id.into(),
+                    expected_bucket_incarnation_id: None,
+                    acknowledge_unverified_data_risk: None,
+                    acknowledge_unknown_source_incarnation: None,
+                    acknowledge_bucket_incarnation_mismatch: None,
+                    reason: None,
+                    reference: None,
+                    request_id: None,
+                },
+            ))
+            .await;
+        assert!(
+            refreshed.contains("Cluster MRF responsibility action executed!"),
+            "{refreshed}"
+        );
+
+        let accepted = server
+            .admin_heal_mrf_cluster_responsibility_action(Parameters(
+                AdminHealMrfClusterResponsibilityActionRequest {
+                    node_id: "node-a".into(),
+                    action: "acceptUnverifiedRisk".into(),
+                    responsibility_id: resp_id.into(),
+                    expected_bucket_incarnation_id: Some(inc_id.into()),
+                    acknowledge_unverified_data_risk: Some(true),
+                    acknowledge_unknown_source_incarnation: Some(true),
+                    acknowledge_bucket_incarnation_mismatch: Some(false),
+                    reason: Some("verified out of band".into()),
+                    reference: Some("INC-42".into()),
+                    request_id: Some(req_id.into()),
+                },
+            ))
+            .await;
+        assert!(
+            accepted.contains("**Action:** acceptUnverifiedRisk"),
+            "{accepted}"
+        );
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 4);
+        let refresh_body: serde_json::Value = serde_json::from_slice(&requests[2].body).unwrap();
+        assert_eq!(refresh_body["nodeId"], "node-a");
+        assert_eq!(refresh_body["request"]["action"], "refresh");
+        assert_eq!(refresh_body["request"]["responsibilityId"], resp_id);
+
+        let accept_body: serde_json::Value = serde_json::from_slice(&requests[3].body).unwrap();
+        assert_eq!(accept_body["nodeId"], "node-a");
+        assert_eq!(accept_body["request"]["action"], "acceptUnverifiedRisk");
+        assert_eq!(
+            accept_body["request"]["expectedBucketIncarnationId"],
+            inc_id
+        );
+        assert_eq!(
+            accept_body["request"]["acknowledgeUnverifiedDataRisk"],
+            true
+        );
+        assert_eq!(
+            accept_body["request"]["acknowledgeUnknownSourceIncarnation"],
+            true
+        );
+        assert_eq!(
+            accept_body["request"]["acknowledgeBucketIncarnationMismatch"],
+            false
+        );
+        assert_eq!(accept_body["request"]["reason"], "verified out of band");
+        assert_eq!(accept_body["request"]["reference"], "INC-42");
+        assert_eq!(accept_body["request"]["requestId"], req_id);
+
+        // Validation refusals happen before signing.
+        assert!(
+            server
+                .admin_heal_mrf_cluster_responsibilities(Parameters(AdminHealMrfRequest {
+                    cursor: None,
+                    limit: Some(257),
+                }))
+                .await
+                .contains("Invalid limit")
+        );
+        assert!(
+            server
+                .admin_heal_mrf_cluster_responsibility_detail(Parameters(
+                    AdminHealMrfClusterResponsibilityDetailRequest {
+                        node_id: "node-a".into(),
+                        id: "00000000-0000-0000-0000-000000000000".into(),
+                    },
+                ))
+                .await
+                .contains("Invalid responsibility ID")
+        );
+        assert!(
+            server
+                .admin_heal_mrf_cluster_responsibility_action(Parameters(
+                    AdminHealMrfClusterResponsibilityActionRequest {
+                        node_id: "node-a".into(),
+                        action: "recheck".into(),
+                        responsibility_id: resp_id.into(),
+                        expected_bucket_incarnation_id: None,
+                        acknowledge_unverified_data_risk: None,
+                        acknowledge_unknown_source_incarnation: None,
+                        acknowledge_bucket_incarnation_mismatch: None,
+                        reason: None,
+                        reference: None,
+                        request_id: None,
+                    },
+                ))
+                .await
+                .contains("Missing expected_bucket_incarnation_id")
+        );
+        assert!(
+            server
+                .admin_heal_mrf_cluster_responsibility_action(Parameters(
+                    AdminHealMrfClusterResponsibilityActionRequest {
+                        node_id: "node-a".into(),
+                        action: "refresh".into(),
+                        responsibility_id: resp_id.into(),
+                        expected_bucket_incarnation_id: None,
+                        acknowledge_unverified_data_risk: Some(true),
+                        acknowledge_unknown_source_incarnation: None,
+                        acknowledge_bucket_incarnation_mismatch: None,
+                        reason: None,
+                        reference: None,
+                        request_id: None,
+                    },
+                ))
+                .await
+                .contains("Risk-acknowledgment fields are not accepted")
+        );
+        assert_eq!(endpoint.requests().len(), 4, "nothing extra was sent");
+        for (node, expected) in [
+            ("node-error", "Cluster MRF responsibility action failed"),
+            (
+                "node-timeout",
+                "Cluster MRF responsibility action outcome unconfirmed",
+            ),
+        ] {
+            let request = serde_json::from_value(serde_json::json!({
+                "node_id": node, "action": "refresh", "responsibility_id": resp_id,
+            }))
+            .unwrap();
+            let result = server
+                .admin_heal_mrf_cluster_responsibility_action(Parameters(request))
+                .await;
+            assert!(result.contains(expected), "{result}");
+            assert!(result.contains(node), "{result}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
