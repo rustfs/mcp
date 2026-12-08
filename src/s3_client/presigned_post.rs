@@ -40,7 +40,7 @@ const FILENAME_PLACEHOLDER: &str = "${filename}";
 
 /// A generated presigned POST: the form action and the fields a browser
 /// sends with it.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PresignedPostResult {
     /// URL the multipart form posts to.
     pub url: String,
@@ -57,6 +57,38 @@ pub struct PresignedPostResult {
     /// ISO 8601 UTC moment the policy expires at.
     pub expiration: String,
     pub expires_in_secs: u64,
+}
+
+impl std::fmt::Debug for PresignedPostResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_fields: Vec<(&str, &str)> = self
+            .fields
+            .iter()
+            .map(|(name, value)| {
+                let sensitive = name.eq_ignore_ascii_case("policy")
+                    || name.eq_ignore_ascii_case("x-amz-signature")
+                    || name.eq_ignore_ascii_case("x-amz-security-token");
+                (
+                    name.as_str(),
+                    if sensitive {
+                        "[redacted]"
+                    } else {
+                        value.as_str()
+                    },
+                )
+            })
+            .collect();
+        f.debug_struct("PresignedPostResult")
+            .field("url", &self.url)
+            .field("bucket", &self.bucket)
+            .field("key", &self.key)
+            .field("key_prefix", &self.key_prefix)
+            .field("fields", &redacted_fields)
+            .field("policy", &"[redacted]")
+            .field("expiration", &self.expiration)
+            .field("expires_in_secs", &self.expires_in_secs)
+            .finish()
+    }
 }
 
 /// Generate a presigned POST policy for browser form uploads.
@@ -104,6 +136,8 @@ fn presigned_post_at(
     expires_in_secs: u64,
     now: SystemTime,
 ) -> Result<PresignedPostResult> {
+    config.validate()?;
+
     info!(
         "Generating presigned POST policy for s3://{} (expires in {}s)",
         bucket_name, expires_in_secs
@@ -126,6 +160,12 @@ fn presigned_post_at(
         ),
         (Some(""), _) => anyhow::bail!("key must not be empty"),
         (_, Some("")) => anyhow::bail!("key_prefix must not be empty"),
+        (Some(k), _) if k.contains(FILENAME_PLACEHOLDER) => anyhow::bail!(
+            "key must not contain {FILENAME_PLACEHOLDER}; use key_prefix for browser-supplied filenames"
+        ),
+        (_, Some(p)) if p.contains(FILENAME_PLACEHOLDER) => anyhow::bail!(
+            "key_prefix must not contain {FILENAME_PLACEHOLDER}; it is appended automatically"
+        ),
         _ => {}
     }
 
@@ -277,6 +317,15 @@ enum PostCondition<'a> {
 /// uses virtual-hosted style unless `--force-path-style` asks for the
 /// path.
 fn form_action(config: &Config, bucket_name: &str) -> Result<String> {
+    let region = &config.region;
+    anyhow::ensure!(
+        !region.is_empty()
+            && region
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'),
+        "Invalid region for the presigned POST credential scope"
+    );
+
     if let Some(endpoint) = &config.endpoint_url {
         let uri: http::Uri = endpoint
             .parse()
@@ -296,14 +345,6 @@ fn form_action(config: &Config, bucket_name: &str) -> Result<String> {
         return Ok(format!("{}/{bucket_name}", endpoint.trim_end_matches('/')));
     }
 
-    let region = &config.region;
-    anyhow::ensure!(
-        !region.is_empty()
-            && region
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'),
-        "Invalid region for the AWS presigned POST endpoint"
-    );
     // A dotted bucket is outside the wildcard certificate's single-label scope.
     if config.force_path_style || bucket_name.contains('.') {
         Ok(format!("https://s3.{region}.amazonaws.com/{bucket_name}"))
@@ -735,5 +776,88 @@ mod tests {
         assert_eq!(deserialized.fields, result.fields);
         assert_eq!(deserialized.policy, result.policy);
         assert_eq!(deserialized.url, result.url);
+    }
+
+    #[test]
+    fn test_presigned_post_redacts_debug_and_validates_filename_region_and_config() {
+        let valid_config = Config {
+            access_key_id: Some("AKIDEXAMPLE".into()),
+            secret_access_key: Some("secret-key".into()),
+            session_token: Some("secret-session-token".into()),
+            endpoint_url: Some("https://storage.example.com".into()),
+            ..Config::default()
+        };
+
+        let result = presigned_post(
+            &valid_config,
+            "my-bucket",
+            Some("uploads/doc.txt"),
+            None,
+            None,
+            None,
+            None,
+            60,
+        )
+        .unwrap();
+        let debug = format!("{result:?}");
+        assert!(!debug.contains(&result.policy), "{debug}");
+        assert!(!debug.contains("secret-session-token"), "{debug}");
+        let sig = result
+            .fields
+            .iter()
+            .find(|(k, _)| k == "x-amz-signature")
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        assert!(!debug.contains(sig), "{debug}");
+
+        // Reject `${filename}` inside exact key or key_prefix.
+        let err = presigned_post(
+            &valid_config,
+            "my-bucket",
+            Some("uploads/${filename}"),
+            None,
+            None,
+            None,
+            None,
+            60,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("${filename}"), "{err}");
+
+        // Reject invalid region even when endpoint_url is set.
+        let bad_region = Config {
+            region: "us/east/1".into(),
+            ..valid_config.clone()
+        };
+        let err = presigned_post(
+            &bad_region,
+            "my-bucket",
+            Some("uploads/doc.txt"),
+            None,
+            None,
+            None,
+            None,
+            60,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Invalid region"), "{err}");
+
+        // Unvalidated config returns Err rather than panicking.
+        let missing_creds = Config::default();
+        assert!(
+            presigned_post(
+                &missing_creds,
+                "my-bucket",
+                Some("uploads/doc.txt"),
+                None,
+                None,
+                None,
+                None,
+                60,
+            )
+            .is_err()
+        );
     }
 }

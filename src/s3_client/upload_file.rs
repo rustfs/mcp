@@ -37,6 +37,9 @@ impl S3Client {
 
         let mut options = options;
         let dates = validate_upload_options(&mut options)?;
+        if options.sse_customer_key.is_some() {
+            self.ensure_sse_c_transport()?;
+        }
         let (canonical_path, byte_stream, file_size) = open_upload_stream(local_path).await?;
         debug!("File size: {file_size} bytes");
 

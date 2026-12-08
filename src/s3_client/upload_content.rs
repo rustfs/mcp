@@ -47,6 +47,9 @@ impl S3Client {
 
         let mut options = options;
         let dates = validate_upload_options(&mut options)?;
+        if options.sse_customer_key.is_some() {
+            self.ensure_sse_c_transport()?;
+        }
         ensure_inline_size(content.len())?;
 
         let content_type = resolve_content_type(options.content_type.as_deref(), object_key);

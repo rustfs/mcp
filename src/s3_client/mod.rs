@@ -102,12 +102,19 @@ pub use versioning::*;
 pub use website::*;
 
 use anyhow::Result;
+use aws_sdk_s3::config::timeout::TimeoutConfig;
 use aws_sdk_s3::config::{Credentials, Region};
 use aws_sdk_s3::{Client, Config as S3Config};
 use aws_smithy_http_client::Builder as SmithyHttpClientBuilder;
+use std::time::Duration;
 use tracing::{debug, info};
 
-use crate::config::Config;
+use crate::config::{Config, redact_endpoint_url};
+
+/// Default TCP/TLS connect timeout for S3 and STS operations.
+pub(super) const S3_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default response header / idle socket read timeout for S3 and STS operations.
+pub(super) const S3_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 pub struct S3Client {
@@ -119,13 +126,14 @@ impl S3Client {
     /// Create an S3 client from validated [`Config`].
     pub async fn new(config: &Config) -> Result<Self> {
         info!("Initializing S3 client from configuration");
+        config.validate()?;
 
         let access_key = config.access_key_id();
         let secret_key = config.secret_access_key();
 
         debug!("Using AWS region: {}", config.region);
         if let Some(ref endpoint) = config.endpoint_url {
-            debug!("Using custom endpoint: {}", endpoint);
+            debug!("Using custom endpoint: {}", redact_endpoint_url(endpoint));
         }
 
         let session_token = config.normalized_session_token().map(str::to_string);
@@ -137,16 +145,18 @@ impl S3Client {
             "rustfs-mcp-server",
         );
 
+        let timeout_config = TimeoutConfig::builder()
+            .connect_timeout(S3_CONNECT_TIMEOUT)
+            .read_timeout(S3_READ_TIMEOUT)
+            .build();
+
         let mut config_builder = S3Config::builder()
             .credentials_provider(credentials)
             .region(Region::new(config.region.clone()))
+            .timeout_config(timeout_config)
             .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest());
 
-        if config
-            .endpoint_url
-            .as_deref()
-            .is_some_and(|endpoint| endpoint.starts_with("http://"))
-        {
+        if is_plain_http_endpoint(config.endpoint_url.as_deref()) {
             config_builder =
                 config_builder.http_client(SmithyHttpClientBuilder::new().build_http());
         }
@@ -181,13 +191,37 @@ impl S3Client {
         );
         Ok(())
     }
+
+    pub(super) fn ensure_sse_c_transport(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.multipart_sse_endpoint_allowed,
+            "SSE-C requests require an HTTPS endpoint or a loopback IP for local HTTP"
+        );
+        Ok(())
+    }
+
+    pub(super) fn ensure_presigned_url_transport(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.multipart_sse_endpoint_allowed,
+            "Presigned URLs require an HTTPS endpoint or a loopback IP for local HTTP"
+        );
+        Ok(())
+    }
+}
+
+/// Whether `endpoint` uses plain `http://` (case-insensitive scheme).
+pub(super) fn is_plain_http_endpoint(endpoint: Option<&str>) -> bool {
+    endpoint.is_some_and(|endpoint| {
+        endpoint
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    })
 }
 
 /// Whether the endpoint speaks a transport this client trusts with a
 /// credential-bearing body: HTTPS always, or plain HTTP only on a loopback
-/// address for local setups. The SSE-C multipart requests and the STS web
-/// identity request share the rule — both carry a secret an observer could
-/// replay.
+/// address for local setups. The SSE-C requests, presigned credentials, and
+/// STS requests share the rule — all carry secrets an observer could replay.
 pub(super) fn https_or_loopback_endpoint_allowed(endpoint: Option<&str>) -> bool {
     endpoint.is_none_or(|endpoint| {
         endpoint
@@ -198,8 +232,8 @@ pub(super) fn https_or_loopback_endpoint_allowed(endpoint: Option<&str>) -> bool
 
 pub(crate) fn https_or_loopback_uri_allowed(uri: &http::Uri) -> bool {
     match (uri.scheme_str(), uri.host()) {
-        (Some("https"), Some(_)) => true,
-        (Some("http"), Some(host)) => host
+        (Some(scheme), Some(_)) if scheme.eq_ignore_ascii_case("https") => true,
+        (Some(scheme), Some(host)) if scheme.eq_ignore_ascii_case("http") => host
             .trim_start_matches('[')
             .trim_end_matches(']')
             .parse::<std::net::IpAddr>()

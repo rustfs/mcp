@@ -51,7 +51,18 @@ pub(crate) fn validate_sse_customer_pair(
             "sse_customer_key_md5 is the MD5 of sse_customer_key and needs the key and \
              sse_customer_algorithm; omit it and it is computed from the key"
         ),
-        _ => Ok(validate_sse_pair("sse_customer", algorithm, key)?.map(|pair| pair.key_md5)),
+        _ => {
+            let Some(pair) = validate_sse_pair("sse_customer", algorithm, key)? else {
+                return Ok(None);
+            };
+            if let Some(provided) = key_md5 {
+                anyhow::ensure!(
+                    provided == pair.key_md5,
+                    "sse_customer_key_md5 does not match the MD5 of sse_customer_key"
+                );
+            }
+            Ok(Some(pair.key_md5))
+        }
     }
 }
 
@@ -733,5 +744,23 @@ mod data_path_tests {
         );
         assert!(headers.header("expires").is_some());
         let _ = Answer::ok("");
+    }
+
+    #[test]
+    fn test_validate_sse_customer_pair_rejects_mismatched_key_md5() {
+        const KEY: &str = "MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MEA=";
+        const GOOD_MD5: &str = "V3TvT/tj7W6+pjtmO2Hfkw==";
+        const BAD_MD5: &str = "AAAAAAAAAAAAAAAAAAAAAA==";
+
+        assert_eq!(
+            validate_sse_customer_pair(Some("AES256"), Some(KEY), Some(GOOD_MD5)).unwrap(),
+            Some(GOOD_MD5.to_string())
+        );
+        let err = validate_sse_customer_pair(Some("AES256"), Some(KEY), Some(BAD_MD5))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not match"), "{err}");
+        assert!(!err.contains(KEY), "{err}");
+        assert!(!err.contains(GOOD_MD5), "{err}");
     }
 }

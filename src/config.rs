@@ -17,7 +17,7 @@ use clap::Parser;
 use tracing::info;
 
 /// Configuration for `rustfs-mcp`.
-#[derive(Parser, Debug, Clone)]
+#[derive(Parser, Clone)]
 #[command(
     name = "rustfs-mcp",
     about = "RustFS MCP (Model Context Protocol) Server for S3 operations",
@@ -125,7 +125,7 @@ pub struct Config {
         long = "allowed-buckets",
         env = "RUSTFS_MCP_ALLOWED_BUCKETS",
         value_delimiter = ',',
-        help = "Comma-separated bucket names the tools may touch (e.g. prod-data,dr-assets); every tool call naming another bucket is refused, and credential management tools (assume_role, admin_add_service_account, admin_add_user) are disabled"
+        help = "Comma-separated bucket names the tools may touch (e.g. prod-data,dr-assets); every tool call naming another bucket is refused, bucket-optional admin tools require an explicit allowed bucket, and credential-management, whole-site, and cluster-wide admin tools are disabled"
     )]
     pub allowed_buckets: Vec<String>,
 
@@ -217,10 +217,13 @@ impl Config {
             .access_key_id
             .as_ref()
             .map(|key| {
-                if key.len() > 8 {
-                    format!("{}...{}", &key[..4], &key[key.len() - 4..])
+                let chars: Vec<char> = key.chars().collect();
+                if chars.len() > 8 {
+                    let prefix: String = chars[..4].iter().collect();
+                    let suffix: String = chars[chars.len() - 4..].iter().collect();
+                    format!("{prefix}...{suffix}")
                 } else {
-                    "*".repeat(key.len())
+                    "*".repeat(chars.len())
                 }
             })
             .unwrap_or_else(|| "Not set".to_string());
@@ -233,8 +236,8 @@ impl Config {
 
         let endpoint_display = self
             .endpoint_url
-            .as_ref()
-            .map(|url| format!("Custom endpoint: {url}"))
+            .as_deref()
+            .map(|url| format!("Custom endpoint: {}", redact_endpoint_url(url)))
             .unwrap_or_else(|| "Default AWS endpoints".to_string());
 
         let allowed_buckets = self.normalized_allowed_buckets();
@@ -269,6 +272,58 @@ impl Config {
         };
         info!("  Denied Tools: {}", denied_tools_display);
         info!("  Log Level: {}", self.log_level);
+    }
+}
+
+/// Strip userinfo from an endpoint URL before logging or formatting it.
+pub(crate) fn redact_endpoint_url(endpoint: &str) -> String {
+    let Ok(uri) = endpoint.parse::<http::Uri>() else {
+        return "[invalid-endpoint-url]".to_string();
+    };
+    let Some(authority) = uri.authority() else {
+        return endpoint.to_string();
+    };
+    let authority_str = authority.as_str();
+    let Some((_, host_port)) = authority_str.rsplit_once('@') else {
+        return endpoint.to_string();
+    };
+    let mut redacted = String::new();
+    if let Some(scheme) = uri.scheme_str() {
+        redacted.push_str(scheme);
+        redacted.push_str("://");
+    }
+    redacted.push_str("[redacted]@");
+    redacted.push_str(host_port);
+    if let Some(path_and_query) = uri.path_and_query() {
+        redacted.push_str(path_and_query.as_str());
+    }
+    redacted
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("access_key_id", &self.access_key_id)
+            .field(
+                "secret_access_key",
+                &self.secret_access_key.as_ref().map(|_| "[redacted]"),
+            )
+            .field("region", &self.region)
+            .field(
+                "endpoint_url",
+                &self.endpoint_url.as_deref().map(redact_endpoint_url),
+            )
+            .field("log_level", &self.log_level)
+            .field("force_path_style", &self.force_path_style)
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "[redacted]"),
+            )
+            .field("read_only", &self.read_only)
+            .field("enable_admin", &self.enable_admin)
+            .field("allowed_buckets", &self.allowed_buckets)
+            .field("denied_tools", &self.denied_tools)
+            .finish()
     }
 }
 
@@ -536,5 +591,40 @@ mod tests {
             let config = Config::try_parse_from(["rustfs-mcp"]).unwrap();
             assert_eq!(config.log_level, Config::default().log_level);
         }
+    }
+
+    #[test]
+    fn test_config_debug_redacts_secrets_and_endpoint_userinfo() {
+        let config = Config {
+            access_key_id: Some("AKIAEXAMPLE1234".to_string()),
+            secret_access_key: Some("super-secret-aws-key".to_string()),
+            session_token: Some("super-secret-session-token".to_string()),
+            endpoint_url: Some("https://admin:topsecret@s3.example.com:9000/prefix".to_string()),
+            ..Config::default()
+        };
+        let rendered = format!("{config:?}");
+        assert!(!rendered.contains("super-secret-aws-key"), "{rendered}");
+        assert!(
+            !rendered.contains("super-secret-session-token"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("topsecret"), "{rendered}");
+        assert!(rendered.contains("[redacted]"), "{rendered}");
+        assert!(
+            rendered.contains("https://[redacted]@s3.example.com:9000/prefix"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn test_config_log_configuration_handles_multibyte_utf8_access_key() {
+        let config = Config {
+            access_key_id: Some("密钥一二三四五六七八九".to_string()),
+            secret_access_key: Some("secret".to_string()),
+            endpoint_url: Some("https://user:pass@storage.example.com:9000".to_string()),
+            ..Config::default()
+        };
+        // Must not panic when slicing multi-byte UTF-8 access_key_id.
+        config.log_configuration();
     }
 }

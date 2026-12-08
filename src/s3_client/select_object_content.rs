@@ -323,6 +323,9 @@ impl S3Client {
         sse_customer_key: Option<&str>,
     ) -> Result<SelectContentResult> {
         let sse = validate_sse_pair("sse_customer", sse_customer_algorithm, sse_customer_key)?;
+        if sse.is_some() {
+            self.ensure_sse_c_transport()?;
+        }
         info!(
             "Running a select query on s3://{}/{} ({:?} input)",
             bucket_name, object_key, input_format

@@ -202,6 +202,9 @@ impl S3Client {
             options.sse_customer_key.as_deref(),
             options.sse_customer_key_md5.as_deref(),
         )?;
+        if sse_key_md5.is_some() {
+            self.ensure_sse_c_transport()?;
+        }
         if let Some(range) = &options.range {
             validate_range_header(range)?;
             // The backend answers a part read with a byte range with

@@ -264,6 +264,7 @@ impl S3Client {
             options.sse_customer_algorithm.as_deref(),
             options.sse_customer_key.as_deref(),
         )? {
+            self.ensure_sse_c_transport()?;
             request = request
                 .sse_customer_algorithm(pair.algorithm)
                 .sse_customer_key(pair.key)

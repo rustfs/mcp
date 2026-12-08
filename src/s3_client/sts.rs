@@ -25,6 +25,7 @@
 //! the authentication and the identity it proves.
 
 use anyhow::{Context, Result};
+use aws_sdk_sts::config::timeout::TimeoutConfig;
 use aws_sdk_sts::config::{BehaviorVersion, Credentials, Region};
 use aws_smithy_http_client::Builder as SmithyHttpClientBuilder;
 use serde::{Deserialize, Serialize};
@@ -141,23 +142,33 @@ pub fn session_policy_document(policy: &BTreeMap<String, Value>) -> Result<Strin
 /// is configured. Without an endpoint the requests go to AWS STS; a
 /// backend that serves the STS query API on its own endpoint, as RustFS
 /// does, is addressed through it.
-fn sts_client(config: &Config) -> aws_sdk_sts::Client {
+fn sts_client(config: &Config, with_credentials: bool) -> aws_sdk_sts::Client {
+    let timeout_config = TimeoutConfig::builder()
+        .connect_timeout(super::S3_CONNECT_TIMEOUT)
+        .read_timeout(super::S3_READ_TIMEOUT)
+        .build();
+
     let mut builder = aws_sdk_sts::Config::builder()
-        .credentials_provider(Credentials::new(
-            config.access_key_id(),
-            config.secret_access_key(),
+        .region(Region::new(config.region.clone()))
+        .timeout_config(timeout_config)
+        .behavior_version(BehaviorVersion::latest());
+
+    if with_credentials
+        && let (Some(access_key_id), Some(secret_access_key)) = (
+            config.access_key_id.as_deref(),
+            config.secret_access_key.as_deref(),
+        )
+    {
+        builder = builder.credentials_provider(Credentials::new(
+            access_key_id,
+            secret_access_key,
             config.normalized_session_token().map(str::to_string),
             None,
             "rustfs-mcp-sts",
-        ))
-        .region(Region::new(config.region.clone()))
-        .behavior_version(BehaviorVersion::latest());
+        ));
+    }
 
-    if config
-        .endpoint_url
-        .as_deref()
-        .is_some_and(|endpoint| endpoint.starts_with("http://"))
-    {
+    if super::is_plain_http_endpoint(config.endpoint_url.as_deref()) {
         builder = builder.http_client(SmithyHttpClientBuilder::new().build_http());
     }
     if let Some(endpoint) = &config.endpoint_url {
@@ -192,13 +203,20 @@ pub async fn assume_role(
     role_session_name: &str,
     policy: Option<&str>,
 ) -> Result<StsCredentials> {
+    config.validate()?;
+    anyhow::ensure!(
+        super::https_or_loopback_endpoint_allowed(config.endpoint_url.as_deref()),
+        "assume_role returns temporary credentials in the response body, so it requires an \
+         HTTPS endpoint or a loopback address for local HTTP"
+    );
+
     let duration_seconds = duration_seconds.clamp(MIN_DURATION_SECONDS, MAX_DURATION_SECONDS);
     info!(
         "Assuming an STS role for {} second(s) as '{}'",
         duration_seconds, role_session_name
     );
 
-    let mut request = sts_client(config)
+    let mut request = sts_client(config, true)
         .assume_role()
         .role_arn(role_arn)
         .role_session_name(role_session_name)
@@ -256,7 +274,7 @@ pub async fn assume_role_with_web_identity(
         duration_seconds, role_session_name
     );
 
-    let mut request = sts_client(config)
+    let mut request = sts_client(config, false)
         .assume_role_with_web_identity()
         .web_identity_token(web_identity_token)
         .role_arn(role_arn)
@@ -699,5 +717,69 @@ mod backend_tests {
             )),
             "{body}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_assume_role_rejects_non_loopback_http_and_unvalidated_config() {
+        let insecure = Config {
+            access_key_id: Some("AKID".into()),
+            secret_access_key: Some("SECRET".into()),
+            endpoint_url: Some("http://203.0.113.10:9000".into()),
+            ..Config::default()
+        };
+        let err = assume_role(&insecure, 900, DEFAULT_ROLE_ARN, DEFAULT_SESSION_NAME, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("HTTPS endpoint or a loopback"), "{err}");
+
+        let missing_creds = Config {
+            endpoint_url: Some("https://sts.example.com".into()),
+            ..Config::default()
+        };
+        assert!(
+            assume_role(
+                &missing_creds,
+                900,
+                DEFAULT_ROLE_ARN,
+                DEFAULT_SESSION_NAME,
+                None
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_assume_role_with_web_identity_works_without_static_credentials() {
+        let endpoint = FakeS3::start(|_| {
+            Answer::ok(
+                "<AssumeRoleWithWebIdentityResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\">\
+                 <AssumeRoleWithWebIdentityResult>\
+                   <Credentials>\
+                     <AccessKeyId>ASIAWEBID</AccessKeyId>\
+                     <SecretAccessKey>secret-webid</SecretAccessKey>\
+                     <SessionToken>token-webid</SessionToken>\
+                     <Expiration>2030-01-01T00:00:00Z</Expiration>\
+                   </Credentials>\
+                 </AssumeRoleWithWebIdentityResult>\
+                 </AssumeRoleWithWebIdentityResponse>",
+            )
+        });
+        let config = Config {
+            endpoint_url: Some(endpoint.endpoint().to_string()),
+            ..Config::default()
+        };
+        let creds = assume_role_with_web_identity(
+            &config,
+            "eyJ.oidc.jwt",
+            900,
+            DEFAULT_ROLE_ARN,
+            DEFAULT_SESSION_NAME,
+            None,
+        )
+        .await
+        .expect("OIDC STS call should not require static AWS credentials");
+        assert_eq!(creds.access_key_id, "ASIAWEBID");
     }
 }
