@@ -144,6 +144,9 @@ impl S3Client {
         sse_customer_key: Option<&str>,
     ) -> Result<ObjectAttributesInfo> {
         let sse = validate_sse_pair("sse_customer", sse_customer_algorithm, sse_customer_key)?;
+        if sse.is_some() {
+            self.ensure_sse_c_transport()?;
+        }
         debug!(
             "Fetching attributes for object: s3://{}/{}",
             bucket_name, object_key

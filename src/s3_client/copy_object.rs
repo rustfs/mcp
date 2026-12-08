@@ -344,6 +344,9 @@ impl S3Client {
         );
 
         let validated = validate_copy_options(&options)?;
+        if validated.source.is_some() || validated.destination.is_some() {
+            self.ensure_sse_c_transport()?;
+        }
         let copy_source = copy_source_header(
             source_bucket,
             source_key,
@@ -1204,6 +1207,69 @@ mod tests {
             request
                 .header("x-amz-copy-source-if-unmodified-since")
                 .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_non_multipart_sse_c_rejects_non_loopback_http() {
+        const KEY: &str = "MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MEA=";
+        let insecure = S3Client::for_endpoint("http://storage.example.com:9000");
+
+        let copy_err = insecure
+            .copy_object(
+                "src",
+                "a.txt",
+                "dst",
+                "b.txt",
+                CopyObjectOptions {
+                    sse_customer_algorithm: Some("AES256".into()),
+                    sse_customer_key: Some(KEY.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            copy_err.contains("HTTPS endpoint or a loopback IP"),
+            "{copy_err}"
+        );
+
+        let get_err = insecure
+            .get_object(
+                "src",
+                "a.txt",
+                crate::s3_client::GetObjectOptions {
+                    sse_customer_algorithm: Some("AES256".into()),
+                    sse_customer_key: Some(KEY.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            get_err.contains("HTTPS endpoint or a loopback IP"),
+            "{get_err}"
+        );
+
+        let upload_err = insecure
+            .upload_content(
+                "hello",
+                "dst",
+                "a.txt",
+                crate::s3_client::UploadFileOptions {
+                    sse_customer_algorithm: Some("AES256".into()),
+                    sse_customer_key: Some(KEY.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            upload_err.contains("HTTPS endpoint or a loopback IP"),
+            "{upload_err}"
         );
     }
 }

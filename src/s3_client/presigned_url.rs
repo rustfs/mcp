@@ -30,13 +30,25 @@ pub enum PresignMethod {
 }
 
 /// Result payload for presigned URL generation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PresignedUrlResult {
     pub url: String,
     pub method: String,
     pub bucket: String,
     pub key: String,
     pub expires_in_secs: u64,
+}
+
+impl std::fmt::Debug for PresignedUrlResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PresignedUrlResult")
+            .field("url", &"[redacted]")
+            .field("method", &self.method)
+            .field("bucket", &self.bucket)
+            .field("key", &self.key)
+            .field("expires_in_secs", &self.expires_in_secs)
+            .finish()
+    }
 }
 
 impl S3Client {
@@ -60,6 +72,8 @@ impl S3Client {
             "Generating presigned {:?} URL for s3://{}/{} (expires in {}s)",
             method, bucket_name, object_key, expires_in_secs
         );
+
+        self.ensure_presigned_url_transport()?;
 
         if !(1..=604800).contains(&expires_in_secs) {
             anyhow::bail!(
@@ -252,5 +266,36 @@ mod tests {
             .await
             .unwrap();
         assert!(put.url.contains("content-type"), "{}", put.url);
+    }
+
+    #[tokio::test]
+    async fn test_presigned_url_rejects_non_loopback_http_and_redacts_debug() {
+        let insecure = S3Client::for_endpoint("http://storage.example.com:9000");
+        let err = insecure
+            .presigned_url(
+                "bucket",
+                "doc.txt",
+                PresignMethod::Get,
+                60,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("HTTPS endpoint or a loopback IP"), "{err}");
+
+        let result = PresignedUrlResult {
+            url: "https://example.com/b/k?X-Amz-Signature=deadbeef".to_string(),
+            method: "GET".to_string(),
+            bucket: "b".to_string(),
+            key: "k".to_string(),
+            expires_in_secs: 60,
+        };
+        let debug = format!("{result:?}");
+        assert!(!debug.contains("deadbeef"), "{debug}");
+        assert!(debug.contains("[redacted]"), "{debug}");
     }
 }

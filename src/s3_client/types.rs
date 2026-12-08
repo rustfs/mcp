@@ -176,7 +176,7 @@ impl std::fmt::Debug for UploadFileOptions {
 }
 
 /// Options for reading/downloading an object from S3.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct GetObjectOptions {
     pub version_id: Option<String>,
     /// Read one part of a multipart object (1-10000) instead of the whole
@@ -213,6 +213,40 @@ pub struct GetObjectOptions {
     pub sse_customer_key: Option<String>,
     /// The MD5 of the SSE-C key, computed before the request.
     pub sse_customer_key_md5: Option<String>,
+}
+
+impl std::fmt::Debug for GetObjectOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GetObjectOptions")
+            .field("version_id", &self.version_id)
+            .field("part_number", &self.part_number)
+            .field("range", &self.range)
+            .field("if_modified_since", &self.if_modified_since)
+            .field("if_unmodified_since", &self.if_unmodified_since)
+            .field("if_match", &self.if_match)
+            .field("if_none_match", &self.if_none_match)
+            .field("max_content_size", &self.max_content_size)
+            .field("response_content_type", &self.response_content_type)
+            .field("response_content_language", &self.response_content_language)
+            .field("response_expires", &self.response_expires)
+            .field("response_cache_control", &self.response_cache_control)
+            .field(
+                "response_content_disposition",
+                &self.response_content_disposition,
+            )
+            .field("response_content_encoding", &self.response_content_encoding)
+            .field("checksum_mode", &self.checksum_mode)
+            .field("sse_customer_algorithm", &self.sse_customer_algorithm)
+            .field(
+                "sse_customer_key",
+                &self.sse_customer_key.as_ref().map(|_| "[redacted]"),
+            )
+            .field(
+                "sse_customer_key_md5",
+                &self.sse_customer_key_md5.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
 }
 
 /// File type classification used by get-object operations.
@@ -403,5 +437,19 @@ mod tests {
                 _ => panic!("Serialization/deserialization mismatch"),
             }
         }
+    }
+
+    #[test]
+    fn test_get_object_options_debug_redacts_sse_c_key() {
+        let opts = GetObjectOptions {
+            sse_customer_algorithm: Some("AES256".into()),
+            sse_customer_key: Some("secret-sse-c-key".into()),
+            sse_customer_key_md5: Some("secret-sse-c-md5".into()),
+            ..Default::default()
+        };
+        let rendered = format!("{opts:?}");
+        assert!(!rendered.contains("secret-sse-c-key"), "{rendered}");
+        assert!(!rendered.contains("secret-sse-c-md5"), "{rendered}");
+        assert!(rendered.contains("[redacted]"), "{rendered}");
     }
 }
