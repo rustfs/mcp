@@ -76,10 +76,25 @@ pub(super) fn validate_replication_rules(
             );
         }
 
-        if let Some(tags) = &rule.tags
-            && tags.is_empty()
-        {
-            anyhow::bail!("{label}: tags must contain at least one tag");
+        if let Some(tags) = &rule.tags {
+            if tags.is_empty() {
+                anyhow::bail!("{label}: tags must contain at least one tag");
+            }
+            for (key, value) in tags {
+                if key.is_empty() {
+                    anyhow::bail!("{label}: tag keys must not be empty");
+                }
+                if key.encode_utf16().count() > 128 {
+                    anyhow::bail!(
+                        "{label}: tag key '{key}' exceeds the 128-character S3 tag key limit"
+                    );
+                }
+                if value.encode_utf16().count() > 256 {
+                    anyhow::bail!(
+                        "{label}: tag value for key '{key}' exceeds the 256-character S3 tag value limit"
+                    );
+                }
+            }
         }
 
         // MinIO and RustFS refuse delete marker replication on a rule whose
@@ -93,6 +108,11 @@ pub(super) fn validate_replication_rules(
         let destination = rule.destination.bucket.trim();
         if destination.is_empty() {
             anyhow::bail!("{label}: the destination needs a bucket");
+        }
+        if destination != rule.destination.bucket {
+            anyhow::bail!(
+                "{label}: the destination bucket must not have leading or trailing whitespace"
+            );
         }
         if same_bucket(source_bucket, destination) {
             anyhow::bail!(
@@ -298,5 +318,19 @@ mod tests {
         let mut empty_tags = rule("x");
         empty_tags.tags = Some(std::collections::BTreeMap::new());
         assert!(error_of("source", &[empty_tags]).contains("tags must contain at least one tag"));
+
+        let mut empty_tag_key = rule("x");
+        empty_tag_key.tags = Some(std::collections::BTreeMap::from([(
+            String::new(),
+            "val".to_string(),
+        )]));
+        assert!(error_of("source", &[empty_tag_key]).contains("tag keys must not be empty"));
+
+        let mut padded_dest = rule("x");
+        padded_dest.destination.bucket = " backup ".to_string();
+        assert!(
+            error_of("source", &[padded_dest])
+                .contains("must not have leading or trailing whitespace")
+        );
     }
 }

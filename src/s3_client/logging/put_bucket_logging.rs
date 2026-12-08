@@ -39,7 +39,7 @@ impl S3Client {
         // S3 requires the prefix element even when it is empty, and an
         // empty prefix means the root of the target bucket.
         let enabled = aws_sdk_s3::types::LoggingEnabled::builder()
-            .target_bucket(&configuration.target_bucket)
+            .target_bucket(configuration.target_bucket.trim())
             .target_prefix(configuration.target_prefix.as_deref().unwrap_or_default())
             .build()
             .context("Failed to build the logging configuration")?;

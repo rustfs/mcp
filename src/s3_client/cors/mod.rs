@@ -29,6 +29,9 @@ const ALLOWED_METHODS: [&str; 5] = ["GET", "PUT", "POST", "DELETE", "HEAD"];
 /// Largest `MaxAgeSeconds` S3 accepts: one day.
 const MAX_MAX_AGE_SECONDS: i32 = 86400;
 
+/// Largest rule `ID` S3 accepts.
+const MAX_RULE_ID_LENGTH: usize = 255;
+
 /// One cross-origin resource sharing rule of a bucket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CorsRule {
@@ -115,6 +118,14 @@ pub fn validate_cors_rules(rules: &[CorsRule]) -> Result<()> {
     }
 
     for (index, rule) in rules.iter().enumerate() {
+        if let Some(id) = &rule.id
+            && id.chars().count() > MAX_RULE_ID_LENGTH
+        {
+            anyhow::bail!(
+                "CORS {} has an id longer than the {MAX_RULE_ID_LENGTH}-character S3 limit",
+                rule.label(index)
+            );
+        }
         if rule.allowed_methods.is_empty() {
             anyhow::bail!(
                 "CORS {} has no allowed methods; add at least one of GET, PUT, POST, DELETE, HEAD",
@@ -376,5 +387,10 @@ mod tests {
             .to_string();
         assert!(error.contains("rule 2 has"), "{error}");
         assert!(!error.contains("rule 1"), "{error}");
+
+        let mut too_long_id = full_rule();
+        too_long_id.id = Some("a".repeat(256));
+        let error = validate_cors_rules(&[too_long_id]).unwrap_err().to_string();
+        assert!(error.contains("255-character"), "{error}");
     }
 }
