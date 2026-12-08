@@ -276,8 +276,11 @@ impl S3Client {
                 let total = usize::try_from(total)
                     .context("Invalid GetObjectAttributes total parts count")?;
                 let observed = result.parts.len();
+                // General-purpose S3 can report the total while omitting every part detail.
+                // After following a marker, the final count must still match.
+                let details_omitted = last_marker == 0 && observed == 0;
                 anyhow::ensure!(
-                    observed <= total && (is_truncated || observed == total),
+                    observed <= total && (is_truncated || details_omitted || observed == total),
                     "GetObjectAttributes returned {observed} parts but reported a total of {total}"
                 );
             }
@@ -472,6 +475,42 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn test_attributes_accepts_positive_count_without_part_details() {
+        let endpoint = FakeS3::start(|req| {
+            let checksum = if req.key == "full-checksum" {
+                "<Checksum><ChecksumCRC64NVME>AAAAAAAAAAA=</ChecksumCRC64NVME><ChecksumType>FULL_OBJECT</ChecksumType></Checksum>"
+            } else {
+                ""
+            };
+            Answer::ok(format!(
+                "<GetObjectAttributesOutput><ETag>object-etag</ETag><ObjectSize>24</ObjectSize>{checksum}<ObjectParts><PartsCount>2</PartsCount><IsTruncated>false</IsTruncated></ObjectParts></GetObjectAttributesOutput>"
+            ))
+        });
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+        for (key, checksum_type) in [
+            ("no-checksum", None),
+            ("full-checksum", Some("FULL_OBJECT")),
+        ] {
+            let result = client
+                .get_object_attributes("bucket", key, None)
+                .await
+                .unwrap();
+            assert_eq!(result.total_parts_count, Some(2));
+            assert!(result.parts.is_empty());
+            assert_eq!(result.size, Some(24));
+            assert_eq!(result.etag.as_deref(), Some("\"object-etag\""));
+            assert_eq!(result.checksum_type.as_deref(), checksum_type);
+        }
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests
+                .iter()
+                .all(|req| req.header("x-amz-part-number-marker").is_none())
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn test_attributes_checks_paged_etags_and_reported_part_counts() {
         let endpoint = FakeS3::start(|req| {
@@ -488,10 +527,17 @@ mod tests {
                 }
                 _ => "<PartsCount>2</PartsCount>".to_string(),
             };
-            let parts = if continuation {
-                "<IsTruncated>false</IsTruncated><Part><PartNumber>8</PartNumber></Part>"
-            } else {
-                "<IsTruncated>true</IsTruncated><NextPartNumberMarker>3</NextPartNumberMarker><Part><PartNumber>3</PartNumber></Part>"
+            let parts = match (req.key.as_str(), continuation) {
+                ("empty-pages", false) => {
+                    "<IsTruncated>true</IsTruncated><NextPartNumberMarker>3</NextPartNumberMarker>"
+                }
+                ("empty-pages", true) => "<IsTruncated>false</IsTruncated>",
+                (_, true) => {
+                    "<IsTruncated>false</IsTruncated><Part><PartNumber>8</PartNumber></Part>"
+                }
+                (_, false) => {
+                    "<IsTruncated>true</IsTruncated><NextPartNumberMarker>3</NextPartNumberMarker><Part><PartNumber>3</PartNumber></Part>"
+                }
             };
             Answer::ok(format!(
                 "<GetObjectAttributesOutput><ETag>{etag}</ETag><ObjectParts>{reported}{parts}</ObjectParts></GetObjectAttributesOutput>"
@@ -503,6 +549,7 @@ mod tests {
             ("etag-changed", "different ETag"),
             ("count-changed", "different total parts count"),
             ("short", "returned 2 parts but reported a total of 3"),
+            ("empty-pages", "returned 0 parts but reported a total of 2"),
         ] {
             let err = client
                 .get_object_attributes("bucket", key, None)
@@ -519,7 +566,7 @@ mod tests {
             assert_eq!(result.total_parts_count, total);
             assert_eq!(result.parts.len(), 2);
         }
-        assert_eq!(endpoint.requests().len(), 10);
+        assert_eq!(endpoint.requests().len(), 12);
     }
 
     use aws_sdk_s3::types::Checksum as SdkChecksum;
