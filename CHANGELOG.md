@@ -4,15 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
-### Fixed
+## 0.9.5 - 2026-12-08
 
-- `copy_object` with metadata overrides reuses the non-null source version observed during the metadata lookup, keeping inherited headers and copied bytes on the same revision.
-- `copy_object` and `upload_part_copy` report the source version returned by the backend separately from a requested source version or the destination version.
-- `copy_object` preserves the source HTTP `Expires` cache deadline when applying metadata overrides.
-
-## 0.9.5 - 2026-12-07
-
-This release adds **125 new RustFS Admin and Iceberg / S3 Tables REST Catalog tools** — expanding the surface from 217 tools across 28 domains to **342 tools across 33 domains** — alongside full S3 checksum reporting/verification across upload, copy, HEAD, GET, and multipart completion, URL encoding parity for V1/version/multipart listings, and conditional multipart copy and completion. The new admin and Iceberg tools require `--enable-admin`. See the [tool reference](docs/tools.md#v095-admin-tool-parameters) for input schemas and operational restrictions.
+This release adds **125 RustFS Admin and Iceberg / S3 Tables REST Catalog tools**, bringing the total to **342 tools across 33 domains**. It expands S3 checksum reporting, supports full-object checksum verification at multipart completion on compatible backends, and adds URL-encoded listings and conditional multipart copy and completion. The new admin and Iceberg tools require `--enable-admin`. See the [tool reference](docs/tools.md#v095-admin-tool-parameters) for input schemas and operational restrictions.
 
 ### Added
 
@@ -61,6 +55,9 @@ This release adds **125 new RustFS Admin and Iceberg / S3 Tables REST Catalog to
 - Update `serde_json` to `1.0.157` for RUSTSEC-2026-0649 and RUSTSEC-2026-0650. ([#147](https://github.com/rustfs/mcp/pull/147))
 - `get_object_attributes` reports per-part checksums when provided and labels repeated object-level composite checksums on RustFS 1.0.7. It rejects inconsistent part markers, missing continuation data, and conflicting version IDs. ([#129](https://github.com/rustfs/mcp/pull/129), [#130](https://github.com/rustfs/mcp/pull/130))
 - Reject object-attribute pages with conflicting ETags or part totals, check the ZIP response media type before replacing a local file, and preserve explicitly absent account permission facts. Tighten admin read-only and bucket-allowlist checks and keep credential fields out of RPC and signing diagnostics. ([#148](https://github.com/rustfs/mcp/pull/148))
+- `copy_object` and `upload_part_copy` report the source version returned by the backend separately from the requested source version and, where applicable, the destination version. ([#150](https://github.com/rustfs/mcp/pull/150))
+- When applying metadata overrides, `copy_object` pins the source version observed during the metadata lookup if it identifies an immutable version. This keeps inherited metadata and copied bytes on the same revision. ([#151](https://github.com/rustfs/mcp/pull/151))
+- `copy_object` preserves the source object's HTTP `Expires` cache deadline when applying metadata overrides. ([#152](https://github.com/rustfs/mcp/pull/152))
 
 ### Documentation
 
