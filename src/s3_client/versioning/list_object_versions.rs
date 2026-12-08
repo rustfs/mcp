@@ -91,8 +91,8 @@ fn order_by_key_then_newest(entries: &mut [(String, Option<DateTime>, EntryBody)
     });
 }
 
-fn format_timestamp(dt: &DateTime) -> String {
-    dt.fmt(DateTimeFormat::DateTime).unwrap()
+fn format_timestamp(dt: &DateTime) -> Option<String> {
+    dt.fmt(DateTimeFormat::DateTime).ok()
 }
 
 impl S3Client {
@@ -122,6 +122,10 @@ impl S3Client {
         }
 
         if let Some(max_keys) = options.max_keys {
+            anyhow::ensure!(
+                (0..=1000).contains(&max_keys),
+                "max_keys must be between 0 and 1000, got {max_keys}"
+            );
             request = request.max_keys(max_keys);
         }
 
@@ -191,7 +195,7 @@ impl S3Client {
                 version_id: body.version_id,
                 is_latest: body.is_latest,
                 is_delete_marker: body.is_delete_marker,
-                last_modified: last_modified.as_ref().map(format_timestamp),
+                last_modified: last_modified.as_ref().and_then(format_timestamp),
                 size: body.size,
                 etag: body.etag,
                 storage_class: body.storage_class,
@@ -478,5 +482,40 @@ mod tests {
         let json = serde_json::to_string(&entry).unwrap();
         let deserialized: VersionEntry = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized, entry);
+    }
+
+    #[tokio::test]
+    async fn test_list_object_versions_rejects_invalid_max_keys() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|_| Answer::ok("<ListVersionsResult/>"));
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+        for bad in [-1, 1001] {
+            let err = client
+                .list_object_versions(
+                    "bucket",
+                    ListObjectVersionsOptions {
+                        max_keys: Some(bad),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("max_keys must be between 0 and 1000"), "{err}");
+        }
+        client
+            .list_object_versions(
+                "bucket",
+                ListObjectVersionsOptions {
+                    max_keys: Some(0),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].query("max-keys"), Some("0"));
     }
 }

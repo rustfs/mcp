@@ -23,24 +23,46 @@ impl S3Client {
         content_bytes: &[u8],
     ) -> DetectedFileType {
         if let Some(ct) = content_type {
-            let ct_lower = ct.to_lowercase();
+            let essence = ct
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
 
-            if ct_lower.starts_with("text/")
-                || ct_lower == "application/json"
-                || ct_lower == "application/xml"
-                || ct_lower == "application/yaml"
-                || ct_lower == "application/javascript"
-                || ct_lower == "application/x-yaml"
-                || ct_lower == "application/x-sh"
-                || ct_lower == "application/x-shellscript"
-                || ct_lower.contains("script")
-                || ct_lower.contains("xml")
-                || ct_lower.contains("json")
+            if !essence.is_empty()
+                && essence != "application/octet-stream"
+                && essence != "binary/octet-stream"
             {
-                return DetectedFileType::Text;
-            }
+                if essence.starts_with("text/")
+                    || essence.ends_with("+json")
+                    || essence.ends_with("+xml")
+                    || matches!(
+                        essence.as_str(),
+                        "application/json"
+                            | "application/xml"
+                            | "application/yaml"
+                            | "application/x-yaml"
+                            | "application/javascript"
+                            | "application/x-javascript"
+                            | "application/ecmascript"
+                            | "application/typescript"
+                            | "application/x-sh"
+                            | "application/x-shellscript"
+                            | "application/toml"
+                            | "application/x-toml"
+                            | "application/sql"
+                            | "application/graphql"
+                            | "application/csv"
+                            | "application/ndjson"
+                            | "application/x-ndjson"
+                    )
+                {
+                    return DetectedFileType::Text;
+                }
 
-            return DetectedFileType::NonText(ct.to_string());
+                return DetectedFileType::NonText(ct.to_string());
+            }
         }
 
         if content_bytes.len() >= 4 {
@@ -238,6 +260,46 @@ mod tests {
         match result {
             DetectedFileType::Text => {}
             _ => panic!("Expected Text due to content-type priority"),
+        }
+    }
+
+    #[test]
+    fn test_detect_file_type_sniffs_octet_stream_and_handles_office_and_mime_params() {
+        // Generic application/octet-stream falls through to magic bytes and UTF-8 heuristics.
+        assert!(matches!(
+            S3Client::detect_file_type(Some("application/octet-stream"), b"plain utf-8 text\n"),
+            DetectedFileType::Text
+        ));
+        let png = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        assert!(matches!(
+            S3Client::detect_file_type(Some("application/octet-stream"), &png),
+            DetectedFileType::NonText(ref mime) if mime == "image/png"
+        ));
+
+        // MIME parameters such as charset are stripped before matching.
+        assert!(matches!(
+            S3Client::detect_file_type(Some("application/yaml; charset=utf-8"), b"key: value"),
+            DetectedFileType::Text
+        ));
+        assert!(matches!(
+            S3Client::detect_file_type(Some("application/vnd.api+json; charset=utf-8"), b"{}"),
+            DetectedFileType::Text
+        ));
+
+        // Binary Office OpenXML and PostScript formats must NOT be misclassified as Text.
+        for binary_ct in [
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "application/postscript",
+        ] {
+            assert!(
+                matches!(
+                    S3Client::detect_file_type(Some(binary_ct), b"PK\x03\x04\x14\x00"),
+                    DetectedFileType::NonText(ref mime) if mime == binary_ct
+                ),
+                "expected NonText for {binary_ct}"
+            );
         }
     }
 }

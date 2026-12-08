@@ -203,18 +203,19 @@ impl S3Client {
         object_key: &str,
         options: HeadObjectOptions,
     ) -> Result<HeadObjectResult> {
-        self.head_object_with_expires(bucket_name, object_key, options)
+        self.head_object_with_copy_headers(bucket_name, object_key, options)
             .await
-            .map(|(result, _)| result)
+            .map(|(result, _, _)| result)
     }
 
-    /// Keep the HTTP cache deadline for callers reconstructing COPY metadata.
-    pub(super) async fn head_object_with_expires(
+    /// Keep the HTTP cache deadline and website redirect location for callers
+    /// reconstructing COPY metadata.
+    pub(super) async fn head_object_with_copy_headers(
         &self,
         bucket_name: &str,
         object_key: &str,
         options: HeadObjectOptions,
-    ) -> Result<(HeadObjectResult, Option<DateTime>)> {
+    ) -> Result<(HeadObjectResult, Option<DateTime>, Option<String>)> {
         debug!(
             "Fetching metadata for object: s3://{}/{}",
             bucket_name, object_key
@@ -369,7 +370,8 @@ impl S3Client {
             reason = "the locked S3 SDK puts HTTP Expires in this field"
         )]
         let expires = response.expires;
-        Ok((result, expires))
+        let website_redirect_location = response.website_redirect_location;
+        Ok((result, expires, website_redirect_location))
     }
 }
 

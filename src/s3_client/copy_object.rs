@@ -415,8 +415,8 @@ impl S3Client {
             // overridden is preserved instead of being reset by REPLACE.
             // The source metadata is read with the source's own key: a
             // version under a customer key answers nothing without it.
-            let (source_meta, expires) = self
-                .head_object_with_expires(
+            let (source_meta, expires, website_redirect_location) = self
+                .head_object_with_copy_headers(
                     source_bucket,
                     source_key,
                     HeadObjectOptions {
@@ -439,7 +439,8 @@ impl S3Client {
 
             // Resolve latest only once. Otherwise a concurrent overwrite could
             // pair these inherited headers with a different object's bytes.
-            // A null version is mutable and cannot serve as a snapshot.
+            // A null version is mutable. Use the observed ETag for mutable
+            // sources only when the caller did not supply a source condition.
             if options.source_version_id.is_none()
                 && let Some(version_id) = source_meta
                     .version_id
@@ -451,13 +452,22 @@ impl S3Client {
                     source_key,
                     Some(version_id),
                 ));
+            } else if matches!(options.source_version_id.as_deref(), None | Some("null"))
+                && options.copy_source_if_match.is_none()
+                && options.copy_source_if_none_match.is_none()
+                && options.copy_source_if_modified_since.is_none()
+                && options.copy_source_if_unmodified_since.is_none()
+                && let Some(etag) = source_meta.etag.as_deref().filter(|etag| !etag.is_empty())
+            {
+                request = request.copy_source_if_match(etag);
             }
 
             let metadata = effective_copy_metadata(&options, &source_meta);
 
             request = request
                 .metadata_directive(aws_sdk_s3::types::MetadataDirective::Replace)
-                .set_expires(expires);
+                .set_expires(expires)
+                .set_website_redirect_location(website_redirect_location);
 
             if let Some(ref content_type) = metadata.content_type {
                 request = request.content_type(content_type);
@@ -1270,6 +1280,71 @@ mod tests {
         assert!(
             upload_err.contains("HTTPS endpoint or a loopback IP"),
             "{upload_err}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_copy_replace_preserves_redirect_and_respects_source_preconditions() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| match request.method.as_str() {
+            "HEAD" => Answer::with_headers(
+                200,
+                "",
+                [
+                    ("ETag", "\"src-etag-1\""),
+                    ("x-amz-website-redirect-location", "/moved-here"),
+                ],
+            ),
+            "PUT" => Answer::ok("<CopyObjectResult><ETag>\"dst-etag\"</ETag></CopyObjectResult>"),
+            _ => unreachable!(),
+        });
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+
+        for (version_id, if_unmodified_since) in [
+            (None, None),
+            (Some("null"), None),
+            (None, Some("2026-01-01T00:00:00Z")),
+        ] {
+            client
+                .copy_object(
+                    "src",
+                    "page.html",
+                    "dst",
+                    "page.html",
+                    CopyObjectOptions {
+                        cache_control: Some("max-age=60".into()),
+                        source_version_id: version_id.map(str::to_owned),
+                        copy_source_if_unmodified_since: if_unmodified_since.map(str::to_owned),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 6);
+        for request in [&requests[1], &requests[3], &requests[5]] {
+            assert_eq!(
+                request.header("x-amz-website-redirect-location"),
+                Some("/moved-here")
+            );
+        }
+        for request in [&requests[1], &requests[3]] {
+            assert_eq!(
+                request.header("x-amz-copy-source-if-match"),
+                Some("\"src-etag-1\"")
+            );
+        }
+        assert_eq!(
+            requests[3].header("x-amz-copy-source"),
+            Some("src/page.html?versionId=null")
+        );
+        assert_eq!(requests[5].header("x-amz-copy-source-if-match"), None);
+        assert_eq!(
+            requests[5].header("x-amz-copy-source-if-unmodified-since"),
+            Some("Thu, 01 Jan 2026 00:00:00 GMT")
         );
     }
 }

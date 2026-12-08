@@ -67,28 +67,44 @@ impl S3Client {
         let mut file = BufWriter::with_capacity(64 * 1024, tokio::fs::File::from_std(file));
 
         let checksum = GetChecksumReceipt::from_response(checksum_requested, &response);
-        let mut byte_stream = response.body;
-        let mut total_bytes = 0u64;
+        let write_result: Result<u64> = async {
+            let mut byte_stream = response.body;
+            let mut total_bytes = 0u64;
 
-        while let Some(chunk) = byte_stream
-            .try_next()
-            .await
-            .context("Failed to read object content")?
-        {
-            file.write_all(&chunk)
+            while let Some(chunk) = byte_stream
+                .try_next()
                 .await
-                .with_context(|| format!("Failed to write to local file: {local_path}"))?;
-            total_bytes += chunk.len() as u64;
-        }
+                .context("Failed to read object content")?
+            {
+                file.write_all(&chunk)
+                    .await
+                    .with_context(|| format!("Failed to write to local file: {local_path}"))?;
+                total_bytes += chunk.len() as u64;
+            }
 
-        file.flush().await.context("Failed to flush file to disk")?;
-        let file = file.into_inner();
-        if let Some(permissions) = permissions {
-            file.set_permissions(permissions)
+            file.flush().await.context("Failed to flush file to disk")?;
+            let file = file.into_inner();
+            if let Some(permissions) = permissions {
+                file.set_permissions(permissions)
+                    .await
+                    .context("Failed to preserve download file permissions")?;
+            }
+            file.sync_data()
                 .await
-                .context("Failed to preserve download file permissions")?;
+                .context("Failed to sync download file to disk")?;
+            drop(file);
+            Ok(total_bytes)
         }
-        drop(file);
+        .await;
+
+        let total_bytes = match write_result {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                remove_staged_path(staged_path).await;
+                return Err(error);
+            }
+        };
+
         let absolute_path = destination.to_string_lossy().into_owned();
         tokio::task::spawn_blocking(move || {
             staged_path
@@ -106,6 +122,12 @@ impl S3Client {
 
         Ok((total_bytes, absolute_path, checksum))
     }
+}
+
+/// Remove a staged temporary file on the blocking pool so async worker threads
+/// never execute synchronous filesystem unlink calls.
+pub(crate) async fn remove_staged_path(staged_path: tempfile::TempPath) {
+    let _ = tokio::task::spawn_blocking(move || drop(staged_path)).await;
 }
 
 /// Stage next to the destination so publication can replace it atomically.
@@ -130,13 +152,14 @@ pub(crate) fn stage_download(path: &Path) -> Result<(NamedTempFile, PathBuf, Opt
             };
             anyhow::ensure!(regular, "Download target must be a regular file");
             // Probe the existing target without truncating it. Nonblocking
-            // open avoids waiting on a FIFO if the destination changes.
+            // open avoids waiting on a FIFO, and O_NOFOLLOW prevents following
+            // a symlink swapped in after canonicalize.
             let mut options = std::fs::OpenOptions::new();
             options.write(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt as _;
-                options.custom_flags(libc::O_NONBLOCK);
+                options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
             }
             let target = options.open(&destination)?;
             let metadata = target.metadata()?;

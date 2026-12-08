@@ -92,28 +92,43 @@ impl S3Client {
         let (file, staged_path) = staged.into_parts();
         let mut file = BufWriter::with_capacity(64 * 1024, tokio::fs::File::from_std(file));
 
-        let mut byte_stream = response.body;
-        let mut total_bytes = 0u64;
+        let write_result: Result<u64> = async {
+            let mut byte_stream = response.body;
+            let mut total_bytes = 0u64;
 
-        while let Some(chunk) = byte_stream
-            .try_next()
-            .await
-            .context("Failed to read torrent content")?
-        {
-            file.write_all(&chunk)
+            while let Some(chunk) = byte_stream
+                .try_next()
                 .await
-                .with_context(|| format!("Failed to write to local file: {local_path}"))?;
-            total_bytes += chunk.len() as u64;
-        }
+                .context("Failed to read torrent content")?
+            {
+                file.write_all(&chunk)
+                    .await
+                    .with_context(|| format!("Failed to write to local file: {local_path}"))?;
+                total_bytes += chunk.len() as u64;
+            }
 
-        file.flush().await.context("Failed to flush file to disk")?;
-        let file = file.into_inner();
-        if let Some(permissions) = permissions {
-            file.set_permissions(permissions)
+            file.flush().await.context("Failed to flush file to disk")?;
+            let file = file.into_inner();
+            if let Some(permissions) = permissions {
+                file.set_permissions(permissions)
+                    .await
+                    .context("Failed to preserve download file permissions")?;
+            }
+            file.sync_data()
                 .await
-                .context("Failed to preserve download file permissions")?;
+                .context("Failed to sync torrent file to disk")?;
+            drop(file);
+            Ok(total_bytes)
         }
-        drop(file);
+        .await;
+
+        let total_bytes = match write_result {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                super::remove_staged_path(staged_path).await;
+                return Err(error);
+            }
+        };
         let absolute_path = destination.to_string_lossy().into_owned();
         tokio::task::spawn_blocking(move || {
             staged_path

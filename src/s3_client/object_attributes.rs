@@ -191,7 +191,7 @@ impl S3Client {
             version_id: pinned_version.clone(),
             last_modified: first
                 .last_modified()
-                .map(|dt| dt.fmt(DateTimeFormat::DateTime).unwrap()),
+                .and_then(|dt| dt.fmt(DateTimeFormat::DateTime).ok()),
             etag: first.e_tag().map(quoted_etag),
             size: first.object_size(),
             storage_class: first
@@ -245,6 +245,10 @@ impl S3Client {
                 result.total_parts_count = Some(total);
             }
 
+            anyhow::ensure!(
+                result.parts.len() + object_parts.parts().len() <= 10_000,
+                "GetObjectAttributes returned more than the S3 maximum of 10000 parts"
+            );
             let mut last_part = last_marker;
             for part in object_parts.parts() {
                 if let Some(number) = part.part_number() {
@@ -302,11 +306,10 @@ impl S3Client {
                 next_number > last_marker,
                 "GetObjectAttributes did not advance its part number marker"
             );
-            if let Some(last_number) = object_parts
-                .parts()
-                .last()
-                .and_then(|part| part.part_number())
-            {
+            if let Some(last_part) = object_parts.parts().last() {
+                let last_number = last_part.part_number().context(
+                    "Truncated GetObjectAttributes page ended with a part missing PartNumber",
+                )?;
                 anyhow::ensure!(
                     next_number == last_number,
                     "GetObjectAttributes marker did not match the last part on the page"
@@ -362,6 +365,11 @@ mod tests {
                     "<NextPartNumberMarker>10001</NextPartNumberMarker>",
                     true,
                 ),
+                ("missing-part-number", _) => (
+                    "<Part><Size>1</Size></Part>",
+                    "<NextPartNumberMarker>2</NextPartNumberMarker>",
+                    true,
+                ),
                 ("wrong-last", _) => (
                     "<Part><PartNumber>1</PartNumber></Part>",
                     "<NextPartNumberMarker>2</NextPartNumberMarker>",
@@ -396,6 +404,10 @@ mod tests {
                 "Invalid GetObjectAttributes part number marker",
             ),
             ("wrong-last", "did not match the last part"),
+            (
+                "missing-part-number",
+                "ended with a part missing PartNumber",
+            ),
             ("repeat", "did not advance"),
             ("backwards", "did not advance"),
             ("duplicate", "duplicate or out-of-order part number"),
@@ -407,7 +419,7 @@ mod tests {
                 .unwrap_err();
             assert!(format!("{err:#}").contains(expected), "{key}: {err:#}");
         }
-        assert_eq!(endpoint.requests().len(), 13);
+        assert_eq!(endpoint.requests().len(), 14);
     }
 
     #[tokio::test(flavor = "multi_thread")]
