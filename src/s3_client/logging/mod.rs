@@ -54,8 +54,12 @@ impl LoggingConfiguration {
 /// Reject a logging configuration S3 cannot apply: no target bucket, or an
 /// empty prefix.
 pub fn validate_logging_configuration(configuration: &LoggingConfiguration) -> Result<()> {
-    if configuration.target_bucket.trim().is_empty() {
+    let trimmed = configuration.target_bucket.trim();
+    if trimmed.is_empty() {
         anyhow::bail!("The log target bucket must not be empty");
+    }
+    if trimmed != configuration.target_bucket {
+        anyhow::bail!("The log target bucket must not have leading or trailing whitespace");
     }
     if configuration.target_prefix.as_deref() == Some("") {
         anyhow::bail!(
@@ -151,6 +155,17 @@ mod tests {
             }
             .summary(),
             "**Log Target Bucket:** my-logs\n"
+        );
+
+        let padded = LoggingConfiguration {
+            target_bucket: " my-logs ".to_string(),
+            target_prefix: None,
+        };
+        assert!(
+            validate_logging_configuration(&padded)
+                .unwrap_err()
+                .to_string()
+                .contains("whitespace")
         );
     }
 }

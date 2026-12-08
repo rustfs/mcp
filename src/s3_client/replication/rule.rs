@@ -61,7 +61,7 @@ impl ReplicationDestination {
     /// `validate_replication_rules` must have run first.
     fn to_sdk(&self) -> Result<aws_sdk_s3::types::Destination> {
         aws_sdk_s3::types::Destination::builder()
-            .bucket(&self.bucket)
+            .bucket(self.bucket.trim())
             .set_storage_class(self.storage_class.as_deref().map(Into::into))
             .build()
             .context("Failed to build the replication destination")

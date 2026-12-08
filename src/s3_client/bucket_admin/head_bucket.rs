@@ -63,7 +63,11 @@ impl S3Client {
                 let not_found =
                     matches!(err.as_service_error(), Some(HeadBucketError::NotFound(_)));
                 let status = http_status(&err);
-                anyhow::bail!("{}", describe_head_failure(bucket_name, not_found, status));
+                return Err(anyhow::Error::new(err).context(describe_head_failure(
+                    bucket_name,
+                    not_found,
+                    status,
+                )));
             }
         };
 

@@ -78,10 +78,25 @@ fn validate_lifecycle_rule(rule: &LifecycleRule, label: &str) -> Result<()> {
         );
     }
 
-    if let Some(tags) = &rule.tags
-        && tags.is_empty()
-    {
-        anyhow::bail!("{label}: tags must contain at least one tag");
+    if let Some(tags) = &rule.tags {
+        if tags.is_empty() {
+            anyhow::bail!("{label}: tags must contain at least one tag");
+        }
+        for (key, value) in tags {
+            if key.is_empty() {
+                anyhow::bail!("{label}: tag keys must not be empty");
+            }
+            if key.encode_utf16().count() > 128 {
+                anyhow::bail!(
+                    "{label}: tag key '{key}' exceeds the 128-character S3 tag key limit"
+                );
+            }
+            if value.encode_utf16().count() > 256 {
+                anyhow::bail!(
+                    "{label}: tag value for key '{key}' exceeds the 256-character S3 tag value limit"
+                );
+            }
+        }
     }
 
     if let Some(minimum) = rule.object_size_greater_than
@@ -501,5 +516,12 @@ mod tests {
             error_of(&[config])
                 .contains("abort_incomplete_multipart_upload_after_days must be at least 1")
         );
+
+        let mut empty_tag_key = rule("x");
+        empty_tag_key.tags = Some(std::collections::BTreeMap::from([(
+            String::new(),
+            "val".to_string(),
+        )]));
+        assert!(error_of(&[empty_tag_key]).contains("tag keys must not be empty"));
     }
 }

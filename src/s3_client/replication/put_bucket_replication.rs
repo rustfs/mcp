@@ -35,6 +35,11 @@ impl S3Client {
             bucket_name
         );
 
+        let role = role.trim();
+        anyhow::ensure!(
+            !role.is_empty(),
+            "role must be a non-empty IAM role or replication target ARN"
+        );
         validate_replication_rules(bucket_name, rules)?;
 
         // The request replaces the whole configuration: one that also
