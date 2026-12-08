@@ -155,6 +155,11 @@ pub struct AdminIcebergCreateTableRequest {
     #[serde(default)]
     #[schemars(description = "Optional key-value table properties")]
     pub properties: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional 36-character hyphenated UUID for retrying this same request. Sent as Iceberg REST Idempotency-Key. Use only when the catalog config advertises idempotency-key-lifetime, and reuse it only for the same request within that lifetime."
+    )]
+    pub idempotency_key: Option<String>,
 }
 
 /// Request payload for loading an Iceberg table's metadata.
@@ -314,6 +319,11 @@ pub struct AdminIcebergCreateViewRequest {
     #[serde(default)]
     #[schemars(description = "Optional key-value view properties")]
     pub properties: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional 36-character hyphenated UUID for retrying this same request. Sent as Iceberg REST Idempotency-Key. Use only when the catalog config advertises idempotency-key-lifetime, and reuse it only for the same request within that lifetime."
+    )]
+    pub idempotency_key: Option<String>,
 }
 
 /// Request payload naming one Iceberg view.
