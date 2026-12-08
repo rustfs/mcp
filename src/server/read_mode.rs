@@ -76,6 +76,11 @@ impl RustfsMcpServer {
                         if let Some(ref range) = req.range {
                             result_text.push_str(&format!("**Range:** {range} (partial read)\n"));
                         }
+                        if let Some(part_number) = req.part_number {
+                            result_text.push_str(&format!(
+                                "**Part Number:** {part_number} (partial read)\n"
+                            ));
+                        }
                         write!(
                             result_text,
                             "**File Size:** {} bytes\n\

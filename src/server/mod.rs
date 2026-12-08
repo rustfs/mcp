@@ -252,7 +252,7 @@ impl RustfsMcpServer {
                 result_text
             }
             Err(e) => {
-                format!("Failed to create bucket '{}': {:?}", req.bucket_name, e)
+                format!("Failed to create bucket '{}': {:#}", req.bucket_name, e)
             }
         }
     }
@@ -484,7 +484,7 @@ impl RustfsMcpServer {
                     req.bucket_name, e
                 );
                 return format!(
-                    "Failed to list objects in bucket '{}': {:?}",
+                    "Failed to list objects in bucket '{}': {:#}",
                     req.bucket_name, e
                 );
             }
@@ -504,7 +504,7 @@ impl RustfsMcpServer {
                 format!("Successfully deleted bucket: {}", req.bucket_name)
             }
             Err(e) => {
-                format!("Failed to delete bucket '{}': {:?}", req.bucket_name, e)
+                format!("Failed to delete bucket '{}': {:#}", req.bucket_name, e)
             }
         }
     }
@@ -2115,7 +2115,8 @@ impl RustfsMcpServer {
 
                 let mut result_text = format!(
                     "Found {} object(s) in bucket **{}**",
-                    result.key_count, req.bucket_name
+                    result.objects.len(),
+                    req.bucket_name
                 );
 
                 if let Some(ref p) = req.prefix {
@@ -2201,7 +2202,7 @@ impl RustfsMcpServer {
                 );
 
                 format!(
-                    "Failed to list objects in S3 bucket '{}': {}\n\nPossible causes:\n\
+                    "Failed to list objects in S3 bucket '{}': {:#}\n\nPossible causes:\n\
                      • Bucket does not exist or is not accessible\n\
                      • AWS credentials lack permissions to list objects in this bucket\n\
                      • Network connectivity issues\n\
@@ -2370,7 +2371,7 @@ impl RustfsMcpServer {
                 );
 
                 format!(
-                    "Failed to list objects in S3 bucket '{}' (ListObjects V1): {}\n\nPossible causes:\n\
+                    "Failed to list objects in S3 bucket '{}' (ListObjects V1): {:#}\n\nPossible causes:\n\
                      • Bucket does not exist or is not accessible\n\
                      • AWS credentials lack permissions to list objects in this bucket\n\
                      • Network connectivity issues\n\
@@ -2643,7 +2644,7 @@ impl RustfsMcpServer {
                 );
 
                 format!(
-                    "Failed to list object versions in S3 bucket '{}': {}\n\nPossible causes:\n\
+                    "Failed to list object versions in S3 bucket '{}': {:#}\n\nPossible causes:\n\
                      • Bucket does not exist or is not accessible\n\
                      • AWS credentials lack permissions to list object versions in this bucket\n\
                      • Network connectivity issues\n\
@@ -2692,8 +2693,13 @@ impl RustfsMcpServer {
             .await
         {
             Ok(result) => {
+                let heading = match (result.deleted.is_empty(), result.errors.is_empty()) {
+                    (_, true) => "✅ **Version delete completed!**",
+                    (true, false) => "❌ **Version delete failed!**",
+                    (false, false) => "⚠️ **Version delete completed with errors!**",
+                };
                 let mut result_text = format!(
-                    "✅ **Version delete completed!**\n\n\
+                    "{heading}\n\n\
                      **Bucket:** {}\n\
                      **Deleted:** {} version(s)\n\
                      **Failed:** {} version(s)\n",
@@ -2943,13 +2949,16 @@ impl RustfsMcpServer {
                      4. To lock a bucket without Object Lock, create a new bucket with object_lock_enabled set to true\n\
                      5. Check your AWS credentials and permissions",
                     req.bucket_name,
-                    crate::s3_client::DefaultRetention::from_optional_fields(
-                        req.mode, req.days, req.years
-                    )
-                    .ok()
-                    .flatten()
-                    .map(|retention| retention.label())
-                    .unwrap_or_else(|| "none".to_string()),
+                    match crate::s3_client::DefaultRetention::from_optional_fields(
+                        req.mode, req.days, req.years,
+                    ) {
+                        Ok(Some(retention)) => retention.label(),
+                        Ok(None) => "none".to_string(),
+                        Err(_) => format!(
+                            "invalid (mode={:?}, days={:?}, years={:?})",
+                            req.mode, req.days, req.years
+                        ),
+                    },
                     e
                 )
             }
@@ -3612,7 +3621,7 @@ impl RustfsMcpServer {
 
         match self
             .s3_client
-            .delete_object(
+            .delete_object_with_receipt(
                 &req.bucket_name,
                 &req.object_key,
                 req.version_id.as_deref(),
@@ -3620,19 +3629,33 @@ impl RustfsMcpServer {
             )
             .await
         {
-            Ok(_) => {
+            Ok(receipt) => {
                 let mut result_text = format!(
                     "✅ **Object deleted successfully!**\n\n\
                      **S3 Location:** s3://{}/{}\n",
                     req.bucket_name, req.object_key
                 );
 
-                if let Some(ref version_id) = req.version_id {
-                    result_text.push_str(&format!("**Version ID:** {version_id}\n"));
+                if let Some(version_id) =
+                    receipt.version_id.as_deref().or(req.version_id.as_deref())
+                {
+                    if receipt.delete_marker && req.version_id.is_none() {
+                        result_text
+                            .push_str(&format!("**Delete Marker Version ID:** {version_id}\n"));
+                    } else {
+                        result_text.push_str(&format!("**Version ID:** {version_id}\n"));
+                    }
                 }
 
-                result_text
-                    .push_str("\n⚠️ **Note:** This operation is permanent and cannot be undone.");
+                if receipt.delete_marker && req.version_id.is_none() {
+                    result_text.push_str(
+                        "\nℹ️ **Note:** A delete marker was created on this versioned bucket. Previous versions remain stored and can still be listed or restored with list_object_versions / delete_object_versions.",
+                    );
+                } else {
+                    result_text.push_str(
+                        "\n⚠️ **Note:** This operation is permanent and cannot be undone.",
+                    );
+                }
 
                 info!("delete_object tool executed successfully");
                 result_text
@@ -3701,8 +3724,13 @@ impl RustfsMcpServer {
             .await
         {
             Ok(result) => {
+                let heading = match (result.deleted.is_empty(), result.errors.is_empty()) {
+                    (_, true) => "✅ **Batch delete completed!**",
+                    (true, false) => "❌ **Batch delete failed!**",
+                    (false, false) => "⚠️ **Batch delete completed with errors!**",
+                };
                 let mut result_text = format!(
-                    "✅ **Batch delete completed!**\n\n\
+                    "{heading}\n\n\
                      **Bucket:** {}\n\
                      **Deleted:** {} object(s)\n\
                      **Failed:** {} object(s)\n",
@@ -5244,7 +5272,9 @@ impl RustfsMcpServer {
             .await
         {
             Ok(result) => {
-                let expiry_hint = if result.expires_in_secs % 3600 == 0 {
+                let expiry_hint = if result.expires_in_secs < 60 {
+                    format!("{} second(s)", result.expires_in_secs)
+                } else if result.expires_in_secs % 3600 == 0 {
                     format!("{} hour(s)", result.expires_in_secs / 3600)
                 } else {
                     format!("{} minute(s)", result.expires_in_secs / 60)
@@ -5273,7 +5303,12 @@ impl RustfsMcpServer {
 
                 match req.method {
                     PresignMethod::Get => {
-                        let suggested_name = result.key.rsplit('/').next().unwrap_or("download");
+                        let suggested_name = result
+                            .key
+                            .rsplit('/')
+                            .next()
+                            .filter(|name| !name.is_empty())
+                            .unwrap_or("download");
                         result_text.push_str(&format!(
                             "\n**Download example:**\n```\ncurl -o {} \"<url>\"\n```",
                             shell_single_quote(suggested_name)
@@ -5313,12 +5348,12 @@ impl RustfsMcpServer {
                      **Possible causes:**\n\
                      • AWS credentials are missing or invalid (presigning signs with the configured credentials)\n\
                      • The configured region does not match the bucket\n\
-                     • expires_in_secs is outside the 1-604800 seconds range\n\
+                     • The endpoint uses plain HTTP on a non-loopback host (HTTPS or loopback IP is required)\n\
                      • Custom endpoint is misconfigured\n\n\
                      **Troubleshooting steps:**\n\
                      1. Verify your AWS credentials are set and valid\n\
                      2. Ensure the region and endpoint configuration are correct\n\
-                     3. Use an expires_in_secs value between 1 and 604800",
+                     3. Use HTTPS (or a loopback IP for local HTTP)",
                     req.bucket_name, req.object_key, e
                 )
             }
@@ -5353,7 +5388,9 @@ impl RustfsMcpServer {
             expires_in_secs,
         ) {
             Ok(result) => {
-                let expiry_hint = if result.expires_in_secs % 3600 == 0 {
+                let expiry_hint = if result.expires_in_secs < 60 {
+                    format!("{} second(s)", result.expires_in_secs)
+                } else if result.expires_in_secs % 3600 == 0 {
                     format!("{} hour(s)", result.expires_in_secs / 3600)
                 } else {
                     format!("{} minute(s)", result.expires_in_secs / 60)
@@ -5434,13 +5471,13 @@ impl RustfsMcpServer {
                     "❌ **Failed to generate presigned POST policy for S3 bucket '{}'**\n\n\
                      **Error:** {:#}\n\n\
                      **Possible causes:**\n\
-                     • key and key_prefix are mutually exclusive: give one exact destination (key) or one destination prefix (key_prefix), and neither may be empty\n\
-                     • expires_in_secs is outside the 1-604800 seconds range\n\
-                     • content_length_min and content_length_max must be provided together, non-negative, with min not exceeding max\n\n\
+                     • key and key_prefix are mutually exclusive: give one exact destination (key) or one destination prefix (key_prefix), and neither may be empty or contain `${{filename}}`\n\
+                     • content_length_min and content_length_max must be provided together, non-negative, with min not exceeding max\n\
+                     • The endpoint uses plain HTTP on a non-loopback host, or the configured region is invalid\n\n\
                      **Troubleshooting steps:**\n\
                      1. Provide either key or key_prefix\n\
-                     2. Use an expires_in_secs value between 1 and 604800\n\
-                     3. Provide content_length_min and content_length_max together, with min ≤ max",
+                     2. Provide content_length_min and content_length_max together, with min ≤ max\n\
+                     3. Ensure the endpoint uses HTTPS (or a loopback IP) and region is valid",
                     req.bucket_name, e
                 )
             }
@@ -33538,5 +33575,122 @@ mod tests {
             endpoint.requests().is_empty(),
             "local validation must refuse without contacting the backend"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_s3_tool_error_chains_counts_batch_failures_delete_marker_and_presign_formatting()
+    {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        // 1. list_objects preserves error causes and prints actual object count in header.
+        let list_ep = FakeS3::start(|request| {
+            if request.bucket == "missing" {
+                Answer::error(404, "NoSuchBucket", "The specified bucket does not exist")
+            } else {
+                Answer::ok(
+                    "<ListBucketResult><IsTruncated>false</IsTruncated><KeyCount>3</KeyCount>\
+                     <CommonPrefixes><Prefix>a/</Prefix></CommonPrefixes>\
+                     <CommonPrefixes><Prefix>b/</Prefix></CommonPrefixes>\
+                     <CommonPrefixes><Prefix>c/</Prefix></CommonPrefixes>\
+                     </ListBucketResult>",
+                )
+            }
+        });
+        let server = test_admin_server(list_ep.endpoint(), false).await;
+
+        let err_out = server
+            .list_objects(Parameters(ListObjectsRequest {
+                bucket_name: "missing".into(),
+                prefix: None,
+                delimiter: None,
+                max_keys: None,
+                continuation_token: None,
+                start_after: None,
+                encoding_type: None,
+                fetch_owner: false,
+            }))
+            .await;
+        assert!(
+            err_out.contains("NoSuchBucket") || err_out.contains("service error"),
+            "{err_out}"
+        );
+
+        let dir_out = server
+            .list_objects(Parameters(ListObjectsRequest {
+                bucket_name: "ok".into(),
+                prefix: None,
+                delimiter: Some("/".into()),
+                max_keys: None,
+                continuation_token: None,
+                start_after: None,
+                encoding_type: None,
+                fetch_owner: false,
+            }))
+            .await;
+        assert!(dir_out.contains("Found 0 object(s)"), "{dir_out}");
+
+        // 2. delete_objects reports failure heading when all keys fail, and delete_object reports delete markers.
+        let del_ep = FakeS3::start(|request| {
+            if request.method == "POST" {
+                Answer::ok(
+                    "<DeleteResult><Error><Key>locked.txt</Key><Code>AccessDenied</Code></Error></DeleteResult>",
+                )
+            } else {
+                Answer::with_headers(
+                    204,
+                    "",
+                    [
+                        ("x-amz-delete-marker", "true"),
+                        ("x-amz-version-id", "dm-v99"),
+                    ],
+                )
+            }
+        });
+        let server = test_admin_server(del_ep.endpoint(), false).await;
+        let batch_out = server
+            .delete_objects(Parameters(DeleteObjectsRequest {
+                bucket_name: "ok".into(),
+                object_keys: vec!["locked.txt".into()],
+                bypass_governance_retention: None,
+            }))
+            .await;
+        assert!(
+            batch_out.contains("❌ **Batch delete failed!**"),
+            "{batch_out}"
+        );
+        assert!(!batch_out.contains("✅"), "{batch_out}");
+
+        let single_out = server
+            .delete_object(Parameters(DeleteObjectRequest {
+                bucket_name: "ok".into(),
+                object_key: "doc.txt".into(),
+                version_id: None,
+                bypass_governance_retention: None,
+            }))
+            .await;
+        assert!(
+            single_out.contains("**Delete Marker Version ID:** dm-v99"),
+            "{single_out}"
+        );
+        assert!(
+            single_out.contains("delete marker was created"),
+            "{single_out}"
+        );
+
+        // 3. presigned_url handles sub-minute expiry and trailing-slash object key.
+        let presign_out = server
+            .presigned_url(Parameters(PresignUrlRequest {
+                bucket_name: "ok".into(),
+                object_key: "folder/".into(),
+                method: PresignMethod::Get,
+                expires_in_secs: 30,
+                version_id: None,
+                content_type: None,
+                response_content_type: None,
+                response_content_disposition: None,
+            }))
+            .await;
+        assert!(presign_out.contains("~30 second(s)"), "{presign_out}");
+        assert!(presign_out.contains("curl -o 'download'"), "{presign_out}");
     }
 }

@@ -17,6 +17,13 @@ use tracing::info;
 
 use super::S3Client;
 
+/// Response metadata from a single-object `DeleteObject` request.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct DeleteObjectReceipt {
+    pub delete_marker: bool,
+    pub version_id: Option<String>,
+}
+
 impl S3Client {
     /// Delete a single object, optionally by version ID.
     pub async fn delete_object(
@@ -26,6 +33,23 @@ impl S3Client {
         version_id: Option<&str>,
         bypass_governance_retention: bool,
     ) -> Result<()> {
+        self.delete_object_with_receipt(
+            bucket_name,
+            object_key,
+            version_id,
+            bypass_governance_retention,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub(crate) async fn delete_object_with_receipt(
+        &self,
+        bucket_name: &str,
+        object_key: &str,
+        version_id: Option<&str>,
+        bypass_governance_retention: bool,
+    ) -> Result<DeleteObjectReceipt> {
         info!("Deleting object: s3://{}/{}", bucket_name, object_key);
 
         let mut request = self
@@ -42,7 +66,7 @@ impl S3Client {
             request = request.version_id(version_id);
         }
 
-        request.send().await.context(format!(
+        let response = request.send().await.context(format!(
             "Failed to delete object s3://{bucket_name}/{object_key}"
         ))?;
 
@@ -50,7 +74,10 @@ impl S3Client {
             "Object '{}' deleted successfully from bucket '{}'",
             object_key, bucket_name
         );
-        Ok(())
+        Ok(DeleteObjectReceipt {
+            delete_marker: response.delete_marker().unwrap_or(false),
+            version_id: response.version_id().map(str::to_string),
+        })
     }
 }
 
