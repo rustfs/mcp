@@ -246,10 +246,14 @@ impl ToolGuard {
             Some("the outbound OIDC provider check cannot be restricted to allowed buckets.")
         } else if matches!(
             name,
-            "admin_site_replication_metainfo"
+            "admin_cluster_usage"
+                | "admin_list_remote_targets"
+                | "admin_site_replication_metainfo"
                 | "admin_site_replication_status"
                 | "admin_list_notification_subscriptions"
                 | "admin_top_locks"
+                | "admin_tier_deletion_check"
+                | "admin_get_kms_key"
                 | "admin_ilm_transition_job_status"
                 | "admin_ilm_transition_reconcile_status"
                 | "admin_ilm_list_recovery_records"
@@ -260,6 +264,7 @@ impl ToolGuard {
                 | "admin_pools_list"
                 | "admin_pools_status"
                 | "admin_pools_decommission_status"
+                | "admin_heal_mrf_responsibilities"
                 | "admin_heal_mrf_cluster_responsibilities"
                 | "admin_heal_mrf_cluster_responsibility_detail"
                 | "admin_get_plugin_delegation"
@@ -270,7 +275,38 @@ impl ToolGuard {
             Some("the site-wide response can include metadata for buckets outside the allowlist.")
         } else if matches!(
             name,
-            "admin_rebalance_start"
+            "admin_add_policy"
+                | "admin_delete_policy"
+                | "admin_set_user_policy"
+                | "admin_delete_user"
+                | "admin_set_user_status"
+                | "admin_delete_service_account"
+                | "admin_remove_group"
+                | "admin_update_group_members"
+                | "admin_set_group_status"
+                | "admin_kms_create_key"
+                | "admin_kms_generate_data_key"
+                | "admin_kms_delete_key"
+                | "admin_kms_cancel_key_deletion"
+                | "admin_kms_enable_key"
+                | "admin_kms_disable_key"
+                | "admin_kms_rotate_key"
+                | "admin_kms_tag_key"
+                | "admin_kms_untag_key"
+                | "admin_kms_update_key_description"
+                | "admin_set_module_switches"
+                | "admin_set_notification_target"
+                | "admin_remove_notification_target"
+                | "admin_set_audit_target"
+                | "admin_remove_audit_target"
+                | "admin_add_plugin_instance"
+                | "admin_remove_plugin_instance"
+                | "admin_add_tier"
+                | "admin_remove_tier"
+                | "admin_start_batch_job"
+                | "admin_cancel_batch_job"
+                | "admin_speedtest"
+                | "admin_rebalance_start"
                 | "admin_rebalance_stop"
                 | "admin_pools_decommission_start"
                 | "admin_pools_decommission_cancel"
@@ -341,7 +377,13 @@ impl ToolGuard {
     ) -> Option<String> {
         (!bucket_provided
             && self.allowed_buckets.is_some()
-            && matches!(name, "admin_export_bucket_metadata" | "admin_get_gateway_key_inventory" | "admin_flush_object_data_cache"))
+            && matches!(
+                name,
+                "admin_export_bucket_metadata"
+                    | "admin_get_gateway_key_inventory"
+                    | "admin_flush_object_data_cache"
+                    | "admin_heal"
+            ))
             .then(|| format!("The 'bucket_name' argument is required for '{name}' while --allowed-buckets is set."))
     }
 
@@ -1498,16 +1540,15 @@ mod tests {
     }
 
     #[test]
-    fn test_bucket_allowlist_accepts_external_tier_bucket_and_checks_replication_source() {
+    fn test_bucket_allowlist_blocks_tier_creation_and_checks_replication_source() {
         let guard = ToolGuard::new(false, true, vec!["prod-data".into()], Vec::new());
-        assert!(
-            guard
-                .check_request(&request(
-                    "admin_add_tier",
-                    Some(arguments(&[("tier_bucket", "external-archive")])),
-                ))
-                .is_ok()
+        let unrestricted = ToolGuard::new(false, true, Vec::new(), Vec::new());
+        let create_tier = request(
+            "admin_add_tier",
+            Some(arguments(&[("tier_bucket", "external-archive")])),
         );
+        assert!(guard.check_request(&create_tier).is_err());
+        assert!(unrestricted.check_request(&create_tier).is_ok());
         assert!(
             guard
                 .check_request(&request(
@@ -1925,5 +1966,81 @@ mod tests {
                 "{name}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn test_bucket_allowlist_blocks_cluster_mutations_cross_bucket_reads_and_unscoped_heal() {
+        let router = RustfsMcpServer::tool_router();
+        let restricted = ToolGuard::new(false, true, vec!["prod-data".into()], Vec::new());
+
+        for name in [
+            "admin_add_policy",
+            "admin_delete_policy",
+            "admin_set_user_policy",
+            "admin_delete_user",
+            "admin_set_user_status",
+            "admin_delete_service_account",
+            "admin_remove_group",
+            "admin_update_group_members",
+            "admin_set_group_status",
+            "admin_kms_create_key",
+            "admin_kms_generate_data_key",
+            "admin_kms_delete_key",
+            "admin_kms_disable_key",
+            "admin_kms_rotate_key",
+            "admin_set_module_switches",
+            "admin_set_notification_target",
+            "admin_remove_notification_target",
+            "admin_set_audit_target",
+            "admin_remove_audit_target",
+            "admin_add_plugin_instance",
+            "admin_remove_plugin_instance",
+            "admin_add_tier",
+            "admin_remove_tier",
+            "admin_start_batch_job",
+            "admin_cancel_batch_job",
+            "admin_speedtest",
+            "admin_cluster_usage",
+            "admin_list_remote_targets",
+            "admin_heal_mrf_responsibilities",
+            "admin_tier_deletion_check",
+            "admin_get_kms_key",
+        ] {
+            let tool = router.get(name).expect(name);
+            assert!(
+                !restricted.is_tool_visible(tool),
+                "{name} must be hidden under --allowed-buckets"
+            );
+            assert!(
+                restricted.check_request(&request(name, None)).is_err(),
+                "{name} must be refused under --allowed-buckets"
+            );
+        }
+
+        // admin_heal requires an explicit allowed bucket_name under --allowed-buckets.
+        let err = restricted
+            .check_request(&request("admin_heal", None))
+            .unwrap_err()
+            .message;
+        assert!(
+            err.contains("bucket_name") && err.contains("--allowed-buckets"),
+            "{err}"
+        );
+        assert!(
+            restricted
+                .check_request(&request(
+                    "admin_heal",
+                    Some(arguments(&[("bucket_name", "prod-data")])),
+                ))
+                .is_ok()
+        );
+        assert!(
+            restricted
+                .check_request(&request(
+                    "admin_heal",
+                    Some(arguments(&[("bucket_name", "other")])),
+                ))
+                .is_err()
+        );
     }
 }
