@@ -401,6 +401,25 @@ impl AdminClient {
         self.request("POST", path, payload).await
     }
 
+    /// POST JSON with additional SigV4-signed request headers.
+    pub(crate) async fn post_json_with_headers(
+        &self,
+        path: &str,
+        body: &Value,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<Value> {
+        let payload =
+            serde_json::to_vec(body).context("Failed to encode the admin request body")?;
+        self.request_with_content_type_and_headers(
+            "POST",
+            path,
+            "application/json",
+            extra_headers,
+            payload,
+        )
+        .await
+    }
+
     /// PUT a JSON body to an admin path and parse the JSON answer.
     pub async fn put_json(&self, path_and_query: &str, body: &Value) -> Result<Value> {
         let payload =

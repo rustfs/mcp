@@ -7053,6 +7053,28 @@ impl RustfsMcpServer {
         admin.post_json(path, body).await
     }
 
+    async fn admin_iceberg_post_create(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+        idempotency_key: Option<&str>,
+    ) -> anyhow::Result<serde_json::Value> {
+        let Some(key) = idempotency_key else {
+            return self.admin_post(path, body).await;
+        };
+        anyhow::ensure!(
+            key.len() == 36
+                && key.bytes().enumerate().all(|(i, b)| match i {
+                    8 | 13 | 18 | 23 => b == b'-',
+                    _ => b.is_ascii_hexdigit(),
+                }),
+            "idempotency_key must be a canonical 36-character hyphenated UUID"
+        );
+        self.admin()?
+            .post_json_with_headers(path, body, &[("idempotency-key", key)])
+            .await
+    }
+
     async fn admin_post_empty(&self, path: &str) -> anyhow::Result<serde_json::Value> {
         let admin = self.admin()?;
         admin.post_empty(path).await
@@ -20784,7 +20806,11 @@ impl RustfsMcpServer {
         }
         let path = format!("/iceberg/v1/{warehouse}/namespaces/{namespace}/tables");
         let value = match self
-            .admin_post(&path, &serde_json::Value::Object(body))
+            .admin_iceberg_post_create(
+                &path,
+                &serde_json::Value::Object(body),
+                req.idempotency_key.as_deref(),
+            )
             .await
         {
             Ok(v) => v,
@@ -21250,7 +21276,11 @@ impl RustfsMcpServer {
         }
         let path = format!("/iceberg/v1/{warehouse}/namespaces/{namespace}/views");
         let value = match self
-            .admin_post(&path, &serde_json::Value::Object(body))
+            .admin_iceberg_post_create(
+                &path,
+                &serde_json::Value::Object(body),
+                req.idempotency_key.as_deref(),
+            )
             .await
         {
             Ok(v) => v,
@@ -33021,6 +33051,7 @@ mod tests {
                 write_order: None,
                 stage_create: Some(false),
                 properties: None,
+                idempotency_key: None,
             }))
             .await;
         assert!(created.contains("Iceberg table created!"), "{created}");
@@ -33115,6 +33146,7 @@ mod tests {
                 view_version: serde_json::json!({"version-id": 1, "timestamp-ms": 1, "schema-id": 0, "summary": {}, "representations": []}),
                 location: None,
                 properties: None,
+                idempotency_key: None,
             }))
             .await;
         assert!(
@@ -33150,6 +33182,7 @@ mod tests {
         let commit_body: serde_json::Value = serde_json::from_slice(&reqs[3].body).unwrap();
         assert_eq!(commit_body["commit-id"], "c-1");
         assert_eq!(commit_body["idempotency-key"], "idem-1");
+        assert_eq!(reqs[3].header("idempotency-key"), None);
         assert_eq!(commit_body["expected-version-token"], "vt-1");
         assert_eq!(reqs[4].query("purgeRequested"), Some("false"));
         let rename_body: serde_json::Value = serde_json::from_slice(&reqs[5].body).unwrap();
@@ -33161,6 +33194,71 @@ mod tests {
         let reg_body: serde_json::Value = serde_json::from_slice(&reqs[6].body).unwrap();
         assert_eq!(reg_body["metadata-location"], "s3://lakehouse/ext/v1.json");
         assert_eq!(reg_body["overwrite"], true);
+    }
+
+    #[tokio::test]
+    async fn test_admin_iceberg_creates_sign_optional_idempotency_key() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+        const KEY: &str = "018F3E32-7C94-7A6B-9F10-000000000001";
+        let endpoint = FakeS3::start(|_| Answer::ok("{}"));
+        let server = admin_server(&endpoint).await;
+        for key in [Some(KEY), None, Some("not-a-uuid")] {
+            let mut req = serde_json::json!({
+                "warehouse": "lakehouse",
+                "namespace": "analytics",
+                "name": "events",
+                "schema": {"type": "struct", "fields": []},
+            });
+            if let Some(key) = key {
+                req["idempotency_key"] = serde_json::json!(key);
+            }
+            let table = server
+                .admin_iceberg_create_table(Parameters(
+                    serde_json::from_value(req.clone()).unwrap(),
+                ))
+                .await;
+            req["view_version"] = serde_json::json!({});
+            let view = server
+                .admin_iceberg_create_view(Parameters(serde_json::from_value(req).unwrap()))
+                .await;
+            if key == Some("not-a-uuid") {
+                assert!(table.contains("hyphenated UUID") && view.contains("hyphenated UUID"));
+            } else {
+                assert!(table.contains("table created!") && view.contains("view created!"));
+            }
+        }
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 4);
+        for (i, request) in requests.iter().enumerate() {
+            assert_eq!(request.method, "POST");
+            assert_eq!(
+                request.target,
+                if i % 2 == 0 {
+                    "/iceberg/v1/lakehouse/namespaces/analytics/tables"
+                } else {
+                    "/iceberg/v1/lakehouse/namespaces/analytics/views"
+                }
+            );
+            let expected = (i < 2).then_some(KEY);
+            assert_eq!(request.header("idempotency-key"), expected);
+            let signed = request
+                .header("authorization")
+                .unwrap()
+                .split("SignedHeaders=")
+                .nth(1)
+                .unwrap()
+                .split(',')
+                .next()
+                .unwrap();
+            assert_eq!(
+                signed.split(';').any(|name| name == "idempotency-key"),
+                expected.is_some()
+            );
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            assert!(body.get("idempotency-key").is_none() && body.get("idempotency_key").is_none());
+            assert_eq!(body["name"], "events");
+        }
     }
 
     #[tokio::test]

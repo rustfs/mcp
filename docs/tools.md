@@ -3796,6 +3796,7 @@ Create an Iceberg table in a namespace with the given schema and optional locati
 - `namespace` (required, string) — Namespace name (single level like 'analytics', or nested levels separated by '.' or '\u001f')
 - `schema` (required, JSON value) — Iceberg table schema as a JSON object
 - `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
+- `idempotency_key` (optional, string or null) — Caller-supplied hyphenated UUID, sent as the `Idempotency-Key` HTTP header. Use only when `admin_iceberg_get_config` shows `idempotency-key-lifetime`. Retry the same request with the same key within that lifetime; MCP does not automatically retry.
 - `location` (optional, string or null) — Optional custom s3:// table location inside the warehouse
 - `partition_spec` (optional, JSON value) — Optional Iceberg partition-spec JSON object
 - `properties` (optional, map of string or null) — Optional key-value table properties
@@ -3889,6 +3890,7 @@ Create an Iceberg view in a namespace with the given schema, initial view-versio
 - `schema` (required, JSON value) — Iceberg view schema as a JSON object
 - `view_version` (required, JSON value) — Initial Iceberg view-version JSON object
 - `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
+- `idempotency_key` (optional, string or null) — Caller-supplied hyphenated UUID, sent as the `Idempotency-Key` HTTP header. Use only when `admin_iceberg_get_config` shows `idempotency-key-lifetime`. Retry the same request with the same key within that lifetime; MCP does not automatically retry.
 - `location` (optional, string or null) — Optional custom s3:// view location inside the warehouse
 - `properties` (optional, map of string or null) — Optional key-value view properties
 
