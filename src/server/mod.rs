@@ -2228,7 +2228,12 @@ impl RustfsMcpServer {
                     req.bucket_name
                 );
 
-                if result.objects.is_empty() && result.common_prefixes.is_empty() {
+                // A scan can return no visible entries yet still have pages
+                // left (e.g. when RustFS scans through delete markers).
+                if !result.is_truncated
+                    && result.objects.is_empty()
+                    && result.common_prefixes.is_empty()
+                {
                     let prefix_msg = req
                         .prefix
                         .as_ref()
@@ -4185,12 +4190,28 @@ impl RustfsMcpServer {
                     || result.checksum_type.is_some()
                 {
                     result_text.push_str("\n**Checksums:**\n");
-                    for (algorithm, value) in checksums.iter().filter(|(_, value)| value.is_some())
+                    for (algorithm, value) in
+                        checksums.into_iter().filter_map(|(algorithm, value)| {
+                            value.as_deref().map(|value| (algorithm, value))
+                        })
                     {
-                        result_text.push_str(&format!(
-                            "• {algorithm}: `{}`\n",
-                            value.as_deref().unwrap_or_default()
-                        ));
+                        // Older RustFS returns the object's suffixed composite
+                        // digest even when a specific part was requested. The
+                        // COMPOSITE type alone is not enough: newer RustFS also
+                        // sends it alongside the part's own, unsuffixed digest.
+                        let note = if req.part_number.is_some()
+                            && result.checksum_type.as_deref() == Some("COMPOSITE")
+                            && value.rsplit_once('-').is_some_and(|(digest, count)| {
+                                !digest.is_empty()
+                                    && !count.is_empty()
+                                    && count.bytes().all(|b| b.is_ascii_digit())
+                                    && count.parse::<u32>().is_ok_and(|count| count > 0)
+                            }) {
+                            " (whole-object composite; not a part checksum)"
+                        } else {
+                            ""
+                        };
+                        result_text.push_str(&format!("• {algorithm}: `{value}`{note}\n"));
                     }
                     if let Some(ref checksum_type) = result.checksum_type {
                         result_text.push_str(&format!("• Type: {checksum_type}\n"));
@@ -29449,6 +29470,59 @@ mod tests {
     /// `a.txt` and `b/` must resume from `b/`, or the next page repeats
     /// the whole `b/` subtree.
     #[tokio::test]
+    async fn test_list_objects_v1_preserves_next_marker_on_empty_truncated_page() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        const MARKER: &str = "p/C/[rustfs_cache:opaque+cursor/=]";
+        let endpoint = FakeS3::start(|request| {
+            assert_eq!(request.query("prefix"), Some("p/"));
+            assert_eq!(request.query("delimiter"), Some("/"));
+            let xml = match request.query("marker") {
+                None => format!("<ListBucketResult><IsTruncated>true</IsTruncated><NextMarker>{MARKER}</NextMarker></ListBucketResult>"),
+                Some(MARKER) => "<ListBucketResult><IsTruncated>false</IsTruncated><CommonPrefixes><Prefix>p/G/</Prefix></CommonPrefixes></ListBucketResult>".into(),
+                Some("done") => "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>".into(),
+                other => panic!("unexpected marker: {other:?}"),
+            };
+            Answer::ok(xml)
+        });
+
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".into()),
+            secret_access_key: Some("secret".into()),
+            endpoint_url: Some(endpoint.endpoint().into()),
+            force_path_style: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        for (marker, expected) in [
+            (None, format!("marker=\"{MARKER}\"")),
+            (Some(MARKER), "📁 p/G/".into()),
+            (Some("done"), "No objects found".into()),
+        ] {
+            let output = server
+                .list_objects_v1(Parameters(
+                    serde_json::from_value(serde_json::json!({
+                        "bucket_name": "bucket",
+                        "prefix": "p/",
+                        "delimiter": "/",
+                        "max_keys": 5,
+                        "marker": marker,
+                    }))
+                    .unwrap(),
+                ))
+                .await;
+            assert!(output.contains(&expected), "{output}");
+            assert_eq!(
+                output.contains("Results are truncated"),
+                marker.is_none(),
+                "{output}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn test_list_objects_v1_mixed_page_without_next_marker_falls_back_to_the_greatest_entry()
     {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
@@ -29791,6 +29865,70 @@ mod tests {
                 .header("x-amz-checksum-mode")
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn test_head_object_distinguishes_composite_digest_from_part_checksum() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        const PART: &str = "LnyrYxTpYUtvLaEmMGYcMDjlWSAl9lNLpYI8OzQKHLY=";
+        const COMPOSITE: &str = "OFEHGWOhdsFfbLHyp6y5OHBZf6MroT6TNTTEEqwvXd0=-2";
+        const NOTE: &str = " (whole-object composite; not a part checksum)";
+
+        let endpoint = FakeS3::start(|request| {
+            assert_eq!(request.header("x-amz-checksum-mode"), Some("ENABLED"));
+            let checksum = if request.key == "part" {
+                PART
+            } else {
+                COMPOSITE
+            };
+            Answer::with_headers(
+                200,
+                "",
+                vec![
+                    ("x-amz-checksum-sha256", checksum),
+                    ("x-amz-checksum-type", "COMPOSITE"),
+                ],
+            )
+        });
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".into()),
+            secret_access_key: Some("secret".into()),
+            endpoint_url: Some(endpoint.endpoint().into()),
+            force_path_style: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        for (key, part_number, checksum, note) in [
+            ("whole", Some(2), COMPOSITE, NOTE),
+            ("part", Some(2), PART, ""),
+            ("whole", None, COMPOSITE, ""),
+        ] {
+            let output = server
+                .head_object(Parameters(
+                    serde_json::from_value(serde_json::json!({
+                        "bucket_name": "bucket",
+                        "object_key": key,
+                        "checksum_mode": true,
+                        "part_number": part_number,
+                    }))
+                    .unwrap(),
+                ))
+                .await;
+            assert!(
+                output.contains(&format!("• SHA256: `{checksum}`{note}\n")),
+                "{output}"
+            );
+            assert!(output.contains("• Type: COMPOSITE"), "{output}");
+        }
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].query("partNumber"), Some("2"));
+        assert_eq!(requests[1].query("partNumber"), Some("2"));
+        assert_eq!(requests[2].query("partNumber"), None);
     }
 
     #[test]
