@@ -31,7 +31,7 @@ FROM debian:bookworm-slim AS runtime
 ARG VERSION=dev
 
 LABEL org.opencontainers.image.title="RustFS MCP Server" \
-      org.opencontainers.image.description="High-performance Model Context Protocol (MCP) server exposing 68 S3-compatible object storage tools for AI assistants." \
+      org.opencontainers.image.description="High-performance Model Context Protocol (MCP) server exposing 342 S3-compatible object storage and RustFS admin tools for AI assistants." \
       org.opencontainers.image.url="https://rustfs.com" \
       org.opencontainers.image.source="https://github.com/rustfs/mcp" \
       org.opencontainers.image.documentation="https://github.com/rustfs/mcp#readme" \
