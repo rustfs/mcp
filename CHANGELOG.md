@@ -8,6 +8,7 @@ All notable changes to this project will be documented in this file.
 
 - `copy_object` with metadata overrides reuses the non-null source version observed during the metadata lookup, keeping inherited headers and copied bytes on the same revision.
 - `copy_object` and `upload_part_copy` report the source version returned by the backend separately from a requested source version or the destination version.
+- `copy_object` preserves the source HTTP `Expires` cache deadline when applying metadata overrides.
 
 ## 0.9.5 - 2026-12-07
 

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use anyhow::{Context, Result};
+use aws_sdk_s3::primitives::DateTime;
 use aws_sdk_s3::types::ChecksumMode;
 use serde::{Deserialize, Serialize};
 use tracing::debug;
@@ -202,6 +203,18 @@ impl S3Client {
         object_key: &str,
         options: HeadObjectOptions,
     ) -> Result<HeadObjectResult> {
+        self.head_object_with_expires(bucket_name, object_key, options)
+            .await
+            .map(|(result, _)| result)
+    }
+
+    /// Keep the HTTP cache deadline for callers reconstructing COPY metadata.
+    pub(super) async fn head_object_with_expires(
+        &self,
+        bucket_name: &str,
+        object_key: &str,
+        options: HeadObjectOptions,
+    ) -> Result<(HeadObjectResult, Option<DateTime>)> {
         debug!(
             "Fetching metadata for object: s3://{}/{}",
             bucket_name, object_key
@@ -348,7 +361,14 @@ impl S3Client {
             result.size.unwrap_or(0)
         );
 
-        Ok(result)
+        // The locked SDK maps the standard HTTP Expires header to this
+        // typed field; its expires_string accessor reads ExpiresString.
+        #[allow(
+            deprecated,
+            reason = "the locked S3 SDK puts HTTP Expires in this field"
+        )]
+        let expires = response.expires;
+        Ok((result, expires))
     }
 }
 

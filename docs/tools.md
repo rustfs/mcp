@@ -282,6 +282,8 @@ When applying metadata overrides without an explicit `source_version_id`, MCP co
 
 The response reports the source version when returned by the backend, even if the request copied the latest version without specifying an ID. This is separate from `Version ID`, which identifies the destination. If only the request names a source version, the receipt labels it as requested rather than confirmed.
 
+Metadata overrides preserve the source HTTP `Expires` cache deadline when present. This header is unrelated to lifecycle expiration or Object Lock retention.
+
 The response reports the Base64 checksum values and checksum type (`FULL_OBJECT` or `COMPOSITE`) when the storage backend returns them. The ETag is separate. Copy validates the checksum algorithm, encryption and SSE-C pairs, tag pairs and directives, and conditional timestamps before sending a request. Destination SSE-C requires a customer key by itself. Source SSE-C can be used with server-managed destination encryption.
 
 ### `head_object`
