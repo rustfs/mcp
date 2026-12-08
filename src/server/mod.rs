@@ -75,6 +75,20 @@ fn append_upload_checksums(receipt: &mut String, result: &UploadResult) {
     }
 }
 
+// Older backends can omit the checksum type. The canonical part-count
+// suffix still distinguishes a composite digest from an individual digest.
+fn is_suffixed_composite_checksum(value: &str, checksum_type: Option<&str>) -> bool {
+    checksum_type.is_none_or(|kind| kind.eq_ignore_ascii_case("COMPOSITE"))
+        && value.rsplit_once('-').is_some_and(|(digest, count)| {
+            !digest.is_empty()
+                && !count.starts_with('0')
+                && count.bytes().all(|byte| byte.is_ascii_digit())
+                && count
+                    .parse::<u16>()
+                    .is_ok_and(|count| (1..=10_000).contains(&count))
+        })
+}
+
 /// How much of the backend's raw answer (JSON or the config routes'
 /// plain text) one admin answer appends.
 const MAX_ADMIN_RAW_JSON_BYTES: usize = 64 * 1024;
@@ -2084,7 +2098,10 @@ impl RustfsMcpServer {
                     req.bucket_name
                 );
 
-                if result.objects.is_empty() && result.common_prefixes.is_empty() {
+                if !result.is_truncated
+                    && result.objects.is_empty()
+                    && result.common_prefixes.is_empty()
+                {
                     let prefix_msg = req
                         .prefix
                         .as_ref()
@@ -2145,10 +2162,17 @@ impl RustfsMcpServer {
 
                 if result.is_truncated {
                     result_text.push_str("**Note:** Results are truncated. ");
-                    if let Some(ref token) = result.next_continuation_token {
+                    if let Some(token) = result
+                        .next_continuation_token
+                        .as_deref()
+                        .filter(|token| !token.is_empty())
+                    {
                         result_text.push_str(&format!(
                             "Call this tool again with continuation_token=\"{token}\" to fetch the next page.\n"
                         ));
+                    } else {
+                        result_text
+                            .push_str("The backend did not return a next continuation token.\n");
                     }
                     result_text.push('\n');
                 }
@@ -2291,28 +2315,32 @@ impl RustfsMcpServer {
                 }
 
                 if result.is_truncated {
-                    // A V1 page continues from a marker, not a token: the
-                    // backend's NextMarker, or — when it sends none, which
-                    // it only does with a delimiter — the lexicographically
-                    // greatest returned key or prefix. The greatest one is
+                    // Prefer the backend's NextMarker. If it is missing or
+                    // empty, use the lexicographically greatest returned key
+                    // or prefix when available. The greatest one is
                     // the only entry a marker can resume after: a mixed
                     // page of `a.txt` and `b/` repeats `b/` if the fallback
                     // settled for `a.txt`.
                     let last_key = result.objects.last().map(|obj| obj.key.as_str());
                     let last_prefix = result.common_prefixes.last().map(String::as_str);
-                    let fallback = [last_key, last_prefix]
-                        .into_iter()
-                        .flatten()
-                        .max()
-                        .map(str::to_string);
-                    let next_marker = result.next_marker.clone().or(fallback);
+                    let next_marker = result
+                        .next_marker
+                        .as_deref()
+                        .filter(|marker| !marker.is_empty())
+                        .or_else(|| {
+                            [last_key, last_prefix]
+                                .into_iter()
+                                .flatten()
+                                .filter(|entry| !entry.is_empty())
+                                .max()
+                        });
                     result_text.push_str("**Note:** Results are truncated. ");
                     match next_marker {
                         Some(marker) => result_text.push_str(&format!(
                             "Call this tool again with marker=\"{marker}\" to fetch the next page.\n"
                         )),
                         None => result_text.push_str(
-                            "Call this tool again with a later marker to fetch the next page.\n",
+                            "The backend did not return a next marker and no key or prefix was available to resume from.\n",
                         ),
                     }
                     result_text.push('\n');
@@ -2505,7 +2533,10 @@ impl RustfsMcpServer {
                     req.bucket_name
                 );
 
-                if result.entries.is_empty() && result.common_prefixes.is_empty() {
+                if !result.is_truncated
+                    && result.entries.is_empty()
+                    && result.common_prefixes.is_empty()
+                {
                     let prefix_msg = req
                         .prefix
                         .as_ref()
@@ -2570,12 +2601,16 @@ impl RustfsMcpServer {
                 if result.is_truncated {
                     result_text.push_str("**Note:** Results are truncated. ");
                     match (
-                        result.next_key_marker.as_ref(),
-                        result.next_version_id_marker.as_ref(),
+                        result
+                            .next_key_marker
+                            .as_deref()
+                            .filter(|marker| !marker.is_empty()),
+                        result
+                            .next_version_id_marker
+                            .as_deref()
+                            .filter(|marker| !marker.is_empty()),
                     ) {
-                        (Some(key_marker), Some(version_id_marker))
-                            if !version_id_marker.is_empty() =>
-                        {
+                        (Some(key_marker), Some(version_id_marker)) => {
                             result_text.push_str(&format!(
                                 "Call this tool again with key_marker=\"{key_marker}\" and version_id_marker=\"{version_id_marker}\" to fetch the next page.\n"
                             ));
@@ -2589,9 +2624,9 @@ impl RustfsMcpServer {
                                 "Call this tool again with key_marker=\"{key_marker}\" and no version_id_marker to fetch the next page.\n"
                             ));
                         }
-                        _ => result_text.push_str(
-                            "Call this tool again with a later key_marker to fetch the next page.\n",
-                        ),
+                        _ => {
+                            result_text.push_str("The backend did not return a next key marker.\n")
+                        }
                     }
                 }
 
@@ -4200,13 +4235,10 @@ impl RustfsMcpServer {
                         // COMPOSITE type alone is not enough: newer RustFS also
                         // sends it alongside the part's own, unsuffixed digest.
                         let note = if req.part_number.is_some()
-                            && result.checksum_type.as_deref() == Some("COMPOSITE")
-                            && value.rsplit_once('-').is_some_and(|(digest, count)| {
-                                !digest.is_empty()
-                                    && !count.is_empty()
-                                    && count.bytes().all(|b| b.is_ascii_digit())
-                                    && count.parse::<u32>().is_ok_and(|count| count > 0)
-                            }) {
+                            && is_suffixed_composite_checksum(
+                                value,
+                                result.checksum_type.as_deref(),
+                            ) {
                             " (whole-object composite; not a part checksum)"
                         } else {
                             ""
@@ -4562,11 +4594,10 @@ impl RustfsMcpServer {
                             // Some backends repeat the object's composite digest
                             // in each part's field. A suffixed digest is not a
                             // Base64 checksum of an individual part.
-                            let note = if result.checksum_type.as_deref() == Some("COMPOSITE")
-                                && checksum.value.rsplit_once('-').is_some_and(|(_, count)| {
-                                    !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit())
-                                })
-                                && result.checksums.contains(checksum)
+                            let note = if is_suffixed_composite_checksum(
+                                &checksum.value,
+                                result.checksum_type.as_deref(),
+                            ) && result.checksums.contains(checksum)
                             {
                                 " (backend repeated the object checksum; not a part checksum)"
                             } else {
@@ -6468,7 +6499,10 @@ impl RustfsMcpServer {
                     req.bucket_name
                 );
 
-                if result.uploads.is_empty() && result.common_prefixes.is_empty() {
+                if !result.is_truncated
+                    && result.uploads.is_empty()
+                    && result.common_prefixes.is_empty()
+                {
                     return format!(
                         "No in-progress multipart uploads found in bucket '{}'.",
                         req.bucket_name
@@ -6511,8 +6545,14 @@ impl RustfsMcpServer {
                 if result.is_truncated {
                     result_text.push_str("**Note:** Results are truncated. ");
                     match (
-                        result.next_key_marker.as_ref(),
-                        result.next_upload_id_marker.as_ref(),
+                        result
+                            .next_key_marker
+                            .as_deref()
+                            .filter(|marker| !marker.is_empty()),
+                        result
+                            .next_upload_id_marker
+                            .as_deref()
+                            .filter(|marker| !marker.is_empty()),
                     ) {
                         (Some(key_marker), Some(upload_id_marker)) => {
                             result_text.push_str(&format!(
@@ -6530,7 +6570,7 @@ impl RustfsMcpServer {
                             ));
                         }
                         (None, None) => result_text.push_str(
-                            "Call this tool again with a later key_marker to fetch the next page.\n",
+                            "The backend did not return a next key or upload ID marker.\n",
                         ),
                     }
                 }
@@ -23737,7 +23777,7 @@ mod tests {
             Answer::with_headers(
                 200,
                 format!(
-                    "<GetObjectAttributesOutput><ObjectSize>15</ObjectSize><Checksum><ChecksumCRC32>YWJjZA==-3</ChecksumCRC32><ChecksumType>COMPOSITE</ChecksumType></Checksum><ObjectParts>{page}</ObjectParts></GetObjectAttributesOutput>"
+                    "<GetObjectAttributesOutput><ObjectSize>15</ObjectSize><Checksum><ChecksumCRC32>YWJjZA==-3</ChecksumCRC32></Checksum><ObjectParts>{page}</ObjectParts></GetObjectAttributesOutput>"
                 ),
                 [("x-amz-version-id", "version-1")],
             )
@@ -29465,10 +29505,6 @@ mod tests {
         assert_eq!(requests[1].query("marker"), Some("reports/a.txt"));
     }
 
-    /// A truncated mixed page without `NextMarker` falls back to the
-    /// lexicographically greatest returned key or prefix — a page of
-    /// `a.txt` and `b/` must resume from `b/`, or the next page repeats
-    /// the whole `b/` subtree.
     #[tokio::test]
     async fn test_list_objects_v1_preserves_next_marker_on_empty_truncated_page() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
@@ -29522,6 +29558,142 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn test_list_objects_v1_empty_truncated_page_without_usable_marker() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|req| {
+            let page = match req.query("prefix") {
+                Some("missing") => "",
+                Some("empty") => "<NextMarker/>",
+                Some("fallback") => {
+                    "<NextMarker/><CommonPrefixes><Prefix>next/</Prefix></CommonPrefixes>"
+                }
+                other => panic!("unexpected prefix: {other:?}"),
+            };
+            Answer::ok(format!(
+                "<ListBucketResult><IsTruncated>true</IsTruncated>{page}</ListBucketResult>"
+            ))
+        });
+        let server = RustfsMcpServer::new(Config {
+            endpoint_url: Some(endpoint.endpoint().into()),
+            access_key_id: Some("key".into()),
+            secret_access_key: Some("secret".into()),
+            force_path_style: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        for (prefix, expected) in [
+            ("missing", "The backend did not return a next marker"),
+            ("empty", "The backend did not return a next marker"),
+            ("fallback", "marker=\"next/\""),
+        ] {
+            let output = server.list_objects_v1(Parameters(serde_json::from_value(
+                serde_json::json!({"bucket_name": "bucket", "prefix": prefix, "delimiter": "/"})
+            ).unwrap())).await;
+            assert!(output.contains("Results are truncated"), "{output}");
+            assert!(output.contains(expected), "{output}");
+            assert!(!output.contains("marker=\"\""), "{output}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_sibling_listing_tools_preserve_cursors_on_empty_truncated_pages() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|req| {
+            let (root, cursor) = if req.has("versions") {
+                (
+                    "ListVersionsResult",
+                    "<NextKeyMarker>resume/key</NextKeyMarker><NextVersionIdMarker>version+1</NextVersionIdMarker>",
+                )
+            } else if req.has("uploads") {
+                (
+                    "ListMultipartUploadsResult",
+                    "<NextKeyMarker>resume/key</NextKeyMarker><NextUploadIdMarker>upload+1</NextUploadIdMarker>",
+                )
+            } else {
+                assert_eq!(req.query("list-type"), Some("2"));
+                (
+                    "ListBucketResult",
+                    "<NextContinuationToken>token+/=</NextContinuationToken>",
+                )
+            };
+            let fields = match req.query("prefix") {
+                None => format!("<IsTruncated>true</IsTruncated>{cursor}"),
+                Some("missing") => "<IsTruncated>true</IsTruncated>".into(),
+                Some("terminal") => "<IsTruncated>false</IsTruncated>".into(),
+                other => panic!("unexpected prefix: {other:?}"),
+            };
+            Answer::ok(format!("<{root}>{fields}</{root}>"))
+        });
+        let server = RustfsMcpServer::new(Config {
+            endpoint_url: Some(endpoint.endpoint().into()),
+            access_key_id: Some("key".into()),
+            secret_access_key: Some("secret".into()),
+            force_path_style: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        for prefix in [None, Some("missing"), Some("terminal")] {
+            let req = serde_json::json!({"bucket_name": "bucket", "prefix": prefix});
+            let objects = server
+                .list_objects(Parameters(serde_json::from_value(req.clone()).unwrap()))
+                .await;
+            let versions = server
+                .list_object_versions(Parameters(serde_json::from_value(req.clone()).unwrap()))
+                .await;
+            let uploads = server
+                .list_multipart_uploads(Parameters(serde_json::from_value(req).unwrap()))
+                .await;
+            for (output, cursor, missing, terminal) in [
+                (
+                    objects,
+                    "continuation_token=\"token+/=\"",
+                    "next continuation token",
+                    "No objects found",
+                ),
+                (
+                    versions,
+                    "key_marker=\"resume/key\" and version_id_marker=\"version+1\"",
+                    "next key marker",
+                    "No object versions found",
+                ),
+                (
+                    uploads,
+                    "key_marker=\"resume/key\" and upload_id_marker=\"upload+1\"",
+                    "next key or upload ID marker",
+                    "No in-progress multipart uploads found",
+                ),
+            ] {
+                match prefix {
+                    None => {
+                        assert!(output.contains("Results are truncated"), "{output}");
+                        assert!(output.contains(cursor), "{output}");
+                    }
+                    Some("missing") => {
+                        assert!(output.contains("Results are truncated"), "{output}");
+                        assert!(output.contains(missing), "{output}");
+                        assert!(!output.contains("Call this tool again"), "{output}");
+                    }
+                    Some("terminal") => {
+                        assert!(output.contains(terminal), "{output}");
+                        assert!(!output.contains("Results are truncated"), "{output}");
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
+    /// A truncated mixed page without `NextMarker` falls back to the
+    /// lexicographically greatest returned key or prefix — a page of
+    /// `a.txt` and `b/` must resume from `b/`, or the next page repeats
+    /// the whole `b/` subtree.
     #[tokio::test]
     async fn test_list_objects_v1_mixed_page_without_next_marker_falls_back_to_the_greatest_entry()
     {
@@ -29871,25 +30043,75 @@ mod tests {
     async fn test_head_object_distinguishes_composite_digest_from_part_checksum() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        const PART: &str = "LnyrYxTpYUtvLaEmMGYcMDjlWSAl9lNLpYI8OzQKHLY=";
-        const COMPOSITE: &str = "OFEHGWOhdsFfbLHyp6y5OHBZf6MroT6TNTTEEqwvXd0=-2";
         const NOTE: &str = " (whole-object composite; not a part checksum)";
-
+        const CASES: [(&str, Option<&str>, &str, bool); 9] = [
+            (
+                "whole",
+                Some("COMPOSITE"),
+                "LnyrYxTpYUtvLaEmMGYcMDjlWSAl9lNLpYI8OzQKHLY=-2",
+                true,
+            ),
+            (
+                "lowercase",
+                Some("composite"),
+                "LnyrYxTpYUtvLaEmMGYcMDjlWSAl9lNLpYI8OzQKHLY=-1",
+                true,
+            ),
+            (
+                "untyped",
+                None,
+                "LnyrYxTpYUtvLaEmMGYcMDjlWSAl9lNLpYI8OzQKHLY=-10000",
+                true,
+            ),
+            (
+                "part",
+                Some("COMPOSITE"),
+                "LnyrYxTpYUtvLaEmMGYcMDjlWSAl9lNLpYI8OzQKHLY=",
+                false,
+            ),
+            (
+                "leading-zero",
+                Some("COMPOSITE"),
+                "LnyrYxTpYUtvLaEmMGYcMDjlWSAl9lNLpYI8OzQKHLY=-02",
+                false,
+            ),
+            (
+                "out-of-range",
+                Some("COMPOSITE"),
+                "LnyrYxTpYUtvLaEmMGYcMDjlWSAl9lNLpYI8OzQKHLY=-10001",
+                false,
+            ),
+            (
+                "zero",
+                Some("COMPOSITE"),
+                "LnyrYxTpYUtvLaEmMGYcMDjlWSAl9lNLpYI8OzQKHLY=-0",
+                false,
+            ),
+            (
+                "full-type",
+                Some("FULL_OBJECT"),
+                "LnyrYxTpYUtvLaEmMGYcMDjlWSAl9lNLpYI8OzQKHLY=-2",
+                false,
+            ),
+            (
+                "no-part",
+                Some("COMPOSITE"),
+                "LnyrYxTpYUtvLaEmMGYcMDjlWSAl9lNLpYI8OzQKHLY=-2",
+                false,
+            ),
+        ];
         let endpoint = FakeS3::start(|request| {
             assert_eq!(request.header("x-amz-checksum-mode"), Some("ENABLED"));
-            let checksum = if request.key == "part" {
-                PART
-            } else {
-                COMPOSITE
-            };
-            Answer::with_headers(
-                200,
-                "",
-                vec![
-                    ("x-amz-checksum-sha256", checksum),
-                    ("x-amz-checksum-type", "COMPOSITE"),
-                ],
-            )
+            let &(key, checksum_type, checksum, _) =
+                CASES.iter().find(|(key, ..)| *key == request.key).unwrap();
+            assert_eq!(
+                request.query("partNumber"),
+                (key != "no-part").then_some("2")
+            );
+            let headers = [("x-amz-checksum-sha256", checksum)]
+                .into_iter()
+                .chain(checksum_type.map(|kind| ("x-amz-checksum-type", kind)));
+            Answer::with_headers(200, "", headers)
         });
         let server = RustfsMcpServer::new(Config {
             access_key_id: Some("key".into()),
@@ -29901,11 +30123,9 @@ mod tests {
         .await
         .unwrap();
 
-        for (key, part_number, checksum, note) in [
-            ("whole", Some(2), COMPOSITE, NOTE),
-            ("part", Some(2), PART, ""),
-            ("whole", None, COMPOSITE, ""),
-        ] {
+        for (key, checksum_type, checksum, has_note) in CASES {
+            let part_number = (key != "no-part").then_some(2);
+            let note = if has_note { NOTE } else { "" };
             let output = server
                 .head_object(Parameters(
                     serde_json::from_value(serde_json::json!({
@@ -29921,14 +30141,13 @@ mod tests {
                 output.contains(&format!("• SHA256: `{checksum}`{note}\n")),
                 "{output}"
             );
-            assert!(output.contains("• Type: COMPOSITE"), "{output}");
+            match checksum_type {
+                Some(kind) => assert!(output.contains(&format!("• Type: {kind}\n")), "{output}"),
+                None => assert!(!output.contains("• Type:"), "{output}"),
+            }
         }
 
-        let requests = endpoint.requests();
-        assert_eq!(requests.len(), 3);
-        assert_eq!(requests[0].query("partNumber"), Some("2"));
-        assert_eq!(requests[1].query("partNumber"), Some("2"));
-        assert_eq!(requests[2].query("partNumber"), None);
+        assert_eq!(endpoint.requests().len(), CASES.len());
     }
 
     #[test]

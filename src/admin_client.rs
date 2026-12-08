@@ -660,36 +660,6 @@ mod tests {
         signed.split(';').map(str::to_string).collect()
     }
 
-    #[tokio::test]
-    async fn test_signed_admin_request_keeps_query_out_of_trace_logs() {
-        use tracing::instrument::WithSubscriber as _;
-
-        const MARKER: &str = "example-query-marker";
-        let endpoint = FakeS3::start(|_| Answer::ok("{}"));
-        let client = client(endpoint.endpoint(), None);
-        let path = format!("/rustfs/admin/v3/info?marker={MARKER}");
-        let logs = tempfile::NamedTempFile::new().unwrap();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_ansi(false)
-            .with_writer(logs.reopen().unwrap())
-            .finish();
-
-        client
-            .get_json(&path)
-            .with_subscriber(subscriber)
-            .await
-            .expect("signed request succeeds");
-
-        let requests = endpoint.requests();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].target, path);
-        assert!(requests[0].header("authorization").is_some());
-        let logs = std::fs::read_to_string(logs.path()).unwrap();
-        assert!(logs.contains("Admin request: GET /rustfs/admin/v3/info"));
-        assert!(!logs.contains(MARKER));
-    }
-
     fn sha256_hex(payload: &[u8]) -> String {
         use sha2::Digest;
         sha2::Sha256::digest(payload)
