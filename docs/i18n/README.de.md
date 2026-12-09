@@ -69,6 +69,8 @@ Nutzen Sie das offizielle Multi-Arch-Docker-Image (`rustfs/mcp:latest` für `lin
 
 > **Hinweis für lokale Endpunkte:** Unter macOS und Windows erreicht `host.docker.internal:9000` einen lokal auf dem Host laufenden RustFS-/MinIO-Server. Unter Linux fügen Sie `"--network", "host"` zu `args` hinzu und verwenden `http://localhost:9000`. Für direktes AWS S3 lassen Sie `AWS_ENDPOINT_URL` weg.
 
+> **Endpunktanforderungen:** Die HTTP-Beispiele gelten für gewöhnliche S3-Anfragen. Beachten Sie die [Anforderungen für HTTPS und Loopback-IP-Adressen](../../README.md) für die Admin-API, SSE-C, STS und vorsignierte URLs.
+
 ### Option 2: Installation über Cargo (`crates.io`)
 
 ```bash

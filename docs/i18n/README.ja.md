@@ -69,6 +69,8 @@
 
 > **ローカル接続のヒント：** macOS / Windows では `host.docker.internal:9000` でホスト上の RustFS / MinIO に接続できます。Linux では `args` に `"--network", "host"` を追加し、`http://localhost:9000` を指定してください。AWS S3 に直接接続する場合は `AWS_ENDPOINT_URL` を省略します。
 
+> **エンドポイントの要件：** HTTP の例は通常の S3 リクエスト用です。管理 API、SSE-C、STS、署名付き URL を使用する前に、[HTTPS とループバック IP の要件](../../README.md)を確認してください。
+
 ### 方法 2：Cargo（`crates.io`）でインストール
 
 ```bash

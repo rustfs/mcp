@@ -69,6 +69,8 @@
 
 > **로컬 엔드포인트 팁:** macOS와 Windows에서는 `host.docker.internal:9000`으로 호스트의 RustFS/MinIO에 연결할 수 있습니다. Linux에서는 `args`에 `"--network", "host"`를 추가하고 `http://localhost:9000`을 사용하세요. AWS S3에 직접 연결할 경우 `AWS_ENDPOINT_URL`을 생략하면 됩니다.
 
+> **엔드포인트 요구 사항:** HTTP 예시는 일반 S3 요청용입니다. 관리 API, SSE-C, STS 또는 사전 서명된 URL을 사용하기 전에 [HTTPS 및 루프백 IP 요구 사항](../../README.md)을 확인하세요.
+
 ### 방법 2: Cargo(`crates.io`)로 설치
 
 ```bash
