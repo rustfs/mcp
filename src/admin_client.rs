@@ -60,11 +60,83 @@ const MAX_BODY: usize = 8 * 1024 * 1024;
 
 /// The inspect archive the admin routes answer is a bounded binary
 /// stream (the server caps it well below this).
-const MAX_ARCHIVE_BODY: u64 = 17 * 1024 * 1024;
+pub(crate) const MAX_ARCHIVE_BODY: u64 = 17 * 1024 * 1024;
+/// Upper bound for streamed IAM export ZIP archives.
+pub(crate) const MAX_IAM_EXPORT_ARCHIVE_BODY: u64 = 256 * 1024 * 1024;
+/// Upper bound for streamed bucket-metadata export ZIP archives.
+pub(crate) const MAX_BUCKET_META_EXPORT_ARCHIVE_BODY: u64 = 512 * 1024 * 1024;
+/// Upper bound for streamed object ZIP downloads.
+pub(crate) const MAX_OBJECT_ZIP_ARCHIVE_BODY: u64 = 1024 * 1024 * 1024;
 /// Bound the reservation made from a response length before reading any bytes.
 const MAX_INITIAL_BODY_CAPACITY: usize = 64 * 1024;
 /// How much of a failed answer's body the error quotes.
 const ERROR_EXCERPT_CHARS: usize = 400;
+
+/// An opened admin archive HTTP response whose status and headers have already
+/// been validated, ready to stream into a staged local file.
+pub(crate) struct AdminArchiveStream {
+    body: SdkBody,
+    deadline: Instant,
+    max_bytes: u64,
+}
+
+impl AdminArchiveStream {
+    /// Stream the validated response into `writer`, enforcing the transport
+    /// deadline, byte limit, and optional ZIP magic-byte prefix.
+    pub(crate) async fn write_to(
+        self,
+        writer: &mut (impl AsyncWrite + Unpin),
+        require_zip_magic: bool,
+    ) -> Result<u64> {
+        timeout_at(self.deadline, async {
+            let mut stream = ByteStream::new(self.body);
+            let mut bytes_written = 0u64;
+            let mut header = [0u8; 4];
+            let mut header_len = 0usize;
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.context("Failed to read the admin archive")?;
+                anyhow::ensure!(
+                    chunk.len() as u64 <= self.max_bytes - bytes_written,
+                    "The admin archive exceeds {} bytes",
+                    self.max_bytes
+                );
+                if require_zip_magic && header_len < header.len() {
+                    let take = (header.len() - header_len).min(chunk.len());
+                    header[header_len..header_len + take].copy_from_slice(&chunk[..take]);
+                    header_len += take;
+                    if header_len == header.len() {
+                        anyhow::ensure!(
+                            is_zip_magic(&header),
+                            "The admin archive response is not a valid ZIP archive"
+                        );
+                    }
+                }
+                writer
+                    .write_all(&chunk)
+                    .await
+                    .context("Failed to write the admin archive")?;
+                bytes_written += chunk.len() as u64;
+            }
+            if require_zip_magic {
+                anyhow::ensure!(
+                    header_len == header.len() && is_zip_magic(&header),
+                    "The admin archive response is not a valid ZIP archive"
+                );
+            }
+            writer
+                .flush()
+                .await
+                .context("Failed to flush the admin archive")?;
+            Ok(bytes_written)
+        })
+        .await
+        .context("Timed out streaming the admin archive")?
+    }
+}
+
+fn is_zip_magic(header: &[u8; 4]) -> bool {
+    matches!(header, b"PK\x03\x04" | b"PK\x05\x06" | b"PK\x07\x08")
+}
 
 /// A SigV4-signed JSON client for the RustFS admin API.
 #[derive(Debug, Clone)]
@@ -90,8 +162,10 @@ impl AdminClient {
         let uri: http::Uri = endpoint
             .parse()
             .context("Invalid --endpoint-url for the admin API tools")?;
-        let Some(scheme @ ("http" | "https")) = uri.scheme_str() else {
-            anyhow::bail!("The admin API tools need an http:// or https:// endpoint URL");
+        let scheme = match uri.scheme_str() {
+            Some(scheme) if scheme.eq_ignore_ascii_case("http") => "http",
+            Some(scheme) if scheme.eq_ignore_ascii_case("https") => "https",
+            _ => anyhow::bail!("The admin API tools need an http:// or https:// endpoint URL"),
         };
         let authority = uri
             .authority()
@@ -156,9 +230,19 @@ impl AdminClient {
             path_and_query.starts_with('/'),
             "The admin request path must start with '/'"
         );
+        anyhow::ensure!(
+            !path_and_query.contains('#'),
+            "The admin request path cannot contain a URL fragment"
+        );
         let uri: http::Uri = format!("{}{path_and_query}", self.base_url)
             .parse()
             .context("Invalid URI for the admin request")?;
+        anyhow::ensure!(
+            !uri.path()
+                .split('/')
+                .any(|segment| matches!(segment, "." | "..")),
+            "The admin request path cannot contain dot segments ('.' or '..')"
+        );
         // Some admin requests carry short-lived credentials in their query.
         debug!("Admin request: {} {}", method, uri.path());
         let request_target = uri
@@ -315,21 +399,21 @@ impl AdminClient {
         self.request("GET", path_and_query, Vec::new()).await
     }
 
-    /// Stream a successful archive export into a staged file.
-    pub(crate) async fn stream_archive(
+    /// Open a signed archive export response and validate status, media type,
+    /// and declared content length before the caller stages a local file.
+    pub(crate) async fn open_archive_stream(
         &self,
         path_and_query: &str,
         request: Option<&Value>,
         expected_media_type: Option<&str>,
-        writer: &mut (impl AsyncWrite + Unpin),
-    ) -> Result<u64> {
-        let (method, payload, max_bytes) = match request {
+        max_bytes: u64,
+    ) -> Result<AdminArchiveStream> {
+        let (method, payload) = match request {
             Some(body) => (
                 "POST",
                 serde_json::to_vec(body).context("Failed to encode the admin request body")?,
-                MAX_ARCHIVE_BODY,
             ),
-            None => ("GET", Vec::new(), u64::MAX),
+            None => ("GET", Vec::new()),
         };
         let deadline = Instant::now() + REQUEST_TIMEOUT;
         let (parts, body) = self
@@ -363,29 +447,11 @@ impl AdminClient {
             body.content_length().unwrap_or_default() <= max_bytes,
             "The admin archive exceeds {max_bytes} bytes"
         );
-        timeout_at(deadline, async {
-            let mut stream = ByteStream::new(body);
-            let mut bytes_written = 0;
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.context("Failed to read the admin archive")?;
-                anyhow::ensure!(
-                    chunk.len() as u64 <= max_bytes - bytes_written,
-                    "The admin archive exceeds {max_bytes} bytes"
-                );
-                writer
-                    .write_all(&chunk)
-                    .await
-                    .context("Failed to write the admin archive")?;
-                bytes_written += chunk.len() as u64;
-            }
-            writer
-                .flush()
-                .await
-                .context("Failed to flush the admin archive")?;
-            Ok(bytes_written)
+        Ok(AdminArchiveStream {
+            body,
+            deadline,
+            max_bytes,
         })
-        .await
-        .context("Timed out streaming the admin archive")?
     }
 
     /// Upload archive bytes and parse the JSON import response.
@@ -1405,5 +1471,79 @@ mod tests {
         ] {
             assert!(!is_lowercase_sha256(invalid), "{invalid}");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_client_rejects_dot_segments_and_fragments() {
+        let endpoint = FakeS3::start(|_| Answer::ok("{}"));
+        let client = client(endpoint.endpoint(), None);
+
+        for bad_path in [
+            "/rustfs/admin/v3/heal/prod-data/..",
+            "/rustfs/admin/v3/target/../info",
+            "/rustfs/admin/v3/kms/keys/.",
+            "/rustfs/admin/v3/info#fragment",
+        ] {
+            let err = client
+                .get_json(bad_path)
+                .await
+                .expect_err("traversal or fragment path must be rejected")
+                .to_string();
+            assert!(
+                err.contains("dot segments") || err.contains("fragment"),
+                "{bad_path}: {err}"
+            );
+        }
+        assert!(
+            endpoint.requests().is_empty(),
+            "rejected paths must never leave the process"
+        );
+    }
+
+    #[test]
+    fn test_admin_client_accepts_uppercase_schemes() {
+        let base = Config {
+            access_key_id: Some("key".to_string()),
+            secret_access_key: Some("secret".to_string()),
+            ..Config::default()
+        };
+        for endpoint in ["HTTPS://rustfs.example.com", "HTTP://127.0.0.1:9000"] {
+            let config = Config {
+                endpoint_url: Some(endpoint.to_string()),
+                ..base.clone()
+            };
+            assert!(AdminClient::new(&config).is_ok(), "{endpoint}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_open_archive_stream_enforces_max_bytes_and_zip_magic() {
+        let html_endpoint = FakeS3::start(|_| Answer::ok("<html>not a zip</html>"));
+        let client = client(html_endpoint.endpoint(), None);
+        let stream = client
+            .open_archive_stream("/rustfs/admin/v3/export-iam", None, None, 1024)
+            .await
+            .unwrap();
+        let mut sink = Vec::new();
+        let err = stream
+            .write_to(&mut sink, true)
+            .await
+            .expect_err("non-ZIP body must be refused")
+            .to_string();
+        assert!(err.contains("not a valid ZIP archive"), "{err}");
+
+        let large_endpoint = FakeS3::start(|_| {
+            let mut body = vec![0u8; 32];
+            body[..4].copy_from_slice(b"PK\x03\x04");
+            Answer::binary(body)
+        });
+        let client = super::tests::client(large_endpoint.endpoint(), None);
+        let err = client
+            .open_archive_stream("/rustfs/admin/v3/export-iam", None, None, 16)
+            .await
+            .err()
+            .expect("oversized archive must be refused")
+            .to_string();
+        assert!(err.contains("exceeds 16 bytes"), "{err}");
     }
 }

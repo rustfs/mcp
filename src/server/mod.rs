@@ -7126,29 +7126,55 @@ impl RustfsMcpServer {
         admin.delete_json_with_body(path, body).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn save_admin_archive(
         &self,
         path: &str,
         file_path: &str,
         request: Option<&serde_json::Value>,
         expected_media_type: Option<&str>,
+        max_bytes: u64,
+        require_zip_magic: bool,
+        allow_symlink: bool,
     ) -> anyhow::Result<(String, u64)> {
         let admin = self.admin()?;
+        let stream = admin
+            .open_archive_stream(path, request, expected_media_type, max_bytes)
+            .await?;
+
         let destination = std::path::PathBuf::from(file_path);
-        let (staged, destination, _) =
-            tokio::task::spawn_blocking(move || crate::s3_client::stage_download(&destination))
-                .await
-                .context("Archive staging task failed")??;
+        let (staged, destination, _) = tokio::task::spawn_blocking(move || {
+            if allow_symlink {
+                crate::s3_client::stage_download(&destination)
+            } else {
+                crate::s3_client::stage_download_no_symlink(&destination)
+            }
+        })
+        .await
+        .context("Archive staging task failed")??;
 
         // The tempfile starts owner-only on Unix. Keep its permissions
         // when replacing a destination that other users could read.
         let (file, staged_path) = staged.into_parts();
         let mut file =
             tokio::io::BufWriter::with_capacity(64 * 1024, tokio::fs::File::from_std(file));
-        let size = admin
-            .stream_archive(path, request, expected_media_type, &mut file)
-            .await?;
-        drop(file.into_inner());
+        let write_result: anyhow::Result<u64> = async {
+            let size = stream.write_to(&mut file, require_zip_magic).await?;
+            let file = file.into_inner();
+            file.sync_data()
+                .await
+                .context("Failed to sync the admin archive to disk")?;
+            drop(file);
+            Ok(size)
+        }
+        .await;
+        let size = match write_result {
+            Ok(size) => size,
+            Err(error) => {
+                crate::s3_client::remove_staged_path(staged_path).await;
+                return Err(error);
+            }
+        };
         let absolute = destination.to_string_lossy().into_owned();
         tokio::task::spawn_blocking(move || {
             staged_path
@@ -7249,6 +7275,96 @@ impl RustfsMcpServer {
         format!("❌ **{label}**\n\n**Error:** {:#}\n", e)
     }
 
+    /// Detect HTTP 200 admin JSON responses that carry `"success": false`.
+    fn admin_reported_failure(value: &serde_json::Value) -> Option<anyhow::Error> {
+        if value.get("success").and_then(serde_json::Value::as_bool) != Some(false) {
+            return None;
+        }
+        let message = value
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                value
+                    .get("errorDetail")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                value
+                    .get("initialSyncErrorMessage")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                value
+                    .get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("The backend reported success=false without a message.");
+        Some(anyhow::anyhow!("{message}"))
+    }
+
+    /// Under `--allowed-buckets`, ensure any `s3://` (or `s3a://` / `s3n://`)
+    /// Iceberg table/view location targets an allowlisted bucket.
+    fn ensure_iceberg_location_allowed(&self, field: &str, location: &str) -> Result<(), String> {
+        let Some(allowed) = self.guard.allowed_buckets() else {
+            return Ok(());
+        };
+        let trimmed = location.trim();
+        let rest = ["s3://", "s3a://", "s3n://"]
+            .into_iter()
+            .find_map(|prefix| {
+                trimmed
+                    .get(..prefix.len())
+                    .filter(|head| head.eq_ignore_ascii_case(prefix))
+                    .map(|_| &trimmed[prefix.len()..])
+            });
+        let Some(rest) = rest else {
+            return Ok(());
+        };
+        let bucket = rest.split('/').next().unwrap_or_default();
+        if bucket.is_empty() || !self.guard.is_bucket_allowed(bucket) {
+            return Err(format!(
+                "❌ **Disallowed bucket in `{field}`**\n\n\
+                 The bucket '{bucket}' referenced by `{field}` is not allowed on this server \
+                 (--allowed-buckets): only {} may be touched.",
+                allowed.join(", ")
+            ));
+        }
+        Ok(())
+    }
+
+    /// Check Iceberg JSON that can contain location strings inside properties,
+    /// snapshots, and statistics as well as top-level fields.
+    fn ensure_iceberg_json_locations_allowed(
+        &self,
+        field: &str,
+        value: &serde_json::Value,
+    ) -> Result<(), String> {
+        if self.guard.allowed_buckets().is_none() {
+            return Ok(());
+        }
+        match value {
+            serde_json::Value::String(location) => {
+                self.ensure_iceberg_location_allowed(field, location)?;
+            }
+            serde_json::Value::Array(values) => {
+                for value in values {
+                    self.ensure_iceberg_json_locations_allowed(field, value)?;
+                }
+            }
+            serde_json::Value::Object(values) => {
+                for value in values.values() {
+                    self.ensure_iceberg_json_locations_allowed(field, value)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Render one admin read whose answer is plain text (the config
     /// routes): the curated fields, then the directive lines the backend
     /// answered, cut at [`MAX_ADMIN_RAW_JSON_BYTES`] with a notice — the
@@ -7317,14 +7433,18 @@ impl RustfsMcpServer {
     }
 
     /// Any identifier an admin route carries as one path segment (a tier
-    /// name, a target type, a target instance name): non-empty, no path
-    /// separator, no query or fragment introducer.
+    /// name, a target type, a target instance name): non-empty, no dot-segment,
+    /// no path separator, no query or fragment introducer, no control chars.
     fn admin_path_segment(value: &str, label: &str) -> Result<String, String> {
         let value = value.trim();
-        if value.is_empty() || value.contains('/') || value.contains('?') || value.contains('#') {
+        if value.is_empty()
+            || matches!(value, "." | "..")
+            || value.contains(['/', '\\', '?', '#'])
+            || value.chars().any(char::is_control)
+        {
             return Err(format!(
                 "❌ **Invalid {label} '{value}'**\n\n\
-                 It must be one non-empty path segment without '/', '?' or '#'."
+                 It must be one non-empty path segment without '.', '..', '/', '\\', '?', '#', or control characters."
             ));
         }
         Ok(urlencoding::encode(value).into_owned())
@@ -7356,10 +7476,15 @@ impl RustfsMcpServer {
     /// 256 bytes, so the tool trims first and sends the same name it checked.
     fn admin_group_segment(group: &str) -> Result<String, String> {
         let trimmed = group.trim();
-        if trimmed.is_empty() || trimmed.len() > 256 || trimmed.contains(['/', '\\', '\0']) {
+        if trimmed.is_empty()
+            || trimmed.len() > 256
+            || matches!(trimmed, "." | "..")
+            || trimmed.contains(['/', '\\', '\0'])
+            || trimmed.chars().any(char::is_control)
+        {
             return Err(format!(
                 "❌ **Invalid group name '{group}'**\n\n\
-                 A group name is 1-256 characters and carries no slash or backslash."
+                 A group name is 1-256 characters and cannot be '.', '..', or carry slashes or control characters."
             ));
         }
         // Encoding keeps the name one path segment whatever it carries.
@@ -8524,7 +8649,8 @@ impl RustfsMcpServer {
         text.push_str(
             "\n⚠️ **Note:** The credentials are shown only here - store them now. They carry \
              the target user's permissions (narrowed by the session policy when one was \
-             given) and can be passed to another rustfs-mcp instance with `--session-token`.",
+             given) and can be passed to another rustfs-mcp instance with `--access-key-id` \
+             and `--secret-access-key` (plus `--session-token` if a session token was returned).",
         );
         text
     }
@@ -9212,7 +9338,15 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminExportIamRequest>,
     ) -> String {
         let (absolute, size) = match self
-            .save_admin_archive("/rustfs/admin/v3/export-iam", &req.file_path, None, None)
+            .save_admin_archive(
+                "/rustfs/admin/v3/export-iam",
+                &req.file_path,
+                None,
+                None,
+                crate::admin_client::MAX_IAM_EXPORT_ARCHIVE_BODY,
+                true,
+                false,
+            )
             .await
         {
             Ok(saved) => saved,
@@ -9871,7 +10005,7 @@ impl RustfsMcpServer {
 
     #[tool(
         description = "Admin: submit a batch job definition (MinIO-compatible POST /v3/start-job). RustFS currently ships no batch-job execution backend: a well-formed definition is answered with a deliberate not-implemented error, an unknown job type with invalid-request. Needs --enable-admin and admin-grade credentials",
-        annotations(destructive_hint = false)
+        annotations(destructive_hint = true, idempotent_hint = false)
     )]
     pub async fn admin_start_batch_job(
         &self,
@@ -10520,6 +10654,9 @@ impl RustfsMcpServer {
                 &req.file_path,
                 Some(&body),
                 None,
+                crate::admin_client::MAX_ARCHIVE_BODY,
+                false,
+                true,
             )
             .await
         {
@@ -11112,6 +11249,17 @@ impl RustfsMcpServer {
         let bucket = Self::admin_bucket_segment(bucket)?;
         let mut route = format!("/rustfs/admin/v3/heal/{bucket}");
         if let Some(prefix) = prefix.filter(|prefix| !prefix.is_empty()) {
+            if matches!(prefix.trim(), "." | "..")
+                || prefix
+                    .split(['/', '\\'])
+                    .any(|segment| matches!(segment, "." | ".."))
+                || prefix.chars().any(char::is_control)
+            {
+                return Err(format!(
+                    "❌ **Invalid heal prefix '{prefix}'**\n\n\
+                     A heal prefix cannot contain '.' or '..' traversal segments or control characters."
+                ));
+            }
             // The wildcard route hands the rest of the path to the backend,
             // which decodes it once: encoding keeps a slashy prefix one
             // segment and lets `?` or `#` travel inside it.
@@ -11399,7 +11547,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: list the legacy (unverified-generation) MRF responsibilities this node still holds, with their checkpoints and acceptance state. Refresh/recheck/risk-accept actions on individual responsibilities are not exposed here. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: list the legacy (unverified-generation) MRF responsibilities this node still holds, with their checkpoints and acceptance state. For cluster-wide MRF responsibility actions use admin_heal_mrf_cluster_responsibility_action. Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
     )]
     pub async fn admin_heal_mrf_responsibilities(
@@ -11535,19 +11683,16 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminHealMrfClusterResponsibilityDetailRequest>,
     ) -> String {
         let node_id = req.node_id.trim();
-        if node_id.is_empty() {
-            return "❌ **Missing node ID**\n\nPass the nodeId reported by admin_heal_mrf_cluster_responsibilities."
-                .to_string();
-        }
+        let encoded_node_id = match Self::admin_path_segment(node_id, "node ID") {
+            Ok(encoded) => encoded,
+            Err(refusal) => return refusal,
+        };
         let id = req.id.trim();
         if !crate::admin_client::is_uuid_string(id) {
             return format!("❌ **Invalid responsibility ID '{id}'**\n\nPass a non-nil UUID.");
         }
-        let path = format!(
-            "/rustfs/admin/v4/heal/mrf/cluster/responsibilities/{}/{}",
-            urlencoding::encode(node_id),
-            id
-        );
+        let path =
+            format!("/rustfs/admin/v4/heal/mrf/cluster/responsibilities/{encoded_node_id}/{id}");
         let value = match self.admin_get(&path).await {
             Ok(v) => v,
             Err(e) => {
@@ -11959,13 +12104,12 @@ impl RustfsMcpServer {
         // backend - there is no all-pools branch - so an omitted or empty
         // selector serves the pools listing instead of an empty query that
         // could only fail.
-        let pool = req.pool.as_deref().map(str::trim).filter(|p| !p.is_empty());
-        if pool.is_none() {
+        let Some(pool) = req.pool.as_deref().map(str::trim).filter(|p| !p.is_empty()) else {
             return self.admin_pools_list().await;
-        }
+        };
         let mut path = "/rustfs/admin/v3/pools/status".to_string();
         let mut query = Vec::new();
-        query.push(format!("pool={}", urlencoding::encode(pool.unwrap())));
+        query.push(format!("pool={}", urlencoding::encode(pool)));
         if req.by_id {
             query.push("by-id=true".to_string());
         }
@@ -11976,10 +12120,7 @@ impl RustfsMcpServer {
             Err(e) => return Self::admin_error("Failed to read the pool status", e),
         };
         let fields = vec![
-            (
-                "Pool requested",
-                req.pool.clone().unwrap_or_else(|| "all".to_string()),
-            ),
+            ("Pool requested", pool.to_string()),
             (
                 "Id",
                 value
@@ -12504,6 +12645,12 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminExportBucketMetadataRequest>,
     ) -> String {
+        if let Some(reason) = self
+            .guard
+            .unscoped_bucket_refusal("admin_export_bucket_metadata", req.bucket_name.is_some())
+        {
+            return format!("❌ **Bucket scope required**\n\n{reason}");
+        }
         let mut query = Vec::new();
         let scope = match &req.bucket_name {
             Some(bucket) => {
@@ -12526,7 +12673,15 @@ impl RustfsMcpServer {
             path.push_str(&query.join("&"));
         }
         let (absolute, size) = match self
-            .save_admin_archive(&path, &req.file_path, None, None)
+            .save_admin_archive(
+                &path,
+                &req.file_path,
+                None,
+                None,
+                crate::admin_client::MAX_BUCKET_META_EXPORT_ARCHIVE_BODY,
+                true,
+                true,
+            )
             .await
         {
             Ok(saved) => saved,
@@ -13422,7 +13577,7 @@ impl RustfsMcpServer {
             .trim_end_matches('"');
         if !crate::admin_client::is_uuid_string(raw_revision) {
             return format!(
-                "❌ **Invalid expected_revision '{}'\n\n\
+                "❌ **Invalid expected_revision '{}'**\n\n\
                  Read the current `revision` UUID with admin_get_hourly_lifecycle and pass it as `expected_revision`.",
                 req.expected_revision
             );
@@ -16059,6 +16214,12 @@ impl RustfsMcpServer {
                  Pass the operation ID (a UUID) a dry-run or execute answer reported."
                 .to_string();
         }
+        if !crate::admin_client::is_uuid_string(operation_id) {
+            return format!(
+                "❌ **Invalid operation ID '{operation_id}'**\n\n\
+                 Pass a non-nil UUID reported by a dry-run or supplied to execute."
+            );
+        }
         let path = format!(
             "/rustfs/admin/v3/site-replication/repair/status?operation-id={}",
             urlencoding::encode(operation_id)
@@ -16247,6 +16408,12 @@ impl RustfsMcpServer {
                 return "❌ **Execute needs an operation ID**. Supply a UUID you can use to look up the repair if the request times out."
                     .to_string();
             };
+            if !crate::admin_client::is_uuid_string(operation_id) {
+                return format!(
+                    "❌ **Invalid operation ID '{operation_id}'**\n\n\
+                     Supply a non-nil UUID you can use to look up the repair if the request times out."
+                );
+            }
             body["preflightToken"] = serde_json::Value::String(token.to_string());
             body["operationId"] = serde_json::Value::String(operation_id.to_string());
         }
@@ -16333,6 +16500,9 @@ impl RustfsMcpServer {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to add sites to site replication", e),
         };
+        if let Some(reason) = Self::admin_reported_failure(&value) {
+            return Self::admin_error("Failed to add sites to site replication", reason);
+        }
         let mut fields = vec![
             ("Sites submitted", req.sites.len().to_string()),
             (
@@ -16463,6 +16633,9 @@ impl RustfsMcpServer {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to edit site replication peer", e),
         };
+        if let Some(reason) = Self::admin_reported_failure(&value) {
+            return Self::admin_error("Failed to edit site replication peer", reason);
+        }
         let fields = vec![
             (
                 "Success",
@@ -16822,6 +16995,12 @@ impl RustfsMcpServer {
                 );
             }
         };
+        if let Some(reason) = Self::admin_reported_failure(&value) {
+            return Self::admin_error(
+                "Failed to rotate the site replication service account",
+                reason,
+            );
+        }
         let fields = vec![
             (
                 "Success",
@@ -17556,10 +17735,20 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminKmsGetKeyRequest>,
     ) -> String {
-        let mut path = format!(
-            "/rustfs/admin/v3/kms/keys/{}",
-            urlencoding::encode(&req.key_id)
-        );
+        let key_id = req.key_id.trim();
+        if key_id.is_empty()
+            || key_id
+                .split(['/', '\\'])
+                .any(|segment| matches!(segment, "." | ".."))
+            || key_id.chars().any(char::is_control)
+        {
+            return format!(
+                "❌ **Invalid KMS key ID '{}'**\n\n\
+                 Provide a non-empty KMS key ID without '.' or '..' path segments or control characters.",
+                req.key_id
+            );
+        }
+        let mut path = format!("/rustfs/admin/v3/kms/keys/{}", urlencoding::encode(key_id));
         if req.include_impact.unwrap_or(false) {
             path.push_str("?impact=true");
         }
@@ -17781,6 +17970,12 @@ impl RustfsMcpServer {
                 );
             }
         };
+        if let Some(reason) = Self::admin_reported_failure(&value) {
+            return Self::admin_error(
+                &format!("Failed to delete the KMS key '{}'", req.key_id),
+                reason,
+            );
+        }
         let fields = vec![
             (
                 "Key ID",
@@ -20255,7 +20450,15 @@ impl RustfsMcpServer {
             urlencoding::encode(token)
         );
         let (destination, size) = match self
-            .save_admin_archive(&path, &req.file_path, None, Some("application/zip"))
+            .save_admin_archive(
+                &path,
+                &req.file_path,
+                None,
+                Some("application/zip"),
+                crate::admin_client::MAX_OBJECT_ZIP_ARCHIVE_BODY,
+                true,
+                true,
+            )
             .await
         {
             Ok(saved) => saved,
@@ -20827,6 +21030,9 @@ impl RustfsMcpServer {
         body.insert("name".to_string(), serde_json::json!(req.name));
         body.insert("schema".to_string(), req.schema);
         if let Some(location) = req.location {
+            if let Err(refusal) = self.ensure_iceberg_location_allowed("location", &location) {
+                return refusal;
+            }
             body.insert("location".to_string(), serde_json::json!(location));
         }
         if let Some(partition_spec) = req.partition_spec {
@@ -20839,6 +21045,11 @@ impl RustfsMcpServer {
             body.insert("stage-create".to_string(), serde_json::json!(stage_create));
         }
         if let Some(properties) = req.properties {
+            for location in properties.values() {
+                if let Err(refusal) = self.ensure_iceberg_location_allowed("properties", location) {
+                    return refusal;
+                }
+            }
             body.insert("properties".to_string(), serde_json::json!(properties));
         }
         let path = format!("/iceberg/v1/{warehouse}/namespaces/{namespace}/tables");
@@ -20953,6 +21164,11 @@ impl RustfsMcpServer {
         };
         let mut body = serde_json::Map::new();
         if let Some(new_metadata_location) = req.new_metadata_location {
+            if let Err(refusal) = self
+                .ensure_iceberg_location_allowed("new_metadata_location", &new_metadata_location)
+            {
+                return refusal;
+            }
             if req
                 .requirements
                 .as_ref()
@@ -20972,10 +21188,11 @@ impl RustfsMcpServer {
                 "requirements".to_string(),
                 serde_json::Value::Array(req.requirements.unwrap_or_default()),
             );
-            body.insert(
-                "updates".to_string(),
-                serde_json::Value::Array(req.updates.unwrap_or_default()),
-            );
+            let updates = serde_json::Value::Array(req.updates.unwrap_or_default());
+            if let Err(refusal) = self.ensure_iceberg_json_locations_allowed("updates", &updates) {
+                return refusal;
+            }
+            body.insert("updates".to_string(), updates);
         }
         if let Some(commit_id) = req.commit_id {
             body.insert("commit-id".to_string(), serde_json::json!(commit_id));
@@ -21194,6 +21411,11 @@ impl RustfsMcpServer {
             return "❌ **Invalid metadata_location ''**\n\nmetadata_location must not be empty."
                 .to_string();
         }
+        if let Err(refusal) =
+            self.ensure_iceberg_location_allowed("metadata_location", &req.metadata_location)
+        {
+            return refusal;
+        }
         let mut body = serde_json::Map::new();
         body.insert("name".to_string(), serde_json::json!(req.name));
         body.insert(
@@ -21306,9 +21528,17 @@ impl RustfsMcpServer {
         body.insert("schema".to_string(), req.schema);
         body.insert("view-version".to_string(), req.view_version);
         if let Some(location) = req.location {
+            if let Err(refusal) = self.ensure_iceberg_location_allowed("location", &location) {
+                return refusal;
+            }
             body.insert("location".to_string(), serde_json::json!(location));
         }
         if let Some(properties) = req.properties {
+            for location in properties.values() {
+                if let Err(refusal) = self.ensure_iceberg_location_allowed("properties", location) {
+                    return refusal;
+                }
+            }
             body.insert("properties".to_string(), serde_json::json!(properties));
         }
         let path = format!("/iceberg/v1/{warehouse}/namespaces/{namespace}/views");
@@ -21891,6 +22121,9 @@ impl RustfsMcpServer {
                 return Self::admin_error(&format!("{error_label} '{key_id}'"), e);
             }
         };
+        if let Some(reason) = Self::admin_reported_failure(&value) {
+            return Self::admin_error(&format!("{error_label} '{key_id}'"), reason);
+        }
         let mut fields = vec![
             (
                 "Key ID",
@@ -22237,14 +22470,77 @@ fn build_vault_auth_method(req: &AdminKmsConfigureRequest) -> Result<serde_json:
     }
 }
 
+fn reject_unsupported_kms_fields(
+    backend_label: &str,
+    fields: &[(&str, bool)],
+) -> Result<(), String> {
+    let unexpected: Vec<&str> = fields
+        .iter()
+        .filter_map(|(name, present)| present.then_some(*name))
+        .collect();
+    if unexpected.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "fields not supported by the {backend_label} KMS backend: {}",
+        unexpected.join(", ")
+    ))
+}
+
 /// Build the strict tagged JSON body matching RustFS's `ConfigureKmsRequest`
 /// (`#[serde(tag = "backend_type")]` with `#[serde(deny_unknown_fields)]` on
 /// every backend variant).
 fn build_kms_configure_body(req: &AdminKmsConfigureRequest) -> Result<serde_json::Value, String> {
     let mut map = serde_json::Map::new();
     let backend = kms_canonical(&req.backend_type);
+    let has_local_fields = [
+        ("key_dir", req.key_dir.is_some()),
+        ("master_key", req.master_key.is_some()),
+        ("file_permissions", req.file_permissions.is_some()),
+    ];
+    let has_vault_common_fields = [
+        ("address", req.address.is_some()),
+        ("auth_method_type", req.auth_method_type.is_some()),
+        ("vault_token", req.vault_token.is_some()),
+        ("vault_role_id", req.vault_role_id.is_some()),
+        ("vault_secret_id", req.vault_secret_id.is_some()),
+        ("vault_secret_id_file", req.vault_secret_id_file.is_some()),
+        ("vault_auth_mount", req.vault_auth_mount.is_some()),
+        ("vault_kubernetes_role", req.vault_kubernetes_role.is_some()),
+        (
+            "vault_kubernetes_jwt_path",
+            req.vault_kubernetes_jwt_path.is_some(),
+        ),
+        ("vault_token_file_path", req.vault_token_file_path.is_some()),
+        (
+            "vault_token_poll_interval_secs",
+            req.vault_token_poll_interval_secs.is_some(),
+        ),
+        (
+            "vault_refresh_safety_window_secs",
+            req.vault_refresh_safety_window_secs.is_some(),
+        ),
+        ("namespace", req.namespace.is_some()),
+        ("mount_path", req.mount_path.is_some()),
+        ("skip_tls_verify", req.skip_tls_verify.is_some()),
+        ("ca_cert_path", req.ca_cert_path.is_some()),
+        ("client_cert_path", req.client_cert_path.is_some()),
+        ("client_key_path", req.client_key_path.is_some()),
+    ];
+    let has_vault_kv2_only = [
+        ("kv_mount", req.kv_mount.is_some()),
+        ("key_path_prefix", req.key_path_prefix.is_some()),
+    ];
+    let has_aws_fields = [
+        ("region", req.region.is_some()),
+        ("endpoint_url", req.endpoint_url.is_some()),
+    ];
+
     match backend.as_str() {
         "local" => {
+            reject_unsupported_kms_fields("Local", &has_vault_common_fields)?;
+            reject_unsupported_kms_fields("Local", &has_vault_kv2_only)?;
+            reject_unsupported_kms_fields("Local", &has_aws_fields)?;
             let key_dir = req
                 .key_dir
                 .as_deref()
@@ -22273,6 +22569,8 @@ fn build_kms_configure_body(req: &AdminKmsConfigureRequest) -> Result<serde_json
             }
         }
         "vaultkv2" | "vault" => {
+            reject_unsupported_kms_fields("VaultKV2", &has_local_fields)?;
+            reject_unsupported_kms_fields("VaultKV2", &has_aws_fields)?;
             let address = req
                 .address
                 .as_deref()
@@ -22313,6 +22611,9 @@ fn build_kms_configure_body(req: &AdminKmsConfigureRequest) -> Result<serde_json
             insert_vault_tls_fields(&mut map, req);
         }
         "vaulttransit" => {
+            reject_unsupported_kms_fields("VaultTransit", &has_local_fields)?;
+            reject_unsupported_kms_fields("VaultTransit", &has_vault_kv2_only)?;
+            reject_unsupported_kms_fields("VaultTransit", &has_aws_fields)?;
             let address = req
                 .address
                 .as_deref()
@@ -22343,6 +22644,9 @@ fn build_kms_configure_body(req: &AdminKmsConfigureRequest) -> Result<serde_json
             insert_vault_tls_fields(&mut map, req);
         }
         "aws" | "awskms" => {
+            reject_unsupported_kms_fields("AWS", &has_local_fields)?;
+            reject_unsupported_kms_fields("AWS", &has_vault_common_fields)?;
+            reject_unsupported_kms_fields("AWS", &has_vault_kv2_only)?;
             let region = req
                 .region
                 .as_deref()
@@ -33692,5 +33996,287 @@ mod tests {
             .await;
         assert!(presign_out.contains("~30 second(s)"), "{presign_out}");
         assert!(presign_out.contains("curl -o 'download'"), "{presign_out}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_path_builders_reject_dot_segment_traversal() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|_| Answer::ok("{}"));
+        let server = admin_server(&endpoint).await;
+
+        assert!(RustfsMcpServer::admin_path_segment("..", "target type").is_err());
+        assert!(RustfsMcpServer::admin_path_segment(".", "target name").is_err());
+        assert!(RustfsMcpServer::admin_group_segment("..").is_err());
+        assert!(RustfsMcpServer::admin_group_segment(".").is_err());
+
+        let heal_out = server
+            .admin_heal(Parameters(AdminHealRequest {
+                bucket_name: Some("prod-data".into()),
+                prefix: Some("..".into()),
+                dry_run: true,
+                recursive: false,
+                remove: false,
+                recreate: false,
+                scan_mode: None,
+                update_parity: false,
+                force_start: false,
+                pool: None,
+                set: None,
+            }))
+            .await;
+        assert!(heal_out.contains("Invalid heal prefix"), "{heal_out}");
+
+        let mrf_out = server
+            .admin_heal_mrf_cluster_responsibility_detail(Parameters(
+                AdminHealMrfClusterResponsibilityDetailRequest {
+                    node_id: "..".into(),
+                    id: "11111111-1111-1111-1111-111111111111".into(),
+                },
+            ))
+            .await;
+        assert!(mrf_out.contains("Invalid node ID"), "{mrf_out}");
+
+        for bad_key_id in ["", ".", "..", "keys/./name", r"keys\..\name"] {
+            let kms_out = server
+                .admin_get_kms_key(Parameters(AdminKmsGetKeyRequest {
+                    key_id: bad_key_id.into(),
+                    include_impact: None,
+                }))
+                .await;
+            assert!(
+                kms_out.contains("Invalid KMS key ID"),
+                "{bad_key_id}: {kms_out}"
+            );
+        }
+
+        assert!(endpoint.requests().is_empty());
+        for prefix in ["logs/./2026", r"logs\..\2026"] {
+            assert!(RustfsMcpServer::admin_heal_route(Some("prod-data"), Some(prefix)).is_err());
+        }
+
+        let key_id = "arn:aws:kms:us-east-1:111122223333:key/12345678-1234-1234-1234-123456789abc";
+        let output = server
+            .admin_get_kms_key(Parameters(AdminKmsGetKeyRequest {
+                key_id: key_id.into(),
+                include_impact: Some(true),
+            }))
+            .await;
+        assert!(output.contains("KMS key retrieved!"), "{output}");
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].target,
+            format!(
+                "/rustfs/admin/v3/kms/keys/{}?impact=true",
+                urlencoding::encode(key_id)
+            )
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_write_handlers_report_http_200_success_false_as_error() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|_| {
+            Answer::ok(r#"{"success":false,"message":"backend refused write","status":"failed"}"#)
+        });
+        let server = admin_server(&endpoint).await;
+
+        let enable = server
+            .admin_kms_enable_key(Parameters(AdminKmsKeyIdRequest {
+                key_id: "key-1".into(),
+            }))
+            .await;
+        assert!(enable.starts_with('❌'), "{enable}");
+        assert!(enable.contains("backend refused write"), "{enable}");
+
+        let delete = server
+            .admin_kms_delete_key(Parameters(AdminKmsDeleteKeyRequest {
+                key_id: "key-1".into(),
+                pending_window_in_days: None,
+                force_immediate: None,
+                confirm_key_id: None,
+            }))
+            .await;
+        assert!(delete.starts_with('❌'), "{delete}");
+        assert!(delete.contains("backend refused write"), "{delete}");
+
+        let rotate = server.admin_site_replication_rotate_service_account().await;
+        assert!(rotate.starts_with('❌'), "{rotate}");
+        assert!(rotate.contains("backend refused write"), "{rotate}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_archive_exports_validate_zip_defer_staging_and_block_iam_symlinks() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        // 1. On HTTP 403, no local parent directory should be created.
+        let denied = FakeS3::start(|_| Answer::error(403, "AccessDenied", "forbidden"));
+        let server = admin_server(&denied).await;
+        let dir = tempfile::tempdir().unwrap();
+        let nested_dir = dir.path().join("should-not-exist");
+        let output = server
+            .admin_export_iam(Parameters(AdminExportIamRequest {
+                file_path: nested_dir.join("iam.zip").display().to_string(),
+            }))
+            .await;
+        assert!(output.starts_with('❌'), "{output}");
+        assert!(
+            !nested_dir.exists(),
+            "parent directory must not be created when the HTTP request fails"
+        );
+
+        // 2. Non-ZIP 200 OK body must not overwrite an existing local archive.
+        let html = FakeS3::start(|_| Answer::ok("<html>console</html>"));
+        let server = admin_server(&html).await;
+        let existing = dir.path().join("existing.zip");
+        tokio::fs::write(&existing, b"keep-me").await.unwrap();
+        let output = server
+            .admin_export_iam(Parameters(AdminExportIamRequest {
+                file_path: existing.display().to_string(),
+            }))
+            .await;
+        assert!(output.contains("not a valid ZIP archive"), "{output}");
+        assert_eq!(tokio::fs::read(&existing).await.unwrap(), b"keep-me");
+
+        // 3. On Unix, admin_export_iam refuses to follow a symlink target.
+        #[cfg(unix)]
+        {
+            let mut zip = vec![0u8; 32];
+            zip[..4].copy_from_slice(b"PK\x03\x04");
+            let good_zip = FakeS3::start(move |_| Answer::binary(zip.clone()));
+            let server = admin_server(&good_zip).await;
+            let real_target = dir.path().join("victim.txt");
+            tokio::fs::write(&real_target, b"untouched").await.unwrap();
+            let link = dir.path().join("iam-link.zip");
+            std::os::unix::fs::symlink(&real_target, &link).unwrap();
+            let output = server
+                .admin_export_iam(Parameters(AdminExportIamRequest {
+                    file_path: link.display().to_string(),
+                }))
+                .await;
+            assert!(output.contains("symbolic link"), "{output}");
+            assert_eq!(tokio::fs::read(&real_target).await.unwrap(), b"untouched");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_allowlist_enforced_in_export_bucket_metadata_and_iceberg_s3_locations() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|_| Answer::ok("{}"));
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("test_key".into()),
+            secret_access_key: Some("test_secret".into()),
+            endpoint_url: Some(endpoint.endpoint().into()),
+            force_path_style: true,
+            enable_admin: true,
+            allowed_buckets: vec!["lakehouse".into()],
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+
+        let export_out = server
+            .admin_export_bucket_metadata(Parameters(AdminExportBucketMetadataRequest {
+                bucket_name: None,
+                diagnostic: None,
+                file_path: "/tmp/ignored.zip".into(),
+            }))
+            .await;
+        assert!(export_out.contains("Bucket scope required"), "{export_out}");
+
+        let reg_out = server
+            .admin_iceberg_register_table(Parameters(AdminIcebergRegisterTableRequest {
+                warehouse: "lakehouse".into(),
+                namespace: "analytics".into(),
+                name: "events".into(),
+                metadata_location: "s3://outside-bucket/meta/00001.metadata.json".into(),
+                overwrite: None,
+            }))
+            .await;
+        assert!(reg_out.contains("Disallowed bucket"), "{reg_out}");
+
+        let commit_request = |update: serde_json::Value| {
+            Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "warehouse": "lakehouse",
+                    "namespace": "analytics",
+                    "table": "events",
+                    "updates": [update]
+                }))
+                .unwrap(),
+            )
+        };
+        for update in [
+            serde_json::json!({"action": "set-location", "location": "s3://other-bucket/tables/events"}),
+            serde_json::json!({"action": "set-properties", "updates": {"write.data.path": "S3A://other-bucket/data"}}),
+            serde_json::json!({"action": "add-snapshot", "snapshot": {"manifest-list": "s3n://other-bucket/list.avro"}}),
+        ] {
+            let output = server
+                .admin_iceberg_commit_table(commit_request(update))
+                .await;
+            assert!(
+                output.contains("Disallowed bucket in `updates`"),
+                "{output}"
+            );
+        }
+        assert!(endpoint.requests().is_empty());
+
+        let update = serde_json::json!({"action": "set-properties", "updates": {
+            "write.data.path": "s3://lakehouse/data",
+            "owner": "analytics"
+        }});
+        let output = server
+            .admin_iceberg_commit_table(commit_request(update.clone()))
+            .await;
+        assert!(output.contains("Iceberg table committed!"), "{output}");
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 1);
+        let body: serde_json::Value = serde_json::from_str(&requests[0].body_text()).unwrap();
+        assert_eq!(body["updates"], serde_json::json!([update]));
+    }
+
+    #[test]
+    fn test_kms_configure_rejects_cross_backend_fields_and_batch_job_is_destructive() {
+        let mixed: AdminKmsConfigureRequest = serde_json::from_value(serde_json::json!({
+            "backend_type": "Local",
+            "key_dir": "/var/lib/kms",
+            "region": "us-east-1"
+        }))
+        .unwrap();
+        let err = build_kms_configure_body(&mixed).unwrap_err();
+        assert!(
+            err.contains("not supported by the Local KMS backend"),
+            "{err}"
+        );
+
+        for backend_type in ["Local", "AWS"] {
+            for (field, value) in [
+                (
+                    "vault_secret_id_file",
+                    serde_json::json!("/vault/secret-id"),
+                ),
+                ("vault_token_poll_interval_secs", serde_json::json!(30)),
+                ("vault_refresh_safety_window_secs", serde_json::json!(15)),
+            ] {
+                let mut request = serde_json::json!({"backend_type": backend_type});
+                request[field] = value;
+                let request = serde_json::from_value(request).unwrap();
+                let error = build_kms_configure_body(&request).unwrap_err();
+                assert!(
+                    error.contains(&format!(
+                        "not supported by the {backend_type} KMS backend: {field}"
+                    )),
+                    "{error}"
+                );
+            }
+        }
+
+        let (read_only, destructive, idempotent) = hints("admin_start_batch_job");
+        assert_eq!(read_only, None);
+        assert_eq!(destructive, Some(true));
+        assert_eq!(idempotent, Some(false));
     }
 }

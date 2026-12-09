@@ -135,6 +135,21 @@ pub(crate) async fn remove_staged_path(staged_path: tempfile::TempPath) {
 /// Shared with the downloads that come back from other GETs (the torrent
 /// file of an object).
 pub(crate) fn stage_download(path: &Path) -> Result<(NamedTempFile, PathBuf, Option<Permissions>)> {
+    stage_download_inner(path, true)
+}
+
+/// Stage next to the destination while refusing symlink targets (used when
+/// writing sensitive credential archives such as IAM exports).
+pub(crate) fn stage_download_no_symlink(
+    path: &Path,
+) -> Result<(NamedTempFile, PathBuf, Option<Permissions>)> {
+    stage_download_inner(path, false)
+}
+
+fn stage_download_inner(
+    path: &Path,
+    allow_symlink: bool,
+) -> Result<(NamedTempFile, PathBuf, Option<Permissions>)> {
     let filename = path.file_name().context("Download path must name a file")?;
     let requested_parent = path
         .parent()
@@ -144,7 +159,16 @@ pub(crate) fn stage_download(path: &Path) -> Result<(NamedTempFile, PathBuf, Opt
 
     let (destination, permissions) = match std::fs::symlink_metadata(path) {
         Ok(path_metadata) => {
-            let destination = std::fs::canonicalize(path)?;
+            if path_metadata.file_type().is_symlink() && !allow_symlink {
+                anyhow::bail!("Download target must not be a symbolic link");
+            }
+            let destination = if allow_symlink {
+                std::fs::canonicalize(path)?
+            } else {
+                // Keep the basename for publication even if the file at that
+                // name changes after the symlink check.
+                std::fs::canonicalize(requested_parent)?.join(filename)
+            };
             let regular = if path_metadata.file_type().is_symlink() {
                 std::fs::metadata(&destination)?.is_file()
             } else {
