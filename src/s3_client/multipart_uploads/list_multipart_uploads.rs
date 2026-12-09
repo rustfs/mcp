@@ -69,8 +69,8 @@ fn ensure_page_size(max_uploads: Option<i32>) -> Result<()> {
     }
 }
 
-fn format_timestamp(dt: &DateTime) -> String {
-    dt.fmt(DateTimeFormat::DateTime).unwrap()
+fn format_timestamp(dt: &DateTime) -> Option<String> {
+    dt.fmt(DateTimeFormat::DateTime).ok()
 }
 
 /// Convert one page of S3's listing into the result payload.
@@ -91,7 +91,7 @@ fn to_list_result(response: &ListMultipartUploadsOutput) -> ListMultipartUploads
         .map(|upload| MultipartUploadInfo {
             key: name(upload.key().unwrap_or("unknown")),
             upload_id: upload.upload_id().unwrap_or("unknown").to_string(),
-            initiated: upload.initiated().map(format_timestamp),
+            initiated: upload.initiated().and_then(format_timestamp),
             // Some backends (MinIO) send an empty storage class for an
             // in-progress upload; report that as absent rather than blank.
             storage_class: upload

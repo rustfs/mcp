@@ -159,7 +159,7 @@ impl S3Client {
 
 /// ISO 8601 form of an optional timestamp, e.g. `2030-01-01T00:00:00Z`.
 pub(super) fn iso8601(date: Option<&DateTime>) -> Option<String> {
-    date.map(|date| date.fmt(DateTimeFormat::DateTime).unwrap())
+    date.and_then(|date| date.fmt(DateTimeFormat::DateTime).ok())
 }
 
 /// Retention mode of an object version.

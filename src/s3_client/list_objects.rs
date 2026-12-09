@@ -114,13 +114,16 @@ impl S3Client {
             .map(key)
             .collect();
 
+        let key_count = response.key_count.unwrap_or_else(|| {
+            i32::try_from(objects.len() + common_prefixes.len()).unwrap_or(i32::MAX)
+        });
         let result = ListObjectsResult {
             objects,
             common_prefixes,
             is_truncated: response.is_truncated.unwrap_or_default(),
             next_continuation_token: response.next_continuation_token,
             max_keys: response.max_keys,
-            key_count: response.key_count.unwrap_or_default(),
+            key_count,
         };
 
         debug!(
@@ -145,12 +148,23 @@ pub(super) fn requests_url_encoding(encoding: Option<&str>) -> Result<bool> {
     }
 }
 
-/// Decode a key or prefix marked as URL-encoded; a name that does
-/// not decode comes back as it is rather than failing the listing.
+/// Decode a key or prefix marked as URL-encoded (`encoding-type=url` uses
+/// form-urlencoded spaces `+` alongside percent-escapes `%20` / `%2B`); a
+/// name that does not decode as UTF-8 comes back as it is rather than
+/// failing the listing.
 pub(super) fn decode_listed_name(value: String) -> String {
-    match urlencoding::decode(&value) {
+    let plus_as_space = if value.contains('+') {
+        Cow::Owned(value.replace('+', " "))
+    } else {
+        Cow::Borrowed(value.as_str())
+    };
+    match urlencoding::decode(&plus_as_space) {
         Ok(Cow::Owned(decoded)) => decoded,
-        _ => value,
+        Ok(Cow::Borrowed(_)) => match plus_as_space {
+            Cow::Owned(decoded) => decoded,
+            Cow::Borrowed(_) => value,
+        },
+        Err(_) => value,
     }
 }
 
@@ -304,5 +318,39 @@ mod listing_option_tests {
             1,
             "only the valid listing was sent"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_decode_listed_name_handles_form_plus_and_key_count_fallback() {
+        assert_eq!(
+            decode_listed_name("dir+a/my+file.txt".to_string()),
+            "dir a/my file.txt"
+        );
+        assert_eq!(decode_listed_name("a%2Bb.txt".to_string()), "a+b.txt");
+        assert_eq!(decode_listed_name("a+b%2Bc.txt".to_string()), "a b+c.txt");
+
+        let endpoint = FakeS3::start(|_| {
+            Answer::ok(
+                "<ListBucketResult><IsTruncated>false</IsTruncated>\
+                 <EncodingType>url</EncodingType>\
+                 <Contents><Key>dir+one/file+name.txt</Key><Size>1</Size></Contents>\
+                 <CommonPrefixes><Prefix>sub+dir/</Prefix></CommonPrefixes>\
+                 </ListBucketResult>",
+            )
+        });
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+        let page = client
+            .list_objects_v2(
+                "bucket",
+                ListObjectsOptions {
+                    encoding_type: Some("url".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.objects[0].key, "dir one/file name.txt");
+        assert_eq!(page.common_prefixes, ["sub dir/"]);
+        assert_eq!(page.key_count, 2);
     }
 }

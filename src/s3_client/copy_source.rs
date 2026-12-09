@@ -26,24 +26,30 @@ pub(super) fn copy_source_header(
     let version_len = source_version_id.map_or(0, |version| VERSION_QUERY.len() + version.len());
     let mut source =
         String::with_capacity(source_bucket.len() + 1 + source_key.len() + version_len);
-    source.push_str(source_bucket);
+    if source_bucket.starts_with("arn:") {
+        // S3 Access Point ARNs contain `:` and `/` delimiters; still escape
+        // `?`, `#`, whitespace, and other reserved characters.
+        append_encoded(&mut source, source_bucket, b":/");
+    } else {
+        append_encoded(&mut source, source_bucket, b"");
+    }
     source.push('/');
-    append_encoded(&mut source, source_key, true);
+    append_encoded(&mut source, source_key, b"/");
     if let Some(version_id) = source_version_id {
         source.push_str(VERSION_QUERY);
-        append_encoded(&mut source, version_id, false);
+        append_encoded(&mut source, version_id, b"");
     }
     source
 }
 
 /// Encode the UTF-8 bytes directly into the final header. A slash can
 /// delimit the key path and is escaped inside the opaque version ID.
-fn append_encoded(encoded: &mut String, value: &str, keep_slash: bool) {
+fn append_encoded(encoded: &mut String, value: &str, delimiters: &[u8]) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     for byte in value.bytes() {
         let unreserved =
             matches!(byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~');
-        if unreserved || (keep_slash && byte == b'/') {
+        if unreserved || delimiters.contains(&byte) {
             encoded.push(char::from(byte));
         } else {
             encoded.push('%');
@@ -112,5 +118,21 @@ mod tests {
             "src/a%3Fb%23c.txt?versionId=v%2F1"
         );
         assert_eq!(copy_source_header("src", "a,b;c", None), "src/a%2Cb%3Bc");
+    }
+
+    #[test]
+    fn test_copy_source_header_encodes_bucket_and_preserves_access_point_arn() {
+        assert_eq!(
+            copy_source_header("evil/other?versionId=1#frag", "k.txt", None),
+            "evil%2Fother%3FversionId%3D1%23frag/k.txt"
+        );
+        assert_eq!(
+            copy_source_header(
+                "arn:aws:s3:us-east-1:123456789012:accesspoint/my-ap/object",
+                "k.txt",
+                None
+            ),
+            "arn:aws:s3:us-east-1:123456789012:accesspoint/my-ap/object/k.txt"
+        );
     }
 }

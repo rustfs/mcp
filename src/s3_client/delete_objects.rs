@@ -94,9 +94,19 @@ impl S3Client {
         let errors: Vec<DeleteObjectsError> = response
             .errors()
             .iter()
-            .map(|e| DeleteObjectsError {
-                key: e.key().unwrap_or("unknown").to_string(),
-                message: e.message().unwrap_or("unknown error").to_string(),
+            .map(|e| {
+                let message = match (e.code(), e.message()) {
+                    (Some(code), Some(msg)) if !code.is_empty() && !msg.is_empty() => {
+                        format!("{code}: {msg}")
+                    }
+                    (_, Some(msg)) if !msg.is_empty() => msg.to_string(),
+                    (Some(code), _) if !code.is_empty() => code.to_string(),
+                    _ => "unknown error".to_string(),
+                };
+                DeleteObjectsError {
+                    key: e.key().unwrap_or("unknown").to_string(),
+                    message,
+                }
             })
             .collect();
 
@@ -165,5 +175,25 @@ mod backend_tests {
             requests[1].header("x-amz-bypass-governance-retention"),
             Some("true")
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_delete_objects_preserves_error_code_when_message_is_absent() {
+        let endpoint = FakeS3::start(|_| {
+            Answer::ok(
+                "<DeleteResult>\
+                 <Error><Key>k1</Key><Code>AccessDenied</Code></Error>\
+                 <Error><Key>k2</Key><Code>AccessDenied</Code><Message>Object is locked</Message></Error>\
+                 </DeleteResult>",
+            )
+        });
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+        let result = client
+            .delete_objects("bucket", &["k1".into(), "k2".into()], false)
+            .await
+            .unwrap();
+        assert_eq!(result.errors.len(), 2);
+        assert_eq!(result.errors[0].message, "AccessDenied");
+        assert_eq!(result.errors[1].message, "AccessDenied: Object is locked");
     }
 }

@@ -80,9 +80,9 @@ impl S3Client {
             })
             .map(|bucket| {
                 let name = bucket.name().unwrap_or("unknown").to_string();
-                let creation_date = bucket.creation_date().map(|dt| {
+                let creation_date = bucket.creation_date().and_then(|dt| {
                     dt.fmt(aws_sdk_s3::primitives::DateTimeFormat::DateTime)
-                        .unwrap()
+                        .ok()
                 });
 
                 BucketInfo {
@@ -94,7 +94,10 @@ impl S3Client {
 
         // The answer carries the next token only when the listing was
         // truncated, so the token doubles as the truncation flag.
-        let next_continuation_token = response.continuation_token().map(|token| token.to_string());
+        let next_continuation_token = response
+            .continuation_token()
+            .filter(|token| !token.is_empty())
+            .map(str::to_string);
         let page = BucketListPage {
             is_truncated: next_continuation_token.is_some(),
             next_continuation_token,
@@ -165,5 +168,27 @@ mod backend_tests {
         assert_eq!(requests[0].query("max-buckets"), Some("50"));
         assert_eq!(requests[0].query("continuation-token"), Some("tok-1"));
         assert_eq!(requests[0].query("bucket-region"), Some("us-east-1"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_list_buckets_ignores_empty_continuation_token_and_out_of_range_date() {
+        let endpoint = FakeS3::start(|_| {
+            Answer::ok(
+                "<ListAllMyBucketsResult>\
+                 <Buckets><Bucket><Name>alpha</Name><CreationDate>0000-01-01T00:00:00Z</CreationDate></Bucket></Buckets>\
+                 <ContinuationToken></ContinuationToken>\
+                 </ListAllMyBucketsResult>",
+            )
+        });
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+        let page = client
+            .list_buckets(&ListBucketsOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(page.buckets.len(), 1);
+        assert_eq!(page.buckets[0].name, "alpha");
+        assert_eq!(page.buckets[0].creation_date, None);
+        assert!(!page.is_truncated);
+        assert_eq!(page.next_continuation_token, None);
     }
 }

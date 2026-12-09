@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use anyhow::{Context, Result};
+use aws_sdk_s3::types::{BucketLocationConstraint, CreateBucketConfiguration};
 use tracing::info;
 
 use super::S3Client;
@@ -43,6 +44,21 @@ impl S3Client {
 
         let mut request = self.client.create_bucket().bucket(bucket_name);
 
+        // AWS S3 requires LocationConstraint in CreateBucketConfiguration for
+        // every region other than us-east-1 (which must omit it).
+        if let Some(region) = self
+            .client
+            .config()
+            .region()
+            .map(|r| r.as_ref())
+            .filter(|r| !r.is_empty() && *r != "us-east-1")
+        {
+            let config = CreateBucketConfiguration::builder()
+                .location_constraint(BucketLocationConstraint::from(region))
+                .build();
+            request = request.create_bucket_configuration(config);
+        }
+
         if object_lock_enabled {
             request = request.object_lock_enabled_for_bucket(true);
         }
@@ -60,5 +76,52 @@ impl S3Client {
             name: bucket_name.to_string(),
             creation_date: None, // Creation date not returned by create_bucket
         })
+    }
+}
+
+#[cfg(test)]
+mod backend_tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::s3_client::fake_s3::{FakeS3, OK};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_create_bucket_sends_location_constraint_only_outside_us_east_1() {
+        let endpoint = FakeS3::start(|_| OK);
+
+        let us_east = S3Client::new(&Config {
+            access_key_id: Some("k".into()),
+            secret_access_key: Some("s".into()),
+            region: "us-east-1".into(),
+            endpoint_url: Some(endpoint.endpoint().into()),
+            force_path_style: true,
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+        us_east.create_bucket("east-bucket").await.unwrap();
+
+        let eu_west = S3Client::new(&Config {
+            access_key_id: Some("k".into()),
+            secret_access_key: Some("s".into()),
+            region: "eu-west-1".into(),
+            endpoint_url: Some(endpoint.endpoint().into()),
+            force_path_style: true,
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+        eu_west.create_bucket("eu-bucket").await.unwrap();
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(!requests[0].body_text().contains("LocationConstraint"));
+        assert!(
+            requests[1]
+                .body_text()
+                .contains("<LocationConstraint>eu-west-1</LocationConstraint>"),
+            "{}",
+            requests[1].body_text()
+        );
     }
 }

@@ -27,7 +27,7 @@ mod delete_object;
 mod delete_objects;
 mod detect_file_type;
 mod download_object;
-pub(crate) use download_object::stage_download;
+pub(crate) use download_object::{remove_staged_path, stage_download};
 mod encryption;
 #[cfg(test)]
 pub(crate) mod fake_s3;

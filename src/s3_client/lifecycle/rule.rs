@@ -151,8 +151,8 @@ pub struct LifecycleRule {
 }
 
 /// Format an SDK timestamp the way the rest of the crate does.
-fn format_timestamp(date: &DateTime) -> String {
-    date.fmt(DateTimeFormat::DateTime).unwrap()
+fn format_timestamp(date: &DateTime) -> Option<String> {
+    date.fmt(DateTimeFormat::DateTime).ok()
 }
 
 /// An ISO 8601 date from a request, as the SDK type.
@@ -182,7 +182,7 @@ impl LifecycleExpiration {
     fn from_sdk(expiration: &aws_sdk_s3::types::LifecycleExpiration) -> Self {
         Self {
             days: expiration.days(),
-            date: expiration.date().map(format_timestamp),
+            date: expiration.date().and_then(format_timestamp),
             expired_object_delete_marker: expiration.expired_object_delete_marker(),
         }
     }
@@ -202,7 +202,7 @@ impl LifecycleTransition {
     fn from_sdk(transition: &aws_sdk_s3::types::Transition) -> Self {
         Self {
             days: transition.days(),
-            date: transition.date().map(format_timestamp),
+            date: transition.date().and_then(format_timestamp),
             storage_class: transition
                 .storage_class()
                 .map(|class| class.as_str().to_string())

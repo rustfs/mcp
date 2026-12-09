@@ -88,10 +88,10 @@ impl S3Client {
         let (response, content) = self
             .read_bounded_object(bucket_name, object_key, options)
             .await?;
+        let detected_type = Self::detect_file_type(response.content_type.as_deref(), &content);
         let content_type = response
             .content_type
             .unwrap_or_else(|| "application/octet-stream".to_string());
-        let detected_type = Self::detect_file_type(Some(&content_type), &content);
         let text_content = if matches!(detected_type, DetectedFileType::Text) {
             std::str::from_utf8(&content).ok().map(str::to_owned)
         } else {
@@ -127,10 +127,11 @@ impl S3Client {
             .await?;
         let size = content.len();
         let checksum = GetChecksumReceipt::from_response(checksum_requested, &response);
+        let detected_type = Self::detect_file_type(response.content_type.as_deref(), &content);
         let content_type = response
             .content_type
             .unwrap_or_else(|| "application/octet-stream".to_string());
-        let content = match Self::detect_file_type(Some(&content_type), &content) {
+        let content = match detected_type {
             DetectedFileType::Text => String::from_utf8(content)
                 .map(InlineObjectContent::Text)
                 .unwrap_or(InlineObjectContent::InvalidUtf8),
