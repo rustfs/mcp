@@ -69,6 +69,10 @@
 
 > **本地服务地址提示：** 在 macOS 和 Windows 上，容器可通过 `host.docker.internal:9000` 访问宿主机运行的 RustFS/MinIO；在 Linux 上，请在 `args` 中添加 `"--network", "host"` 并将端点改为 `http://localhost:9000`。若直连 AWS S3，删除 `AWS_ENDPOINT_URL` 即可。
 
+> **端点要求：** 后端支持 HTTP 时，上面的地址仍可用于普通 S3 请求。从 v0.9.4 起，管理 API 端点和预签名 POST 目标必须使用 HTTPS，或在本机使用回环 IP 字面量。包含 [#158](https://github.com/rustfs/mcp/pull/158) 的构建将原先已适用于分片 SSE-C 的要求扩展到非分片 SSE-C 操作、STS `assume_role` 和预签名 GET/PUT URL。
+>
+> 原生安装或 Linux host 网络下，如果服务确实可从该地址访问，可用 `http://127.0.0.1:9000` 或 `http://[::1]:9000`。`localhost` 和 `host.docker.internal` 都是主机名，不是回环 IP 字面量。Docker Desktop 请用 `https://host.docker.internal:9000` 或其他可访问的 HTTPS 端点，并确保对应主机名的证书受信任。预签名 URL 的使用者也需要能访问目标地址。
+
 ### 方式二：通过 Cargo 安装（`crates.io`）
 
 ```bash

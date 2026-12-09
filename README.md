@@ -69,7 +69,9 @@ Use the published multi-arch Docker image (`rustfs/mcp:latest`, supporting `linu
 
 > **Local endpoint tip:** On macOS and Windows, `host.docker.internal:9000` reaches a RustFS/MinIO server running on your host. On Linux, pass `"--network", "host"` in `args` and use `http://localhost:9000`. Omit `AWS_ENDPOINT_URL` to connect directly to AWS S3.
 
-> **Admin API and presigned POST (v0.9.4+):** The HTTP hostnames in these examples work for ordinary S3 requests where supported, but admin API endpoints and presigned POST destinations require HTTPS unless the URL uses a literal loopback IP. For native setups or Linux host networking, use `http://127.0.0.1:9000` (or `http://[::1]:9000` if listening on IPv6) when RustFS is reachable there. On Docker Desktop, use `https://host.docker.internal:9000` or another reachable HTTPS endpoint with a trusted certificate for its hostname.
+> **Endpoint requirements:** The HTTP examples work for ordinary S3 requests where the backend supports them. Admin API endpoints and presigned POST destinations already require HTTPS or a literal loopback IP in v0.9.4 and later. Builds containing [#158](https://github.com/rustfs/mcp/pull/158) apply that requirement to non-multipart SSE-C operations as well as the already covered multipart SSE-C operations. They also require it for STS `assume_role`, and presigned GET/PUT URLs.
+>
+> For native installs or Linux host networking, use `http://127.0.0.1:9000` or `http://[::1]:9000` only if the service is reachable there. `localhost` and `host.docker.internal` are hostnames, not literal loopback IPs. On Docker Desktop, use `https://host.docker.internal:9000` or another reachable HTTPS endpoint with a certificate trusted for that hostname. Recipients of presigned URLs also need to be able to reach their destination.
 
 ### Option 2: Install via Cargo (`crates.io`)
 

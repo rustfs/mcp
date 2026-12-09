@@ -4,6 +4,26 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Security
+
+- Require HTTPS or a reachable literal loopback IP for all SSE-C operations, STS `assume_role`, and presigned GET/PUT destinations. Ordinary S3 HTTP requests are unchanged. Redact credentials and presigned request data in debug output, and set default connect and read timeouts. ([#158](https://github.com/rustfs/mcp/pull/158))
+- Tighten admin path and bucket allowlist checks, validate archive exports before writing local files, and report unsuccessful admin responses as failures. Keep backend permissions scoped to the operations you intend to allow. ([#161](https://github.com/rustfs/mcp/pull/161))
+
+### Added
+
+- Iceberg table and view creation accepts a caller-supplied `idempotency_key` when the catalog advertises a key lifetime. MCP signs the header and does not retry automatically. Rust callers using exhaustive literals for either create request should set `idempotency_key: None` if they do not use it. ([#157](https://github.com/rustfs/mcp/pull/157))
+
+### Fixed
+
+- Preserve server pagination cursors on empty truncated object, V1, version, and multipart upload listings. Label a whole-object composite digest in part-number HEAD responses without mislabeling newer per-part digests. ([#154](https://github.com/rustfs/mcp/pull/154))
+- Accept complete initial `get_object_attributes` responses that report a part count but omit part details. Keep validation when part details are present or pagination has started. ([#156](https://github.com/rustfs/mcp/pull/156))
+- Improve S3 listing and copy fidelity, file type detection, and local transfer file handling. ([#159](https://github.com/rustfs/mcp/pull/159))
+- Validate bucket configuration inputs and preserve useful HEAD diagnostics, S3 error causes, and delete receipts. Count only objects in object-list summaries. ([#160](https://github.com/rustfs/mcp/pull/160), [#162](https://github.com/rustfs/mcp/pull/162))
+
+### Documentation and internals
+
+- Split request types by domain without changing published tool schemas, and synchronize the tool catalog and Docker image descriptions with 342 tools across 33 domains. ([#155](https://github.com/rustfs/mcp/pull/155), [#163](https://github.com/rustfs/mcp/pull/163))
+
 ## 0.9.5 - 2026-12-08
 
 This release adds **125 RustFS Admin and Iceberg / S3 Tables REST Catalog tools**, bringing the total to **342 tools across 33 domains**. It expands S3 checksum reporting, supports full-object checksum verification at multipart completion on compatible backends, and adds URL-encoded listings and conditional multipart copy and completion. The new admin and Iceberg tools require `--enable-admin`. See the [tool reference](docs/tools.md#v095-admin-tool-parameters) for input schemas and operational restrictions.
