@@ -1242,7 +1242,7 @@ When `--allowed-buckets` is set, the server hides and refuses credential-managem
 
 ### `admin_server_info`
 
-Server identity and counters: mode, deployment ID, bucket/object/version/delete-marker counts, and usage.
+Server identity and counters: mode, deployment ID, bucket/object/version/delete-marker counts, and usage. Each statistic reported as unavailable by RustFS is shown as `unavailable`, not zero. A measured zero is still shown as `0`; the raw JSON includes the server's error details.
 
 **Parameters:** none
 
