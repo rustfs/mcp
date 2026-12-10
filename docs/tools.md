@@ -1830,7 +1830,9 @@ List the legacy (unverified-generation) MRF responsibilities the answering node 
 
 ### `admin_heal_replacement_recovery_status`
 
-Show what the cluster knows about shards left behind after disk replacement: the per-survivor-disk local snapshot, the local blocked generations with reasons, local recovery diagnostics, and the merged cluster records with a `definitive` flag saying whether every node answered.
+Show what the cluster knows about shards left behind after disk replacement: the per-survivor-disk local snapshot, the local blocked generations (`localBlocked`) with reasons, local recovery diagnostics, and the merged cluster records.
+
+`cluster.definitive: true` means the server had a complete topology, received a definitive snapshot from every expected node, and found no conflicting recovery records when merging them. It does **not** certify that a replacement generation completed. Check the generation's own state and verification fields. On backends that report `transferred`, that state indicates a handoff to a successor, not completion; follow the `successorTaskId` record. If `cluster.definitive` is false, check `cluster.reason` in the raw response.
 
 **Parameters:** none
 
