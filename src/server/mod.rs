@@ -7500,6 +7500,21 @@ impl RustfsMcpServer {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the server info", e),
         };
+        let statistic = |section: &str, field: &str| {
+            let statistic = &value["info"][section];
+            // RustFS can return a genuine live bucket count even when the
+            // scanner has not measured the other statistics yet.
+            if statistic["error"]
+                .as_str()
+                .is_some_and(|error| !error.trim().is_empty())
+            {
+                "unavailable".into()
+            } else {
+                statistic[field]
+                    .as_u64()
+                    .map_or_else(|| "?".into(), |number| number.to_string())
+            }
+        };
         let fields = vec![
             (
                 "Mode",
@@ -7517,41 +7532,11 @@ impl RustfsMcpServer {
                     .unwrap_or("?")
                     .to_string(),
             ),
-            (
-                "Buckets",
-                value
-                    .pointer("/info/buckets/count")
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "?".into()),
-            ),
-            (
-                "Objects",
-                value
-                    .pointer("/info/objects/count")
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "?".into()),
-            ),
-            (
-                "Versions",
-                value
-                    .pointer("/info/versions/count")
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "?".into()),
-            ),
-            (
-                "Delete markers",
-                value
-                    .pointer("/info/deletemarkers/count")
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "?".into()),
-            ),
-            (
-                "Usage (bytes)",
-                value
-                    .pointer("/info/usage/size")
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "?".into()),
-            ),
+            ("Buckets", statistic("buckets", "count")),
+            ("Objects", statistic("objects", "count")),
+            ("Versions", statistic("versions", "count")),
+            ("Delete markers", statistic("deletemarkers", "count")),
+            ("Usage (bytes)", statistic("usage", "size")),
         ];
         Self::admin_json_answer("Server info retrieved!", fields, &value)
     }
@@ -30531,6 +30516,95 @@ mod tests {
         assert!(!shown.contains("super-old-secret-123"), "{shown}");
         assert!(!shown.contains("brand-new-secret-456"), "{shown}");
         assert!(shown.contains("[redacted]"), "{shown}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_server_info_distinguishes_unavailable_from_zero() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+        use serde_json::json;
+
+        let unavailable = "data usage snapshot unavailable";
+        let cases = [
+            (
+                json!({
+                    "buckets": {"count": 2, "error": null},
+                    "objects": {"count": 0, "error": unavailable},
+                    "versions": {"count": 0, "error": unavailable},
+                    "deletemarkers": {"count": 0, "error": unavailable},
+                    "usage": {"size": 0, "error": unavailable}
+                }),
+                [
+                    "2",
+                    "unavailable",
+                    "unavailable",
+                    "unavailable",
+                    "unavailable",
+                ],
+            ),
+            (
+                json!({
+                    "buckets": {"count": 0, "error": unavailable},
+                    "objects": {"count": 0, "error": null},
+                    "versions": {"count": 0},
+                    "deletemarkers": {"count": 0, "error": ""},
+                    "usage": {"size": 0, "error": null}
+                }),
+                ["unavailable", "0", "0", "0", "0"],
+            ),
+            (
+                json!({
+                    "buckets": {"count": 0},
+                    "objects": {"count": "0"},
+                    "versions": {"count": -1},
+                    "deletemarkers": {"count": null},
+                    "usage": {}
+                }),
+                ["0", "?", "?", "?", "?"],
+            ),
+        ];
+        for (mut info, expected) in cases {
+            info["mode"] = json!("online");
+            info["deploymentID"] = json!("fixture-id");
+            let body = json!({"info": info});
+            let response = body.to_string();
+            let endpoint = FakeS3::start(move |_| Answer::ok(response.clone()));
+            let output = admin_server(&endpoint).await.admin_server_info().await;
+            let (summary, preview) = output.split_once("**Raw JSON:**\n```json\n").unwrap();
+            assert!(summary.contains("**Mode:** online\n"), "{summary}");
+            assert!(
+                summary.contains("**Deployment ID:** fixture-id\n"),
+                "{summary}"
+            );
+            for (name, expected) in [
+                "Buckets",
+                "Objects",
+                "Versions",
+                "Delete markers",
+                "Usage (bytes)",
+            ]
+            .into_iter()
+            .zip(expected)
+            {
+                assert!(
+                    summary.contains(&format!("**{name}:** {expected}\n")),
+                    "{summary}"
+                );
+            }
+            let raw: serde_json::Value =
+                serde_json::from_str(preview.strip_suffix("\n```").unwrap()).unwrap();
+            assert_eq!(raw, body);
+
+            let requests = endpoint.requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].method, "GET");
+            assert_eq!(requests[0].target, "/rustfs/admin/v3/info");
+            assert!(
+                requests[0]
+                    .header("authorization")
+                    .unwrap()
+                    .starts_with("AWS4-HMAC-SHA256 ")
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
