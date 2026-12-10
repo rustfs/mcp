@@ -1254,7 +1254,7 @@ Storage pools and drives: total, online, and offline drives with capacity.
 
 ### `admin_cluster_usage`
 
-Cluster-wide usage from the usage snapshot: total capacity, used bytes, object totals, and the per-bucket breakdown.
+Cluster-wide usage from the usage snapshot: total capacity, used bytes, object totals, and the per-bucket breakdown. Buckets without usage in the snapshot appear separately from measured buckets with zero objects.
 
 **Parameters:** none
 

@@ -7591,19 +7591,45 @@ impl RustfsMcpServer {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the cluster usage", e),
         };
+        let mut unmeasured: Vec<_> = value
+            .get("unmeasured_buckets")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+            .collect();
+        unmeasured.sort_unstable();
+        unmeasured.dedup();
+
         let mut bucket_lines = String::new();
-        if let Some(buckets) = value.get("buckets").and_then(|v| v.as_array()) {
+        let mut add_bucket = |name: &str, objects: Option<u64>, size: Option<u64>| {
+            if unmeasured.binary_search(&name).is_err() {
+                let objects = objects.map_or_else(|| "?".into(), |n| n.to_string());
+                let size = size.map_or_else(|| "?".into(), |n| n.to_string());
+                writeln!(bucket_lines, "• {name}: {objects} object(s), {size} bytes")
+                    .expect("writing to a String cannot fail");
+            }
+        };
+
+        // RustFS flattens DataUsageInfo into the snapshot response.
+        // Keep the older array shape as a fallback, without duplicating rows.
+        if let Some(buckets) = value.get("buckets_usage").and_then(|v| v.as_object()) {
+            let mut buckets: Vec<_> = buckets.iter().collect();
+            buckets.sort_unstable_by_key(|(name, _)| *name);
+            for (name, usage) in buckets {
+                add_bucket(
+                    name,
+                    usage.get("objects_count").and_then(|v| v.as_u64()),
+                    usage.get("size").and_then(|v| v.as_u64()),
+                );
+            }
+        } else if let Some(buckets) = value.get("buckets").and_then(|v| v.as_array()) {
             for bucket in buckets {
-                let name = bucket.get("name").and_then(|v| v.as_str()).unwrap_or("?");
-                let size = bucket
-                    .pointer("/usage/size")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                let objects = bucket
-                    .pointer("/usage/objects")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                bucket_lines.push_str(&format!("• {name}: {objects} object(s), {size} bytes\n"));
+                add_bucket(
+                    bucket.get("name").and_then(|v| v.as_str()).unwrap_or("?"),
+                    bucket.pointer("/usage/objects").and_then(|v| v.as_u64()),
+                    bucket.pointer("/usage/size").and_then(|v| v.as_u64()),
+                );
             }
         }
         let fields = vec![
@@ -7632,6 +7658,12 @@ impl RustfsMcpServer {
         let mut text = Self::admin_json_answer("Cluster usage retrieved!", fields, &value);
         if !bucket_lines.is_empty() {
             text.push_str(&format!("\n**Per-bucket usage:**\n{bucket_lines}"));
+        }
+        if !unmeasured.is_empty() {
+            text.push_str("\n**Unmeasured buckets (no usage recorded in this snapshot):**\n");
+            for name in unmeasured {
+                writeln!(text, "• {name}").expect("writing to a String cannot fail");
+            }
         }
         text
     }
@@ -24376,6 +24408,85 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_admin_cluster_usage_rustfs_snapshot() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let snapshot = serde_json::json!({
+            "snapshot_view": true,
+            "total_capacity": 1024,
+            "total_used_capacity": 17,
+            "objects_total_count": 2,
+            "buckets_usage": {
+                "measured": { "size": 17, "objects_count": 2 },
+                "empty": { "size": 0, "objects_count": 0 },
+                "unknown": { "size": null },
+            },
+            "buckets": [{"name": "ignored-fallback", "usage": {"size": 0, "objects": 0}}],
+            "unmeasured_buckets": ["pending", "awaiting", "pending"]
+        });
+        let body = snapshot.to_string();
+        let endpoint = FakeS3::start(move |_| Answer::ok(&body));
+        let server = admin_server(&endpoint).await;
+        let text = server.admin_cluster_usage().await;
+        assert!(text.contains("**Capacity (bytes):** 1024"), "{text}");
+        let (raw_and_totals, summary) = text.split_once("**Per-bucket usage:**").unwrap();
+        let raw = raw_and_totals
+            .split_once("```json\n")
+            .unwrap()
+            .1
+            .split_once("\n```")
+            .unwrap()
+            .0;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(raw).unwrap(),
+            snapshot
+        );
+        assert_eq!(
+            summary,
+            "\n• empty: 0 object(s), 0 bytes\n• measured: 2 object(s), 17 bytes\n• unknown: ? object(s), ? bytes\n\n**Unmeasured buckets (no usage recorded in this snapshot):**\n• awaiting\n• pending\n"
+        );
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(
+            requests[0].target,
+            "/rustfs/admin/v3/datausageinfo?view=snapshot"
+        );
+        assert!(requests[0].header("authorization").is_some());
+    }
+
+    #[tokio::test]
+    async fn test_admin_cluster_usage_legacy_array_and_unmeasured_only() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let legacy = FakeS3::start(|_| {
+            Answer::ok(r#"{"buckets":[{"name":"legacy","usage":{"size":42,"objects":3}}]}"#)
+        });
+        let server = admin_server(&legacy).await;
+        let text = server.admin_cluster_usage().await;
+        assert!(
+            text.contains("**Per-bucket usage:**\n• legacy: 3 object(s), 42 bytes"),
+            "{text}"
+        );
+        assert!(!text.contains("**Unmeasured buckets"), "{text}");
+
+        let pending = FakeS3::start(|_| {
+            Answer::ok(
+                r#"{"snapshot_view":true,"buckets_usage":{},"unmeasured_buckets":["pending"]}"#,
+            )
+        });
+        let server = admin_server(&pending).await;
+        let text = server.admin_cluster_usage().await;
+        assert!(!text.contains("**Per-bucket usage:**"), "{text}");
+        assert!(
+            text.contains(
+                "**Unmeasured buckets (no usage recorded in this snapshot):**\n• pending"
+            ),
+            "{text}"
+        );
     }
 
     #[test]
