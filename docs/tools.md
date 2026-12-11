@@ -1266,7 +1266,7 @@ The capabilities the server advertises (observability, profiling, replication, d
 
 ### `admin_bucket_usage`
 
-Per-prefix usage of one bucket: object counts and sizes under a prefix, with the per-prefix breakdown.
+Shows scanner-cached usage, not a live inventory. Coverage counts sets that supplied a matching cached bucket/prefix entry; a nonreporting set is not necessarily offline. With no matching entries, usage is unavailable, even if raw totals are zero. When available, the newest bucket cache update is shown in Unix seconds; it is not a freshness guarantee for every set. Compaction, partial attribution, and the entry limit can all leave the child breakdown incomplete even when aggregate usage is available.
 
 **Parameters:**
 

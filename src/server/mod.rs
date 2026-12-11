@@ -7682,7 +7682,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: show per-prefix usage of one bucket (object counts and sizes under a prefix). Needs --enable-admin and admin-grade credentials",
+        description = "Admin: show scanner-cached per-prefix usage of one bucket, with coverage and breakdown limits. This is not a live inventory. Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
     )]
     pub async fn admin_bucket_usage(
@@ -7714,37 +7714,86 @@ impl RustfsMcpServer {
                 );
             }
         };
-        let size = value
-            .pointer("/usage/size")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let objects = value
-            .pointer("/usage/objects")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let mut prefixes = String::new();
-        if let Some(list) = value.get("subPrefixes").and_then(|v| v.as_array()) {
-            for entry in list {
-                let name = entry.get("prefix").and_then(|v| v.as_str()).unwrap_or("?");
-                let psize = entry
-                    .pointer("/usage/size")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                let pobjects = entry
-                    .pointer("/usage/objects")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                prefixes.push_str(&format!("• {name}: {pobjects} object(s), {psize} bytes\n"));
+        let reporting = value.get("setsReporting").and_then(|v| v.as_u64());
+        let total = value.get("setsTotal").and_then(|v| v.as_u64());
+        let no_match = reporting == Some(0);
+        let coverage = match (reporting, total) {
+            (Some(n), Some(m)) if n <= m => {
+                format!("{n} of {m} sets supplied a matching cached entry")
             }
+            (Some(n), None) => format!("{n} sets supplied a matching cached entry; total unknown"),
+            _ => "Unknown".to_string(),
+        };
+        let usage_scope = match (reporting, total) {
+            (Some(0), _) => "Unavailable: no sets reported a matching cached entry",
+            (Some(n), Some(m)) if n < m => "Cached subtotal from matching sets",
+            (Some(n), Some(m)) if n == m => "Cached usage from all sets",
+            _ => "Cached usage; coverage unknown",
+        };
+        let number = |entry: &serde_json::Value, path: &str| {
+            entry
+                .pointer(path)
+                .and_then(|v| v.as_u64())
+                .map_or_else(|| "unknown".to_string(), |n| n.to_string())
+        };
+        let total_number = |path| {
+            if no_match {
+                "unavailable".to_string()
+            } else {
+                number(&value, path)
+            }
+        };
+        let last_update = value
+            .get("lastUpdateUnixSecs")
+            .and_then(|v| v.as_u64())
+            .map_or_else(|| "unknown".to_string(), |n| n.to_string());
+        let flag = |name| value.get(name).and_then(|v| v.as_bool());
+        let mut limitations = Vec::new();
+        if flag("compacted") == Some(true) {
+            limitations.push("compacted (aggregate retained, child detail unavailable)");
         }
+        if flag("subPrefixesPartial") == Some(true) {
+            limitations.push("partial attribution");
+        }
+        if flag("truncated") == Some(true) {
+            limitations.push("truncated by the entry limit");
+        }
+        if ["compacted", "subPrefixesPartial", "truncated"]
+            .into_iter()
+            .any(|name| flag(name).is_none())
+        {
+            limitations.push("some breakdown flags unavailable");
+        }
+        let breakdown = if no_match {
+            "Unavailable: no matching cached entry".to_string()
+        } else if limitations.is_empty() {
+            "No compaction, attribution, or entry-limit warnings reported".to_string()
+        } else {
+            limitations.join("; ")
+        };
         let fields = vec![
-            ("Bucket", req.bucket_name.clone()),
-            ("Objects", objects.to_string()),
-            ("Size (bytes)", size.to_string()),
+            ("Bucket", req.bucket_name),
+            ("Source", "Scanner cache (not a live inventory)".to_string()),
+            ("Cache coverage", coverage),
+            ("Usage scope", usage_scope.to_string()),
+            ("Objects", total_number("/usage/objects")),
+            ("Size (bytes)", total_number("/usage/size")),
+            ("Newest bucket cache update (Unix seconds)", last_update),
+            ("Sub-prefix breakdown", breakdown),
         ];
         let mut text = Self::admin_json_answer("Bucket usage retrieved!", fields, &value);
-        if !prefixes.is_empty() {
-            text.push_str(&format!("\n**Per-prefix usage:**\n{prefixes}"));
+        if !no_match
+            && let Some(list) = value.get("subPrefixes").and_then(|v| v.as_array())
+            && !list.is_empty()
+        {
+            text.push_str("\n**Reported per-prefix usage:**\n");
+            for entry in list {
+                let name = entry.get("prefix").and_then(|v| v.as_str()).unwrap_or("?");
+                let objects = number(entry, "/usage/objects");
+                let size = number(entry, "/usage/size");
+                writeln!(text, "• {name}: {objects} object(s), {size} bytes")
+                    .expect("writing to a String cannot fail");
+            }
         }
         text
     }
@@ -24393,6 +24442,116 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_admin_bucket_usage_distinguishes_cache_coverage_and_breakdown() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+        use serde_json::json;
+
+        let cases: [(serde_json::Value, &[&str]); 5] = [
+            (
+                json!({
+                    "setsReporting": 2, "setsTotal": 2, "usage": {"objects": 0, "size": 0},
+                    "lastUpdateUnixSecs": 1_765_000_001, "compacted": false,
+                    "subPrefixesPartial": false, "truncated": false, "subPrefixes": []
+                }),
+                &[
+                    "2 of 2 sets supplied",
+                    "**Objects:** 0",
+                    "**Size (bytes):** 0",
+                    "1765000001",
+                ],
+            ),
+            (
+                json!({
+                    "setsReporting": 0, "setsTotal": 2, "usage": {"objects": 0, "size": 0},
+                    "lastUpdateUnixSecs": 1_765_000_002, "subPrefixesPartial": true
+                }),
+                &[
+                    "0 of 2 sets supplied",
+                    "**Objects:** unavailable",
+                    "**Size (bytes):** unavailable",
+                    "1765000002",
+                ],
+            ),
+            (
+                json!({
+                    "setsReporting": 1, "setsTotal": 2, "usage": {"objects": 3, "size": 17},
+                    "compacted": false, "subPrefixesPartial": true, "truncated": true,
+                    "subPrefixes": [{"prefix": "reports +/é/", "usage": {"objects": 1, "size": 7}}]
+                }),
+                &[
+                    "1 of 2 sets supplied",
+                    "Cached subtotal",
+                    "**Objects:** 3",
+                    "partial attribution",
+                    "truncated by the entry limit",
+                    "reports +/é/: 1 object(s), 7 bytes",
+                ],
+            ),
+            (
+                json!({
+                    "setsReporting": 1, "setsTotal": 1, "usage": {"objects": 3, "size": 17},
+                    "compacted": true, "subPrefixesPartial": true, "truncated": false, "subPrefixes": []
+                }),
+                &[
+                    "**Size (bytes):** 17",
+                    "compacted (aggregate retained, child detail unavailable)",
+                ],
+            ),
+            (
+                json!({
+                    "usage": {"size": "bad"},
+                    "subPrefixes": [{"prefix": "reports +/é/", "usage": {"size": 7}}]
+                }),
+                &[
+                    "**Cache coverage:** Unknown",
+                    "**Objects:** unknown",
+                    "**Size (bytes):** unknown",
+                    "reports +/é/: unknown object(s), 7 bytes",
+                    "some breakdown flags unavailable",
+                ],
+            ),
+        ];
+        for (response, expected) in cases {
+            let body = response.to_string();
+            let endpoint = FakeS3::start(move |_| Answer::ok(body.clone()));
+            let server = admin_server(&endpoint).await;
+            let output = server
+                .admin_bucket_usage(Parameters(AdminBucketUsageRequest {
+                    bucket_name: "usage.bucket-1".to_string(),
+                    prefix: Some("reports +/".to_string()),
+                    max_entries: Some(2),
+                }))
+                .await;
+            assert!(
+                output.contains("Scanner cache (not a live inventory)"),
+                "{output}"
+            );
+            let raw = output
+                .split_once("\n```json\n")
+                .unwrap()
+                .1
+                .split_once("\n```")
+                .unwrap()
+                .0;
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(raw).unwrap(),
+                response
+            );
+            for part in expected {
+                assert!(output.contains(part), "missing {part:?}: {output}");
+            }
+            let requests = endpoint.requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].method, "GET");
+            assert_eq!(
+                requests[0].target,
+                "/rustfs/admin/v3/usage/usage.bucket-1?prefix=reports%20%2B%2F&max-entries=2"
+            );
+            assert!(requests[0].header("authorization").is_some());
+        }
     }
 
     #[tokio::test]
