@@ -585,11 +585,14 @@ mod tests {
         arguments: Option<serde_json::Map<String, Value>>,
     ) -> CallToolRequestParams {
         // The struct is non-exhaustive, so the tests build it from JSON.
-        serde_json::from_value(json!({
+        let mut call = json!({
             "name": name,
-            "arguments": arguments,
-        }))
-        .expect("a tool call of this shape parses")
+        });
+        // rmcp 3.13 rejects an explicit null for `arguments`; an absent key is `None`.
+        if let Some(arguments) = arguments {
+            call["arguments"] = Value::Object(arguments);
+        }
+        serde_json::from_value(call).expect("a tool call of this shape parses")
     }
 
     fn arguments(fields: &[(&str, &str)]) -> serde_json::Map<String, Value> {
