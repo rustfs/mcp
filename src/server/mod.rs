@@ -1502,7 +1502,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Get the lifecycle rules of an S3 bucket: when objects expire, move to another storage class, or get cleaned up. Returns a readable summary plus the rules as JSON, which can be edited and sent back through put_bucket_lifecycle",
+        description = "Get the standard S3 lifecycle rules of a bucket (not RustFS hourly rules): when objects expire, move to another storage class, or get cleaned up. Returns a readable summary plus the rules as JSON, which can be edited and sent back through put_bucket_lifecycle",
         annotations(read_only_hint = true)
     )]
     pub async fn get_bucket_lifecycle(
@@ -1522,7 +1522,7 @@ impl RustfsMcpServer {
                     return format!(
                         "✅ **Bucket lifecycle retrieved!**\n\n\
                          **Bucket:** {}\n\n\
-                         ℹ️ **Note:** No lifecycle configuration is set for this bucket; objects are kept until they are deleted by hand.",
+                         ℹ️ **Note:** No standard S3 lifecycle configuration is set. RustFS hourly rules, if configured, can still expire matching objects.",
                         result.bucket
                     );
                 }
@@ -1575,7 +1575,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Set the lifecycle rules of an S3 bucket from a list of rules, replacing the current configuration. Rules can expire objects, move them to another storage class, expire or transition noncurrent versions, and discard incomplete multipart uploads. Expiration permanently deletes data",
+        description = "Replace the standard S3 lifecycle rules of a bucket from a list of rules, leaving RustFS hourly rules unchanged. Rules can expire objects, move them to another storage class, expire or transition noncurrent versions, and discard incomplete multipart uploads. Expiration permanently deletes data",
         annotations(destructive_hint = true, idempotent_hint = true)
     )]
     pub async fn put_bucket_lifecycle(
@@ -1596,7 +1596,7 @@ impl RustfsMcpServer {
             Ok(()) => {
                 info!("put_bucket_lifecycle tool executed successfully");
                 format!(
-                    "✅ **Bucket lifecycle updated!**\n\n\
+                    "✅ **Standard S3 lifecycle updated!**\n\n\
                      **Bucket:** {}\n\
                      **Rules:** {}\n\n{}\n\
                      ⚠️ **Note:** The rules take effect immediately. Expiration actions permanently \
@@ -1631,7 +1631,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Remove every lifecycle rule from an S3 bucket; objects are then kept until they are deleted by hand",
+        description = "Remove only the standard S3 lifecycle configuration. RustFS hourly rules, if configured, are unchanged and can still expire matching objects; inspect them with admin_get_hourly_lifecycle",
         annotations(destructive_hint = true, idempotent_hint = true)
     )]
     pub async fn delete_bucket_lifecycle(
@@ -1651,9 +1651,9 @@ impl RustfsMcpServer {
             Ok(()) => {
                 info!("delete_bucket_lifecycle tool executed successfully");
                 format!(
-                    "✅ **Bucket lifecycle removed!**\n\n\
+                    "✅ **Standard S3 lifecycle removed!**\n\n\
                      **Bucket:** {}\n\n\
-                     ℹ️ **Note:** Objects in this bucket are now kept until they are deleted by hand.",
+                     ℹ️ **Note:** RustFS hourly rules, if configured, are unchanged and can still expire matching objects. Inspect them with admin_get_hourly_lifecycle on supported servers.",
                     req.bucket_name
                 )
             }
@@ -13508,7 +13508,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: show the hourly lifecycle rules of one bucket (per-rule id, status, hours, prefix filter, and the configuration revision). Needs --enable-admin and admin-grade credentials",
+        description = "Admin: show the RustFS hourly lifecycle rules of one bucket (per-rule id, status, object age in hours, prefix filter, and the configuration revision). Matching objects are expired asynchronously after reaching the configured age. Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
     )]
     pub async fn admin_get_hourly_lifecycle(
@@ -27717,6 +27717,67 @@ mod tests {
             format!("/rustfs/admin/v3/integrity/audit.bucket-1/jobs/{JOB_ID}/control")
         );
         assert_eq!(request.body_text(), r#"{"operation":"pause"}"#);
+    }
+
+    #[tokio::test]
+    async fn test_standard_lifecycle_reports_hourly_rules_are_separate() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| match request.method.as_str() {
+            "GET" => Answer::error(404, "NoSuchLifecycleConfiguration", "no S3 rules"),
+            "DELETE" => Answer::with_headers(204, "", []),
+            method => panic!("unexpected request method {method}"),
+        });
+        let server = admin_server(&endpoint).await;
+        let bucket_name = "cache.bucket-1".to_string();
+
+        let empty = server
+            .get_bucket_lifecycle(Parameters(GetBucketLifecycleRequest {
+                bucket_name: bucket_name.clone(),
+            }))
+            .await;
+        assert!(
+            empty.contains("No standard S3 lifecycle configuration"),
+            "{empty}"
+        );
+        assert!(
+            empty.contains("can still expire matching objects"),
+            "{empty}"
+        );
+
+        let deleted = server
+            .delete_bucket_lifecycle(Parameters(DeleteBucketLifecycleRequest { bucket_name }))
+            .await;
+        assert!(
+            deleted.contains("Standard S3 lifecycle removed"),
+            "{deleted}"
+        );
+        assert!(
+            deleted.contains("can still expire matching objects"),
+            "{deleted}"
+        );
+        assert!(deleted.contains("admin_get_hourly_lifecycle"), "{deleted}");
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[1].method, "DELETE");
+        for request in &requests {
+            assert_eq!(
+                request
+                    .target
+                    .split('?')
+                    .next()
+                    .unwrap()
+                    .trim_end_matches('/'),
+                "/cache.bucket-1"
+            );
+            assert!(request.target.split_once('?').is_some_and(|(_, query)| {
+                query
+                    .split('&')
+                    .any(|parameter| matches!(parameter, "lifecycle" | "lifecycle="))
+            }));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
