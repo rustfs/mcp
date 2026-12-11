@@ -93,7 +93,9 @@ pub struct AdminHealRequest {
     )]
     pub bucket_name: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Exact object key with recursive=false, or object prefix with recursive=true; requires bucket_name")]
+    #[schemars(
+        description = "Exact object key with recursive=false, or object prefix with recursive=true; requires bucket_name"
+    )]
     pub prefix: Option<String>,
     #[serde(default = "default_true")]
     #[schemars(
