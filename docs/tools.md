@@ -460,7 +460,7 @@ Start a multipart upload for a large file and get an upload ID for the subsequen
 
 ### `upload_part`
 
-Upload a local file as a single multipart part (part numbers 1-10000). Each part (except the last) must be at least 5 MB. An uploaded part under that size is accepted and answered with a note: fine as the last part of the upload, refused by `complete_multipart_upload` (`EntityTooSmall`) as any other part.
+Upload a local file as a single multipart part (part numbers 1-10000). Use at least 5 MiB for nonfinal parts for portability. The backend and version determine the enforced minimum at completion; for example, RustFS 1.0.7 enforces 5 MiB. A part receipt does not guarantee that a small nonfinal part will pass completion (`EntityTooSmall`). The final part is exempt from the nonfinal minimum.
 
 **Parameters:**
 
@@ -475,7 +475,7 @@ Upload a local file as a single multipart part (part numbers 1-10000). Each part
 
 ### `upload_part_copy`
 
-Upload one part of a multipart upload by copying an existing object server-side. The part is either the whole source object or an inclusive byte range (`range` as `"<start>-<end>"`). Record the returned ETag and any checksum for `complete_multipart_upload`. Each part except the last must cover at least 5 MiB. A ranged copy reports its byte count and warns when it falls below that minimum.
+Upload one part of a multipart upload by copying an existing object server-side. The part is either the whole source object or an inclusive byte range (`range` as `"<start>-<end>"`). Record the returned ETag and any checksum for `complete_multipart_upload`. For portability, use at least 5 MiB for nonfinal parts; the server enforces its own minimum at completion. A ranged copy reports its byte count and adds a sizing note below 5 MiB. This advice is about the resulting part, not any backend-specific minimum size of the source object for a ranged copy.
 
 **Parameters:**
 
@@ -486,7 +486,7 @@ Upload one part of a multipart upload by copying an existing object server-side.
 - `source_bucket` (string): Name of the source S3 bucket
 - `source_key` (string): Key of the source object to copy
 - `source_version_id` (string, optional): Version ID of the source object; copies that specific version instead of the latest one
-- `range` (string, optional): Byte range of the source object to copy as `"<start>-<end>"` (zero-based, inclusive byte offsets, e.g. `0-5242879` for the first 5 MB); omit it to copy the whole source object
+- `range` (string, optional): Byte range of the source object to copy as `"<start>-<end>"` (zero-based, inclusive byte offsets, e.g. `0-5242879` for the first 5 MiB); omit it to copy the whole source object
 - `copy_source_if_match` (string, optional): Copy only if the selected source ETag matches
 - `copy_source_if_none_match` (string, optional): Copy only if the selected source ETag differs
 - `copy_source_if_modified_since` (string, optional): Copy only if the selected source was modified after this ISO 8601 or HTTP date
