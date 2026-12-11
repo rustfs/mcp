@@ -690,7 +690,7 @@ The bucket needs Object Lock enabled (`create_bucket` with `object_lock_enabled`
 
 ### `get_bucket_lifecycle`
 
-Get the lifecycle rules of a bucket: when objects expire, move to another storage class, or get cleaned up. Returns a readable summary and the rules as JSON, which can be edited and sent back through `put_bucket_lifecycle`.
+Get the standard S3 lifecycle rules of a bucket, not RustFS hourly rules: when objects expire, move to another storage class, or get cleaned up. Returns a readable summary and the rules as JSON, which can be edited and sent back through `put_bucket_lifecycle`.
 
 **Parameters:**
 
@@ -698,7 +698,7 @@ Get the lifecycle rules of a bucket: when objects expire, move to another storag
 
 ### `put_bucket_lifecycle`
 
-Set the lifecycle rules of a bucket, replacing the current configuration.
+Replace the standard S3 lifecycle rules of a bucket. RustFS hourly rules are unchanged.
 
 **WARNING: Expiration actions permanently delete objects — review the rules before applying them!**
 
@@ -721,7 +721,7 @@ Set the lifecycle rules of a bucket, replacing the current configuration.
 
 ### `delete_bucket_lifecycle`
 
-Remove every lifecycle rule from a bucket. Objects are then kept until they are deleted by hand.
+Remove only the standard S3 lifecycle configuration. On RustFS servers with hourly lifecycle support, existing hourly rules are unchanged and can still expire matching objects. Use [admin_get_hourly_lifecycle](#admin_get_hourly_lifecycle) to inspect them.
 
 **Parameters:**
 
@@ -2505,7 +2505,7 @@ Pause, resume, or cancel a running integrity job of one bucket. A paused job res
 
 ### `admin_get_hourly_lifecycle`
 
-Show the hourly lifecycle rules of one bucket: per-rule id, status, hours, and prefix filter, plus the configuration revision. Expired-by-hours deletion runs per hour, separate from the daily S3 lifecycle.
+Show the hourly lifecycle rules of one bucket: per-rule id, status, hours, and prefix filter, plus the configuration revision. On RustFS servers with hourly lifecycle support, enabled rules make matching objects eligible for expiration after the configured age in hours from their last modification. The scanner executes expiration asynchronously; it is not a fixed hourly deletion schedule. These rules are separate from standard S3 lifecycle rules.
 
 **Parameters:**
 

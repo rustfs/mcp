@@ -18,8 +18,8 @@ use tracing::info;
 use super::super::S3Client;
 
 impl S3Client {
-    /// Remove a bucket's lifecycle configuration, so that objects are kept
-    /// until they are deleted by hand.
+    /// Remove a bucket's standard S3 lifecycle configuration.
+    /// RustFS hourly lifecycle rules are unchanged.
     pub async fn delete_bucket_lifecycle(&self, bucket_name: &str) -> Result<()> {
         info!(
             "Removing the lifecycle configuration of bucket '{}'",
