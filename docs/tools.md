@@ -1258,6 +1258,8 @@ Cluster-wide usage from the usage snapshot: total capacity, used bytes, object t
 
 **Parameters:** none
 
+The object subtotal is reported by the server; it is not recomputed from the displayed rows. Where the server supplies them, completed-scan estimates and initial scan progress are listed separately and are not included in that subtotal. A bucket with recorded usage, including a recorded zero, takes precedence over advisory scan data. Buckets without usable values remain unmeasured.
+
 ### `admin_runtime_capabilities`
 
 The capabilities the server advertises (observability, profiling, replication, diagnostics, storage classes), by name and status.
