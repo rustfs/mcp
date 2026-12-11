@@ -6007,7 +6007,7 @@ impl RustfsMcpServer {
                      **S3 Location:** s3://{}/{}\n\
                      **Upload ID:** `{}`\n\n\
                      **Next steps:**\n\
-                     1. Split the large file into part files (5 MB minimum per part, except the last)\n\
+                     1. For portability, split the file into parts of at least 5 MiB, except the last\n\
                      2. Call upload_part for each part with this upload ID and a part number (1-10000)\n\
                      3. Record each part's ETag\n\
                      4. Call complete_multipart_upload with all collected parts",
@@ -6125,7 +6125,7 @@ impl RustfsMcpServer {
                     "✅ **Part {} uploaded successfully!**\n\n\
                      **S3 Location:** s3://{}/{}\n\
                      **Part Number:** {}\n\
-                     **Part Size:** {} bytes ({:.2} MB)\n\
+                     **Part Size:** {} bytes ({:.2} MiB)\n\
                      **Part ETag:** `{}`\n\n\
                      💡 **Record this ETag** — you need it (paired with part number {}) for complete_multipart_upload.\n\
                      You can also call list_parts at any time to see all uploaded parts.",
@@ -6144,15 +6144,13 @@ impl RustfsMcpServer {
                         checksum.algorithm, checksum.value
                     ));
                 }
-                // Every part but the last has to be at least 5 MB, and
-                // which one is last is only known when completing: say so
-                // here instead of letting the completion fail.
+                // This is portable sizing advice, not a client-side minimum.
+                // The server checks its own nonfinal part limit at completion.
                 if result.size < 5 * 1024 * 1024 {
                     result_text.push_str(
-                        "\n\n⚠️ **Note:** This part is under the 5 MB minimum. As the last part \
-                         of the upload it is fine; as any other part, complete_multipart_upload \
-                         will refuse the upload with EntityTooSmall - merge it with a \
-                         neighboring part and upload that part again.",
+                        "\n\n⚠️ **Note:** This part is below the portable 5 MiB recommendation for nonfinal parts. \
+                         The server sets the enforced minimum. If this is not the final part, \
+                         completion may reject it with EntityTooSmall.",
                     );
                 }
                 result_text
@@ -6170,14 +6168,13 @@ impl RustfsMcpServer {
                      • Upload ID is invalid, expired, or was aborted\n\
                      • Local file does not exist or is not readable\n\
                      • Part number is out of the 1-10000 range\n\
-                     • Parts must be at least 5 MB each (except the last part)\n\
                      • The multipart upload was created with a checksum algorithm and this part \
                      named another one or none; pass the upload's algorithm as checksum_algorithm\n\
                      • AWS credentials lack permissions to upload\n\n\
                      **Troubleshooting steps:**\n\
                      1. Verify the upload ID with list_parts\n\
                      2. Verify the local file exists and is readable\n\
-                     3. Ensure each part (except the last) is at least 5 MB\n\
+                     3. Use at least 5 MiB for nonfinal parts for portability\n\
                      4. Pass checksum_algorithm when initiate_multipart_upload named one\n\
                      5. Check your AWS credentials and permissions",
                     req.part_number, req.bucket_name, e
@@ -6332,11 +6329,11 @@ impl RustfsMcpServer {
                      • Upload ID is invalid, expired, or was aborted\n\
                      • One or more part ETags are wrong or belong to a different part number\n\
                      • A part is missing from the list\n\
-                     • Parts must be at least 5 MB each (except the last part)\n\n\
+                     • Nonfinal parts can be rejected at completion if below the server minimum\n\n\
                      **Troubleshooting steps:**\n\
                      1. Call list_parts to verify the uploaded parts and their ETags\n\
                      2. Ensure every part number/ETag pair matches an uploaded part\n\
-                     3. Ensure all parts except the last are at least 5 MiB\n\n\
+                     3. If completion returned EntityTooSmall, rebuild the undersized nonfinal parts (use at least 5 MiB for portability)\n\n\
                      4. For a composite-checksum upload, verify each part's `checksum` object against the algorithm and Base64 value returned for that part",
                     bucket_name, e
                 )
@@ -6655,7 +6652,7 @@ impl RustfsMcpServer {
 
     #[tool(
         name = "upload_part_copy",
-        description = "Upload one part of a multipart upload by copying an existing object server-side, without downloading it: either the whole source object or an inclusive byte range of it (range \"<start>-<end>\"). Assembles large objects from data already in S3. Each part except the last must be at least 5 MiB. Reports the source version when returned by the backend; a non-null version can be pinned for remaining parts",
+        description = "Upload one part of a multipart upload by copying an existing object server-side, without downloading it: either the whole source object or an inclusive byte range of it (range \"<start>-<end>\"). Assembles large objects from data already in S3. For portability, use at least 5 MiB for nonfinal parts; the server enforces its own minimum at completion. Reports the source version when returned by the backend; a non-null version can be pinned for remaining parts",
         annotations(destructive_hint = true, idempotent_hint = true)
     )]
     async fn upload_part_copy_sse_tool(
@@ -6795,14 +6792,13 @@ impl RustfsMcpServer {
                         checksum.algorithm, checksum.value
                     ));
                 }
-                // The same 5 MiB rule as a part uploaded from a file, and
-                // which part is last is only known when completing.
+                // Keep copy and upload sizing advice consistent; an accepted
+                // part receipt does not establish the server's completion limit.
                 if result.size.is_some_and(|size| size < 5 * 1024 * 1024) {
                     result_text.push_str(
-                        "\n\n⚠️ **Note:** This part is under the 5 MiB minimum. As the last part \
-                         of the upload it is fine; as any other part, complete_multipart_upload \
-                         will refuse the upload with EntityTooSmall - widen the source range \
-                         and copy that part again.",
+                        "\n\n⚠️ **Note:** This part is below the portable 5 MiB recommendation for nonfinal parts. \
+                         The server sets the enforced minimum. If this is not the final part, \
+                         completion may reject it with EntityTooSmall.",
                     );
                 }
 
@@ -6830,7 +6826,6 @@ impl RustfsMcpServer {
                      • Upload ID is invalid, expired, or was aborted\n\
                      • Source object (or the requested source version) does not exist\n\
                      • The source object is SSE-C-encrypted and the copy_source_sse_customer_algorithm / copy_source_sse_customer_key pair is missing\n\
-                     • The part is smaller than 5 MiB but is not the last part (all other parts must be at least 5 MiB)\n\
                      • The range lies outside the source object\n\
                      • Source bucket is in a different region (not supported by the storage backend)\n\
                      • AWS credentials lack permissions to read the source or upload to this bucket\n\
@@ -6838,7 +6833,7 @@ impl RustfsMcpServer {
                      **Troubleshooting steps:**\n\
                      1. Verify the upload ID with list_parts\n\
                      2. Verify the source object exists using head_object (pass its version ID if one was given)\n\
-                     3. Keep every part except the last at 5 MiB or more; smaller parts are rejected by complete_multipart_upload\n\
+                     3. Use at least 5 MiB for nonfinal parts for portability; completion enforces the server's minimum\n\
                      4. Ensure the source and destination buckets are served by the same region/endpoint\n\
                      5. Check your AWS credentials and permissions",
                     req.part_number, req.bucket_name, e
@@ -29467,9 +29462,8 @@ mod tests {
         };
         let server = RustfsMcpServer::new(config).await.unwrap();
 
-        // A part under the 5 MB every other part needs: fine as the last
-        // part, refused by the completion as any other. The upload named a
-        // checksum algorithm, so the part carries a checksum of it.
+        // A small part may be rejected at completion depending on the server
+        // and its position. Preserve the checksum receipt and report the advice.
         let part_path =
             std::env::temp_dir().join(format!("rustfs-mcp-small-part-{}", std::process::id()));
         tokio::fs::write(&part_path, b"small part").await.unwrap();
@@ -29488,10 +29482,13 @@ mod tests {
         assert!(output.contains("Part 2 uploaded successfully!"), "{output}");
         assert!(output.contains("**Part Checksum (SHA256):**"), "{output}");
         assert!(
-            output.contains("This part is under the 5 MB minimum"),
+            output.contains("below the portable 5 MiB recommendation"),
             "{output}"
         );
-        assert!(output.contains("EntityTooSmall"), "{output}");
+        assert!(
+            output.contains("may reject it with EntityTooSmall"),
+            "{output}"
+        );
         // The SDK computed the part's SHA256 while streaming it, and sends
         // it as a trailer of the chunked body: the digest is the one of the
         // part's bytes, which is what the storage verifies.
@@ -29575,7 +29572,7 @@ mod tests {
                 assert!(!output.contains("**Part Size:**"), "{output}");
             }
             assert_eq!(
-                output.contains("under the 5 MiB minimum"),
+                output.contains("below the portable 5 MiB recommendation"),
                 warned,
                 "{output}"
             );
