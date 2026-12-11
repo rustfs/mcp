@@ -7576,19 +7576,20 @@ impl RustfsMcpServer {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the cluster usage", e),
         };
-        let mut unmeasured: Vec<_> = value
+        let mut unmeasured: std::collections::BTreeSet<_> = value
             .get("unmeasured_buckets")
             .and_then(|v| v.as_array())
             .into_iter()
             .flatten()
             .filter_map(|v| v.as_str())
+            .filter(|name| !name.is_empty())
             .collect();
-        unmeasured.sort_unstable();
-        unmeasured.dedup();
 
         let mut bucket_lines = String::new();
+        let mut recorded = std::collections::HashSet::new();
         let mut add_bucket = |name: &str, objects: Option<u64>, size: Option<u64>| {
-            if unmeasured.binary_search(&name).is_err() {
+            if !unmeasured.contains(name) {
+                recorded.insert(name.to_string());
                 let objects = objects.map_or_else(|| "?".into(), |n| n.to_string());
                 let size = size.map_or_else(|| "?".into(), |n| n.to_string());
                 writeln!(bucket_lines, "• {name}: {objects} object(s), {size} bytes")
@@ -7617,6 +7618,67 @@ impl RustfsMcpServer {
                 );
             }
         }
+        let mut estimates = String::new();
+        let mut progress_lines = String::new();
+        if value.get("snapshot_view").and_then(|v| v.as_bool()) == Some(true) {
+            let observed = value.get("observed_buckets").and_then(|v| v.as_object());
+            let progress = value
+                .get("initial_scan_progress")
+                .and_then(|v| v.as_object());
+            let names: std::collections::BTreeSet<_> = [observed, progress]
+                .into_iter()
+                .flatten()
+                .flat_map(|map| map.keys().map(String::as_str))
+                .filter(|name| !name.is_empty() && !recorded.contains(*name))
+                .collect();
+            let observed_summary = |row: &serde_json::Value| {
+                let objects = row.get("objects")?.as_u64()?;
+                let size = row.get("size")?.as_u64()?;
+                let secs = row.pointer("/completed_at/secs_since_epoch")?.as_u64()?;
+                let nanos = row.pointer("/completed_at/nanos_since_epoch")?.as_u64()?;
+                (nanos < 1_000_000_000).then(|| {
+                    format!("{objects} object(s), {size} bytes; completed at {secs}.{nanos:09} Unix seconds")
+                })
+            };
+            let progress_summary = |row: &serde_json::Value| {
+                let objects = row.get("objects")?.as_u64()?;
+                let size = row.get("size")?.as_u64()?;
+                let stage = row.get("stage")?.as_str()?;
+                let updated_at = row.get("updated_at")?.as_i64()?;
+                let seen = row.get("sources_observed")?.as_u64()?;
+                let total = row.get("sources_total")?.as_u64()?;
+                if updated_at <= 0
+                    || seen == 0
+                    || seen > total
+                    || !matches!(stage, "scanning" | "awaiting_sources" | "completed")
+                    || (stage == "completed" && seen != total)
+                {
+                    return None;
+                }
+                Some(format!(
+                    "{objects} object(s), {size} bytes; {stage}, {seen} of {total} sources, updated at {updated_at} Unix milliseconds"
+                ))
+            };
+            for name in names {
+                if let Some(row) = observed
+                    .and_then(|map| map.get(name))
+                    .and_then(observed_summary)
+                {
+                    writeln!(estimates, "• {name}: {row}")
+                        .expect("writing to a String cannot fail");
+                    unmeasured.remove(name);
+                } else if let Some(row) = progress
+                    .and_then(|map| map.get(name))
+                    .and_then(progress_summary)
+                {
+                    writeln!(progress_lines, "• {name}: {row}")
+                        .expect("writing to a String cannot fail");
+                    unmeasured.remove(name);
+                } else {
+                    unmeasured.insert(name);
+                }
+            }
+        }
         let fields = vec![
             (
                 "Capacity (bytes)",
@@ -7633,7 +7695,7 @@ impl RustfsMcpServer {
                     .unwrap_or_else(|| "?".into()),
             ),
             (
-                "Objects total",
+                "Snapshot object subtotal",
                 value
                     .get("objects_total_count")
                     .map(|v| v.to_string())
@@ -7644,8 +7706,14 @@ impl RustfsMcpServer {
         if !bucket_lines.is_empty() {
             text.push_str(&format!("\n**Per-bucket usage:**\n{bucket_lines}"));
         }
+        if !estimates.is_empty() {
+            text.push_str(&format!("\n**Completed-scan estimates (not included in the snapshot subtotal):**\n{estimates}"));
+        }
+        if !progress_lines.is_empty() {
+            text.push_str(&format!("\n**Initial scan progress (not included in the snapshot subtotal):**\n{progress_lines}"));
+        }
         if !unmeasured.is_empty() {
-            text.push_str("\n**Unmeasured buckets (no usage recorded in this snapshot):**\n");
+            text.push_str("\n**Unmeasured buckets (no usable snapshot usage or scan details):**\n");
             for name in unmeasured {
                 writeln!(text, "• {name}").expect("writing to a String cannot fail");
             }
@@ -24431,7 +24499,7 @@ mod tests {
         );
         assert_eq!(
             summary,
-            "\n• empty: 0 object(s), 0 bytes\n• measured: 2 object(s), 17 bytes\n• unknown: ? object(s), ? bytes\n\n**Unmeasured buckets (no usage recorded in this snapshot):**\n• awaiting\n• pending\n"
+            "\n• empty: 0 object(s), 0 bytes\n• measured: 2 object(s), 17 bytes\n• unknown: ? object(s), ? bytes\n\n**Unmeasured buckets (no usable snapshot usage or scan details):**\n• awaiting\n• pending\n"
         );
         let requests = endpoint.requests();
         assert_eq!(requests.len(), 1);
@@ -24441,6 +24509,92 @@ mod tests {
             "/rustfs/admin/v3/datausageinfo?view=snapshot"
         );
         assert!(requests[0].header("authorization").is_some());
+    }
+
+    #[tokio::test]
+    async fn test_admin_cluster_usage_separates_scan_details_from_snapshot_subtotal() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+        use serde_json::json;
+
+        for has_observations in [false, true] {
+            let progress = json!({
+                "stage": "scanning", "updated_at": 1765000002000_i64,
+                "objects": 3, "size": 12, "sources_observed": 1, "sources_total": 2
+            });
+            let mut snapshot = json!({
+                "snapshot_view": true,
+                "objects_total_count": 1, "total_used_capacity": 123,
+                "buckets_usage": {"cold": {"objects_count": 1, "size": 6}, "empty": {"objects_count": 0, "size": 0}},
+                "unmeasured_buckets": ["hot", "warm", "pending"],
+                "initial_scan_progress": {
+                    "hot": progress, "warm": progress,
+                    "pending": {"stage": "enumerating", "updated_at": 1765000002000_i64,
+                        "objects": 0, "size": 0, "sources_observed": 1, "sources_total": 2},
+                    "missing-sources": {"stage": "completed", "updated_at": 1765000002000_i64,
+                        "objects": 0, "size": 0, "sources_observed": 1, "sources_total": 2}
+                }
+            });
+            if has_observations {
+                snapshot["observed_buckets"] = json!({
+                    "hot": {"objects": 2, "size": 11,
+                        "completed_at": {"secs_since_epoch": 1765000000, "nanos_since_epoch": 42}},
+                    "warm": {"objects": 10, "size": 99,
+                        "completed_at": {"secs_since_epoch": 1765000000, "nanos_since_epoch": 1000000000}},
+                    "empty": {"objects": 10, "size": 99,
+                        "completed_at": {"secs_since_epoch": 1765000000, "nanos_since_epoch": 0}}
+                });
+            }
+            let body = snapshot.to_string();
+            let endpoint = FakeS3::start(move |_| Answer::ok(&body));
+            let server = admin_server(&endpoint).await;
+            let text = server.admin_cluster_usage().await;
+            let (totals, content) = text.split_once("\n**Raw JSON:**\n").unwrap();
+            let (raw, summary) = content
+                .strip_prefix(concat!("\x60\x60\x60", "json\n"))
+                .unwrap()
+                .split_once(concat!("\n", "\x60\x60\x60"))
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(raw).unwrap(),
+                snapshot
+            );
+            assert!(
+                totals.contains("**Snapshot object subtotal:** 1\n"),
+                "{totals}"
+            );
+            assert!(totals.contains("**Used (bytes):** 123\n"), "{totals}");
+            assert!(
+                summary.contains("• cold: 1 object(s), 6 bytes\n• empty: 0 object(s), 0 bytes"),
+                "{summary}"
+            );
+            assert!(
+                summary.contains("• warm: 3 object(s), 12 bytes; scanning, 1 of 2 sources"),
+                "{summary}"
+            );
+            assert!(!summary.contains("99 bytes"), "{summary}");
+            assert!(
+                summary.contains("• missing-sources\n• pending\n"),
+                "{summary}"
+            );
+            if has_observations {
+                assert!(summary.contains("• hot: 2 object(s), 11 bytes; completed at 1765000000.000000042 Unix seconds"), "{summary}");
+                assert!(!summary.contains("• hot: 3 object(s)"), "{summary}");
+            } else {
+                assert!(
+                    summary.contains("• hot: 3 object(s), 12 bytes"),
+                    "{summary}"
+                );
+                assert!(!summary.contains("Completed-scan estimates"), "{summary}");
+            }
+            let requests = endpoint.requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].method, "GET");
+            assert_eq!(
+                requests[0].target,
+                "/rustfs/admin/v3/datausageinfo?view=snapshot"
+            );
+            assert!(requests[0].header("authorization").is_some());
+        }
     }
 
     #[tokio::test]
@@ -24468,7 +24622,7 @@ mod tests {
         assert!(!text.contains("**Per-bucket usage:**"), "{text}");
         assert!(
             text.contains(
-                "**Unmeasured buckets (no usage recorded in this snapshot):**\n• pending"
+                "**Unmeasured buckets (no usable snapshot usage or scan details):**\n• pending"
             ),
             "{text}"
         );
