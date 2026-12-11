@@ -93,7 +93,7 @@ pub struct AdminHealRequest {
     )]
     pub bucket_name: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Optional object prefix under the bucket to scope the heal to")]
+    #[schemars(description = "Exact object key with recursive=false, or object prefix with recursive=true; requires bucket_name")]
     pub prefix: Option<String>,
     #[serde(default = "default_true")]
     #[schemars(
@@ -102,7 +102,7 @@ pub struct AdminHealRequest {
     pub dry_run: bool,
     #[serde(default)]
     #[schemars(
-        description = "Descend into nested prefixes instead of healing the top level only; required (in effect) for a bucket heal without a prefix and for a cluster heal"
+        description = "Scan a nonempty prefix instead of healing one exact object key (default false). Bucket-only heals are already recursive. Cluster heal requires recursive=true unless pool and set select one erasure set"
     )]
     pub recursive: bool,
     #[serde(default)]
