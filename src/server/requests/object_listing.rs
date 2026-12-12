@@ -29,7 +29,7 @@ pub struct ListObjectsRequest {
     pub delimiter: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Optional maximum number of keys to return per page (1-1000, default 1000)"
+        description = "Optional maximum number of entries per page (0-1000, default 1000); 0 requests no entries"
     )]
     pub max_keys: Option<i32>,
     #[serde(default)]

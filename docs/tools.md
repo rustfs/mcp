@@ -121,7 +121,7 @@ List objects in an S3 bucket with optional prefix filtering, directory-style bro
 - `bucket_name` (string): Name of the S3 bucket
 - `prefix` (string, optional): Prefix to filter objects
 - `delimiter` (string, optional): Character to group keys by (e.g. `/` for directory browsing; matching prefixes are returned as Directories)
-- `max_keys` (number, optional): Maximum keys per page, 1-1000 (default: 1000)
+- `max_keys` (number, optional): Maximum entries per page, 0-1000 (default: 1000); 0 requests no entries and does not check whether the bucket is empty
 - `continuation_token` (string, optional): Token from a truncated response to fetch the next page
 - `start_after` (string, optional): Key to start listing after (ignored when a continuation token is provided)
 - `encoding_type` (string, optional): `url` requests URL encoding for keys with characters XML cannot carry. Keys and common prefixes are decoded when the response declares URL encoding. Continuation tokens remain opaque.
