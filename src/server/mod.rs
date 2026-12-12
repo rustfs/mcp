@@ -2073,7 +2073,9 @@ impl RustfsMcpServer {
         );
 
         // The S3 ListObjectsV2 API accepts at most 1000 keys per page.
-        let max_keys = req.max_keys.map(|keys| keys.clamp(1, 1000));
+        let max_keys = req
+            .max_keys
+            .map(|keys| if keys == 0 { 0 } else { keys.clamp(1, 1000) });
 
         let options = ListObjectsOptions {
             prefix: req.prefix.clone(),
@@ -2102,6 +2104,12 @@ impl RustfsMcpServer {
                     && result.objects.is_empty()
                     && result.common_prefixes.is_empty()
                 {
+                    if max_keys == Some(0) {
+                        return format!(
+                            "No entries were requested from bucket '{}' (max_keys=0).",
+                            req.bucket_name
+                        );
+                    }
                     let prefix_msg = req
                         .prefix
                         .as_ref()
@@ -30265,6 +30273,69 @@ mod tests {
                 part.contains(&format!("<ChecksumSHA256>{digest}</ChecksumSHA256>")),
                 "{part}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_list_objects_v2_zero_limit_is_forwarded_without_hiding_backend_errors() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            if request.bucket == "missing-bucket" {
+                Answer::error(404, "NoSuchBucket", "The specified bucket does not exist")
+            } else {
+                Answer::ok("<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>")
+            }
+        });
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".into()),
+            secret_access_key: Some("secret".into()),
+            endpoint_url: Some(endpoint.endpoint().into()),
+            force_path_style: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let cases = [
+            ("bucket", Some(0), Some("0"), "No entries were requested"),
+            (
+                "missing-bucket",
+                Some(0),
+                Some("0"),
+                "Failed to list objects",
+            ),
+            ("bucket", None, None, "The bucket may be empty"),
+            ("bucket", Some(1), Some("1"), "The bucket may be empty"),
+            ("bucket", Some(-1), Some("1"), "The bucket may be empty"),
+            (
+                "bucket",
+                Some(1001),
+                Some("1000"),
+                "The bucket may be empty",
+            ),
+        ];
+        for (bucket, limit, _, expected) in cases {
+            let output = server
+                .list_objects(Parameters(
+                    serde_json::from_value(serde_json::json!({
+                        "bucket_name": bucket,
+                        "max_keys": limit
+                    }))
+                    .unwrap(),
+                ))
+                .await;
+            assert!(output.contains(expected), "{output}");
+            if limit == Some(0) {
+                assert!(!output.contains("The bucket may be empty"), "{output}");
+            }
+        }
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), cases.len());
+        for (request, (_, _, wire_limit, _)) in requests.iter().zip(cases) {
+            assert_eq!(request.query("list-type"), Some("2"));
+            assert_eq!(request.query("max-keys"), wire_limit);
         }
     }
 
