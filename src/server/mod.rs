@@ -2171,14 +2171,26 @@ impl RustfsMcpServer {
 
                 if result.is_truncated {
                     result_text.push_str("**Note:** Results are truncated. ");
+                    let zero_page = max_keys == Some(0)
+                        && result.objects.is_empty()
+                        && result.common_prefixes.is_empty();
+                    if zero_page {
+                        result_text.push_str("No entries were requested (max_keys=0). ");
+                    }
                     if let Some(token) = result
                         .next_continuation_token
                         .as_deref()
                         .filter(|token| !token.is_empty())
                     {
-                        result_text.push_str(&format!(
-                            "Call this tool again with continuation_token=\"{token}\" to fetch the next page.\n"
-                        ));
+                        if zero_page {
+                            result_text.push_str(&format!(
+                                "Resume with continuation_token=\"{token}\" and a positive max_keys (or omit max_keys).\n"
+                            ));
+                        } else {
+                            result_text.push_str(&format!(
+                                "Call this tool again with continuation_token=\"{token}\" to fetch the next page.\n"
+                            ));
+                        }
                     } else {
                         result_text
                             .push_str("The backend did not return a next continuation token.\n");
@@ -2505,7 +2517,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "List every version and delete marker of the objects in an S3 bucket, newest first per key, with optional prefix filtering, directory-style browsing (delimiter), and pagination (max_keys + key_marker / version_id_marker). Returns the version IDs used by get_object, copy_object, and delete_object_versions",
+        description = "List object versions and delete markers in an S3 bucket using optional prefix and delimiter filters. Each page groups entries by key, with IsLatest first and then descending timestamps; equal-time history may differ from backend order. Use the returned key and version ID markers for pagination. Returns version IDs for get_object, copy_object, and delete_object_versions",
         annotations(read_only_hint = true)
     )]
     pub async fn list_object_versions(
@@ -30336,6 +30348,88 @@ mod tests {
         for (request, (_, _, wire_limit, _)) in requests.iter().zip(cases) {
             assert_eq!(request.query("list-type"), Some("2"));
             assert_eq!(request.query("max-keys"), wire_limit);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_list_objects_v2_zero_truncated_page_guides_resume() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        const TOKEN: &str = "opaque+%2B/=";
+        let endpoint = FakeS3::start(|request| {
+            let limit = request.query("max-keys").unwrap();
+            let next = if request.bucket == "no-token" {
+                String::new()
+            } else {
+                format!("<NextContinuationToken>{TOKEN}</NextContinuationToken>")
+            };
+            let entries = if limit == "1" {
+                "<Contents><Key>first.txt</Key></Contents>"
+            } else {
+                ""
+            };
+            Answer::ok(format!(
+                "<ListBucketResult><IsTruncated>true</IsTruncated><MaxKeys>{limit}</MaxKeys>\
+                 {next}{entries}</ListBucketResult>"
+            ))
+        });
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".into()),
+            secret_access_key: Some("secret".into()),
+            endpoint_url: Some(endpoint.endpoint().into()),
+            force_path_style: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        for (bucket, limit) in [("bucket", 0), ("no-token", 0), ("bucket", 1)] {
+            let output = server
+                .list_objects(Parameters(
+                    serde_json::from_value(serde_json::json!({
+                        "bucket_name": bucket,
+                        "max_keys": limit,
+                        "continuation_token": TOKEN
+                    }))
+                    .unwrap(),
+                ))
+                .await;
+            assert!(output.contains("Results are truncated"), "{output}");
+            if limit == 0 {
+                assert!(output.contains("No entries were requested"), "{output}");
+                assert!(!output.contains("bucket may be empty"), "{output}");
+            } else {
+                assert!(output.contains("first.txt"), "{output}");
+                assert!(!output.contains("positive max_keys"), "{output}");
+            }
+            if bucket == "no-token" {
+                assert!(
+                    output.contains("did not return a next continuation token"),
+                    "{output}"
+                );
+                assert!(!output.contains("continuation_token="), "{output}");
+            } else {
+                assert!(
+                    output.contains(&format!("continuation_token=\"{TOKEN}\"")),
+                    "{output}"
+                );
+                if limit == 0 {
+                    assert!(
+                        output.contains("a positive max_keys (or omit max_keys)"),
+                        "{output}"
+                    );
+                } else {
+                    assert!(output.contains("to fetch the next page"), "{output}");
+                }
+            }
+        }
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 3);
+        for (request, limit) in requests.iter().zip(["0", "0", "1"]) {
+            assert_eq!(request.query("list-type"), Some("2"));
+            assert_eq!(request.query("max-keys"), Some(limit));
+            assert_eq!(request.query("continuation-token"), Some(TOKEN));
         }
     }
 

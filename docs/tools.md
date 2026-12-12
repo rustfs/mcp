@@ -121,7 +121,7 @@ List objects in an S3 bucket with optional prefix filtering, directory-style bro
 - `bucket_name` (string): Name of the S3 bucket
 - `prefix` (string, optional): Prefix to filter objects
 - `delimiter` (string, optional): Character to group keys by (e.g. `/` for directory browsing; matching prefixes are returned as Directories)
-- `max_keys` (number, optional): Maximum entries per page, 0-1000 (default: 1000); 0 requests no entries and does not check whether the bucket is empty
+- `max_keys` (number, optional): Maximum entries per page, 0-1000 (default: 1000); 0 requests no entries and does not check whether the bucket is empty. If a zero-entry response includes a next token, resume with that token and a positive limit or omit the limit.
 - `continuation_token` (string, optional): Token from a truncated response to fetch the next page
 - `start_after` (string, optional): Key to start listing after (ignored when a continuation token is provided)
 - `encoding_type` (string, optional): `url` requests URL encoding for keys with characters XML cannot carry. Keys and common prefixes are decoded when the response declares URL encoding. Continuation tokens remain opaque.
@@ -583,7 +583,7 @@ Enable or suspend versioning for a bucket. Suspending keeps the existing version
 
 ### `list_object_versions`
 
-List every version and delete marker of the objects in a bucket, newest first per key. Returns the version IDs used by `get_object`, `copy_object`, and `delete_object_versions`.
+List versions and delete markers of the objects in a bucket. MCP displays each page by key, with the entry flagged `IsLatest` first for its key, then by descending timestamp. Historical versions and delete markers with the same timestamp may not appear in the backend's original order. Use the server's next markers, not the last displayed row, to continue. Returns the version IDs used by `get_object`, `copy_object`, and `delete_object_versions`.
 
 **Parameters:**
 

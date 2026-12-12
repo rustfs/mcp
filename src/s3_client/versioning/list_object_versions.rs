@@ -75,14 +75,11 @@ struct EntryBody {
     storage_class: Option<String>,
 }
 
-/// Order listing entries the way S3 interleaves them: by key ascending with
-/// the entry a plain read resolves to (`is_latest`) first, then newest first.
-/// Both of S3's lists already follow that order. The latest entry also wins
-/// an equal-timestamp tie: S3 hands out versions and delete markers as two
-/// separate lists, so without this a PUT and a DELETE of one key inside the
-/// same second would keep the stored version ahead of the latest marker.
-/// Remaining cross-list ties keep the service's listing order (the sort is
-/// stable); their relative age is ambiguous.
+/// Display each page by key, with the service's latest flag first for each key,
+/// then by descending timestamp. The SDK presents versions and delete markers
+/// in separate arrays, so a stable sort preserves only per-array order on ties.
+/// Equal-time historical entries from different arrays do not establish a
+/// relative age or preserve the exact XML order.
 fn order_by_key_then_newest(entries: &mut [(String, Option<DateTime>, EntryBody)]) {
     entries.sort_by(|a, b| {
         a.0.cmp(&b.0)
@@ -96,7 +93,7 @@ fn format_timestamp(dt: &DateTime) -> Option<String> {
 }
 
 impl S3Client {
-    /// List every version and delete marker in a bucket, newest first per key.
+    /// List one page of versions and delete markers, with latest entries first per key.
     pub async fn list_object_versions(
         &self,
         bucket_name: &str,
@@ -151,9 +148,8 @@ impl S3Client {
             }
         };
 
-        // S3 returns versions and delete markers as two parallel lists, each
-        // ordered by key with the newest entry first. Collect both, then put
-        // them back into one listing.
+        // Collect both SDK arrays into a single page for display. The server's
+        // continuation markers are independent of this display ordering.
         let mut ordered: Vec<(String, Option<DateTime>, EntryBody)> = Vec::new();
 
         ordered.extend(response.versions().iter().map(|version| {
@@ -327,6 +323,46 @@ mod tests {
         assert_eq!(requests[1].query("key-marker"), Some(KEY));
         assert_eq!(requests[1].query("version-id-marker"), Some(ID));
         assert_eq!(requests[3].query("encoding-type"), None);
+    }
+
+    #[tokio::test]
+    async fn test_versions_mixed_historical_tie_keeps_entries_and_server_markers() {
+        const MARKER: &str = "opaque%2B+==";
+        let endpoint = FakeS3::start(|_| {
+            Answer::ok(format!(
+                "<ListVersionsResult><IsTruncated>true</IsTruncated>\
+                 <Version><Key>file</Key><VersionId>latest</VersionId>\
+                 <IsLatest>true</IsLatest><LastModified>2026-11-25T10:00:01Z</LastModified></Version>\
+                 <DeleteMarker><Key>file</Key><VersionId>delete%2B+</VersionId>\
+                 <IsLatest>false</IsLatest><LastModified>2026-11-25T10:00:00Z</LastModified></DeleteMarker>\
+                 <Version><Key>file</Key><VersionId>version%2F=</VersionId>\
+                 <IsLatest>false</IsLatest><LastModified>2026-11-25T10:00:00Z</LastModified></Version>\
+                 <NextKeyMarker>file</NextKeyMarker><NextVersionIdMarker>{MARKER}</NextVersionIdMarker>\
+                 </ListVersionsResult>"
+            ))
+        });
+        let client = S3Client::for_endpoint(endpoint.endpoint());
+        let page = client
+            .list_object_versions("bucket", Default::default())
+            .await
+            .unwrap();
+
+        assert_eq!(page.entries.len(), 3);
+        let latest = &page.entries[0];
+        assert!(latest.is_latest && !latest.is_delete_marker);
+        assert_eq!(latest.version_id.as_deref(), Some("latest"));
+        assert!(page.entries[1..].iter().all(|entry| !entry.is_latest));
+        assert!(page.entries[1..].iter().any(|entry| {
+            entry.is_delete_marker && entry.version_id.as_deref() == Some("delete%2B+")
+        }));
+        assert!(page.entries[1..].iter().any(|entry| {
+            !entry.is_delete_marker && entry.version_id.as_deref() == Some("version%2F=")
+        }));
+        assert_eq!(page.entries[1].last_modified, page.entries[2].last_modified);
+        assert!(page.entries[1].last_modified.is_some());
+        assert!(page.is_truncated);
+        assert_eq!(page.next_key_marker.as_deref(), Some("file"));
+        assert_eq!(page.next_version_id_marker.as_deref(), Some(MARKER));
     }
 
     fn timestamp(secs: i64) -> Option<DateTime> {
