@@ -7720,6 +7720,30 @@ impl RustfsMcpServer {
             .await
     }
 
+    /// PUT JSON with the Iceberg REST `idempotency-key` header when the
+    /// caller supplies one, validated exactly like `admin_iceberg_post_create`.
+    async fn admin_iceberg_put_with_idempotency_key(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+        idempotency_key: Option<&str>,
+    ) -> anyhow::Result<serde_json::Value> {
+        let Some(key) = idempotency_key else {
+            return self.admin_put(path, body).await;
+        };
+        anyhow::ensure!(
+            key.len() == 36
+                && key.bytes().enumerate().all(|(i, b)| match i {
+                    8 | 13 | 18 | 23 => b == b'-',
+                    _ => b.is_ascii_hexdigit(),
+                }),
+            "idempotency_key must be a canonical 36-character hyphenated UUID"
+        );
+        self.admin()?
+            .put_json_with_headers(path, body, &[("idempotency-key", key)])
+            .await
+    }
+
     async fn admin_post_empty(&self, path: &str) -> anyhow::Result<serde_json::Value> {
         let admin = self.admin()?;
         admin.post_empty(path).await
@@ -21986,6 +22010,74 @@ impl RustfsMcpServer {
         Ok(params)
     }
 
+    /// Validate the external catalog kind an Iceberg bridge names, accepting
+    /// any case and sending the lowercased spelling the server expects.
+    fn admin_iceberg_bridge_catalog(value: &str) -> Result<String, String> {
+        let lowered = value.trim().to_ascii_lowercase();
+        if !ICEBERG_EXTERNAL_CATALOGS.contains(&lowered.as_str()) {
+            return Err(format!(
+                "❌ **Invalid external catalog '{value}'**\n\n\
+                 It must be one of: {}.",
+                ICEBERG_EXTERNAL_CATALOGS.join(", ")
+            ));
+        }
+        Ok(lowered)
+    }
+
+    /// Validate one external-catalog bridge string field: non-empty, at most
+    /// 512 bytes, and no path separators or control characters.
+    fn admin_iceberg_bridge_field(value: &str, label: &str) -> Result<(), String> {
+        if value.is_empty()
+            || value.len() > 512
+            || value.contains(['/', '\\'])
+            || value.chars().any(char::is_control)
+        {
+            return Err(format!(
+                "❌ **Invalid {label}**\n\n\
+                 It must be 1-512 characters without '/', '\\', or control characters."
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate an external-catalog bridge mode against the exact spellings
+    /// the server accepts.
+    fn admin_iceberg_bridge_mode(
+        value: Option<&str>,
+        label: &str,
+    ) -> Result<Option<String>, String> {
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        if !ICEBERG_BRIDGE_MODES.contains(&value) {
+            return Err(format!(
+                "❌ **Invalid {label} '{value}'**\n\n\
+                 It must be exactly one of: {}.",
+                ICEBERG_BRIDGE_MODES.join(", ")
+            ));
+        }
+        Ok(Some(value.to_string()))
+    }
+
+    /// Validate a maintenance job selector: the aliases 'current' or
+    /// 'latest', or a canonical 36-character hyphenated UUID.
+    fn admin_iceberg_maintenance_job_segment(job: &str) -> Result<String, String> {
+        let job = job.trim();
+        let is_alias = matches!(job, "current" | "latest");
+        let is_uuid = job.len() == 36
+            && job.bytes().enumerate().all(|(i, b)| match i {
+                8 | 13 | 18 | 23 => b == b'-',
+                _ => b.is_ascii_hexdigit(),
+            });
+        if !is_alias && !is_uuid {
+            return Err(format!(
+                "❌ **Invalid maintenance job '{job}'**\n\n\
+                 Pass a job UUID or the alias 'current' or 'latest'."
+            ));
+        }
+        Ok(job.to_string())
+    }
+
     #[tool(
         description = "Admin: fetch the RustFS Iceberg REST Catalog configuration (defaults, overrides, supported endpoints, and admin discovery routes), optionally scoped to a warehouse. Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
@@ -24143,6 +24235,1176 @@ impl RustfsMcpServer {
         }
     }
 
+    #[tool(
+        description = "Admin: export an Iceberg table's catalog entry from the warehouse's table-catalog directory as JSON: the entry with its tombstones and its backing manifest (version, current flag, HA copies, scale validation). This answers JSON in the tool result; it writes no local file. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_iceberg_export_table_catalog(
+        &self,
+        Parameters(req): Parameters<AdminIcebergTableRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let namespace = match Self::admin_iceberg_namespace_segment(&req.namespace) {
+            Ok(ns) => ns,
+            Err(refusal) => return refusal,
+        };
+        let table = match Self::admin_iceberg_identifier_segment(&req.table, "table name") {
+            Ok(t) => t,
+            Err(refusal) => return refusal,
+        };
+        let path =
+            format!("/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/export");
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to export the catalog entry of Iceberg table '{}.{}.{}'",
+                        req.warehouse, req.namespace, req.table
+                    ),
+                    e,
+                );
+            }
+        };
+        let manifest = value
+            .get("backing_manifest")
+            .unwrap_or(&serde_json::Value::Null);
+        let fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            ("Namespace", req.namespace.clone()),
+            ("Table", req.table.clone()),
+            (
+                "Table Bucket",
+                value
+                    .get("table_bucket")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&req.warehouse)
+                    .to_string(),
+            ),
+            (
+                "Backing Manifest Version",
+                manifest
+                    .get("version")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".to_string()),
+            ),
+            (
+                "Backing Manifest Current",
+                Self::admin_bool_word(manifest, "current", "yes", "no"),
+            ),
+            (
+                "Backing Manifest HA",
+                Self::admin_bool_word(manifest, "ha", "yes", "no"),
+            ),
+            (
+                "Backing Manifest Scale Validation",
+                manifest
+                    .get("scale_validation")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".to_string()),
+            ),
+        ];
+        Self::admin_json_answer("Iceberg table catalog entry exported!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: recover an Iceberg table's commit state: the server re-finalizes the table-catalog commit bookkeeping after an interrupted writer and reports what it finalized. Idempotent and safe to re-run. Hidden under --read-only. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = false, idempotent_hint = true)
+    )]
+    pub async fn admin_iceberg_recover_table_catalog(
+        &self,
+        Parameters(req): Parameters<AdminIcebergTableRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let namespace = match Self::admin_iceberg_namespace_segment(&req.namespace) {
+            Ok(ns) => ns,
+            Err(refusal) => return refusal,
+        };
+        let table = match Self::admin_iceberg_identifier_segment(&req.table, "table name") {
+            Ok(t) => t,
+            Err(refusal) => return refusal,
+        };
+        let path = format!(
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/recovery"
+        );
+        let value = match self.admin_post_empty(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to recover the catalog of Iceberg table '{}.{}.{}'",
+                        req.warehouse, req.namespace, req.table
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            ("Namespace", req.namespace.clone()),
+            ("Table", req.table.clone()),
+            (
+                "Finalized Commits",
+                Self::admin_count_field(&value, "finalized_commits"),
+            ),
+            (
+                "History Entries",
+                value
+                    .get("history")
+                    .and_then(|v| v.as_array())
+                    .map(|items| items.len().to_string())
+                    .unwrap_or_else(|| "?".to_string()),
+            ),
+        ];
+        Self::admin_json_answer("Iceberg table catalog recovery finished!", fields, &value)
+    }
+
+    #[tool(
+        description = "DESTRUCTIVE Admin: roll an Iceberg table's metadata pointer back to a known metadata-location and version token, abandoning the commits made after it at the catalog level. No data files are deleted, but the current pointer is replaced - record it first with admin_iceberg_get_table_metadata_location. Retrying with the same idempotency_key is safe. Hidden under --read-only. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = false)
+    )]
+    pub async fn admin_iceberg_rollback_table_catalog(
+        &self,
+        Parameters(req): Parameters<AdminIcebergRollbackTableCatalogRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let namespace = match Self::admin_iceberg_namespace_segment(&req.namespace) {
+            Ok(ns) => ns,
+            Err(refusal) => return refusal,
+        };
+        let table = match Self::admin_iceberg_identifier_segment(&req.table, "table name") {
+            Ok(t) => t,
+            Err(refusal) => return refusal,
+        };
+        if let Err(refusal) =
+            self.ensure_iceberg_location_allowed("metadata_location", &req.metadata_location)
+        {
+            return refusal;
+        }
+        let mut body = serde_json::Map::new();
+        body.insert(
+            "metadata-location".to_string(),
+            serde_json::json!(req.metadata_location),
+        );
+        body.insert(
+            "version-token".to_string(),
+            serde_json::json!(req.version_token),
+        );
+        if let Some(commit_id) = req.commit_id.as_deref() {
+            body.insert("commit-id".to_string(), serde_json::json!(commit_id));
+        }
+        if let Some(idempotency_key) = req.idempotency_key.as_deref() {
+            body.insert(
+                "idempotency-key".to_string(),
+                serde_json::json!(idempotency_key),
+            );
+        }
+        let path = format!(
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/rollback"
+        );
+        let value = match self
+            .admin_iceberg_post_create(
+                &path,
+                &serde_json::Value::Object(body),
+                req.idempotency_key.as_deref(),
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to roll back Iceberg table '{}.{}.{}'",
+                        req.warehouse, req.namespace, req.table
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            ("Namespace", req.namespace.clone()),
+            ("Table", req.table.clone()),
+            (
+                "Metadata Location",
+                value
+                    .get("metadata-location")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&req.metadata_location)
+                    .to_string(),
+            ),
+            (
+                "Version Token",
+                value
+                    .get("version-token")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&req.version_token)
+                    .to_string(),
+            ),
+            ("Generation", Self::admin_number(&value, "generation", "?")),
+            (
+                "Commit ID",
+                value
+                    .get("commit-id")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".to_string()),
+            ),
+        ];
+        let mut text =
+            Self::admin_json_answer("Iceberg table catalog rolled back!", fields, &value);
+        text.push_str(
+            "\n⚠️ **Note:** The metadata pointer now names the target metadata location: \
+             commits made after it are no longer reachable through the catalog, though no \
+             data files were deleted. Re-load the table before the next commit.\n",
+        );
+        text
+    }
+
+    #[tool(
+        description = "Admin: compare-and-swap an Iceberg table's metadata-location pointer. The write applies only while version_token still names the table's current metadata; the server answers 409 COMMIT_FAILED when the table moved underneath or the same idempotency key was reused with different content. Hidden under --read-only. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = false)
+    )]
+    pub async fn admin_iceberg_update_table_metadata_location(
+        &self,
+        Parameters(req): Parameters<AdminIcebergSetTableMetadataLocationRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let namespace = match Self::admin_iceberg_namespace_segment(&req.namespace) {
+            Ok(ns) => ns,
+            Err(refusal) => return refusal,
+        };
+        let table = match Self::admin_iceberg_identifier_segment(&req.table, "table name") {
+            Ok(t) => t,
+            Err(refusal) => return refusal,
+        };
+        if let Err(refusal) =
+            self.ensure_iceberg_location_allowed("metadata_location", &req.metadata_location)
+        {
+            return refusal;
+        }
+        let mut body = serde_json::Map::new();
+        body.insert(
+            "metadata-location".to_string(),
+            serde_json::json!(req.metadata_location),
+        );
+        body.insert(
+            "version-token".to_string(),
+            serde_json::json!(req.version_token),
+        );
+        if let Some(commit_id) = req.commit_id.as_deref() {
+            body.insert("commit-id".to_string(), serde_json::json!(commit_id));
+        }
+        if let Some(idempotency_key) = req.idempotency_key.as_deref() {
+            body.insert(
+                "idempotency-key".to_string(),
+                serde_json::json!(idempotency_key),
+            );
+        }
+        let path = format!(
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/metadata-location"
+        );
+        let value = match self
+            .admin_iceberg_put_with_idempotency_key(
+                &path,
+                &serde_json::Value::Object(body),
+                req.idempotency_key.as_deref(),
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                let mut text = Self::admin_error(
+                    &format!(
+                        "Failed to set the metadata location of Iceberg table '{}.{}.{}'",
+                        req.warehouse, req.namespace, req.table
+                    ),
+                    e,
+                );
+                text.push_str(
+                    "\nℹ️ **Note:** A 409 COMMIT_FAILED answer means the version token no \
+                     longer names the table's current metadata, or the idempotency key was \
+                     reused with different content. Re-read the pointer with \
+                     admin_iceberg_get_table_metadata_location and retry with a fresh key.\n",
+                );
+                return text;
+            }
+        };
+        let fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            ("Namespace", req.namespace.clone()),
+            ("Table", req.table.clone()),
+            (
+                "Metadata Location",
+                value
+                    .get("metadata-location")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&req.metadata_location)
+                    .to_string(),
+            ),
+            (
+                "Version Token",
+                value
+                    .get("version-token")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&req.version_token)
+                    .to_string(),
+            ),
+            ("Generation", Self::admin_number(&value, "generation", "?")),
+            (
+                "Warehouse Location",
+                value
+                    .get("warehouse-location")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+        ];
+        Self::admin_json_answer("Iceberg table metadata location updated!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: read the external catalog bridge of an Iceberg table: whether one is configured, which external catalogs (Polaris, Glue, DLF, Hive Metastore) the server can import from, and each catalog's capability status and reason. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_iceberg_get_external_catalog_bridge(
+        &self,
+        Parameters(req): Parameters<AdminIcebergTableRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let namespace = match Self::admin_iceberg_namespace_segment(&req.namespace) {
+            Ok(ns) => ns,
+            Err(refusal) => return refusal,
+        };
+        let table = match Self::admin_iceberg_identifier_segment(&req.table, "table name") {
+            Ok(t) => t,
+            Err(refusal) => return refusal,
+        };
+        let path = format!(
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/external"
+        );
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to read the external catalog bridge of Iceberg table '{}.{}.{}'",
+                        req.warehouse, req.namespace, req.table
+                    ),
+                    e,
+                );
+            }
+        };
+        let capabilities = value.get("capabilities").and_then(|v| v.as_array());
+        let fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            ("Namespace", req.namespace.clone()),
+            ("Table", req.table.clone()),
+            (
+                "Status",
+                value
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Supported Import",
+                Self::admin_bool_word(&value, "supported_import", "yes", "no"),
+            ),
+            (
+                "Configured Bridge",
+                value
+                    .get("bridge")
+                    .and_then(|bridge| bridge.get("catalog"))
+                    .and_then(|catalog| catalog.as_str())
+                    .map(|catalog| catalog.to_string())
+                    .unwrap_or_else(|| "none".to_string()),
+            ),
+            (
+                "Capabilities Reported",
+                capabilities
+                    .map(|items| items.len().to_string())
+                    .unwrap_or_else(|| "?".to_string()),
+            ),
+            (
+                "Unsupported Bridges",
+                value
+                    .get("unsupported_bridges")
+                    .and_then(|v| v.as_array())
+                    .map(|items| items.len().to_string())
+                    .unwrap_or_else(|| "?".to_string()),
+            ),
+        ];
+        Self::admin_json_answer("Iceberg external catalog bridge retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: configure the external catalog bridge of an Iceberg table so RustFS tracks the table's twin in Polaris, Glue, DLF, or Hive Metastore. String fields are capped at 512 characters and the mode fields must be exactly 'rustfs-authoritative', 'rustfs-table-credentials', or 'manual'. Hidden under --read-only. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = false, idempotent_hint = true)
+    )]
+    pub async fn admin_iceberg_put_external_catalog_bridge(
+        &self,
+        Parameters(req): Parameters<AdminIcebergPutExternalCatalogBridgeRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let namespace = match Self::admin_iceberg_namespace_segment(&req.namespace) {
+            Ok(ns) => ns,
+            Err(refusal) => return refusal,
+        };
+        let table = match Self::admin_iceberg_identifier_segment(&req.table, "table name") {
+            Ok(t) => t,
+            Err(refusal) => return refusal,
+        };
+        let catalog = match Self::admin_iceberg_bridge_catalog(&req.catalog) {
+            Ok(catalog) => catalog,
+            Err(refusal) => return refusal,
+        };
+        for (field, label) in [
+            (req.external_namespace.as_str(), "external_namespace"),
+            (req.external_table.as_str(), "external_table"),
+        ] {
+            if let Err(refusal) = Self::admin_iceberg_bridge_field(field, label) {
+                return refusal;
+            }
+        }
+        for field in [
+            ("external_catalog_id", req.external_catalog_id.as_deref()),
+            ("external_table_uuid", req.external_table_uuid.as_deref()),
+            (
+                "external_version_token",
+                req.external_version_token.as_deref(),
+            ),
+        ] {
+            if let Some(value) = field.1
+                && let Err(refusal) = Self::admin_iceberg_bridge_field(value, field.0)
+            {
+                return refusal;
+            }
+        }
+        let policy_mode =
+            match Self::admin_iceberg_bridge_mode(req.policy_mode.as_deref(), "policy_mode") {
+                Ok(mode) => mode,
+                Err(refusal) => return refusal,
+            };
+        let credential_mode = match Self::admin_iceberg_bridge_mode(
+            req.credential_mode.as_deref(),
+            "credential_mode",
+        ) {
+            Ok(mode) => mode,
+            Err(refusal) => return refusal,
+        };
+        let sync_mode = match Self::admin_iceberg_bridge_mode(req.sync_mode.as_deref(), "sync_mode")
+        {
+            Ok(mode) => mode,
+            Err(refusal) => return refusal,
+        };
+        let mut body = serde_json::Map::new();
+        body.insert("catalog".to_string(), serde_json::json!(catalog));
+        if let Some(external_catalog_id) = req.external_catalog_id.as_deref() {
+            body.insert(
+                "external-catalog-id".to_string(),
+                serde_json::json!(external_catalog_id),
+            );
+        }
+        body.insert(
+            "external-namespace".to_string(),
+            serde_json::json!(req.external_namespace),
+        );
+        body.insert(
+            "external-table".to_string(),
+            serde_json::json!(req.external_table),
+        );
+        if let Some(external_table_uuid) = req.external_table_uuid.as_deref() {
+            body.insert(
+                "external-table-uuid".to_string(),
+                serde_json::json!(external_table_uuid),
+            );
+        }
+        if let Some(metadata_location) = req.metadata_location.as_deref() {
+            if let Err(refusal) =
+                self.ensure_iceberg_location_allowed("metadata_location", metadata_location)
+            {
+                return refusal;
+            }
+            body.insert(
+                "metadata-location".to_string(),
+                serde_json::json!(metadata_location),
+            );
+        }
+        if let Some(external_version_token) = req.external_version_token.as_deref() {
+            body.insert(
+                "external-version-token".to_string(),
+                serde_json::json!(external_version_token),
+            );
+        }
+        if let Some(policy_mode) = policy_mode {
+            body.insert("policy-mode".to_string(), serde_json::json!(policy_mode));
+        }
+        if let Some(credential_mode) = credential_mode {
+            body.insert(
+                "credential-mode".to_string(),
+                serde_json::json!(credential_mode),
+            );
+        }
+        if let Some(sync_mode) = sync_mode {
+            body.insert("sync-mode".to_string(), serde_json::json!(sync_mode));
+        }
+        if let Some(properties) = req.properties {
+            for location in properties.values() {
+                if let Err(refusal) = self.ensure_iceberg_location_allowed("properties", location) {
+                    return refusal;
+                }
+            }
+            body.insert("properties".to_string(), serde_json::json!(properties));
+        }
+        let path = format!(
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/external"
+        );
+        let value = match self
+            .admin_put(&path, &serde_json::Value::Object(body))
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to configure the {catalog} bridge of Iceberg table '{}.{}.{}'",
+                        req.warehouse, req.namespace, req.table
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            ("Namespace", req.namespace.clone()),
+            ("Table", req.table.clone()),
+            (
+                "External Catalog",
+                value
+                    .get("catalog")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&catalog)
+                    .to_string(),
+            ),
+            (
+                "Status",
+                value
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+        ];
+        Self::admin_json_answer(
+            "Iceberg external catalog bridge configured!",
+            fields,
+            &value,
+        )
+    }
+
+    #[tool(
+        description = "Admin: sync an Iceberg table to metadata its external catalog knows: point the table at a metadata-location reported by Polaris, Glue, DLF, or Hive Metastore. With expected_version_token and expected_metadata_location both given the server commits compare-and-swap against the current pointer; with both absent it registers the table. The tool refuses a half-given expected-* pair locally. Hidden under --read-only. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = false)
+    )]
+    pub async fn admin_iceberg_sync_external_catalog(
+        &self,
+        Parameters(req): Parameters<AdminIcebergSyncExternalCatalogRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let namespace = match Self::admin_iceberg_namespace_segment(&req.namespace) {
+            Ok(ns) => ns,
+            Err(refusal) => return refusal,
+        };
+        let table = match Self::admin_iceberg_identifier_segment(&req.table, "table name") {
+            Ok(t) => t,
+            Err(refusal) => return refusal,
+        };
+        let catalog = match Self::admin_iceberg_bridge_catalog(&req.catalog) {
+            Ok(catalog) => catalog,
+            Err(refusal) => return refusal,
+        };
+        for (field, label) in [
+            (req.external_namespace.as_str(), "external_namespace"),
+            (req.external_table.as_str(), "external_table"),
+        ] {
+            if let Err(refusal) = Self::admin_iceberg_bridge_field(field, label) {
+                return refusal;
+            }
+        }
+        for (label, value) in [
+            ("external_catalog_id", req.external_catalog_id.as_deref()),
+            ("external_table_uuid", req.external_table_uuid.as_deref()),
+            (
+                "external_version_token",
+                req.external_version_token.as_deref(),
+            ),
+            ("rollback_strategy", req.rollback_strategy.as_deref()),
+        ] {
+            if let Some(value) = value
+                && let Err(refusal) = Self::admin_iceberg_bridge_field(value, label)
+            {
+                return refusal;
+            }
+        }
+        match (
+            req.expected_version_token.as_deref(),
+            req.expected_metadata_location.as_deref(),
+        ) {
+            (Some(_), Some(_)) | (None, None) => {}
+            (Some(_), None) => {
+                return "❌ **Invalid external catalog sync**\n\n\
+                        expected_version_token and expected_metadata_location must be given \
+                        together for a compare-and-swap sync commit, or both omitted for a \
+                        registration sync. Nothing was sent."
+                    .to_string();
+            }
+            (None, Some(_)) => {
+                return "❌ **Invalid external catalog sync**\n\n\
+                        expected_version_token and expected_metadata_location must be given \
+                        together for a compare-and-swap sync commit, or both omitted for a \
+                        registration sync. Nothing was sent."
+                    .to_string();
+            }
+        }
+        if let Err(refusal) =
+            self.ensure_iceberg_location_allowed("metadata_location", &req.metadata_location)
+        {
+            return refusal;
+        }
+        if let Some(expected) = req.expected_metadata_location.as_deref()
+            && let Err(refusal) =
+                self.ensure_iceberg_location_allowed("expected_metadata_location", expected)
+        {
+            return refusal;
+        }
+        let policy_mode =
+            match Self::admin_iceberg_bridge_mode(req.policy_mode.as_deref(), "policy_mode") {
+                Ok(mode) => mode,
+                Err(refusal) => return refusal,
+            };
+        let credential_mode = match Self::admin_iceberg_bridge_mode(
+            req.credential_mode.as_deref(),
+            "credential_mode",
+        ) {
+            Ok(mode) => mode,
+            Err(refusal) => return refusal,
+        };
+        let mut body = serde_json::Map::new();
+        body.insert("catalog".to_string(), serde_json::json!(catalog));
+        body.insert(
+            "external-namespace".to_string(),
+            serde_json::json!(req.external_namespace),
+        );
+        body.insert(
+            "external-table".to_string(),
+            serde_json::json!(req.external_table),
+        );
+        body.insert(
+            "metadata-location".to_string(),
+            serde_json::json!(req.metadata_location),
+        );
+        if let Some(external_table_uuid) = req.external_table_uuid.as_deref() {
+            body.insert(
+                "external-table-uuid".to_string(),
+                serde_json::json!(external_table_uuid),
+            );
+        }
+        if let Some(external_catalog_id) = req.external_catalog_id.as_deref() {
+            body.insert(
+                "external-catalog-id".to_string(),
+                serde_json::json!(external_catalog_id),
+            );
+        }
+        if let Some(external_version_token) = req.external_version_token.as_deref() {
+            body.insert(
+                "external-version-token".to_string(),
+                serde_json::json!(external_version_token),
+            );
+        }
+        if let Some(expected_version_token) = req.expected_version_token.as_deref() {
+            body.insert(
+                "expected-version-token".to_string(),
+                serde_json::json!(expected_version_token),
+            );
+        }
+        if let Some(expected_metadata_location) = req.expected_metadata_location.as_deref() {
+            body.insert(
+                "expected-metadata-location".to_string(),
+                serde_json::json!(expected_metadata_location),
+            );
+        }
+        if let Some(commit_id) = req.commit_id.as_deref() {
+            body.insert("commit-id".to_string(), serde_json::json!(commit_id));
+        }
+        if let Some(idempotency_key) = req.idempotency_key.as_deref() {
+            body.insert(
+                "idempotency-key".to_string(),
+                serde_json::json!(idempotency_key),
+            );
+        }
+        if let Some(policy_mode) = policy_mode {
+            body.insert("policy-mode".to_string(), serde_json::json!(policy_mode));
+        }
+        if let Some(credential_mode) = credential_mode {
+            body.insert(
+                "credential-mode".to_string(),
+                serde_json::json!(credential_mode),
+            );
+        }
+        if let Some(rollback_strategy) = req.rollback_strategy.as_deref() {
+            body.insert(
+                "rollback-strategy".to_string(),
+                serde_json::json!(rollback_strategy),
+            );
+        }
+        if let Some(properties) = req.properties {
+            for location in properties.values() {
+                if let Err(refusal) = self.ensure_iceberg_location_allowed("properties", location) {
+                    return refusal;
+                }
+            }
+            body.insert("properties".to_string(), serde_json::json!(properties));
+        }
+        let path = format!(
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/catalog/external/sync"
+        );
+        let value = match self
+            .admin_iceberg_post_create(
+                &path,
+                &serde_json::Value::Object(body),
+                req.idempotency_key.as_deref(),
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to sync Iceberg table '{}.{}.{}' with its {catalog} catalog",
+                        req.warehouse, req.namespace, req.table
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            ("Namespace", req.namespace.clone()),
+            ("Table", req.table.clone()),
+            (
+                "Metadata Location",
+                value
+                    .get("metadata-location")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&req.metadata_location)
+                    .to_string(),
+            ),
+            (
+                "Version Token",
+                value
+                    .get("version-token")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+        ];
+        Self::admin_json_answer("Iceberg external catalog sync committed!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: load the temporary storage credentials (S3 access key, secret key, and session token) an Iceberg REST client uses to read and write one table - the Iceberg REST LoadCredentials flow. The answer carries live secrets - share it carefully. Unavailable with --allowed-buckets. Hidden under --read-only. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = false)
+    )]
+    pub async fn admin_iceberg_get_table_credentials(
+        &self,
+        Parameters(req): Parameters<AdminIcebergTableCredentialsRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let namespace = match Self::admin_iceberg_namespace_segment(&req.namespace) {
+            Ok(ns) => ns,
+            Err(refusal) => return refusal,
+        };
+        let table = match Self::admin_iceberg_identifier_segment(&req.table, "table name") {
+            Ok(t) => t,
+            Err(refusal) => return refusal,
+        };
+        let path =
+            format!("/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/credentials");
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to load credentials for Iceberg table '{}.{}.{}'",
+                        req.warehouse, req.namespace, req.table
+                    ),
+                    e,
+                );
+            }
+        };
+        let credential_count = value
+            .get("storage-credentials")
+            .and_then(|v| v.as_array())
+            .map(|items| items.len())
+            .unwrap_or(0);
+        let fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            ("Namespace", req.namespace.clone()),
+            ("Table", req.table.clone()),
+            ("Storage Credentials", credential_count.to_string()),
+            (
+                "Vending Status",
+                value
+                    .get("status")
+                    .or_else(|| {
+                        value
+                            .get("config")
+                            .and_then(|config| config.get("rustfs.credential-vending"))
+                    })
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| {
+                        if credential_count == 0 {
+                            "\"unsupported\" (the server does not vend table credentials)"
+                                .to_string()
+                        } else {
+                            "?".to_string()
+                        }
+                    }),
+            ),
+        ];
+        let mut text = Self::admin_json_answer("Iceberg table credentials loaded!", fields, &value);
+        if credential_count > 0 {
+            text.push_str(
+                "\n⚠️ **WARNING:** The storage credentials above grant read and write access \
+                 to this table's data until they expire. They are carried in this answer, so \
+                 they survive in the MCP conversation, its logs, and any transcript that \
+                 records it - hand them only to the client that needs them and let them \
+                 expire. This tool relays the credentials in memory only; it writes nothing \
+                 to disk.\n",
+            );
+        } else {
+            text.push_str(
+                "\nℹ️ **Note:** The server answered without storage credentials: with its \
+                 default configuration, credential vending for tables is unsupported and the \
+                 Iceberg client uses the warehouse's configured credentials instead.\n",
+            );
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: plan or run an Iceberg table's metadata maintenance: retain recent metadata files, delete planned files, expire snapshots, and compact data files. Without a committing or deleting flag this returns the server's dry-run plan only. At most one of delete, commit_snapshot_expiration, and commit_compaction may be true per run, commit_compaction requires compaction, and every committing or deleting run needs confirm: true. Hidden under --read-only. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = false)
+    )]
+    pub async fn admin_iceberg_run_table_maintenance(
+        &self,
+        Parameters(req): Parameters<AdminIcebergRunTableMaintenanceRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let namespace = match Self::admin_iceberg_namespace_segment(&req.namespace) {
+            Ok(ns) => ns,
+            Err(refusal) => return refusal,
+        };
+        let table = match Self::admin_iceberg_identifier_segment(&req.table, "table name") {
+            Ok(t) => t,
+            Err(refusal) => return refusal,
+        };
+        let delete = req.delete.unwrap_or(false);
+        let commit_snapshot_expiration = req.commit_snapshot_expiration.unwrap_or(false);
+        let commit_compaction = req.commit_compaction.unwrap_or(false);
+        let committing = [delete, commit_snapshot_expiration, commit_compaction]
+            .into_iter()
+            .filter(|commit| *commit)
+            .count();
+        if committing > 1 {
+            return "❌ **Invalid table maintenance run**\n\n\
+                    At most one of delete, commit_snapshot_expiration, and commit_compaction \
+                    may be true per run. Nothing was sent."
+                .to_string();
+        }
+        if commit_compaction && req.compaction.is_none() {
+            return "❌ **Invalid table maintenance run**\n\n\
+                    commit_compaction requires a compaction plan to commit. Nothing was sent."
+                .to_string();
+        }
+        if committing > 0 && req.confirm != Some(true) {
+            return format!(
+                "❌ **Confirmation required**\n\n\
+                 This run {} - set confirm: true to apply it. Without it the tool only \
+                 returns the server's dry-run plan. Nothing was sent.",
+                if delete {
+                    "deletes the maintenance files the plan names"
+                } else if commit_snapshot_expiration {
+                    "commits the snapshot-expiration plan"
+                } else {
+                    "commits the compaction plan"
+                }
+            );
+        }
+        let mut body = serde_json::Map::new();
+        body.insert(
+            "retain-recent-metadata-files".to_string(),
+            serde_json::json!(req.retain_recent_metadata_files.unwrap_or(0)),
+        );
+        body.insert("delete".to_string(), serde_json::json!(delete));
+        if let Some(snapshot_expiration) = req.snapshot_expiration {
+            body.insert("snapshot-expiration".to_string(), snapshot_expiration);
+        }
+        body.insert(
+            "commit-snapshot-expiration".to_string(),
+            serde_json::json!(commit_snapshot_expiration),
+        );
+        if let Some(compaction) = req.compaction {
+            body.insert("compaction".to_string(), compaction);
+        }
+        body.insert(
+            "commit-compaction".to_string(),
+            serde_json::json!(commit_compaction),
+        );
+        let path = format!(
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/metadata"
+        );
+        let value = match self
+            .admin_post(&path, &serde_json::Value::Object(body))
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to run the metadata maintenance of Iceberg table '{}.{}.{}'",
+                        req.warehouse, req.namespace, req.table
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            ("Namespace", req.namespace.clone()),
+            ("Table", req.table.clone()),
+            (
+                "Status",
+                value
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Deleted Files",
+                Self::admin_count_field(&value, "deleted_files"),
+            ),
+            (
+                "Remaining Files",
+                Self::admin_count_field(&value, "remaining_files"),
+            ),
+        ];
+        let mut text = Self::admin_json_answer(
+            "Iceberg table metadata maintenance processed!",
+            fields,
+            &value,
+        );
+        if committing == 0 {
+            text.push_str(
+                "\nℹ️ **Note:** Dry run: this is the server's maintenance plan only. Add \
+                 delete, commit_snapshot_expiration, or commit_compaction (with \
+                 confirm: true) to apply one.\n",
+            );
+        }
+        text
+    }
+
+    #[tool(
+        description = "Admin: read one Iceberg table metadata maintenance job's report. Pass a job UUID or the alias 'current' or 'latest'; a missing job answers 400 maintenance job not found. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_iceberg_get_table_maintenance_job(
+        &self,
+        Parameters(req): Parameters<AdminIcebergGetTableMaintenanceJobRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let namespace = match Self::admin_iceberg_namespace_segment(&req.namespace) {
+            Ok(ns) => ns,
+            Err(refusal) => return refusal,
+        };
+        let table = match Self::admin_iceberg_identifier_segment(&req.table, "table name") {
+            Ok(t) => t,
+            Err(refusal) => return refusal,
+        };
+        let job = match Self::admin_iceberg_maintenance_job_segment(&req.job) {
+            Ok(job) => job,
+            Err(refusal) => return refusal,
+        };
+        let path = format!(
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/jobs/{job}"
+        );
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to read the maintenance job '{job}' of Iceberg table '{}.{}.{}'",
+                        req.warehouse, req.namespace, req.table
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            ("Namespace", req.namespace.clone()),
+            ("Table", req.table.clone()),
+            ("Job", job),
+            (
+                "Status",
+                value
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Deleted Files",
+                Self::admin_count_field(&value, "deleted_files"),
+            ),
+        ];
+        Self::admin_json_answer("Iceberg table maintenance job retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: read an Iceberg table's maintenance scheduler report: status, configuration source, whether background runs and deletes are enabled, worker pause state, retries, quarantine, audit timeline, and the recommended actions. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_iceberg_get_table_maintenance_scheduler(
+        &self,
+        Parameters(req): Parameters<AdminIcebergTableRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let namespace = match Self::admin_iceberg_namespace_segment(&req.namespace) {
+            Ok(ns) => ns,
+            Err(refusal) => return refusal,
+        };
+        let table = match Self::admin_iceberg_identifier_segment(&req.table, "table name") {
+            Ok(t) => t,
+            Err(refusal) => return refusal,
+        };
+        let path = format!(
+            "/iceberg/v1/{warehouse}/namespaces/{namespace}/tables/{table}/maintenance/scheduler"
+        );
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to read the maintenance scheduler of Iceberg table '{}.{}.{}'",
+                        req.warehouse, req.namespace, req.table
+                    ),
+                    e,
+                );
+            }
+        };
+        let recommended_actions = value
+            .get("recommended_actions")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| {
+                        item.as_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| item.to_string())
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_else(|| "?".to_string());
+        let fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            ("Namespace", req.namespace.clone()),
+            ("Table", req.table.clone()),
+            (
+                "Status",
+                value
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Config Source",
+                value
+                    .get("config_source")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Background Enabled",
+                Self::admin_bool_word(&value, "background_enabled", "yes", "no"),
+            ),
+            (
+                "Worker Paused",
+                Self::admin_bool_word(&value, "worker_paused", "yes", "no"),
+            ),
+            (
+                "Delete Enabled",
+                Self::admin_bool_word(&value, "delete_enabled", "yes", "no"),
+            ),
+            ("Retries", Self::admin_number(&value, "retries", "?")),
+            ("Recommended Actions", recommended_actions),
+            (
+                "Current Job",
+                value
+                    .get("current_job")
+                    .filter(|job| !job.is_null())
+                    .map(|job| {
+                        job.get("job")
+                            .or_else(|| job.get("job_id"))
+                            .and_then(|id| id.as_str())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| job.to_string())
+                    })
+                    .unwrap_or_else(|| "none".to_string()),
+            ),
+        ];
+        Self::admin_json_answer("Iceberg maintenance scheduler retrieved!", fields, &value)
+    }
+
     /// POST one `{key_id}` body to a key-state route and render the common
     /// `{success, message, key_id, key_metadata}` answer: cancel-deletion,
     /// enable, disable, and rotate differ only in their route and wording.
@@ -24356,6 +25618,14 @@ const KMS_KEY_SPEC_FILTERS: [&str; 3] = ["Aes256", "Aes128", "ChaCha20"];
 
 /// Conflict policies `admin_kms_restore` accepts.
 const KMS_RESTORE_CONFLICT_POLICIES: [&str; 2] = ["fail", "restore-into-empty-target"];
+
+/// External catalogs an Iceberg table's bridge can name, spelled the way
+/// the requests carry them.
+const ICEBERG_EXTERNAL_CATALOGS: [&str; 4] = ["polaris", "glue", "dlf", "hive-metastore"];
+
+/// Mode spellings an Iceberg external catalog bridge accepts, exactly.
+const ICEBERG_BRIDGE_MODES: [&str; 3] =
+    ["rustfs-authoritative", "rustfs-table-credentials", "manual"];
 
 /// Validate a single-component KMS backup bundle name, mirroring RustFS's
 /// server-side `validated_bundle_name` check so traversal attempts are
@@ -25366,7 +26636,7 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 364);
+        assert_eq!(router.list_all().len(), 375);
 
         // The credential-minting tools are not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
@@ -38730,6 +40000,966 @@ mod tests {
             .await;
         assert!(busy.contains("a restore is already in progress"), "{busy}");
         assert!(!busy.contains("allow_replace: true"), "{busy}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_iceberg_table_catalog_repair_routes_bodies_and_error_mapping() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let idempotency_key = "0f8e5d3a-9c1b-4e2f-8a7d-6b5c4d3e2f10";
+        let export = r#"{"table_bucket":"wh-a","namespace":"analytics","table":"events","backing_manifest":{"version":7,"current":true,"ha":true,"scale_validation":"passed"},"tombstones":[{"table":"events.old"}]}"#;
+        let endpoint = FakeS3::start(move |request| {
+            let path = request.target.split('?').next().unwrap_or("");
+            match (request.method.as_str(), path) {
+                ("GET", "/iceberg/v1/wh-a/namespaces/analytics/tables/events/catalog/export") => {
+                    Answer::ok(export)
+                }
+                (
+                    "POST",
+                    "/iceberg/v1/wh-a/namespaces/analytics/tables/events/catalog/recovery",
+                ) => Answer::ok(
+                    r#"{"table_bucket":"wh-a","namespace":"analytics","table":"events","finalized_commits":2,"history":[{"commit-id":"c-1"},{"commit-id":"c-2"}]}"#,
+                ),
+                (
+                    "POST",
+                    "/iceberg/v1/wh-a/namespaces/analytics/tables/events/catalog/rollback",
+                ) => Answer::ok(
+                    r#"{"metadata-location":"s3://wh-a/metadata/v2.json","metadata":{},"version-token":"token-two","generation":2,"commit-id":"c-rollback"}"#,
+                ),
+                (
+                    "PUT",
+                    "/iceberg/v1/wh-a/namespaces/analytics/tables/events/metadata-location",
+                ) => {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&request.body).unwrap_or_default();
+                    if body.get("version-token").and_then(|v| v.as_str()) == Some("token-current") {
+                        Answer::ok(
+                            r#"{"metadata-location":"s3://wh-a/metadata/v3.json","version-token":"token-next","generation":3,"warehouse-location":"s3://wh-a"}"#,
+                        )
+                    } else {
+                        Answer::with_headers(
+                            409,
+                            r#"{"code":409,"message":"COMMIT_FAILED: the version token no longer names the current metadata"}"#,
+                            [],
+                        )
+                    }
+                }
+                _ => Answer::with_headers(404, "unexpected route", []),
+            }
+        });
+        let server = admin_server(&endpoint).await;
+
+        let exported = server
+            .admin_iceberg_export_table_catalog(Parameters(AdminIcebergTableRequest {
+                warehouse: "wh-a".into(),
+                namespace: "analytics".into(),
+                table: "events".into(),
+            }))
+            .await;
+        assert!(
+            exported.contains("Iceberg table catalog entry exported!"),
+            "{exported}"
+        );
+        assert!(exported.contains("**Table Bucket:** wh-a"), "{exported}");
+        assert!(
+            exported.contains("**Backing Manifest Version:** 7"),
+            "{exported}"
+        );
+        assert!(
+            exported.contains("**Backing Manifest Current:** yes"),
+            "{exported}"
+        );
+        assert!(
+            exported.contains("**Backing Manifest HA:** yes"),
+            "{exported}"
+        );
+        assert!(
+            exported.contains("**Backing Manifest Scale Validation:** \"passed\""),
+            "{exported}"
+        );
+        assert!(exported.contains("tombstones"), "{exported}");
+
+        let recovered = server
+            .admin_iceberg_recover_table_catalog(Parameters(AdminIcebergTableRequest {
+                warehouse: "wh-a".into(),
+                namespace: "analytics".into(),
+                table: "events".into(),
+            }))
+            .await;
+        assert!(
+            recovered.contains("Iceberg table catalog recovery finished!"),
+            "{recovered}"
+        );
+        assert!(
+            recovered.contains("**Finalized Commits:** 2"),
+            "{recovered}"
+        );
+        assert!(recovered.contains("**History Entries:** 2"), "{recovered}");
+
+        let rolled_back = server
+            .admin_iceberg_rollback_table_catalog(Parameters(
+                AdminIcebergRollbackTableCatalogRequest {
+                    warehouse: "wh-a".into(),
+                    namespace: "analytics".into(),
+                    table: "events".into(),
+                    metadata_location: "s3://wh-a/metadata/v2.json".into(),
+                    version_token: "token-two".into(),
+                    commit_id: None,
+                    idempotency_key: Some(idempotency_key.into()),
+                },
+            ))
+            .await;
+        assert!(
+            rolled_back.contains("Iceberg table catalog rolled back!"),
+            "{rolled_back}"
+        );
+        assert!(
+            rolled_back.contains("**Metadata Location:** s3://wh-a/metadata/v2.json"),
+            "{rolled_back}"
+        );
+        assert!(rolled_back.contains("**Generation:** 2"), "{rolled_back}");
+        assert!(
+            rolled_back.contains("no data files were deleted"),
+            "{rolled_back}"
+        );
+
+        let updated = server
+            .admin_iceberg_update_table_metadata_location(Parameters(
+                AdminIcebergSetTableMetadataLocationRequest {
+                    warehouse: "wh-a".into(),
+                    namespace: "analytics".into(),
+                    table: "events".into(),
+                    metadata_location: "s3://wh-a/metadata/v3.json".into(),
+                    version_token: "token-current".into(),
+                    commit_id: None,
+                    idempotency_key: Some(idempotency_key.into()),
+                },
+            ))
+            .await;
+        assert!(
+            updated.contains("Iceberg table metadata location updated!"),
+            "{updated}"
+        );
+        assert!(
+            updated.contains("**Warehouse Location:** s3://wh-a"),
+            "{updated}"
+        );
+
+        let conflict = server
+            .admin_iceberg_update_table_metadata_location(Parameters(
+                AdminIcebergSetTableMetadataLocationRequest {
+                    warehouse: "wh-a".into(),
+                    namespace: "analytics".into(),
+                    table: "events".into(),
+                    metadata_location: "s3://wh-a/metadata/v4.json".into(),
+                    version_token: "token-stale".into(),
+                    commit_id: None,
+                    idempotency_key: None,
+                },
+            ))
+            .await;
+        assert!(conflict.contains("409"), "{conflict}");
+        assert!(conflict.contains("COMMIT_FAILED"), "{conflict}");
+        assert!(
+            conflict.contains("admin_iceberg_get_table_metadata_location"),
+            "{conflict}"
+        );
+
+        // A table the script does not know maps the 404 through.
+        let missing = server
+            .admin_iceberg_export_table_catalog(Parameters(AdminIcebergTableRequest {
+                warehouse: "wh-a".into(),
+                namespace: "analytics".into(),
+                table: "other".into(),
+            }))
+            .await;
+        assert!(missing.contains("404"), "{missing}");
+
+        // An idempotency key that is not a canonical UUID is refused before
+        // anything is signed.
+        let bad_key = server
+            .admin_iceberg_rollback_table_catalog(Parameters(
+                AdminIcebergRollbackTableCatalogRequest {
+                    warehouse: "wh-a".into(),
+                    namespace: "analytics".into(),
+                    table: "events".into(),
+                    metadata_location: "s3://wh-a/metadata/v2.json".into(),
+                    version_token: "token-two".into(),
+                    commit_id: None,
+                    idempotency_key: Some("not-a-uuid".into()),
+                },
+            ))
+            .await;
+        assert!(
+            bad_key.contains("idempotency_key must be a canonical 36-character hyphenated UUID"),
+            "{bad_key}"
+        );
+
+        let reqs = endpoint.requests();
+        assert_eq!(reqs.len(), 6, "local refusals did not send: {reqs:?}");
+        assert_eq!(reqs[0].method, "GET");
+        assert_eq!(
+            reqs[0].target,
+            "/iceberg/v1/wh-a/namespaces/analytics/tables/events/catalog/export"
+        );
+        assert_eq!(reqs[1].method, "POST");
+        assert_eq!(
+            reqs[1].target,
+            "/iceberg/v1/wh-a/namespaces/analytics/tables/events/catalog/recovery"
+        );
+        assert!(
+            reqs[1].body.is_empty(),
+            "recovery posts no body: {:?}",
+            reqs[1].body_text()
+        );
+        assert_eq!(reqs[2].method, "POST");
+        assert_eq!(
+            reqs[2].target,
+            "/iceberg/v1/wh-a/namespaces/analytics/tables/events/catalog/rollback"
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&reqs[2].body).unwrap(),
+            serde_json::json!({
+                "metadata-location": "s3://wh-a/metadata/v2.json",
+                "version-token": "token-two",
+                "idempotency-key": idempotency_key,
+            })
+        );
+        assert_eq!(
+            reqs[2].header("idempotency-key"),
+            Some(idempotency_key),
+            "the rollback signs the Idempotency-Key header"
+        );
+        assert_eq!(reqs[3].method, "PUT");
+        assert_eq!(
+            reqs[3].target,
+            "/iceberg/v1/wh-a/namespaces/analytics/tables/events/metadata-location"
+        );
+        assert_eq!(
+            reqs[3].header("idempotency-key"),
+            Some(idempotency_key),
+            "the metadata-location PUT signs the Idempotency-Key header too"
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&reqs[4].body).unwrap(),
+            serde_json::json!({
+                "metadata-location": "s3://wh-a/metadata/v4.json",
+                "version-token": "token-stale",
+            }),
+            "omitted optionals stay out of the body"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_iceberg_external_catalog_bridge_put_get_sync_and_local_rules() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let idempotency_key = "0f8e5d3a-9c1b-4e2f-8a7d-6b5c4d3e2f10";
+        let external_uuid = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d";
+        let endpoint = FakeS3::start(move |request| {
+            let path = request.target.split('?').next().unwrap_or("");
+            match (request.method.as_str(), path) {
+                ("GET", "/iceberg/v1/wh-a/namespaces/analytics/tables/events/catalog/external") => {
+                    Answer::ok(
+                        r#"{"table_bucket":"wh-a","namespace":"analytics","table":"events","status":"bridge-configured","supported_import":true,"capabilities":[{"catalog":"polaris","status":"supported","reason":""},{"catalog":"glue","status":"unavailable","reason":"region unsupported"}],"unsupported_bridges":["hive-metastore"],"bridge":{"catalog":"polaris","external-namespace":"ext.analytics","external-table":"events"}}"#,
+                    )
+                }
+                ("PUT", "/iceberg/v1/wh-a/namespaces/analytics/tables/events/catalog/external") => {
+                    Answer::ok(
+                        r#"{"table_bucket":"wh-a","namespace":"analytics","table":"events","catalog":"polaris","status":"bridge-configured"}"#,
+                    )
+                }
+                (
+                    "POST",
+                    "/iceberg/v1/wh-a/namespaces/analytics/tables/events/catalog/external/sync",
+                ) => Answer::ok(
+                    r#"{"metadata-location":"s3://wh-a/metadata/v9.json","version-token":"token-sync","generation":9,"commit-id":"c-sync"}"#,
+                ),
+                _ => Answer::with_headers(404, "unexpected route", []),
+            }
+        });
+        let server = admin_server(&endpoint).await;
+
+        let bridge = server
+            .admin_iceberg_get_external_catalog_bridge(Parameters(AdminIcebergTableRequest {
+                warehouse: "wh-a".into(),
+                namespace: "analytics".into(),
+                table: "events".into(),
+            }))
+            .await;
+        assert!(
+            bridge.contains("Iceberg external catalog bridge retrieved!"),
+            "{bridge}"
+        );
+        assert!(bridge.contains("**Status:** bridge-configured"), "{bridge}");
+        assert!(bridge.contains("**Supported Import:** yes"), "{bridge}");
+        assert!(
+            bridge.contains("**Configured Bridge:** polaris"),
+            "{bridge}"
+        );
+        assert!(bridge.contains("**Capabilities Reported:** 2"), "{bridge}");
+
+        let configured = server
+            .admin_iceberg_put_external_catalog_bridge(Parameters(
+                AdminIcebergPutExternalCatalogBridgeRequest {
+                    warehouse: "wh-a".into(),
+                    namespace: "analytics".into(),
+                    table: "events".into(),
+                    catalog: "Polaris".into(),
+                    external_catalog_id: Some("ext-table-1".into()),
+                    external_namespace: "ext.analytics".into(),
+                    external_table: "events".into(),
+                    external_table_uuid: Some(external_uuid.into()),
+                    metadata_location: Some("s3://wh-a/metadata/v1.json".into()),
+                    external_version_token: Some("ext-token-1".into()),
+                    policy_mode: Some("manual".into()),
+                    credential_mode: Some("rustfs-table-credentials".into()),
+                    sync_mode: Some("rustfs-authoritative".into()),
+                    properties: Some(
+                        [("owner".to_string(), "data-eng".to_string())]
+                            .into_iter()
+                            .collect(),
+                    ),
+                },
+            ))
+            .await;
+        assert!(
+            configured.contains("Iceberg external catalog bridge configured!"),
+            "{configured}"
+        );
+        assert!(
+            configured.contains("**External Catalog:** polaris"),
+            "{configured}"
+        );
+
+        let synced = server
+            .admin_iceberg_sync_external_catalog(Parameters(
+                AdminIcebergSyncExternalCatalogRequest {
+                    warehouse: "wh-a".into(),
+                    namespace: "analytics".into(),
+                    table: "events".into(),
+                    catalog: "glue".into(),
+                    external_namespace: "ext.analytics".into(),
+                    external_table: "events".into(),
+                    metadata_location: "s3://wh-a/metadata/v9.json".into(),
+                    external_table_uuid: None,
+                    external_catalog_id: Some("ext-table-1".into()),
+                    external_version_token: Some("ext-token-9".into()),
+                    expected_version_token: Some("token-current".into()),
+                    expected_metadata_location: Some("s3://wh-a/metadata/v3.json".into()),
+                    commit_id: None,
+                    idempotency_key: Some(idempotency_key.into()),
+                    policy_mode: None,
+                    credential_mode: None,
+                    rollback_strategy: Some("keep-previous".into()),
+                    properties: None,
+                },
+            ))
+            .await;
+        assert!(
+            synced.contains("Iceberg external catalog sync committed!"),
+            "{synced}"
+        );
+        assert!(
+            synced.contains("**Metadata Location:** s3://wh-a/metadata/v9.json"),
+            "{synced}"
+        );
+
+        let registered = server
+            .admin_iceberg_sync_external_catalog(Parameters(
+                AdminIcebergSyncExternalCatalogRequest {
+                    warehouse: "wh-a".into(),
+                    namespace: "analytics".into(),
+                    table: "events".into(),
+                    catalog: "glue".into(),
+                    external_namespace: "ext.analytics".into(),
+                    external_table: "events".into(),
+                    metadata_location: "s3://wh-a/metadata/v9.json".into(),
+                    external_table_uuid: None,
+                    external_catalog_id: None,
+                    external_version_token: None,
+                    expected_version_token: None,
+                    expected_metadata_location: None,
+                    commit_id: None,
+                    idempotency_key: None,
+                    policy_mode: None,
+                    credential_mode: None,
+                    rollback_strategy: None,
+                    properties: None,
+                },
+            ))
+            .await;
+        assert!(
+            registered.contains("Iceberg external catalog sync committed!"),
+            "{registered}"
+        );
+
+        // Local refusals send nothing: the expected-* pair must be
+        // both-given (a commit) or both-absent (a registration).
+        let half_given =
+            |expected: (Option<&str>, Option<&str>)| AdminIcebergSyncExternalCatalogRequest {
+                warehouse: "wh-a".into(),
+                namespace: "analytics".into(),
+                table: "events".into(),
+                catalog: "glue".into(),
+                external_namespace: "ext.analytics".into(),
+                external_table: "events".into(),
+                metadata_location: "s3://wh-a/metadata/v9.json".into(),
+                external_table_uuid: None,
+                external_catalog_id: None,
+                external_version_token: None,
+                expected_version_token: expected.0.map(str::to_string),
+                expected_metadata_location: expected.1.map(str::to_string),
+                commit_id: None,
+                idempotency_key: None,
+                policy_mode: None,
+                credential_mode: None,
+                rollback_strategy: None,
+                properties: None,
+            };
+        let half_token = server
+            .admin_iceberg_sync_external_catalog(Parameters(half_given((
+                Some("token-current"),
+                None,
+            ))))
+            .await;
+        assert!(
+            half_token.contains("Invalid external catalog sync"),
+            "{half_token}"
+        );
+        assert!(half_token.contains("Nothing was sent."), "{half_token}");
+        let half_location = server
+            .admin_iceberg_sync_external_catalog(Parameters(half_given((
+                None,
+                Some("s3://wh-a/metadata/v3.json"),
+            ))))
+            .await;
+        assert!(
+            half_location.contains("Invalid external catalog sync"),
+            "{half_location}"
+        );
+
+        let bad_catalog = server
+            .admin_iceberg_put_external_catalog_bridge(Parameters(
+                AdminIcebergPutExternalCatalogBridgeRequest {
+                    warehouse: "wh-a".into(),
+                    namespace: "analytics".into(),
+                    table: "events".into(),
+                    catalog: "skyline".into(),
+                    external_catalog_id: None,
+                    external_namespace: "ext.analytics".into(),
+                    external_table: "events".into(),
+                    external_table_uuid: None,
+                    metadata_location: None,
+                    external_version_token: None,
+                    policy_mode: None,
+                    credential_mode: None,
+                    sync_mode: None,
+                    properties: None,
+                },
+            ))
+            .await;
+        assert!(
+            bad_catalog.contains("Invalid external catalog"),
+            "{bad_catalog}"
+        );
+        assert!(bad_catalog.contains("hive-metastore"), "{bad_catalog}");
+
+        let bad_mode = server
+            .admin_iceberg_put_external_catalog_bridge(Parameters(
+                AdminIcebergPutExternalCatalogBridgeRequest {
+                    warehouse: "wh-a".into(),
+                    namespace: "analytics".into(),
+                    table: "events".into(),
+                    catalog: "glue".into(),
+                    external_catalog_id: None,
+                    external_namespace: "ext.analytics".into(),
+                    external_table: "events".into(),
+                    external_table_uuid: None,
+                    metadata_location: None,
+                    external_version_token: None,
+                    policy_mode: Some("permissive".into()),
+                    credential_mode: None,
+                    sync_mode: None,
+                    properties: None,
+                },
+            ))
+            .await;
+        assert!(bad_mode.contains("Invalid policy_mode"), "{bad_mode}");
+
+        let separator = server
+            .admin_iceberg_put_external_catalog_bridge(Parameters(
+                AdminIcebergPutExternalCatalogBridgeRequest {
+                    warehouse: "wh-a".into(),
+                    namespace: "analytics".into(),
+                    table: "events".into(),
+                    catalog: "glue".into(),
+                    external_catalog_id: None,
+                    external_namespace: "ext.analytics".into(),
+                    external_table: "events/sibling".into(),
+                    external_table_uuid: None,
+                    metadata_location: None,
+                    external_version_token: None,
+                    policy_mode: None,
+                    credential_mode: None,
+                    sync_mode: None,
+                    properties: None,
+                },
+            ))
+            .await;
+        assert!(separator.contains("Invalid external_table"), "{separator}");
+        assert_eq!(endpoint.requests().len(), 4, "refusals did not send");
+
+        let reqs = endpoint.requests();
+        assert_eq!(reqs[0].method, "GET");
+        assert_eq!(
+            reqs[0].target,
+            "/iceberg/v1/wh-a/namespaces/analytics/tables/events/catalog/external"
+        );
+        assert_eq!(reqs[1].method, "PUT");
+        let put_body: serde_json::Value = serde_json::from_slice(&reqs[1].body).unwrap();
+        assert_eq!(put_body["catalog"], "polaris", "the kind is lowercased");
+        assert_eq!(put_body["external-catalog-id"], "ext-table-1");
+        assert_eq!(put_body["external-namespace"], "ext.analytics");
+        assert_eq!(put_body["external-table"], "events");
+        assert_eq!(put_body["external-table-uuid"], external_uuid);
+        assert_eq!(put_body["metadata-location"], "s3://wh-a/metadata/v1.json");
+        assert_eq!(put_body["external-version-token"], "ext-token-1");
+        assert_eq!(put_body["policy-mode"], "manual");
+        assert_eq!(put_body["credential-mode"], "rustfs-table-credentials");
+        assert_eq!(put_body["sync-mode"], "rustfs-authoritative");
+        assert_eq!(put_body["properties"]["owner"], "data-eng");
+        assert_eq!(reqs[2].method, "POST");
+        assert_eq!(
+            reqs[2].target,
+            "/iceberg/v1/wh-a/namespaces/analytics/tables/events/catalog/external/sync"
+        );
+        let sync_body: serde_json::Value = serde_json::from_slice(&reqs[2].body).unwrap();
+        assert_eq!(sync_body["catalog"], "glue");
+        assert_eq!(sync_body["metadata-location"], "s3://wh-a/metadata/v9.json");
+        assert_eq!(sync_body["expected-version-token"], "token-current");
+        assert_eq!(
+            sync_body["expected-metadata-location"],
+            "s3://wh-a/metadata/v3.json"
+        );
+        assert_eq!(sync_body["rollback-strategy"], "keep-previous");
+        assert_eq!(sync_body["idempotency-key"], idempotency_key);
+        assert_eq!(
+            reqs[2].header("idempotency-key"),
+            Some(idempotency_key),
+            "the sync signs the Idempotency-Key header"
+        );
+        let register_body: serde_json::Value = serde_json::from_slice(&reqs[3].body).unwrap();
+        assert!(
+            register_body.get("expected-version-token").is_none()
+                && register_body.get("expected-metadata-location").is_none()
+                && register_body.get("idempotency-key").is_none(),
+            "the registration sync omits the commit pair: {register_body}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_iceberg_table_credentials_carry_secrets_and_report_unsupported() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            let path = request.target.split('?').next().unwrap_or("");
+            match (request.method.as_str(), path) {
+                ("GET", "/iceberg/v1/wh-a/namespaces/analytics/tables/events/credentials") => {
+                    Answer::ok(
+                        r#"{"config":{"s3.region":"us-east-1"},"storage-credentials":[{"config":{"s3.access-key-id":"AKIA-ONE","s3.secret-access-key":"secret-one","s3.session-token":"token-one","rustfs.credential-expiration-unix-seconds":1799999999}},{"config":{"s3.access-key-id":"AKIA-TWO","s3.secret-access-key":"secret-two","s3.session-token":"token-two","rustfs.credential-expiration-unix-seconds":1799999999}}]}"#,
+                    )
+                }
+                ("GET", "/iceberg/v1/wh-a/namespaces/analytics/tables/plain/credentials") => {
+                    Answer::ok(
+                        r#"{"config":{"rustfs.credential-vending":"unsupported"},"storage-credentials":[]}"#,
+                    )
+                }
+                _ => Answer::with_headers(404, "unexpected route", []),
+            }
+        });
+        let server = admin_server(&endpoint).await;
+
+        let loaded = server
+            .admin_iceberg_get_table_credentials(Parameters(AdminIcebergTableCredentialsRequest {
+                warehouse: "wh-a".into(),
+                namespace: "analytics".into(),
+                table: "events".into(),
+            }))
+            .await;
+        assert!(
+            loaded.contains("Iceberg table credentials loaded!"),
+            "{loaded}"
+        );
+        assert!(loaded.contains("**Storage Credentials:** 2"), "{loaded}");
+        // The secrets are the answer: the tool relays them in the result (and
+        // nowhere else), so the caller can hand them to the Iceberg client.
+        assert!(loaded.contains("AKIA-ONE"), "{loaded}");
+        assert!(loaded.contains("secret-one"), "{loaded}");
+        assert!(loaded.contains("token-one"), "{loaded}");
+        assert!(loaded.contains("1799999999"), "{loaded}");
+        assert!(
+            loaded.contains("survive in the MCP conversation"),
+            "{loaded}"
+        );
+
+        let unsupported = server
+            .admin_iceberg_get_table_credentials(Parameters(AdminIcebergTableCredentialsRequest {
+                warehouse: "wh-a".into(),
+                namespace: "analytics".into(),
+                table: "plain".into(),
+            }))
+            .await;
+        assert!(
+            unsupported.contains("**Storage Credentials:** 0"),
+            "{unsupported}"
+        );
+        assert!(unsupported.contains("unsupported"), "{unsupported}");
+        assert!(
+            unsupported.contains("credential vending for tables is unsupported"),
+            "{unsupported}"
+        );
+
+        let reqs = endpoint.requests();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].method, "GET");
+        assert_eq!(
+            reqs[0].target,
+            "/iceberg/v1/wh-a/namespaces/analytics/tables/events/credentials"
+        );
+        assert_eq!(
+            reqs[1].target,
+            "/iceberg/v1/wh-a/namespaces/analytics/tables/plain/credentials"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_iceberg_table_maintenance_confirm_rules_jobs_and_scheduler() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let job_uuid = "2b1c0d9e-8f7a-4b6c-9d0e-1f2a3b4c5d6e";
+        let endpoint = FakeS3::start(move |request| {
+            let path = request.target.split('?').next().unwrap_or("");
+            match (request.method.as_str(), path) {
+                (
+                    "POST",
+                    "/iceberg/v1/wh-a/namespaces/analytics/tables/events/maintenance/metadata",
+                ) => {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&request.body).unwrap_or_default();
+                    if body.get("delete").and_then(|v| v.as_bool()) == Some(true) {
+                        Answer::ok(
+                            r#"{"status":"COMPLETED","deleted_files":3,"remaining_files":0}"#,
+                        )
+                    } else {
+                        Answer::ok(r#"{"status":"PLANNED","deleted_files":0,"remaining_files":3}"#)
+                    }
+                }
+                (
+                    "GET",
+                    "/iceberg/v1/wh-a/namespaces/analytics/tables/events/maintenance/jobs/current",
+                ) => Answer::ok(
+                    r#"{"status":"COMPLETED","deleted_files":3,"remaining_files":0,"job":"current"}"#,
+                ),
+                (
+                    "GET",
+                    "/iceberg/v1/wh-a/namespaces/analytics/tables/events/maintenance/jobs/2b1c0d9e-8f7a-4b6c-9d0e-1f2a3b4c5d6e",
+                ) => Answer::ok(
+                    r#"{"status":"COMPLETED","deleted_files":5,"remaining_files":1,"job":"2b1c0d9e-8f7a-4b6c-9d0e-1f2a3b4c5d6e"}"#,
+                ),
+                (
+                    "GET",
+                    "/iceberg/v1/wh-a/namespaces/analytics/tables/events/maintenance/jobs/00000000-0000-0000-0000-000000000000",
+                ) => Answer::with_headers(
+                    400,
+                    r#"{"code":400,"message":"maintenance job not found"}"#,
+                    [],
+                ),
+                (
+                    "GET",
+                    "/iceberg/v1/wh-a/namespaces/analytics/tables/events/maintenance/scheduler",
+                ) => Answer::ok(
+                    r#"{"status":"healthy","config_source":"warehouse-overrides","background_enabled":true,"worker_paused":false,"delete_enabled":true,"retries":2,"recommended_actions":["raise the retention window"],"current_job":{"job":"2b1c0d9e-8f7a-4b6c-9d0e-1f2a3b4c5d6e"},"quarantine":{"entries":1},"audit_timeline":[]}"#,
+                ),
+                _ => Answer::with_headers(404, "unexpected route", []),
+            }
+        });
+        let server = admin_server(&endpoint).await;
+
+        // Dry run by default: no committing flag, no confirm needed.
+        let planned = server
+            .admin_iceberg_run_table_maintenance(Parameters(
+                AdminIcebergRunTableMaintenanceRequest {
+                    warehouse: "wh-a".into(),
+                    namespace: "analytics".into(),
+                    table: "events".into(),
+                    retain_recent_metadata_files: None,
+                    delete: None,
+                    snapshot_expiration: None,
+                    commit_snapshot_expiration: None,
+                    compaction: None,
+                    commit_compaction: None,
+                    confirm: None,
+                },
+            ))
+            .await;
+        assert!(
+            planned.contains("Iceberg table metadata maintenance processed!"),
+            "{planned}"
+        );
+        assert!(planned.contains("**Status:** PLANNED"), "{planned}");
+        assert!(planned.contains("Dry run"), "{planned}");
+
+        // A deleting run needs confirm: true, and nothing is sent without it.
+        let unconfirmed = server
+            .admin_iceberg_run_table_maintenance(Parameters(
+                AdminIcebergRunTableMaintenanceRequest {
+                    warehouse: "wh-a".into(),
+                    namespace: "analytics".into(),
+                    table: "events".into(),
+                    retain_recent_metadata_files: None,
+                    delete: Some(true),
+                    snapshot_expiration: None,
+                    commit_snapshot_expiration: None,
+                    compaction: None,
+                    commit_compaction: None,
+                    confirm: None,
+                },
+            ))
+            .await;
+        assert!(
+            unconfirmed.contains("Confirmation required"),
+            "{unconfirmed}"
+        );
+        assert!(unconfirmed.contains("confirm: true"), "{unconfirmed}");
+        assert!(unconfirmed.contains("Nothing was sent."), "{unconfirmed}");
+
+        let deleted = server
+            .admin_iceberg_run_table_maintenance(Parameters(
+                AdminIcebergRunTableMaintenanceRequest {
+                    warehouse: "wh-a".into(),
+                    namespace: "analytics".into(),
+                    table: "events".into(),
+                    retain_recent_metadata_files: Some(2),
+                    delete: Some(true),
+                    snapshot_expiration: None,
+                    commit_snapshot_expiration: None,
+                    compaction: None,
+                    commit_compaction: None,
+                    confirm: Some(true),
+                },
+            ))
+            .await;
+        assert!(deleted.contains("**Status:** COMPLETED"), "{deleted}");
+        assert!(deleted.contains("**Deleted Files:** 3"), "{deleted}");
+
+        // Mutual exclusion: two committing flags in one run are refused.
+        let both = server
+            .admin_iceberg_run_table_maintenance(Parameters(
+                AdminIcebergRunTableMaintenanceRequest {
+                    warehouse: "wh-a".into(),
+                    namespace: "analytics".into(),
+                    table: "events".into(),
+                    retain_recent_metadata_files: None,
+                    delete: Some(true),
+                    snapshot_expiration: None,
+                    commit_snapshot_expiration: Some(true),
+                    compaction: None,
+                    commit_compaction: None,
+                    confirm: Some(true),
+                },
+            ))
+            .await;
+        assert!(both.contains("At most one of"), "{both}");
+        assert!(both.contains("Nothing was sent."), "{both}");
+
+        // commit_compaction without a compaction plan is refused.
+        let bare_compaction = server
+            .admin_iceberg_run_table_maintenance(Parameters(
+                AdminIcebergRunTableMaintenanceRequest {
+                    warehouse: "wh-a".into(),
+                    namespace: "analytics".into(),
+                    table: "events".into(),
+                    retain_recent_metadata_files: None,
+                    delete: None,
+                    snapshot_expiration: None,
+                    commit_snapshot_expiration: None,
+                    compaction: None,
+                    commit_compaction: Some(true),
+                    confirm: Some(true),
+                },
+            ))
+            .await;
+        assert!(
+            bare_compaction.contains("commit_compaction requires a compaction plan"),
+            "{bare_compaction}"
+        );
+
+        let compacted = server
+            .admin_iceberg_run_table_maintenance(Parameters(
+                AdminIcebergRunTableMaintenanceRequest {
+                    warehouse: "wh-a".into(),
+                    namespace: "analytics".into(),
+                    table: "events".into(),
+                    retain_recent_metadata_files: None,
+                    delete: None,
+                    snapshot_expiration: None,
+                    commit_snapshot_expiration: None,
+                    compaction: Some(serde_json::json!({"target-file-size-bytes": 134217728})),
+                    commit_compaction: Some(true),
+                    confirm: Some(true),
+                },
+            ))
+            .await;
+        assert!(
+            compacted.contains("Iceberg table metadata maintenance"),
+            "{compacted}"
+        );
+
+        // Job reads: alias, UUID, and the 400 mapping for a missing job.
+        let current = server
+            .admin_iceberg_get_table_maintenance_job(Parameters(
+                AdminIcebergGetTableMaintenanceJobRequest {
+                    warehouse: "wh-a".into(),
+                    namespace: "analytics".into(),
+                    table: "events".into(),
+                    job: "current".into(),
+                },
+            ))
+            .await;
+        assert!(
+            current.contains("Iceberg table maintenance job retrieved!"),
+            "{current}"
+        );
+        assert!(current.contains("**Job:** current"), "{current}");
+        assert!(current.contains("**Status:** COMPLETED"), "{current}");
+
+        let by_uuid = server
+            .admin_iceberg_get_table_maintenance_job(Parameters(
+                AdminIcebergGetTableMaintenanceJobRequest {
+                    warehouse: "wh-a".into(),
+                    namespace: "analytics".into(),
+                    table: "events".into(),
+                    job: job_uuid.into(),
+                },
+            ))
+            .await;
+        assert!(by_uuid.contains("**Job:** 2b1c0d9e"), "{by_uuid}");
+
+        let missing = server
+            .admin_iceberg_get_table_maintenance_job(Parameters(
+                AdminIcebergGetTableMaintenanceJobRequest {
+                    warehouse: "wh-a".into(),
+                    namespace: "analytics".into(),
+                    table: "events".into(),
+                    job: "00000000-0000-0000-0000-000000000000".into(),
+                },
+            ))
+            .await;
+        assert!(missing.contains("400"), "{missing}");
+        assert!(missing.contains("maintenance job not found"), "{missing}");
+
+        let bad_job = server
+            .admin_iceberg_get_table_maintenance_job(Parameters(
+                AdminIcebergGetTableMaintenanceJobRequest {
+                    warehouse: "wh-a".into(),
+                    namespace: "analytics".into(),
+                    table: "events".into(),
+                    job: "yesterday".into(),
+                },
+            ))
+            .await;
+        assert!(
+            bad_job.contains("Invalid maintenance job 'yesterday'"),
+            "{bad_job}"
+        );
+
+        let scheduler = server
+            .admin_iceberg_get_table_maintenance_scheduler(Parameters(AdminIcebergTableRequest {
+                warehouse: "wh-a".into(),
+                namespace: "analytics".into(),
+                table: "events".into(),
+            }))
+            .await;
+        assert!(
+            scheduler.contains("Iceberg maintenance scheduler retrieved!"),
+            "{scheduler}"
+        );
+        assert!(scheduler.contains("**Status:** healthy"), "{scheduler}");
+        assert!(
+            scheduler.contains("**Config Source:** warehouse-overrides"),
+            "{scheduler}"
+        );
+        assert!(
+            scheduler.contains("**Background Enabled:** yes"),
+            "{scheduler}"
+        );
+        assert!(scheduler.contains("**Worker Paused:** no"), "{scheduler}");
+        assert!(scheduler.contains("**Delete Enabled:** yes"), "{scheduler}");
+        assert!(scheduler.contains("**Retries:** 2"), "{scheduler}");
+        assert!(
+            scheduler.contains("raise the retention window"),
+            "{scheduler}"
+        );
+        assert!(
+            scheduler.contains("2b1c0d9e-8f7a-4b6c-9d0e-1f2a3b4c5d6e"),
+            "{scheduler}"
+        );
+
+        let reqs = endpoint.requests();
+        // planned, deleted, compacted, current, by-uuid, missing, scheduler.
+        assert_eq!(reqs.len(), 7, "local refusals did not send: {reqs:?}");
+        assert_eq!(reqs[0].method, "POST");
+        assert_eq!(
+            reqs[0].target,
+            "/iceberg/v1/wh-a/namespaces/analytics/tables/events/maintenance/metadata"
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&reqs[0].body).unwrap(),
+            serde_json::json!({
+                "retain-recent-metadata-files": 0,
+                "delete": false,
+                "commit-snapshot-expiration": false,
+                "commit-compaction": false,
+            }),
+            "the dry-run body carries the explicit defaults"
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&reqs[1].body).unwrap(),
+            serde_json::json!({
+                "retain-recent-metadata-files": 2,
+                "delete": true,
+                "commit-snapshot-expiration": false,
+                "commit-compaction": false,
+            })
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&reqs[2].body).unwrap(),
+            serde_json::json!({
+                "retain-recent-metadata-files": 0,
+                "delete": false,
+                "commit-snapshot-expiration": false,
+                "compaction": {"target-file-size-bytes": 134217728},
+                "commit-compaction": true,
+            })
+        );
+        assert_eq!(
+            reqs[3].target,
+            "/iceberg/v1/wh-a/namespaces/analytics/tables/events/maintenance/jobs/current"
+        );
+        assert_eq!(
+            reqs[4].target,
+            "/iceberg/v1/wh-a/namespaces/analytics/tables/events/maintenance/jobs/2b1c0d9e-8f7a-4b6c-9d0e-1f2a3b4c5d6e"
+        );
+        assert_eq!(
+            reqs[5].target,
+            "/iceberg/v1/wh-a/namespaces/analytics/tables/events/maintenance/jobs/00000000-0000-0000-0000-000000000000"
+        );
+        assert_eq!(
+            reqs[6].target,
+            "/iceberg/v1/wh-a/namespaces/analytics/tables/events/maintenance/scheduler"
+        );
+        assert_eq!(reqs[6].method, "GET");
     }
 
     /// The local upload reader behind the import and prepare tools: regular

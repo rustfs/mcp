@@ -33,7 +33,7 @@ pub(super) const BUCKET_ARGUMENT_FIELDS: [&str; 6] = [
 ];
 
 /// Admin tools that only read but whose names carry no read verb prefix.
-const NAMED_ADMIN_READ_TOOLS: [&str; 77] = [
+const NAMED_ADMIN_READ_TOOLS: [&str; 78] = [
     "admin_server_info",
     "admin_storage_info",
     "admin_cluster_usage",
@@ -111,6 +111,10 @@ const NAMED_ADMIN_READ_TOOLS: [&str; 77] = [
     "admin_iceberg_get_table_maintenance_config",
     "admin_iceberg_get_table_diagnostics",
     "admin_iceberg_get_table_directory_status",
+    "admin_iceberg_export_table_catalog",
+    "admin_iceberg_get_external_catalog_bridge",
+    "admin_iceberg_get_table_maintenance_job",
+    "admin_iceberg_get_table_maintenance_scheduler",
 ];
 
 /// Whether a tool only reads from the storage. The listing, reading, and
@@ -168,6 +172,7 @@ fn manages_credentials(name: &str) -> bool {
             | "admin_update_service_account"
             | "admin_export_iam"
             | "admin_import_iam"
+            | "admin_iceberg_get_table_credentials"
     )
 }
 
@@ -764,7 +769,7 @@ mod tests {
     /// `admin_` prefix counts as a read for `--read-only`, so a tool that
     /// changes something has to be named here — or start with `add_`,
     /// `delete_`, or `set_`, which the guard reads as a change too.
-    const CHANGING_ADMIN_TOOLS: [&str; 148] = [
+    const CHANGING_ADMIN_TOOLS: [&str; 153] = [
         "admin_add_user",
         "admin_delete_user",
         "admin_set_user_policy",
@@ -913,6 +918,13 @@ mod tests {
         "admin_iceberg_prepare_catalog_backup_object",
         "admin_iceberg_restore_catalog_backup",
         "admin_iceberg_backfill_warehouse_index",
+        "admin_iceberg_recover_table_catalog",
+        "admin_iceberg_rollback_table_catalog",
+        "admin_iceberg_update_table_metadata_location",
+        "admin_iceberg_put_external_catalog_bridge",
+        "admin_iceberg_sync_external_catalog",
+        "admin_iceberg_get_table_credentials",
+        "admin_iceberg_run_table_maintenance",
     ];
 
     /// Every admin tool is either a read or a change, and the guard, the
@@ -955,8 +967,8 @@ mod tests {
             );
         }
         // Reads and changes together: the admin surface of this release.
-        assert_eq!(admin_tools.len(), 275);
-        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 148);
+        assert_eq!(admin_tools.len(), 278);
+        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 153);
     }
 
     /// `--denied-tools` hides and refuses exactly the tools it names, in an
@@ -1347,6 +1359,7 @@ mod tests {
             "admin_update_service_account",
             "admin_export_iam",
             "admin_import_iam",
+            "admin_iceberg_get_table_credentials",
         ] {
             let error = guard
                 .check_request(&request(name, None))
@@ -1787,6 +1800,10 @@ mod tests {
             "admin_iceberg_get_table_maintenance_config",
             "admin_iceberg_get_table_diagnostics",
             "admin_iceberg_get_table_directory_status",
+            "admin_iceberg_export_table_catalog",
+            "admin_iceberg_get_external_catalog_bridge",
+            "admin_iceberg_get_table_maintenance_job",
+            "admin_iceberg_get_table_maintenance_scheduler",
         ];
         let iceberg_writes = [
             "admin_iceberg_create_warehouse",
@@ -1810,9 +1827,17 @@ mod tests {
             "admin_iceberg_prepare_catalog_backup_object",
             "admin_iceberg_restore_catalog_backup",
             "admin_iceberg_backfill_warehouse_index",
+            "admin_iceberg_recover_table_catalog",
+            "admin_iceberg_rollback_table_catalog",
+            "admin_iceberg_update_table_metadata_location",
+            "admin_iceberg_put_external_catalog_bridge",
+            "admin_iceberg_sync_external_catalog",
+            "admin_iceberg_run_table_maintenance",
         ];
 
-        // Read-only mode keeps all 13 reads and refuses all 21 writes.
+        // Read-only mode keeps all 17 reads and refuses all 27 writes plus
+        // the credentials read: it mints table credentials, so it is not a
+        // read despite its GET route.
         let readonly = ToolGuard::new(true, true, Vec::new(), Vec::new());
         for name in iceberg_reads {
             assert!(
@@ -1834,6 +1859,17 @@ mod tests {
                 "{name}"
             );
         }
+        let credentials = request("admin_iceberg_get_table_credentials", None);
+        assert!(
+            !readonly.is_tool_visible(router.get("admin_iceberg_get_table_credentials").unwrap())
+        );
+        assert!(
+            readonly
+                .check_request(&credentials)
+                .unwrap_err()
+                .message
+                .contains("--read-only")
+        );
 
         // --allowed-buckets enforces `warehouse` across every Iceberg tool.
         let restricted = ToolGuard::new(false, true, vec!["lakehouse".into()], Vec::new());
@@ -1856,6 +1892,18 @@ mod tests {
                 "{name}: {err}"
             );
         }
+
+        // The credentials read is hidden and refused under --allowed-buckets
+        // outright: the credentials it issues can be used independently of
+        // the bucket allowlist.
+        assert!(
+            !restricted.is_tool_visible(router.get("admin_iceberg_get_table_credentials").unwrap())
+        );
+        let err = restricted.check_request(&credentials).unwrap_err().message;
+        assert!(
+            err.contains("--allowed-buckets") && err.contains("credentials"),
+            "{err}"
+        );
 
         // `admin_iceberg_get_config` without a warehouse is allowed under --allowed-buckets.
         assert!(

@@ -576,3 +576,282 @@ pub struct AdminIcebergBackfillWarehouseIndexRequest {
     #[schemars(description = "Name of the S3 bucket acting as the Iceberg warehouse")]
     pub warehouse: String,
 }
+
+/// Request payload for rolling an Iceberg table's metadata pointer back to a
+/// previously known metadata location. Destructive to the pointer only: no
+/// table data is deleted.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIcebergRollbackTableCatalogRequest {
+    #[schemars(description = "Name of the S3 bucket acting as the Iceberg warehouse")]
+    pub warehouse: String,
+    #[schemars(
+        description = "Namespace name (single level like 'analytics', or nested levels separated by '.' or '\\u001f')"
+    )]
+    pub namespace: String,
+    #[schemars(description = "Name of the table")]
+    pub table: String,
+    #[schemars(
+        description = "s3:// URI of the table metadata JSON file the pointer rolls back to (the target of a previous commit)"
+    )]
+    pub metadata_location: String,
+    #[schemars(
+        description = "Version token of the metadata location to roll back to, as an earlier table load or commit reported it"
+    )]
+    pub version_token: String,
+    #[serde(default)]
+    #[schemars(description = "Optional caller-supplied commit identifier")]
+    pub commit_id: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional 36-character hyphenated UUID sent as the Iceberg REST Idempotency-Key header and idempotency-key body field so retrying this same rollback is safe"
+    )]
+    pub idempotency_key: Option<String>,
+}
+
+/// Request payload for compare-and-swap setting an Iceberg table's
+/// metadata-location pointer. The server refuses the write with 409 when the
+/// version token no longer names the table's current metadata location.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIcebergSetTableMetadataLocationRequest {
+    #[schemars(description = "Name of the S3 bucket acting as the Iceberg warehouse")]
+    pub warehouse: String,
+    #[schemars(
+        description = "Namespace name (single level like 'analytics', or nested levels separated by '.' or '\\u001f')"
+    )]
+    pub namespace: String,
+    #[schemars(description = "Name of the table")]
+    pub table: String,
+    #[schemars(description = "s3:// URI of the table metadata JSON file to point the table at")]
+    pub metadata_location: String,
+    #[schemars(
+        description = "Version token the table must still carry for the write to apply (compare-and-swap)"
+    )]
+    pub version_token: String,
+    #[serde(default)]
+    #[schemars(description = "Optional caller-supplied commit identifier")]
+    pub commit_id: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional 36-character hyphenated UUID sent as the Iceberg REST Idempotency-Key header and idempotency-key body field. Reusing one key with different content is refused with 409 COMMIT_FAILED"
+    )]
+    pub idempotency_key: Option<String>,
+}
+
+/// Request payload for configuring the external catalog bridge of an Iceberg
+/// table (Polaris, Glue, DLF, or Hive Metastore).
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIcebergPutExternalCatalogBridgeRequest {
+    #[schemars(description = "Name of the S3 bucket acting as the Iceberg warehouse")]
+    pub warehouse: String,
+    #[schemars(
+        description = "Namespace name (single level like 'analytics', or nested levels separated by '.' or '\\u001f')"
+    )]
+    pub namespace: String,
+    #[schemars(description = "Name of the table")]
+    pub table: String,
+    #[schemars(
+        description = "External catalog kind: 'polaris', 'glue', 'dlf', or 'hive-metastore'"
+    )]
+    pub catalog: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional identifier of the table in the external catalog (at most 512 characters, no '/', '\\', or control characters)"
+    )]
+    pub external_catalog_id: Option<String>,
+    #[schemars(
+        description = "Namespace of the table in the external catalog (at most 512 characters, no '/', '\\', or control characters)"
+    )]
+    pub external_namespace: String,
+    #[schemars(
+        description = "Table name in the external catalog (at most 512 characters, no '/', '\\', or control characters)"
+    )]
+    pub external_table: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional 36-character hyphenated UUID of the table in the external catalog"
+    )]
+    pub external_table_uuid: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional s3:// URI of the metadata JSON the bridge starts from")]
+    pub metadata_location: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional version token of the external table's metadata")]
+    pub external_version_token: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional policy mode: 'rustfs-authoritative', 'rustfs-table-credentials', or 'manual'"
+    )]
+    pub policy_mode: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional credential mode: 'rustfs-authoritative', 'rustfs-table-credentials', or 'manual'"
+    )]
+    pub credential_mode: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional sync mode: 'rustfs-authoritative', 'rustfs-table-credentials', or 'manual'"
+    )]
+    pub sync_mode: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional key-value bridge properties")]
+    pub properties: Option<std::collections::BTreeMap<String, String>>,
+}
+
+/// Request payload for syncing an Iceberg table with its external catalog
+/// bridge: point the table at metadata the external catalog knows. With both
+/// expected-* values given the server commits compare-and-swap against the
+/// current pointer; with both absent the server registers the table.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIcebergSyncExternalCatalogRequest {
+    #[schemars(description = "Name of the S3 bucket acting as the Iceberg warehouse")]
+    pub warehouse: String,
+    #[schemars(
+        description = "Namespace name (single level like 'analytics', or nested levels separated by '.' or '\\u001f')"
+    )]
+    pub namespace: String,
+    #[schemars(description = "Name of the table")]
+    pub table: String,
+    #[schemars(
+        description = "External catalog kind: 'polaris', 'glue', 'dlf', or 'hive-metastore'"
+    )]
+    pub catalog: String,
+    #[schemars(
+        description = "Namespace of the table in the external catalog (at most 512 characters, no '/', '\\', or control characters)"
+    )]
+    pub external_namespace: String,
+    #[schemars(
+        description = "Table name in the external catalog (at most 512 characters, no '/', '\\', or control characters)"
+    )]
+    pub external_table: String,
+    #[schemars(description = "s3:// URI of the metadata JSON file to sync the table to")]
+    pub metadata_location: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional 36-character hyphenated UUID of the table in the external catalog"
+    )]
+    pub external_table_uuid: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional identifier of the table in the external catalog (at most 512 characters)"
+    )]
+    pub external_catalog_id: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional version token of the external table's metadata")]
+    pub external_version_token: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional current version token for a compare-and-swap sync commit. Must be given together with expected_metadata_location, or both omitted for a registration sync"
+    )]
+    pub expected_version_token: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional current metadata-location for a compare-and-swap sync commit. Must be given together with expected_version_token, or both omitted for a registration sync"
+    )]
+    pub expected_metadata_location: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional caller-supplied commit identifier")]
+    pub commit_id: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional 36-character hyphenated UUID sent as the Iceberg REST Idempotency-Key header and idempotency-key body field"
+    )]
+    pub idempotency_key: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional policy mode: 'rustfs-authoritative', 'rustfs-table-credentials', or 'manual'"
+    )]
+    pub policy_mode: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional credential mode: 'rustfs-authoritative', 'rustfs-table-credentials', or 'manual'"
+    )]
+    pub credential_mode: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional rollback strategy name the bridge records for the sync")]
+    pub rollback_strategy: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Optional key-value bridge properties")]
+    pub properties: Option<std::collections::BTreeMap<String, String>>,
+}
+
+/// Request payload for loading the storage credentials an Iceberg REST client
+/// uses to read and write one table. The answer carries live secrets.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIcebergTableCredentialsRequest {
+    #[schemars(description = "Name of the S3 bucket acting as the Iceberg warehouse")]
+    pub warehouse: String,
+    #[schemars(
+        description = "Namespace name (single level like 'analytics', or nested levels separated by '.' or '\\u001f')"
+    )]
+    pub namespace: String,
+    #[schemars(description = "Name of the table")]
+    pub table: String,
+}
+
+/// Request payload for running (or planning) an Iceberg table's metadata
+/// maintenance. Without a committing or deleting flag the tool returns the
+/// server's dry-run plan only.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIcebergRunTableMaintenanceRequest {
+    #[schemars(description = "Name of the S3 bucket acting as the Iceberg warehouse")]
+    pub warehouse: String,
+    #[schemars(
+        description = "Namespace name (single level like 'analytics', or nested levels separated by '.' or '\\u001f')"
+    )]
+    pub namespace: String,
+    #[schemars(description = "Name of the table")]
+    pub table: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Number of recent metadata files to retain beyond the plan (default: 0)"
+    )]
+    pub retain_recent_metadata_files: Option<usize>,
+    #[serde(default)]
+    #[schemars(
+        description = "Set true to delete the files the plan names (default: false; needs confirm: true)"
+    )]
+    pub delete: Option<bool>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional snapshot-expiration plan as a JSON object validated by RustFS (e.g. {\"older-than-ms\": 86400000})"
+    )]
+    pub snapshot_expiration: Option<serde_json::Value>,
+    #[serde(default)]
+    #[schemars(
+        description = "Set true to commit the snapshot-expiration plan (default: false; needs confirm: true)"
+    )]
+    pub commit_snapshot_expiration: Option<bool>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional compaction plan as a JSON object validated by RustFS (e.g. {\"target-file-size-bytes\": 134217728})"
+    )]
+    pub compaction: Option<serde_json::Value>,
+    #[serde(default)]
+    #[schemars(
+        description = "Set true to commit the compaction plan; requires compaction (default: false; needs confirm: true)"
+    )]
+    pub commit_compaction: Option<bool>,
+    #[serde(default)]
+    #[schemars(
+        description = "Set true when delete, commit_snapshot_expiration, or commit_compaction is true. Refused locally otherwise"
+    )]
+    pub confirm: Option<bool>,
+}
+
+/// Request payload for reading one Iceberg table metadata maintenance job
+/// report. The job is a job UUID or the alias 'current' or 'latest'.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIcebergGetTableMaintenanceJobRequest {
+    #[schemars(description = "Name of the S3 bucket acting as the Iceberg warehouse")]
+    pub warehouse: String,
+    #[schemars(
+        description = "Namespace name (single level like 'analytics', or nested levels separated by '.' or '\\u001f')"
+    )]
+    pub namespace: String,
+    #[schemars(description = "Name of the table")]
+    pub table: String,
+    #[schemars(
+        description = "Maintenance job UUID, or the alias 'current' or 'latest' for the most recent job"
+    )]
+    pub job: String,
+}
