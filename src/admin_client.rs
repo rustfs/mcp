@@ -185,8 +185,25 @@ pub struct AdminClient {
 }
 
 impl AdminClient {
-    /// Build the client from validated configuration.
+    /// Build the client from validated configuration, holding it to the
+    /// admin surface's transport rule: the admin routes carry deployment
+    /// management, so they refuse plain HTTP to a non-loopback endpoint.
     pub fn new(config: &Config) -> Result<Self> {
+        Self::build(config, true)
+    }
+
+    /// Build the client for the S3-shaped extension tools only (the
+    /// replication metrics, reset, and check subresources and the bucket
+    /// event listener). These sign ordinary S3 requests against the same
+    /// listener that serves S3, so any `--endpoint-url` the S3 API itself
+    /// accepts works here — no admin-grade HTTPS/loopback requirement.
+    pub fn new_s3_signed(config: &Config) -> Result<Self> {
+        Self::build(config, false)
+    }
+
+    /// Build the client; `admin_surface` decides whether the endpoint has
+    /// to satisfy the admin API's HTTPS-or-loopback transport rule.
+    fn build(config: &Config, admin_surface: bool) -> Result<Self> {
         info!("Initializing the admin API client");
 
         let endpoint = config.endpoint_url.as_deref().context(
@@ -211,10 +228,12 @@ impl AdminClient {
             );
         }
 
-        anyhow::ensure!(
-            crate::s3_client::https_or_loopback_uri_allowed(&uri),
-            "The admin API requires HTTPS or a loopback IP for local HTTP"
-        );
+        if admin_surface {
+            anyhow::ensure!(
+                crate::s3_client::https_or_loopback_uri_allowed(&uri),
+                "The admin API requires HTTPS or a loopback IP for local HTTP"
+            );
+        }
 
         let builder = Connector::builder().connector_settings(
             HttpConnectorSettings::builder()

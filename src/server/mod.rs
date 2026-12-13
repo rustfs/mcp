@@ -226,8 +226,16 @@ impl RustfsMcpServer {
         // under --enable-admin. A client that cannot be built still stops a
         // server that asked for the admin tools; one that did not starts
         // without the client and the extension tools report it when called.
+        // Without --enable-admin the client serves only the S3-shaped
+        // extension reads, so the endpoint has to satisfy the S3 API's own
+        // rules — not the admin surface's HTTPS-or-loopback transport one.
         let admin_client = if config.enable_admin || config.endpoint_url.is_some() {
-            match crate::admin_client::AdminClient::new(&config) {
+            let built = if config.enable_admin {
+                crate::admin_client::AdminClient::new(&config)
+            } else {
+                crate::admin_client::AdminClient::new_s3_signed(&config)
+            };
+            match built {
                 Ok(client) => Some(client),
                 Err(error) => {
                     if config.enable_admin {
@@ -2377,12 +2385,12 @@ impl RustfsMcpServer {
                 Err(_) => malformed += 1,
             }
         }
-        let truncated = if !collected.truncated {
-            "no".to_string()
-        } else if collected.lines.len() >= max_events {
-            "yes (the event cap stopped the collection)".to_string()
-        } else {
-            "yes (the collection deadline stopped it)".to_string()
+        let truncated = match collected.stop_reason {
+            None => "no (the server ended the stream)".to_string(),
+            Some("the record cap stopped the collection") => {
+                "yes (the event cap stopped the collection)".to_string()
+            }
+            Some(reason) => format!("yes ({reason})"),
         };
         let fields = vec![
             ("Events", events.len().to_string()),
@@ -8026,9 +8034,10 @@ impl RustfsMcpServer {
 
     /// The number of replication targets an S3-shaped replication answer
     /// reports, read from whichever shape the answer carries: a `target` or
-    /// `Targets` array (the reset routes), or the per-target `Stats` map at
-    /// the top level or under `BucketStats` (the metrics answers). "?"
-    /// when the answer names none of them.
+    /// `Targets` array (the reset routes), the per-target `Stats` map at the
+    /// top level (the v1 metrics body), under `currStats.Stats` (the v2
+    /// metrics body), or under `BucketStats.Stats` (the per-bucket metrics
+    /// answers). "?" when the answer names none of them.
     fn replication_answer_targets(value: &serde_json::Value) -> String {
         let entries = |value: &serde_json::Value| -> Option<usize> {
             match value {
@@ -8042,6 +8051,12 @@ impl RustfsMcpServer {
             .or_else(|| value.get("Targets"))
             .and_then(entries)
             .or_else(|| value.get("Stats").and_then(entries))
+            .or_else(|| {
+                value
+                    .get("currStats")
+                    .and_then(|current| current.get("Stats"))
+                    .and_then(entries)
+            })
             .or_else(|| {
                 value
                     .get("BucketStats")
@@ -24844,7 +24859,7 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 357);
+        assert_eq!(router.list_all().len(), 356);
 
         // The credential-minting tools are not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
@@ -27469,26 +27484,38 @@ mod tests {
         let endpoint = FakeS3::start(|request| {
             let target = request.target.as_str();
             if request.method == "GET" && target == "/rep.bucket?replication-metrics=2" {
+                // The v2 body nests the per-target stats under currStats:
+                // MetricsV2Wire { uptime, currStats: MetricsWire { Stats, ..
+                // }, queueStats, downtimeInfo }.
                 return Answer::ok(
                     serde_json::json!({
-                        "version": "2",
-                        "BucketStats": {
-                            "replicationCount": 4,
-                            "queued": { "curr": { "count": 2, "bytes": 64 } },
+                        "uptime": 12_345,
+                        "currStats": {
                             "Stats": {
-                                "arn:rustfs:replication::t1:t1": { "replicationCount": 4 }
-                            }
+                                "arn:rustfs:replication::t1:t1": {
+                                    "replicationCount": 4,
+                                    "replicaCount": 1
+                                }
+                            },
+                            "replicationCount": 4,
+                            "replicaCount": 1
                         },
-                        "queued": { "curr": { "count": 2, "bytes": 64 } }
+                        "queueStats": {
+                            "curr": { "count": 2, "bytes": 64 }
+                        },
+                        "downtimeInfo": {}
                     })
                     .to_string(),
                 );
             }
             if request.method == "GET" && target == "/rep.bucket?replication-metrics" {
+                // The v1 body is the MetricsWire itself: Stats at the top.
                 return Answer::ok(
                     serde_json::json!({
-                        "version": "1",
-                        "BucketStats": { "replicationCount": 1 }
+                        "Stats": {
+                            "arn:rustfs:replication::t1:t1": { "replicationCount": 1 }
+                        },
+                        "replicationCount": 1
                     })
                     .to_string(),
                 );
