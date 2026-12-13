@@ -519,9 +519,11 @@ impl AdminClient {
     /// interleaves `" \n"` keepalive lines; blank and whitespace-only lines
     /// are skipped, everything else is pushed as the raw text it arrived as
     /// (a trailing line without its newline included). `stop_reason` names
-    /// the exact cap or deadline that stopped the collection early with
-    /// lines in hand; a body that ends by itself first stops it without a
-    /// reason, even when it served fewer lines than asked for.
+    /// the exact cap or deadline that stopped the collection early — a
+    /// deadline stop is reported whether or not any line had arrived, so a
+    /// zero-record timeout is never rendered as a clean end of stream; a
+    /// body that ends by itself first stops it without a reason, even when
+    /// it served fewer lines than asked for.
     pub(crate) async fn get_lines_bounded(
         &self,
         path_and_query: &str,
@@ -530,7 +532,7 @@ impl AdminClient {
         max_bytes: u64,
     ) -> Result<BoundedLines> {
         let deadline = Instant::now() + read_for;
-        let (parts, body) = self
+        let (parts, body) = match self
             .send_signed_response(
                 "GET",
                 path_and_query,
@@ -539,7 +541,28 @@ impl AdminClient {
                 Vec::new(),
                 deadline,
             )
-            .await?;
+            .await
+        {
+            Ok(answer) => answer,
+            Err(e) => {
+                // A deadline that fires before the first byte is a
+                // zero-record timeout, not a transport failure: report it
+                // as the stop reason it is, so the answer says the stream
+                // was cut off instead of blaming the connection.
+                let timed_out = e
+                    .chain()
+                    .any(|cause| cause.to_string().contains("Timed out waiting for"));
+                if timed_out {
+                    return Ok(BoundedLines {
+                        lines: Vec::new(),
+                        stop_reason: Some(
+                            "the collection deadline stopped it before any record arrived",
+                        ),
+                    });
+                }
+                return Err(e);
+            }
+        };
         if !parts.status.is_success() {
             let body = Self::read_body(body, deadline).await?;
             return Err(Self::status_error(&parts, &body));
@@ -561,15 +584,22 @@ impl AdminClient {
                 break;
             }
             if Instant::now() >= deadline {
-                // A quiet stream is not a truncated one: only mark the
-                // collection when the deadline cut off lines in hand.
-                stop_reason = (!lines.is_empty()).then_some("the collection deadline stopped it");
+                // A deadline stop is never rendered as a clean EOF: the
+                // answer names it whether or not lines had arrived.
+                stop_reason = Some(if lines.is_empty() {
+                    "the collection deadline stopped it before any record arrived"
+                } else {
+                    "the collection deadline stopped it"
+                });
                 break;
             }
             let chunk = match timeout_at(deadline, stream.next()).await {
                 Err(_) => {
-                    stop_reason =
-                        (!lines.is_empty()).then_some("the collection deadline stopped it");
+                    stop_reason = Some(if lines.is_empty() {
+                        "the collection deadline stopped it before any record arrived"
+                    } else {
+                        "the collection deadline stopped it"
+                    });
                     break;
                 }
                 Ok(None) => {
@@ -1748,5 +1778,49 @@ mod tests {
             collected.stop_reason,
             Some("the byte cap stopped the collection")
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_get_lines_bounded_names_a_zero_record_deadline_stop() {
+        // A stalling stream hits the local deadline with nothing in hand;
+        // that timeout is reported as such and never rendered as a clean
+        // end of the stream.
+        // The fake holds the answer back for longer than the read window:
+        // the deadline fires with nothing in hand, which is the stall this
+        // reason exists to name.
+        let endpoint = FakeS3::start(|req| match req.target.as_str() {
+            "/lines/stalled" => {
+                std::thread::sleep(Duration::from_secs(2));
+                Answer::with_headers(200, "", [("Content-Type", "application/x-ndjson")])
+            }
+            _ => Answer::with_headers(404, "unexpected route", []),
+        });
+        let stalled_client = client(endpoint.endpoint(), None);
+
+        let collected = stalled_client
+            .get_lines_bounded("/lines/stalled", Duration::from_millis(300), 10, 64 * 1024)
+            .await
+            .unwrap();
+        assert!(collected.lines.is_empty(), "{:?}", collected.lines);
+        assert_eq!(
+            collected.stop_reason,
+            Some("the collection deadline stopped it before any record arrived")
+        );
+        assert_eq!(
+            collected.truncation(),
+            "yes (the collection deadline stopped it before any record arrived)"
+        );
+
+        // Against a body that ends by itself, the same empty result is a
+        // clean end of stream — the distinction the reason exists for.
+        let clean = FakeS3::start(|_| Answer::ok(""));
+        let clean_client = client(clean.endpoint(), None);
+        let collected = clean_client
+            .get_lines_bounded("/lines/empty", Duration::from_secs(5), 10, 64 * 1024)
+            .await
+            .unwrap();
+        assert!(collected.lines.is_empty());
+        assert!(collected.stop_reason.is_none());
+        assert_eq!(collected.truncation(), "no (the server ended the stream)");
     }
 }

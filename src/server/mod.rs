@@ -11947,20 +11947,24 @@ impl RustfsMcpServer {
         // The server splits the raw query on `,` and `/` without
         // URL-decoding it, so the host and drive lists go out verbatim:
         // percent-encoded separators would never match a real endpoint.
-        if let Some(hosts) = req
-            .hosts
-            .as_deref()
-            .map(str::trim)
-            .filter(|h| !h.is_empty())
-        {
+        // Each list item is normalized on its own — a space after a comma
+        // is handwriting, not part of the name.
+        let normalized_list = |value: Option<&str>| -> Option<String> {
+            let items: Vec<&str> = value?
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .collect();
+            if items.is_empty() {
+                None
+            } else {
+                Some(items.join(","))
+            }
+        };
+        if let Some(hosts) = normalized_list(req.hosts.as_deref()) {
             query.push(format!("hosts={hosts}"));
         }
-        if let Some(disks) = req
-            .disks
-            .as_deref()
-            .map(str::trim)
-            .filter(|d| !d.is_empty())
-        {
+        if let Some(disks) = normalized_list(req.disks.as_deref()) {
             query.push(format!("disks={disks}"));
         }
         // The interval travels as a humantime duration: without the unit
@@ -35044,8 +35048,10 @@ mod tests {
         // separators would never match a real endpoint.
         let scoped = server
             .admin_realtime_metrics(Parameters(AdminRealtimeMetricsRequest {
-                hosts: Some("node-1,node-2".into()),
-                disks: Some("/data/d1,/data/d2".into()),
+                // A space after a comma is handwriting: each list item is
+                // normalized on its own before the raw query goes out.
+                hosts: Some(" node-1, node-2 ".into()),
+                disks: Some("/data/d1, /data/d2".into()),
                 interval_secs: Some(1),
                 samples: Some(1),
                 by_disk: None,
