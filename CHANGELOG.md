@@ -12,6 +12,7 @@ All notable changes to this project will be documented in this file.
 ### Added
 
 - Iceberg table and view creation accepts a caller-supplied `idempotency_key` when the catalog advertises a key lifetime. MCP signs the header and does not retry automatically. Rust callers using exhaustive literals for either create request should set `idempotency_key: None` if they do not use it. ([#157](https://github.com/rustfs/mcp/pull/157))
+- `admin_get_storage_units` and `admin_set_storage_units` read and set the deployment-wide storage-unit preference (`binary` 1024-based or `decimal` 1000-based) behind `--enable-admin`; the read reports whether the caller may change it, and the write refuses anything but the two modes before a request is signed.
 
 ### Fixed
 

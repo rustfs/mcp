@@ -10363,6 +10363,71 @@ impl RustfsMcpServer {
     }
 
     #[tool(
+        description = "Admin: show the deployment-wide storage-unit preference (binary 1024-based KiB/MiB/GiB or decimal 1000-based kB/MB/GB) and whether the current credentials may change it. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_get_storage_units(&self) -> String {
+        let value = match self.admin_get("/rustfs/admin/v3/storage-units").await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to read the storage-unit preference", e),
+        };
+        let text = |name: &str| -> String {
+            value
+                .get(name)
+                .map(|v| v.as_str().unwrap_or("?").to_string())
+                .unwrap_or_else(|| "?".into())
+        };
+        let fields = vec![
+            ("Mode", text("mode")),
+            (
+                "Can Update",
+                Self::admin_bool_word(&value, "can_update", "yes", "no"),
+            ),
+        ];
+        Self::admin_json_answer("Storage-unit preference retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: set the deployment-wide storage-unit preference for console capacity displays: \"binary\" (1024-based KiB/MiB/GiB) or \"decimal\" (1000-based kB/MB/GB). Persists cluster-wide; needs ConfigUpdate permission. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = false, idempotent_hint = true)
+    )]
+    pub async fn admin_set_storage_units(
+        &self,
+        Parameters(req): Parameters<AdminSetStorageUnitsRequest>,
+    ) -> String {
+        let normalized = req.mode.trim().to_ascii_lowercase();
+        if normalized != "binary" && normalized != "decimal" {
+            return format!(
+                "❌ **Invalid storage-unit mode '{}'**\n\n\
+                 Supported modes are: `binary` (1024-based KiB/MiB/GiB) or `decimal` (1000-based kB/MB/GB).",
+                req.mode
+            );
+        }
+        let body = serde_json::json!({ "mode": normalized });
+        let value = match self
+            .admin_put("/rustfs/admin/v3/storage-units", &body)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to set the storage-unit preference", e),
+        };
+        let text = |name: &str| -> String {
+            value
+                .get(name)
+                .map(|v| v.as_str().unwrap_or("?").to_string())
+                .unwrap_or_else(|| "?".into())
+        };
+        let fields = vec![
+            ("Mode", text("mode")),
+            (
+                "Can Update",
+                Self::admin_bool_word(&value, "can_update", "yes", "no"),
+            ),
+        ];
+        Self::admin_json_answer("Storage-unit preference set!", fields, &value)
+    }
+
+    #[tool(
         description = "Admin: read the extension catalog (built-in extension schemas, the ops diagnostics and profiler runtime contracts, the cluster snapshot discovery, and the external plugin flow gate). Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
     )]
@@ -23465,7 +23530,7 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 342);
+        assert_eq!(router.list_all().len(), 344);
 
         // The credential-minting tools are not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
@@ -33110,6 +33175,63 @@ mod tests {
         let val_body: serde_json::Value = serde_json::from_slice(&requests[4].body).unwrap();
         assert_eq!(val_body["provider_id"], "okta_1");
         assert_eq!(val_body["client_id"], "rustfs-console");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_storage_units_tools_routes_bodies_and_validation() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|req| match (req.method.as_str(), req.target.as_str()) {
+            ("GET", "/rustfs/admin/v3/storage-units") => {
+                Answer::ok(r#"{"mode":"binary","can_update":false}"#)
+            }
+            ("PUT", "/rustfs/admin/v3/storage-units") => {
+                Answer::ok(r#"{"mode":"decimal","can_update":true}"#)
+            }
+            _ => Answer::error(404, "NotFound", "not found"),
+        });
+        let server = admin_server(&endpoint).await;
+
+        // A mode the backend does not take is refused before a request is signed.
+        for bad in ["", "kib", "KiB", "base10"] {
+            let normalized = bad.trim().to_ascii_lowercase();
+            let out = server
+                .admin_set_storage_units(Parameters(
+                    serde_json::from_value(serde_json::json!({ "mode": bad })).unwrap(),
+                ))
+                .await;
+            let refused_locally = normalized != "binary" && normalized != "decimal";
+            assert_eq!(
+                out.contains("Invalid storage-unit mode"),
+                refused_locally,
+                "{bad}: {out}"
+            );
+        }
+        assert!(endpoint.requests().is_empty());
+
+        // The read reports the mode and whether this caller may change it.
+        let out = server.admin_get_storage_units().await;
+        assert!(out.contains("Storage-unit preference retrieved!"), "{out}");
+        assert!(out.contains("binary"), "{out}");
+        assert!(out.contains("no"), "{out}");
+
+        // The write sends exactly the normalized mode and echoes the answer.
+        let out = server
+            .admin_set_storage_units(Parameters(
+                serde_json::from_value(serde_json::json!({ "mode": "Decimal" })).unwrap(),
+            ))
+            .await;
+        assert!(out.contains("Storage-unit preference set!"), "{out}");
+        assert!(out.contains("decimal"), "{out}");
+        assert!(out.contains("yes"), "{out}");
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].target, "/rustfs/admin/v3/storage-units");
+        assert_eq!(requests[1].method, "PUT");
+        assert_eq!(requests[1].target, "/rustfs/admin/v3/storage-units");
+        let put_body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+        assert_eq!(put_body["mode"], "decimal");
     }
 
     #[tokio::test(flavor = "multi_thread")]
