@@ -35,6 +35,7 @@ mod object_writes;
 mod presign;
 mod replication_extensions;
 mod sts;
+mod vector;
 mod versioning;
 
 pub use admin_bucket::*;
@@ -60,4 +61,5 @@ pub use object_writes::*;
 pub use presign::*;
 pub use replication_extensions::*;
 pub use sts::*;
+pub use vector::*;
 pub use versioning::*;
