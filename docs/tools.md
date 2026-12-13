@@ -2483,7 +2483,7 @@ Show the on-demand migration state of one bucket: configured, enabled, the modul
 
 ### `admin_get_on_demand_migration`
 
-Read the on-demand migration configuration the server has saved for one bucket. The answer carries the redacted configuration (credentials the server masks), the probe summary recorded when it was saved or last probed, and the updated-at stamp. A 404 can mean the bucket does not exist or that no on-demand migration is configured for it; the tool says both rather than reporting a bare failure.
+Read the on-demand migration configuration the server has saved for one bucket. The answer carries the redacted configuration (credentials the server masks) and the updated-at stamp. A 404 can mean the bucket does not exist or that no on-demand migration is configured for it; the tool says both rather than reporting a bare failure.
 
 **Parameters:**
 
@@ -2491,7 +2491,7 @@ Read the on-demand migration configuration the server has saved for one bucket. 
 
 ### `admin_on_demand_backfill_status`
 
-Show the recorded checkpoint of the bucket's on-demand backfill job: job id, state, the listed / enqueued / pulled / skipped / failed counters, pulled bytes, and the updated-at stamp. Start or cancel the job with `admin_on_demand_backfill`; this tool only reports what the server has recorded.
+Show the recorded checkpoint of the bucket's on-demand backfill job: job id, state, the listed / enqueued / pulled / skipped / failed counters, pulled bytes, and the updated-at stamp. Start or cancel the job with `admin_on_demand_backfill`; this tool only reports what the server has recorded. A 404 can mean the bucket does not exist (`NoSuchBucket`) or that no backfill job has started yet (`NoSuchBackfillJob` — possible even when a migration is configured).
 
 **Parameters:**
 
@@ -2499,7 +2499,7 @@ Show the recorded checkpoint of the bucket's on-demand backfill job: job id, sta
 
 ### `admin_delete_on_demand_migration`
 
-Remove the bucket's on-demand migration configuration. Objects already pulled stay in the bucket and the external source is untouched; after the removal, keys are served as ordinary (missing) objects. `confirm_bucket` must repeat `bucket_name` exactly so the removal cannot run on the wrong bucket. Idempotent on the server: removing an unconfigured bucket is refused as not configured.
+Remove the bucket's on-demand migration configuration. Objects already pulled stay in the bucket and the external source is untouched; after the removal, keys are served as ordinary (missing) objects. `confirm_bucket` must repeat `bucket_name` exactly so the removal cannot run on the wrong bucket. Idempotent on the server: the removal answers success even when nothing is configured; only a missing bucket returns 404.
 
 **Parameters:**
 

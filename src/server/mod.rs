@@ -13549,7 +13549,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: read the on-demand migration configuration saved for one bucket (the server answers with the redacted configuration, its probe summary, and the updated-at stamp). A 404 means the bucket does not exist or has no configuration. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: read the on-demand migration configuration saved for one bucket (the server answers with the redacted configuration and the updated-at stamp). A 404 means the bucket does not exist or has no configuration. Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
     )]
     pub async fn admin_get_on_demand_migration(
@@ -13586,7 +13586,7 @@ impl RustfsMcpServer {
             (
                 "Provider",
                 value
-                    .pointer("/config/provider")
+                    .pointer("/config/source/provider")
                     .and_then(|v| v.as_str())
                     .unwrap_or("-")
                     .to_string(),
@@ -13632,8 +13632,10 @@ impl RustfsMcpServer {
                 );
                 if out.contains("answered 404") {
                     out.push_str(
-                        "\nℹ️ **Note:** A 404 can mean the bucket does not exist, or that no \
-                         on-demand migration is configured for it.",
+                        "\nℹ️ **Note:** A 404 can mean the bucket does not exist (`NoSuchBucket`), \
+                         or that no backfill job has started yet (`NoSuchBackfillJob` — possible \
+                         even when a migration is configured). Start one with \
+                         `admin_on_demand_backfill`.",
                     );
                 }
                 return out;
@@ -13646,7 +13648,8 @@ impl RustfsMcpServer {
                 value
                     .pointer("/job/job_id")
                     .or_else(|| value.pointer("/job/id"))
-                    .map(|v| v.to_string())
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
                     .unwrap_or_else(|| "?".into()),
             ),
             (
@@ -28150,13 +28153,22 @@ mod tests {
             ),
             "/rustfs/admin/v3/on-demand-migration/src.bucket-1" => match request.method.as_str() {
                 "GET" => Answer::ok(
-                    r#"{"bucket":"src.bucket-1","config":{"provider":"aws","region":"us-east-1","bucket":"source"},"updated_at":"2026-12-13T09:00:00Z"}"#,
+                    r#"{"bucket":"src.bucket-1","config":{"source":{"provider":"aws","region":"us-east-1","bucket":"source"}},"updated_at":"2026-12-13T09:00:00Z"}"#,
                 ),
-                "DELETE" => Answer::ok(r#"{"bucket":"src.bucket-1"}"#),
+                // The server answers the removal with an empty `204`, even
+                // when nothing was configured.
+                "DELETE" => Answer::with_headers(204, "", []),
                 other => unreachable!("unexpected method {other}"),
             },
-            "/rustfs/admin/v3/on-demand-migration/plain.bucket" => {
-                Answer::error(404, "NotFound", "no on-demand migration configuration")
+            "/rustfs/admin/v3/on-demand-migration/plain.bucket" => match request.method.as_str() {
+                "GET" => Answer::error(404, "NotFound", "no on-demand migration configuration"),
+                "DELETE" => {
+                    Answer::error(404, "NoSuchBucket", "The specified bucket does not exist")
+                }
+                other => unreachable!("unexpected method {other}"),
+            },
+            "/rustfs/admin/v3/on-demand-migration/plain.bucket/backfill" => {
+                Answer::error(404, "NoSuchBackfillJob", "no backfill job has started")
             }
             other => unreachable!("unexpected target {other}"),
         });
@@ -28297,6 +28309,27 @@ mod tests {
             "{output}"
         );
 
+        // A 404 for the backfill checkpoint names the two error codes the
+        // server distinguishes: a missing bucket, or no job started yet.
+        let output = server
+            .admin_on_demand_backfill_status(Parameters(AdminBucketRequest {
+                bucket_name: "plain.bucket".to_string(),
+            }))
+            .await;
+        assert!(output.contains("Failed to read"), "{output}");
+        assert!(output.contains("answered 404"), "{output}");
+        assert!(output.contains("NoSuchBackfillJob"), "{output}");
+
+        // The removal of a missing bucket is reported as the server's 404.
+        let output = server
+            .admin_delete_on_demand_migration(Parameters(AdminDeleteOnDemandMigrationRequest {
+                bucket_name: "plain.bucket".to_string(),
+                confirm_bucket: "plain.bucket".to_string(),
+            }))
+            .await;
+        assert!(output.contains("Failed to remove"), "{output}");
+        assert!(output.contains("answered 404"), "{output}");
+
         // The removal sends DELETE and keeps the pulled objects.
         let output = server
             .admin_delete_on_demand_migration(Parameters(AdminDeleteOnDemandMigrationRequest {
@@ -28309,7 +28342,7 @@ mod tests {
             "{output}"
         );
         assert!(output.contains("kept"), "{output}");
-        let request = &endpoint.requests()[6];
+        let request = &endpoint.requests()[8];
         assert_eq!(request.method, "DELETE");
         assert_eq!(
             request.target,
