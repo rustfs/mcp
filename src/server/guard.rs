@@ -295,6 +295,7 @@ impl ToolGuard {
                 | "admin_kms_untag_key"
                 | "admin_kms_update_key_description"
                 | "admin_set_module_switches"
+                | "admin_set_storage_units"
                 | "admin_set_notification_target"
                 | "admin_remove_notification_target"
                 | "admin_set_audit_target"
@@ -751,7 +752,7 @@ mod tests {
     /// `admin_` prefix counts as a read for `--read-only`, so a tool that
     /// changes something has to be named here — or start with `add_`,
     /// `delete_`, or `set_`, which the guard reads as a change too.
-    const CHANGING_ADMIN_TOOLS: [&str; 140] = [
+    const CHANGING_ADMIN_TOOLS: [&str; 141] = [
         "admin_add_user",
         "admin_delete_user",
         "admin_set_user_policy",
@@ -845,6 +846,7 @@ mod tests {
         "admin_start_batch_job",
         "admin_cancel_batch_job",
         "admin_set_module_switches",
+        "admin_set_storage_units",
         "admin_add_plugin_instance",
         "admin_remove_plugin_instance",
         "admin_flush_object_data_cache",
@@ -934,8 +936,8 @@ mod tests {
             );
         }
         // Reads and changes together: the admin surface of this release.
-        assert_eq!(admin_tools.len(), 259);
-        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 140);
+        assert_eq!(admin_tools.len(), 261);
+        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 141);
     }
 
     /// `--denied-tools` hides and refuses exactly the tools it names, in an
@@ -1993,6 +1995,7 @@ mod tests {
             "admin_kms_disable_key",
             "admin_kms_rotate_key",
             "admin_set_module_switches",
+            "admin_set_storage_units",
             "admin_set_notification_target",
             "admin_remove_notification_target",
             "admin_set_audit_target",
