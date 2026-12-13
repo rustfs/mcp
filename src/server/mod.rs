@@ -7796,6 +7796,17 @@ impl RustfsMcpServer {
     }
 
     async fn read_import_archive(file_path: &str, max_bytes: u64) -> anyhow::Result<Vec<u8>> {
+        Self::read_admin_upload(file_path, max_bytes, "archive").await
+    }
+
+    /// Read a local regular file of at most `max_bytes` bytes for an admin
+    /// upload (an archive import, a catalog backup artifact, one backup
+    /// object), naming the kind of file `what` in the refusals.
+    async fn read_admin_upload(
+        file_path: &str,
+        max_bytes: u64,
+        what: &str,
+    ) -> anyhow::Result<Vec<u8>> {
         use tokio::io::AsyncReadExt as _;
         // On Unix a path can resolve to a FIFO at open time. Open without
         // waiting for a peer, then verify the type of the opened descriptor.
@@ -7806,25 +7817,22 @@ impl RustfsMcpServer {
         anyhow::ensure!(
             tokio::fs::metadata(file_path)
                 .await
-                .context("Failed to inspect the archive")?
+                .context("Failed to inspect the input")?
                 .is_file(),
-            "The input is not a regular archive file"
+            "The input is not a regular {what} file"
         );
         let file = options
             .open(file_path)
             .await
-            .context("Failed to open the archive")?;
+            .context("Failed to open the input")?;
         let metadata = file
             .metadata()
             .await
-            .context("Failed to inspect the open archive")?;
-        anyhow::ensure!(
-            metadata.is_file(),
-            "The input is not a regular archive file"
-        );
+            .context("Failed to inspect the open input")?;
+        anyhow::ensure!(metadata.is_file(), "The input is not a regular {what} file");
         anyhow::ensure!(
             metadata.len() <= max_bytes,
-            "Archive is too large (limit: {max_bytes} compressed bytes)"
+            "The {what} is too large (limit: {max_bytes} bytes)"
         );
 
         // Enforce the bound again against the actual read in case the file grows.
@@ -7832,10 +7840,10 @@ impl RustfsMcpServer {
         file.take(max_bytes + 1)
             .read_to_end(&mut payload)
             .await
-            .context("Failed to read the archive bytes")?;
+            .context("Failed to read the input bytes")?;
         anyhow::ensure!(
             payload.len() as u64 <= max_bytes,
-            "Archive is too large (limit: {max_bytes} compressed bytes)"
+            "The {what} is too large (limit: {max_bytes} bytes)"
         );
         Ok(payload)
     }
@@ -23640,6 +23648,481 @@ impl RustfsMcpServer {
         Self::admin_json_answer("Iceberg table diagnostics retrieved!", fields, &value)
     }
 
+    /// One number a catalog backup, restore, or directory answer reports,
+    /// said as a decimal or as what to say when it was not reported.
+    fn admin_count_field(value: &serde_json::Value, name: &str) -> String {
+        value
+            .get(name)
+            .and_then(|v| v.as_u64())
+            .map(|count| count.to_string())
+            .unwrap_or_else(|| "?".to_string())
+    }
+
+    /// The curated fields of a `TableCatalogBackupReport` (create, import):
+    /// status and identity first, then the counts an operator compares.
+    fn catalog_backup_report_fields(
+        warehouse: &str,
+        report: &serde_json::Value,
+        with_created_at: bool,
+    ) -> Vec<(&'static str, String)> {
+        let mut fields = vec![
+            ("Warehouse", warehouse.to_string()),
+            (
+                "Status",
+                report
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Backup ID",
+                report
+                    .get("backup_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            ("Objects", Self::admin_count_field(report, "object_count")),
+            (
+                "Verified Bytes",
+                Self::admin_count_field(report, "verified_bytes"),
+            ),
+        ];
+        if with_created_at {
+            fields.push((
+                "Created At",
+                report
+                    .get("created_at")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ));
+        }
+        fields
+    }
+
+    #[tool(
+        description = "Admin: read the table-catalog directory status of an Iceberg warehouse (table bucket): the build phase (none while unbuilt, Building, or Ready) and how many catalog objects were scanned or marked as removal candidates. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_iceberg_get_table_directory_status(
+        &self,
+        Parameters(req): Parameters<AdminIcebergTableDirectoryStatusRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let path = format!("/iceberg/v1/{warehouse}/catalog/directory");
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to get the table directory status of Iceberg warehouse '{}'",
+                        req.warehouse
+                    ),
+                    e,
+                );
+            }
+        };
+        let phase = value
+            .get("phase")
+            .and_then(|v| v.as_str())
+            .unwrap_or("(none)")
+            .to_string();
+        let fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            ("Phase", phase),
+            (
+                "Scanned Objects",
+                Self::admin_count_field(&value, "scanned_objects"),
+            ),
+            (
+                "Removed Candidates",
+                Self::admin_count_field(&value, "removed_candidates"),
+            ),
+        ];
+        Self::admin_json_answer("Iceberg table directory status retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: create a warehouse-level backup of the live Iceberg table catalog of a warehouse (table bucket): a snapshot-consistent copy of the catalog entries and their metadata objects. Idempotent: creating the same backup again answers ALREADY_PRESENT. A restore in progress refuses new backups. Hidden under --read-only. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = false, idempotent_hint = true)
+    )]
+    pub async fn admin_iceberg_create_catalog_backup(
+        &self,
+        Parameters(req): Parameters<AdminIcebergCreateCatalogBackupRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let path = format!("/iceberg/v1/{warehouse}/catalog/backup");
+        let mut body = serde_json::Map::new();
+        if let Some(etag) = req.expected_snapshot_etag.as_deref() {
+            body.insert("expectedSnapshotEtag".to_string(), serde_json::json!(etag));
+        }
+        let value = match self
+            .admin_post(&path, &serde_json::Value::Object(body))
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to create the catalog backup of Iceberg warehouse '{}'",
+                        req.warehouse
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = Self::catalog_backup_report_fields(&req.warehouse, &value, true);
+        Self::admin_json_answer("Iceberg catalog backup created!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: export one Iceberg catalog backup of a warehouse (table bucket) as its raw JSON artifact and atomically save it to a local file (at most 64 MiB, replaces an existing file), so it can be moved off-cluster or to another RustFS server. Hidden under --read-only. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_iceberg_export_catalog_backup(
+        &self,
+        Parameters(req): Parameters<AdminIcebergExportCatalogBackupRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let backup_id = req.backup_id.trim();
+        if backup_id.is_empty() {
+            return "❌ **Invalid backup id ''**\n\n\
+                    Supply the non-empty backup ID admin_iceberg_create_catalog_backup reported."
+                .to_string();
+        }
+        let path = format!("/iceberg/v1/{warehouse}/catalog/backup/export");
+        let body = serde_json::json!({ "backupId": backup_id });
+        let (destination, size) = match self
+            .save_admin_archive(
+                &path,
+                &req.file_path,
+                Some(&body),
+                Some("application/json"),
+                crate::admin_client::MAX_CATALOG_BACKUP_BODY,
+                false,
+                false,
+            )
+            .await
+        {
+            Ok(saved) => saved,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to export the Iceberg catalog backup '{backup_id}' to '{}'",
+                        req.file_path
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            ("Backup ID", backup_id.to_string()),
+            ("Saved To", destination),
+            ("Size (bytes)", size.to_string()),
+        ];
+        Self::admin_json_answer(
+            "Iceberg catalog backup exported!",
+            fields,
+            &serde_json::Value::Null,
+        )
+    }
+
+    #[tool(
+        description = "Admin: import a locally saved Iceberg catalog backup artifact (the JSON file admin_iceberg_export_catalog_backup saves, at most 64 MiB) into a warehouse (table bucket) as a backup. Idempotent: the same backup ID with identical bytes answers ALREADY_PRESENT, different bytes under one ID are refused. A restore in progress refuses imports. Hidden under --read-only. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = false, idempotent_hint = true)
+    )]
+    pub async fn admin_iceberg_import_catalog_backup(
+        &self,
+        Parameters(req): Parameters<AdminIcebergImportCatalogBackupRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let artifact = match Self::read_admin_upload(
+            &req.file_path,
+            crate::admin_client::MAX_CATALOG_BACKUP_BODY,
+            "backup artifact",
+        )
+        .await
+        {
+            Ok(artifact) => artifact,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!("Failed to read the backup artifact '{}'", req.file_path),
+                    e,
+                );
+            }
+        };
+        let path = format!("/iceberg/v1/{warehouse}/catalog/backup/import");
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.post_archive(&path, artifact).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to import the backup artifact '{}' into Iceberg warehouse '{}'",
+                        req.file_path, req.warehouse
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = Self::catalog_backup_report_fields(&req.warehouse, &value, false);
+        Self::admin_json_answer("Iceberg catalog backup imported!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: stage one local file (at most 16 MiB) as an object of an Iceberg catalog backup in a warehouse (table bucket); the file bytes travel Base64-encoded in the request. Idempotent: identical content answers ALREADY_PRESENT. A restore in progress refuses preparations. Hidden under --read-only. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = false, idempotent_hint = true)
+    )]
+    pub async fn admin_iceberg_prepare_catalog_backup_object(
+        &self,
+        Parameters(req): Parameters<AdminIcebergPrepareCatalogBackupObjectRequest>,
+    ) -> String {
+        use base64::Engine as _;
+        /// The server decodes at most 16 MiB of object data per request.
+        const MAX_PREPARE_OBJECT_BYTES: u64 = 16 * 1024 * 1024;
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let backup_id = req.backup_id.trim();
+        if backup_id.is_empty() {
+            return "❌ **Invalid backup id ''**\n\n\
+                    Supply the non-empty backup ID admin_iceberg_create_catalog_backup reported."
+                .to_string();
+        }
+        let object = req.object.trim();
+        if object.is_empty() {
+            return "❌ **Invalid object ''**\n\n\
+                    Supply the non-empty object path the backup artifact names."
+                .to_string();
+        }
+        let data =
+            match Self::read_admin_upload(&req.file_path, MAX_PREPARE_OBJECT_BYTES, "object file")
+                .await
+            {
+                Ok(data) => data,
+                Err(e) => {
+                    return Self::admin_error(
+                        &format!("Failed to read the backup object '{}'", req.file_path),
+                        e,
+                    );
+                }
+            };
+        let path = format!("/iceberg/v1/{warehouse}/catalog/backup/prepare");
+        let body = serde_json::json!({
+            "backupId": backup_id,
+            "object": object,
+            "dataBase64": base64::engine::general_purpose::STANDARD.encode(&data),
+        });
+        let value = match self.admin_post(&path, &body).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to prepare the backup object '{object}' of Iceberg catalog backup '{backup_id}'",
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            (
+                "Status",
+                value
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "SHA256",
+                value
+                    .get("sha256")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Size (bytes)",
+                Self::admin_count_field(&value, "size_bytes"),
+            ),
+        ];
+        Self::admin_json_answer("Iceberg catalog backup object prepared!", fields, &value)
+    }
+
+    #[tool(
+        description = "DESTRUCTIVE Admin: restore the live Iceberg table catalog of a warehouse (table bucket) from a catalog backup, overwriting the catalog entries in place. The server refuses a differing catalog unless allow_replace is true, and confirm_table_bucket must repeat the warehouse name exactly. Retries stay idempotent when they reuse the same restore_id. Hidden under --read-only. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = false)
+    )]
+    pub async fn admin_iceberg_restore_catalog_backup(
+        &self,
+        Parameters(req): Parameters<AdminIcebergRestoreCatalogBackupRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        if req.confirm_table_bucket != req.warehouse {
+            return format!(
+                "❌ **Confirmation mismatch**\n\n\
+                 confirm_table_bucket must repeat the warehouse name exactly: it says '{}' \
+                 while the restore targets warehouse '{}'. Nothing was sent.",
+                req.confirm_table_bucket, req.warehouse
+            );
+        }
+        let backup_id = req.backup_id.trim();
+        if backup_id.is_empty() {
+            return "❌ **Invalid backup id ''**\n\n\
+                    Supply the non-empty backup ID to restore."
+                .to_string();
+        }
+        let restore_id = match req.restore_id.as_deref() {
+            Some(id) if id.len() > 128 => {
+                return format!(
+                    "❌ **Invalid restore id**\n\n\
+                     restore_id must be at most 128 characters, not {}.",
+                    id.len()
+                );
+            }
+            Some(id) if !id.trim().is_empty() => Some(id.trim()),
+            Some(_) => {
+                return "❌ **Invalid restore id ''**\n\n\
+                        restore_id must be a non-empty identifier when given."
+                    .to_string();
+            }
+            None => None,
+        };
+        let path = format!("/iceberg/v1/{warehouse}/catalog/restore");
+        let mut body = serde_json::Map::new();
+        body.insert("backupId".to_string(), serde_json::json!(backup_id));
+        if let Some(id) = restore_id {
+            body.insert("restoreId".to_string(), serde_json::json!(id));
+        }
+        if let Some(etag) = req.expected_snapshot_etag.as_deref() {
+            body.insert("expectedSnapshotEtag".to_string(), serde_json::json!(etag));
+        }
+        if let Some(allow_replace) = req.allow_replace {
+            body.insert("allowReplace".to_string(), serde_json::json!(allow_replace));
+        }
+        let value = match self
+            .admin_post(&path, &serde_json::Value::Object(body))
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                let mut text = Self::admin_error(
+                    &format!(
+                        "Failed to restore Iceberg warehouse '{}' from catalog backup '{backup_id}'",
+                        req.warehouse
+                    ),
+                    e,
+                );
+                text.push_str(
+                    "\nℹ️ **Note:** A conflict answer means the live catalog no longer matches \
+                     the backup. The restore only replaces a differing catalog when the request \
+                     carries `allow_replace: true`, which overwrites the live catalog entries.\n",
+                );
+                return text;
+            }
+        };
+        let mut fields = vec![
+            ("Warehouse", req.warehouse.clone()),
+            (
+                "Status",
+                value
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Backup ID",
+                value
+                    .get("backup_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(backup_id)
+                    .to_string(),
+            ),
+        ];
+        if let Some(previous) = value
+            .get("previous_snapshot_etag")
+            .filter(|v| !v.is_null())
+            .and_then(|v| v.as_str())
+        {
+            fields.push(("Previous Snapshot ETag", previous.to_string()));
+        }
+        fields.push((
+            "Restored Snapshot ETag",
+            value
+                .get("restored_snapshot_etag")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?")
+                .to_string(),
+        ));
+        fields.push(("Objects", Self::admin_count_field(&value, "object_count")));
+        fields.push((
+            "Maintenance Objects",
+            Self::admin_count_field(&value, "maintenance_object_count"),
+        ));
+        Self::admin_json_answer("Iceberg catalog backup restored!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: backfill (rebuild) the table-catalog index of an Iceberg warehouse (table bucket). A 204 answer means the scan was accepted and runs on the server; check admin_iceberg_get_table_directory_status for progress. Hidden under --read-only. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = false, idempotent_hint = true)
+    )]
+    pub async fn admin_iceberg_backfill_warehouse_index(
+        &self,
+        Parameters(req): Parameters<AdminIcebergBackfillWarehouseIndexRequest>,
+    ) -> String {
+        let warehouse = match Self::admin_bucket_segment(&req.warehouse) {
+            Ok(w) => w,
+            Err(refusal) => return refusal,
+        };
+        let path = format!("/iceberg/v1/{warehouse}/catalog/warehouse-index/backfill");
+        match self.admin_post_empty(&path).await {
+            Ok(_) => {
+                let fields = vec![("Warehouse", req.warehouse.clone())];
+                let mut text = Self::admin_json_answer(
+                    "Warehouse index backfill started!",
+                    fields,
+                    &serde_json::Value::Null,
+                );
+                text.push_str(
+                    "\nℹ️ **Note:** The server answered 204 No Content: the backfill was accepted \
+                     and runs in the background.",
+                );
+                text
+            }
+            Err(e) => Self::admin_error(
+                &format!(
+                    "Failed to start the warehouse index backfill of Iceberg warehouse '{}'",
+                    req.warehouse
+                ),
+                e,
+            ),
+        }
+    }
+
     /// POST one `{key_id}` body to a key-state route and render the common
     /// `{success, message, key_id, key_metadata}` answer: cancel-deletion,
     /// enable, disable, and rotate differ only in their route and wording.
@@ -37787,6 +38270,420 @@ mod tests {
         assert!(listed.contains("**Count:** 1"), "{listed}");
         assert!(listed.contains("**Names:** good"), "{listed}");
         assert!(listed.contains("**Buckets Probed:** 2"), "{listed}");
+||||||| parent of 3626a47 (feat(mcp): add the Iceberg catalog backup and restore tools)
+    async fn test_admin_iceberg_catalog_backup_status_create_export_import_prepare_and_backfill() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let artifact = br#"{"backup":"wh-a","objects":2}"#;
+        let endpoint = FakeS3::start(move |request| {
+            let path = request.target.split('?').next().unwrap_or("");
+            match (request.method.as_str(), path) {
+                ("GET", "/iceberg/v1/wh-a/catalog/directory") => {
+                    Answer::ok(r#"{"phase":"Ready","scanned_objects":12,"removed_candidates":3}"#)
+                }
+                ("POST", "/iceberg/v1/wh-a/catalog/backup") => Answer::ok(
+                    r#"{"table_bucket":"wh-a","backup_id":"bk-1","status":"CREATED","backup_path":"s3://wh-a/catalog-backups/bk-1","source_snapshot_etag":"etag-1","source_snapshot_version":7,"catalog_fingerprint":"fp-1","object_count":4,"verified_object_count":4,"verified_bytes":512,"maintenance_object_count":1,"created_at":"2026-12-13T00:00:00Z"}"#,
+                ),
+                ("POST", "/iceberg/v1/wh-a/catalog/backup/export") => Answer::with_headers(
+                    200,
+                    String::from_utf8(artifact.to_vec()).unwrap(),
+                    [("Content-Type", "application/json")],
+                ),
+                ("POST", "/iceberg/v1/wh-a/catalog/backup/import") => Answer::ok(
+                    r#"{"table_bucket":"wh-a","backup_id":"bk-1","status":"ALREADY_PRESENT","backup_path":"s3://wh-a/catalog-backups/bk-1","object_count":4,"verified_object_count":4,"verified_bytes":512,"maintenance_object_count":1}"#,
+                ),
+                ("POST", "/iceberg/v1/wh-a/catalog/backup/prepare") => Answer::ok(
+                    r#"{"table_bucket":"wh-a","backup_id":"bk-1","object":"metadata/v1.json","status":"PREPARED","size_bytes":20,"sha256":"abc123","etag":"\"obj-etag\""}"#,
+                ),
+                ("POST", "/iceberg/v1/wh-a/catalog/warehouse-index/backfill") => {
+                    Answer::with_headers(204, "", [])
+                }
+                _ => Answer::with_headers(404, "unexpected route", []),
+            }
+        });
+        let server = admin_server(&endpoint).await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let status = server
+            .admin_iceberg_get_table_directory_status(Parameters(
+                AdminIcebergTableDirectoryStatusRequest {
+                    warehouse: "wh-a".into(),
+                },
+            ))
+            .await;
+        assert!(
+            status.contains("Iceberg table directory status retrieved!"),
+            "{status}"
+        );
+        assert!(status.contains("**Phase:** Ready"), "{status}");
+        assert!(status.contains("**Scanned Objects:** 12"), "{status}");
+        assert!(status.contains("**Removed Candidates:** 3"), "{status}");
+
+        let created = server
+            .admin_iceberg_create_catalog_backup(Parameters(
+                AdminIcebergCreateCatalogBackupRequest {
+                    warehouse: "wh-a".into(),
+                    expected_snapshot_etag: None,
+                },
+            ))
+            .await;
+        assert!(
+            created.contains("Iceberg catalog backup created!"),
+            "{created}"
+        );
+        assert!(created.contains("**Status:** CREATED"), "{created}");
+        assert!(created.contains("**Backup ID:** bk-1"), "{created}");
+        assert!(created.contains("**Objects:** 4"), "{created}");
+        assert!(created.contains("**Verified Bytes:** 512"), "{created}");
+        assert!(
+            created.contains("**Created At:** 2026-12-13T00:00:00Z"),
+            "{created}"
+        );
+
+        let created_again = server
+            .admin_iceberg_create_catalog_backup(Parameters(
+                AdminIcebergCreateCatalogBackupRequest {
+                    warehouse: "wh-a".into(),
+                    expected_snapshot_etag: Some("etag-1".into()),
+                },
+            ))
+            .await;
+        assert!(
+            created_again.contains("Iceberg catalog backup created!"),
+            "{created_again}"
+        );
+
+        let export_path = dir.path().join("bk-1.json");
+        let exported = server
+            .admin_iceberg_export_catalog_backup(Parameters(
+                AdminIcebergExportCatalogBackupRequest {
+                    warehouse: "wh-a".into(),
+                    backup_id: "bk-1".into(),
+                    file_path: export_path.display().to_string(),
+                },
+            ))
+            .await;
+        assert!(
+            exported.contains("Iceberg catalog backup exported!"),
+            "{exported}"
+        );
+        assert!(exported.contains("**Backup ID:** bk-1"), "{exported}");
+        assert!(
+            exported.contains(&format!("**Size (bytes):** {}", artifact.len())),
+            "{exported}"
+        );
+        assert_eq!(
+            tokio::fs::read(&export_path).await.unwrap(),
+            artifact,
+            "the artifact bytes reach the file"
+        );
+
+        let import_path = dir.path().join("incoming.json");
+        let import_bytes = b"{\n  \"backup\": \"wh-a\"\n}\n";
+        tokio::fs::write(&import_path, import_bytes).await.unwrap();
+        let imported = server
+            .admin_iceberg_import_catalog_backup(Parameters(
+                AdminIcebergImportCatalogBackupRequest {
+                    warehouse: "wh-a".into(),
+                    file_path: import_path.display().to_string(),
+                },
+            ))
+            .await;
+        assert!(
+            imported.contains("Iceberg catalog backup imported!"),
+            "{imported}"
+        );
+        assert!(
+            imported.contains("**Status:** ALREADY_PRESENT"),
+            "{imported}"
+        );
+        assert!(imported.contains("**Backup ID:** bk-1"), "{imported}");
+        assert!(imported.contains("**Objects:** 4"), "{imported}");
+        assert!(imported.contains("**Verified Bytes:** 512"), "{imported}");
+
+        let object_path = dir.path().join("v1.json");
+        let object_bytes = b"catalog-object-bytes".as_slice();
+        tokio::fs::write(&object_path, object_bytes).await.unwrap();
+        let prepared = server
+            .admin_iceberg_prepare_catalog_backup_object(Parameters(
+                AdminIcebergPrepareCatalogBackupObjectRequest {
+                    warehouse: "wh-a".into(),
+                    backup_id: "bk-1".into(),
+                    object: "metadata/v1.json".into(),
+                    file_path: object_path.display().to_string(),
+                },
+            ))
+            .await;
+        assert!(
+            prepared.contains("Iceberg catalog backup object prepared!"),
+            "{prepared}"
+        );
+        assert!(prepared.contains("**Status:** PREPARED"), "{prepared}");
+        assert!(prepared.contains("**SHA256:** abc123"), "{prepared}");
+        assert!(prepared.contains("**Size (bytes):** 20"), "{prepared}");
+
+        let backfilled = server
+            .admin_iceberg_backfill_warehouse_index(Parameters(
+                AdminIcebergBackfillWarehouseIndexRequest {
+                    warehouse: "wh-a".into(),
+                },
+            ))
+            .await;
+        assert!(
+            backfilled.contains("Warehouse index backfill started!"),
+            "{backfilled}"
+        );
+        assert!(backfilled.contains("**Warehouse:** wh-a"), "{backfilled}");
+        assert!(backfilled.contains("204"), "{backfilled}");
+
+        let reqs = endpoint.requests();
+        assert_eq!(reqs.len(), 7);
+        assert_eq!(reqs[0].method, "GET");
+        assert_eq!(reqs[0].target, "/iceberg/v1/wh-a/catalog/directory");
+        // An empty create body is `{}`, and the ETag rides along when given.
+        assert_eq!(reqs[1].method, "POST");
+        assert_eq!(reqs[1].target, "/iceberg/v1/wh-a/catalog/backup");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&reqs[1].body).unwrap(),
+            serde_json::json!({})
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&reqs[2].body).unwrap(),
+            serde_json::json!({ "expectedSnapshotEtag": "etag-1" })
+        );
+        // The export POSTs the backup ID as JSON and demands JSON bytes back.
+        assert_eq!(reqs[3].target, "/iceberg/v1/wh-a/catalog/backup/export");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&reqs[3].body).unwrap(),
+            serde_json::json!({ "backupId": "bk-1" })
+        );
+        assert_eq!(
+            reqs[3].header("accept"),
+            Some("application/json"),
+            "the export answers raw artifact bytes"
+        );
+        // The import POST carries the artifact bytes verbatim.
+        assert_eq!(reqs[4].method, "POST");
+        assert_eq!(reqs[4].target, "/iceberg/v1/wh-a/catalog/backup/import");
+        assert_eq!(reqs[4].body, import_bytes, "byte for byte");
+        assert_eq!(
+            reqs[4].header("content-type"),
+            Some("application/octet-stream")
+        );
+        // The prepare body names the backup, the object, and the Base64 data.
+        assert_eq!(reqs[5].target, "/iceberg/v1/wh-a/catalog/backup/prepare");
+        use base64::Engine as _;
+        let prepare_body: serde_json::Value = serde_json::from_slice(&reqs[5].body).unwrap();
+        assert_eq!(prepare_body["backupId"], "bk-1");
+        assert_eq!(prepare_body["object"], "metadata/v1.json");
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(prepare_body["dataBase64"].as_str().unwrap())
+                .unwrap(),
+            object_bytes,
+            "the Base64 payload decodes to the file bytes"
+        );
+        assert_eq!(
+            reqs[6].target,
+            "/iceberg/v1/wh-a/catalog/warehouse-index/backfill"
+        );
+
+        // Local refusals never reach the endpoint: an unnamed backup and a
+        // missing artifact file.
+        for refusal in [
+            server
+                .admin_iceberg_export_catalog_backup(Parameters(
+                    AdminIcebergExportCatalogBackupRequest {
+                        warehouse: "wh-a".into(),
+                        backup_id: "  ".into(),
+                        file_path: export_path.display().to_string(),
+                    },
+                ))
+                .await,
+            server
+                .admin_iceberg_import_catalog_backup(Parameters(
+                    AdminIcebergImportCatalogBackupRequest {
+                        warehouse: "wh-a".into(),
+                        file_path: dir.path().join("absent.json").display().to_string(),
+                    },
+                ))
+                .await,
+        ] {
+            assert!(refusal.contains("❌"), "{refusal}");
+        }
+        assert_eq!(endpoint.requests().len(), 7, "refusals did not send");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_iceberg_restore_catalog_backup_confirms_and_surfaces_conflicts() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            let path = request.target.split('?').next().unwrap_or("");
+            match (request.method.as_str(), path) {
+                ("POST", "/iceberg/v1/wh-a/catalog/restore") => Answer::ok(
+                    r#"{"table_bucket":"wh-a","backup_id":"bk-1","status":"RESTORED","previous_snapshot_etag":"etag-old","restored_snapshot_etag":"etag-1","object_count":4,"maintenance_object_count":1}"#,
+                ),
+                _ => Answer::with_headers(404, "unexpected route", []),
+            }
+        });
+        let server = admin_server(&endpoint).await;
+
+        // The confirmation must repeat the warehouse name exactly.
+        let mismatch = server
+            .admin_iceberg_restore_catalog_backup(Parameters(
+                AdminIcebergRestoreCatalogBackupRequest {
+                    warehouse: "wh-a".into(),
+                    backup_id: "bk-1".into(),
+                    restore_id: None,
+                    expected_snapshot_etag: None,
+                    allow_replace: None,
+                    confirm_table_bucket: "wh-b".into(),
+                },
+            ))
+            .await;
+        assert!(mismatch.contains("Confirmation mismatch"), "{mismatch}");
+        assert!(mismatch.contains("'wh-b'"), "{mismatch}");
+        assert!(mismatch.contains("'wh-a'"), "{mismatch}");
+        assert!(endpoint.requests().is_empty(), "nothing was sent");
+
+        // An empty restore id and an empty backup id are refused locally too.
+        for (backup_id, restore_id) in [("", None), ("bk-1", Some("  "))] {
+            let refusal = server
+                .admin_iceberg_restore_catalog_backup(Parameters(
+                    AdminIcebergRestoreCatalogBackupRequest {
+                        warehouse: "wh-a".into(),
+                        backup_id: backup_id.into(),
+                        restore_id: restore_id.map(str::to_string),
+                        expected_snapshot_etag: None,
+                        allow_replace: None,
+                        confirm_table_bucket: "wh-a".into(),
+                    },
+                ))
+                .await;
+            assert!(refusal.contains("❌"), "{refusal}");
+        }
+        assert!(
+            endpoint.requests().is_empty(),
+            "local validation must refuse without contacting the backend"
+        );
+
+        let restored = server
+            .admin_iceberg_restore_catalog_backup(Parameters(
+                AdminIcebergRestoreCatalogBackupRequest {
+                    warehouse: "wh-a".into(),
+                    backup_id: "bk-1".into(),
+                    restore_id: Some("restore-1".into()),
+                    expected_snapshot_etag: Some("etag-old".into()),
+                    allow_replace: Some(false),
+                    confirm_table_bucket: "wh-a".into(),
+                },
+            ))
+            .await;
+        assert!(
+            restored.contains("Iceberg catalog backup restored!"),
+            "{restored}"
+        );
+        assert!(restored.contains("**Status:** RESTORED"), "{restored}");
+        assert!(restored.contains("**Backup ID:** bk-1"), "{restored}");
+        assert!(
+            restored.contains("**Previous Snapshot ETag:** etag-old"),
+            "{restored}"
+        );
+        assert!(
+            restored.contains("**Restored Snapshot ETag:** etag-1"),
+            "{restored}"
+        );
+        assert!(restored.contains("**Objects:** 4"), "{restored}");
+        assert!(
+            restored.contains("**Maintenance Objects:** 1"),
+            "{restored}"
+        );
+
+        let request = &endpoint.requests()[0];
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.target, "/iceberg/v1/wh-a/catalog/restore");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&request.body).unwrap(),
+            serde_json::json!({
+                "backupId": "bk-1",
+                "restoreId": "restore-1",
+                "expectedSnapshotEtag": "etag-old",
+                "allowReplace": false,
+            })
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_iceberg_restore_conflict_reported_with_allow_replace_hint() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|_| {
+            Answer::with_headers(
+                409,
+                r#"{"code":409,"message":"the live catalog differs from backup bk-1"}"#,
+                [("Content-Type", "application/json")],
+            )
+        });
+        let server = admin_server(&endpoint).await;
+
+        let refused = server
+            .admin_iceberg_restore_catalog_backup(Parameters(
+                AdminIcebergRestoreCatalogBackupRequest {
+                    warehouse: "wh-a".into(),
+                    backup_id: "bk-1".into(),
+                    restore_id: None,
+                    expected_snapshot_etag: None,
+                    allow_replace: None,
+                    confirm_table_bucket: "wh-a".into(),
+                },
+            ))
+            .await;
+        assert!(
+            refused.contains("the live catalog differs from backup bk-1"),
+            "{refused}"
+        );
+        assert!(refused.contains("allow_replace: true"), "{refused}");
+        assert_eq!(endpoint.requests().len(), 1);
+    }
+
+    /// The local upload reader behind the import and prepare tools: regular
+    /// files only, and never a byte over its cap.
+    #[tokio::test]
+    async fn test_read_admin_upload_caps_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("data.bin");
+        tokio::fs::write(&file, b"12345").await.unwrap();
+
+        let payload = RustfsMcpServer::read_admin_upload(
+            file.display().to_string().as_str(),
+            5,
+            "backup artifact",
+        )
+        .await
+        .expect("a file at the cap is read");
+        assert_eq!(payload, b"12345");
+
+        let error = RustfsMcpServer::read_admin_upload(
+            file.display().to_string().as_str(),
+            4,
+            "backup artifact",
+        )
+        .await
+        .expect_err("a file over the cap is refused");
+        assert!(
+            error.to_string().contains("too large (limit: 4 bytes)"),
+            "{error}"
+        );
+
+        let error = RustfsMcpServer::read_admin_upload(
+            dir.path().display().to_string().as_str(),
+            1024,
+            "object file",
+        )
+        .await
+        .expect_err("a directory is not a regular file");
+        assert!(error.to_string().contains("regular object file"), "{error}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

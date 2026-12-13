@@ -55,7 +55,7 @@ On top of the annotations, the server enforces its own guardrails at every call:
 - **[Admin OIDC & External IDP (RustFS, behind --enable-admin)](#admin-oidc--external-idp-rustfs-behind---enable-admin)** (16): [`admin_list_oidc_providers`](#admin_list_oidc_providers), [`admin_get_oidc_config`](#admin_get_oidc_config), [`admin_put_oidc_config`](#admin_put_oidc_config), [`admin_delete_oidc_config`](#admin_delete_oidc_config), [`admin_validate_oidc_config`](#admin_validate_oidc_config), [`admin_list_idp_configs`](#admin_list_idp_configs), [`admin_get_idp_config`](#admin_get_idp_config), [`admin_put_idp_config`](#admin_put_idp_config), [`admin_delete_idp_config`](#admin_delete_idp_config), [`admin_revoke_tokens`](#admin_revoke_tokens), [`admin_idp_ldap_add_service_account`](#admin_idp_ldap_add_service_account), [`admin_idp_ldap_list_access_keys`](#admin_idp_ldap_list_access_keys), [`admin_idp_ldap_list_policy_entities`](#admin_idp_ldap_list_policy_entities), [`admin_idp_ldap_policy_action`](#admin_idp_ldap_policy_action), [`admin_attach_builtin_policy`](#admin_attach_builtin_policy), [`admin_detach_builtin_policy`](#admin_detach_builtin_policy)
 - **[Admin Account, Permissions & MFA (RustFS, behind --enable-admin)](#admin-account-permissions--mfa-rustfs-behind---enable-admin)** (6): [`admin_is_admin`](#admin_is_admin), [`admin_evaluate_account_permissions`](#admin_evaluate_account_permissions), [`admin_change_own_password`](#admin_change_own_password), [`admin_get_account_mfa`](#admin_get_account_mfa), [`admin_get_user_mfa`](#admin_get_user_mfa), [`admin_reset_user_mfa`](#admin_reset_user_mfa)
 - **[Admin Plugin Delegations & Object ZIP Downloads (RustFS, behind --enable-admin)](#admin-plugin-delegations--object-zip-downloads-rustfs-behind---enable-admin)** (11): [`admin_create_plugin_delegation`](#admin_create_plugin_delegation), [`admin_get_plugin_delegation`](#admin_get_plugin_delegation), [`admin_revoke_plugin_delegation`](#admin_revoke_plugin_delegation), [`admin_submit_plugin_delegation_job`](#admin_submit_plugin_delegation_job), [`admin_query_plugin_delegation_runs`](#admin_query_plugin_delegation_runs), [`admin_plugin_delegation_runs_history`](#admin_plugin_delegation_runs_history), [`admin_plugin_delegation_runs_page`](#admin_plugin_delegation_runs_page), [`admin_cancel_plugin_delegation_run`](#admin_cancel_plugin_delegation_run), [`admin_replay_plugin_delegation_run`](#admin_replay_plugin_delegation_run), [`admin_create_object_zip_download`](#admin_create_object_zip_download), [`admin_download_object_zip`](#admin_download_object_zip)
-- **[Admin Iceberg / S3 Tables REST Catalog (RustFS, behind --enable-admin)](#admin-iceberg--s3-tables-rest-catalog-rustfs-behind---enable-admin)** (28): [`admin_iceberg_get_config`](#admin_iceberg_get_config), [`admin_iceberg_get_warehouse`](#admin_iceberg_get_warehouse), [`admin_list_table_buckets`](#admin_list_table_buckets), [`admin_iceberg_create_warehouse`](#admin_iceberg_create_warehouse), [`admin_iceberg_delete_warehouse`](#admin_iceberg_delete_warehouse), [`admin_iceberg_list_namespaces`](#admin_iceberg_list_namespaces), [`admin_iceberg_create_namespace`](#admin_iceberg_create_namespace), [`admin_iceberg_get_namespace`](#admin_iceberg_get_namespace), [`admin_iceberg_update_namespace_properties`](#admin_iceberg_update_namespace_properties), [`admin_iceberg_delete_namespace`](#admin_iceberg_delete_namespace), [`admin_iceberg_list_tables`](#admin_iceberg_list_tables), [`admin_iceberg_create_table`](#admin_iceberg_create_table), [`admin_iceberg_get_table`](#admin_iceberg_get_table), [`admin_iceberg_commit_table`](#admin_iceberg_commit_table), [`admin_iceberg_delete_table`](#admin_iceberg_delete_table), [`admin_iceberg_rename_table`](#admin_iceberg_rename_table), [`admin_iceberg_register_table`](#admin_iceberg_register_table), [`admin_iceberg_list_views`](#admin_iceberg_list_views), [`admin_iceberg_create_view`](#admin_iceberg_create_view), [`admin_iceberg_get_view`](#admin_iceberg_get_view), [`admin_iceberg_delete_view`](#admin_iceberg_delete_view), [`admin_iceberg_list_table_refs`](#admin_iceberg_list_table_refs), [`admin_iceberg_put_table_ref`](#admin_iceberg_put_table_ref), [`admin_iceberg_delete_table_ref`](#admin_iceberg_delete_table_ref), [`admin_iceberg_get_table_metadata_location`](#admin_iceberg_get_table_metadata_location), [`admin_iceberg_get_table_maintenance_config`](#admin_iceberg_get_table_maintenance_config), [`admin_iceberg_put_table_maintenance_config`](#admin_iceberg_put_table_maintenance_config), [`admin_iceberg_get_table_diagnostics`](#admin_iceberg_get_table_diagnostics)
+- **[Admin Iceberg / S3 Tables REST Catalog (RustFS, behind --enable-admin)](#admin-iceberg--s3-tables-rest-catalog-rustfs-behind---enable-admin)** (34): [`admin_iceberg_get_config`](#admin_iceberg_get_config), [`admin_iceberg_get_warehouse`](#admin_iceberg_get_warehouse), [`admin_iceberg_create_warehouse`](#admin_iceberg_create_warehouse), [`admin_iceberg_delete_warehouse`](#admin_iceberg_delete_warehouse), [`admin_iceberg_get_table_directory_status`](#admin_iceberg_get_table_directory_status), [`admin_iceberg_create_catalog_backup`](#admin_iceberg_create_catalog_backup), [`admin_iceberg_export_catalog_backup`](#admin_iceberg_export_catalog_backup), [`admin_iceberg_import_catalog_backup`](#admin_iceberg_import_catalog_backup), [`admin_iceberg_prepare_catalog_backup_object`](#admin_iceberg_prepare_catalog_backup_object), [`admin_iceberg_restore_catalog_backup`](#admin_iceberg_restore_catalog_backup), [`admin_iceberg_backfill_warehouse_index`](#admin_iceberg_backfill_warehouse_index), [`admin_iceberg_get_table_directory_status`](#admin_iceberg_get_table_directory_status), [`admin_iceberg_create_catalog_backup`](#admin_iceberg_create_catalog_backup), [`admin_iceberg_export_catalog_backup`](#admin_iceberg_export_catalog_backup), [`admin_iceberg_import_catalog_backup`](#admin_iceberg_import_catalog_backup), [`admin_iceberg_prepare_catalog_backup_object`](#admin_iceberg_prepare_catalog_backup_object), [`admin_iceberg_restore_catalog_backup`](#admin_iceberg_restore_catalog_backup), [`admin_iceberg_backfill_warehouse_index`](#admin_iceberg_backfill_warehouse_index), [`admin_iceberg_list_namespaces`](#admin_iceberg_list_namespaces), [`admin_iceberg_create_namespace`](#admin_iceberg_create_namespace), [`admin_iceberg_get_namespace`](#admin_iceberg_get_namespace), [`admin_iceberg_update_namespace_properties`](#admin_iceberg_update_namespace_properties), [`admin_iceberg_delete_namespace`](#admin_iceberg_delete_namespace), [`admin_iceberg_list_tables`](#admin_iceberg_list_tables), [`admin_iceberg_create_table`](#admin_iceberg_create_table), [`admin_iceberg_get_table`](#admin_iceberg_get_table), [`admin_iceberg_commit_table`](#admin_iceberg_commit_table), [`admin_iceberg_delete_table`](#admin_iceberg_delete_table), [`admin_iceberg_rename_table`](#admin_iceberg_rename_table), [`admin_iceberg_register_table`](#admin_iceberg_register_table), [`admin_iceberg_list_views`](#admin_iceberg_list_views), [`admin_iceberg_create_view`](#admin_iceberg_create_view), [`admin_iceberg_get_view`](#admin_iceberg_get_view), [`admin_iceberg_delete_view`](#admin_iceberg_delete_view), [`admin_iceberg_list_table_refs`](#admin_iceberg_list_table_refs), [`admin_iceberg_put_table_ref`](#admin_iceberg_put_table_ref), [`admin_iceberg_delete_table_ref`](#admin_iceberg_delete_table_ref), [`admin_iceberg_get_table_metadata_location`](#admin_iceberg_get_table_metadata_location), [`admin_iceberg_get_table_maintenance_config`](#admin_iceberg_get_table_maintenance_config), [`admin_iceberg_put_table_maintenance_config`](#admin_iceberg_put_table_maintenance_config), [`admin_iceberg_get_table_diagnostics`](#admin_iceberg_get_table_diagnostics)
 
 ---
 
@@ -2767,12 +2767,15 @@ Transition job status, transaction reconciliation status, and recovery record an
 
 ## Admin Iceberg / S3 Tables REST Catalog (RustFS, behind `--enable-admin`)
 
-All 28 tools in this chapter (27 `admin_iceberg_*` tools plus `admin_list_table_buckets`) require `--enable-admin`. With `--allowed-buckets` configured, the warehouse must be allowed when supplied, and `admin_list_table_buckets` is unavailable because its listing is site-wide. The same check applies to `s3://`, `s3a://`, and `s3n://` locations in table and view creation (including properties), table registration, and table commits (including nested `updates` and the legacy `new_metadata_location`).
+All 35 tools in this chapter (34 `admin_iceberg_*` tools plus `admin_list_table_buckets`) require `--enable-admin`. With `--allowed-buckets` configured, the warehouse must be allowed when supplied, and `admin_list_table_buckets` is unavailable because its listing is site-wide. The same check applies to `s3://`, `s3a://`, and `s3n://` locations in table and view creation (including properties), table registration, and table commits (including nested `updates` and the legacy `new_metadata_location`).
 
 - **Catalog Config & Warehouses (5):** `admin_iceberg_get_config` (read-only), `admin_iceberg_get_warehouse` (read-only), `admin_list_table_buckets` (read-only; probes the served per-warehouse read), `admin_iceberg_create_warehouse`, `admin_iceberg_delete_warehouse`.
+- **Catalog Backup & Restore (7):** `admin_iceberg_get_table_directory_status` (read-only), `admin_iceberg_create_catalog_backup`, `admin_iceberg_export_catalog_backup`, `admin_iceberg_import_catalog_backup`, `admin_iceberg_prepare_catalog_backup_object`, `admin_iceberg_restore_catalog_backup`, `admin_iceberg_backfill_warehouse_index`.
 - **Namespaces (5):** `admin_iceberg_list_namespaces` (read-only), `admin_iceberg_create_namespace`, `admin_iceberg_get_namespace` (read-only), `admin_iceberg_update_namespace_properties`, `admin_iceberg_delete_namespace`.
 - **Tables & Views (11):** `admin_iceberg_list_tables` (read-only), `admin_iceberg_create_table`, `admin_iceberg_get_table` (read-only), `admin_iceberg_commit_table`, `admin_iceberg_delete_table`, `admin_iceberg_rename_table`, `admin_iceberg_register_table`, `admin_iceberg_list_views` (read-only), `admin_iceberg_create_view`, `admin_iceberg_get_view` (read-only), `admin_iceberg_delete_view`.
 - **Refs, Metadata & Maintenance/Diagnostics (7):** `admin_iceberg_list_table_refs` (read-only), `admin_iceberg_put_table_ref`, `admin_iceberg_delete_table_ref`, `admin_iceberg_get_table_metadata_location` (read-only), `admin_iceberg_get_table_maintenance_config` (read-only), `admin_iceberg_put_table_maintenance_config`, `admin_iceberg_get_table_diagnostics` (read-only).
+
+**Warehouse-level catalog backup and restore.** The operator flow is: create a backup with `admin_iceberg_create_catalog_backup`, move it off-cluster with `admin_iceberg_export_catalog_backup` (raw JSON artifact written to a local file), bring it back with `admin_iceberg_import_catalog_backup` (the local file travels as the request body), and put it live again with `admin_iceberg_restore_catalog_backup`. Large objects can instead be staged individually with `admin_iceberg_prepare_catalog_backup_object` from local files. Size caps: a backup artifact is at most 64 MiB on export and import (the request body itself is capped at 64 MiB), and one prepared object carries at most 16 MiB of decoded data inside a request body of at most 24 MiB. Create, import, and prepare are idempotent: the same backup ID with identical content answers `ALREADY_PRESENT`, different bytes under one backup ID are refused with 409. Restore is destructive — it overwrites the warehouse's live catalog entries — so it requires `confirm_table_bucket` to repeat the warehouse name exactly, and the server refuses a differing catalog unless the request carries `allow_replace: true`; retries stay idempotent when they reuse the same `restore_id` (they answer `ALREADY_RESTORED`). While a restore is in progress the server refuses backup, import, and prepare with 409. Every write route (and the index backfill) requires the warehouse to be table-enabled (`admin_iceberg_create_warehouse`): until then the server answers 400 InvalidRequest ("bucket X is not table-enabled"). The directory status read works regardless of the mode.
 
 ---
 
@@ -3913,6 +3916,74 @@ Disable an Iceberg warehouse (table bucket), optionally cleaning up empty table-
 
 - `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
 - `cleanup` (optional, boolean or null) — Set true to also remove empty table-catalog metadata objects before disabling the warehouse (default: false)
+
+#### `admin_iceberg_get_table_directory_status`
+
+Read the table-catalog directory status of a warehouse (table bucket): the build phase (absent while unbuilt, `Building`, or `Ready`) and how many catalog objects were scanned or marked as removal candidates while the directory was built. Read-only, and the only catalog-backup route that works before the warehouse is table-enabled.
+
+**Parameters**
+
+- `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
+
+#### `admin_iceberg_create_catalog_backup`
+
+Create a warehouse-level backup of the live Iceberg table catalog (a snapshot-consistent copy of the catalog entries and their metadata objects). Idempotent: the same backup answers `ALREADY_PRESENT`. A restore in progress refuses new backups with 409, and the warehouse must be table-enabled or the server answers 400.
+
+**Parameters**
+
+- `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
+- `expected_snapshot_etag` (optional, string or null) — Optional ETag of the source snapshot the backup must still carry; the server refuses the backup when the snapshot changed
+
+#### `admin_iceberg_export_catalog_backup`
+
+Export one catalog backup as its raw JSON artifact and atomically save it to a local file (at most 64 MiB, replaces an existing file), so it can be moved off-cluster or to another RustFS server. The server answers the artifact bytes with `application/json`; an unknown backup ID answers 404.
+
+**Parameters**
+
+- `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
+- `backup_id` (required, string) — Backup ID from admin_iceberg_create_catalog_backup whose artifact to export
+- `file_path` (required, string) — Local path where the backup artifact (JSON, at most 64 MiB) is written atomically (replaces an existing file)
+
+#### `admin_iceberg_import_catalog_backup`
+
+Import a locally saved catalog backup artifact (the JSON file admin_iceberg_export_catalog_backup saves, at most 64 MiB) into a warehouse as a backup: the file bytes travel verbatim as the request body. Idempotent: the same backup ID with identical bytes answers `ALREADY_PRESENT`; different bytes under one ID are refused with 409. A restore in progress refuses imports with 409.
+
+**Parameters**
+
+- `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
+- `file_path` (required, string) — Local path of the backup artifact (JSON, at most 64 MiB) previously saved by admin_iceberg_export_catalog_backup
+
+#### `admin_iceberg_prepare_catalog_backup_object`
+
+Stage one local file (at most 16 MiB of content) as an object of a catalog backup; the file bytes travel Base64-encoded (standard padded alphabet) inside a request body the server caps at 24 MiB. Idempotent: identical content answers `ALREADY_PRESENT`.
+
+**Parameters**
+
+- `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
+- `backup_id` (required, string) — Backup ID from admin_iceberg_create_catalog_backup the object belongs to
+- `object` (required, string) — Object path inside the backup, exactly as the artifact names it (e.g. a metadata JSON path)
+- `file_path` (required, string) — Local path of the object's content (at most 16 MiB); the file bytes are Base64-encoded into the request
+
+#### `admin_iceberg_restore_catalog_backup`
+
+Restore a warehouse's live Iceberg table catalog from a catalog backup. Destructive: the restore overwrites the catalog entries in place, so `confirm_table_bucket` must repeat the warehouse name exactly and the server's preflight refuses a differing catalog unless `allow_replace` is true. Repeating a restore with the same `restore_id` is idempotent and answers `ALREADY_RESTORED` instead of overwriting again.
+
+**Parameters**
+
+- `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
+- `backup_id` (required, string) — Backup ID from admin_iceberg_create_catalog_backup or admin_iceberg_import_catalog_backup to restore
+- `confirm_table_bucket` (required, string) — Confirmation: repeat the warehouse name exactly. Refused locally when it does not match 'warehouse'
+- `allow_replace` (optional, boolean or null) — Set true to replace a live catalog that differs from the backup (default: false). Destructive: the restore overwrites the warehouse's live catalog entries
+- `expected_snapshot_etag` (optional, string or null) — Optional ETag the live catalog snapshot must still carry; the server refuses the restore when the catalog changed underneath
+- `restore_id` (optional, string or null) — Optional caller-chosen id (at most 128 characters) that makes restore retries idempotent: repeating the restore with the same restore_id answers ALREADY_RESTORED instead of overwriting again
+
+#### `admin_iceberg_backfill_warehouse_index`
+
+Backfill (rebuild) the table-catalog index of a warehouse. The server answers 204 No Content when the scan was accepted and runs in the background; check admin_iceberg_get_table_directory_status for progress.
+
+**Parameters**
+
+- `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
 
 #### `admin_iceberg_list_namespaces`
 
