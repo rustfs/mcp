@@ -22,6 +22,14 @@ All notable changes to this project will be documented in this file.
 
 - `ListObjectsRequest` and `ListObjectVersionsRequest` gained an optional `include_metadata` field. Rust callers using exhaustive literals should add `include_metadata: None` or construct with `..Default::default()`.
 
+### Added
+
+- `get_object` accepts `lambda_arn`: MCP appends the `lambdaArn` query member before signing and RustFS serves the content transformed server-side through its Object Lambda webhook target (both read and download modes; mutually exclusive with `part_number`; the ARN is validated locally). RustFS-only, and the transformed response carries no client-visible marker of the transform — the tool names the target it read through and surfaces every server-side refusal as-is.
+
+### Changed
+
+- `GetObjectRequest` and `GetObjectOptions` gained an optional `lambda_arn` field. Rust callers using exhaustive literals should add `lambda_arn: None` or construct with `..Default::default()`.
+
 ### Fixed
 
 - Preserve server pagination cursors on empty truncated object, V1, version, and multipart upload listings. Label a whole-object composite digest in part-number HEAD responses without mislabeling newer per-part digests. ([#154](https://github.com/rustfs/mcp/pull/154))
