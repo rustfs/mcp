@@ -21,6 +21,7 @@ use tracing::debug;
 
 use super::super::S3Client;
 use super::super::list_objects::{decode_listed_name, requests_url_encoding};
+use super::super::types::ListedChecksum;
 
 /// Largest page size the S3 ListMultipartUploads API returns.
 const MAX_PAGE_UPLOADS: i32 = 1000;
@@ -131,6 +132,17 @@ impl S3Client {
         bucket_name: &str,
         options: ListMultipartUploadsOptions,
     ) -> Result<ListMultipartUploadsResult> {
+        let (result, _) = self
+            .list_multipart_uploads_with_checksums(bucket_name, options)
+            .await?;
+        Ok(result)
+    }
+
+    pub(crate) async fn list_multipart_uploads_with_checksums(
+        &self,
+        bucket_name: &str,
+        options: ListMultipartUploadsOptions,
+    ) -> Result<(ListMultipartUploadsResult, Vec<ListedChecksum>)> {
         debug!(
             "Listing multipart uploads in bucket '{}' with options: {:?}",
             bucket_name, options
@@ -169,6 +181,13 @@ impl S3Client {
         ))?;
 
         let result = to_list_result(&response);
+        let checksums = response
+            .uploads()
+            .iter()
+            .map(|upload| {
+                ListedChecksum::from_sdk(upload.checksum_algorithm(), upload.checksum_type())
+            })
+            .collect();
 
         debug!(
             "Found {} in-progress multipart upload(s) and {} common prefixes in bucket '{}'",
@@ -177,7 +196,7 @@ impl S3Client {
             bucket_name
         );
 
-        Ok(result)
+        Ok((result, checksums))
     }
 }
 

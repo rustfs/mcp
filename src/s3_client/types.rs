@@ -17,6 +17,46 @@ use serde::{Deserialize, Serialize};
 
 use super::object_attributes::{Checksum, checksums_from_fields};
 
+/// Optional listing metadata for one row. Kept on an internal sidecar so
+/// libraries can still construct and serialize the existing public row types.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ListedChecksum {
+    algorithms: Vec<String>,
+    checksum_type: Option<String>,
+}
+
+impl ListedChecksum {
+    pub(crate) fn from_sdk<'a>(
+        algorithms: impl IntoIterator<Item = &'a aws_sdk_s3::types::ChecksumAlgorithm>,
+        checksum_type: Option<&aws_sdk_s3::types::ChecksumType>,
+    ) -> Self {
+        Self {
+            algorithms: algorithms
+                .into_iter()
+                .map(|algorithm| algorithm.as_str())
+                .filter(|algorithm| !algorithm.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            checksum_type: checksum_type
+                .map(|kind| kind.as_str())
+                .filter(|kind| !kind.is_empty())
+                .map(str::to_owned),
+        }
+    }
+
+    pub(crate) fn append_to(&self, text: &mut String) {
+        if !self.algorithms.is_empty() {
+            text.push_str(&format!(
+                "   - Checksum Algorithms: {}\n",
+                self.algorithms.join(", ")
+            ));
+        }
+        if let Some(kind) = &self.checksum_type {
+            text.push_str(&format!("   - Checksum Type: {kind}\n"));
+        }
+    }
+}
+
 /// Basic S3 bucket information.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BucketInfo {

@@ -19,6 +19,7 @@ use tracing::debug;
 
 use super::super::S3Client;
 use super::super::list_objects::{decode_listed_name, requests_url_encoding};
+use super::super::types::ListedChecksum;
 use aws_sdk_s3::types::EncodingType;
 
 /// Options for `list_object_versions`.
@@ -73,6 +74,7 @@ struct EntryBody {
     size: Option<i64>,
     etag: Option<String>,
     storage_class: Option<String>,
+    checksum: ListedChecksum,
 }
 
 /// Display each page by key, with the service's latest flag first for each key,
@@ -99,6 +101,17 @@ impl S3Client {
         bucket_name: &str,
         options: ListObjectVersionsOptions,
     ) -> Result<ListObjectVersionsResult> {
+        let (result, _) = self
+            .list_object_versions_with_checksums(bucket_name, options)
+            .await?;
+        Ok(result)
+    }
+
+    pub(crate) async fn list_object_versions_with_checksums(
+        &self,
+        bucket_name: &str,
+        options: ListObjectVersionsOptions,
+    ) -> Result<(ListObjectVersionsResult, Vec<ListedChecksum>)> {
         debug!(
             "Listing object versions in bucket '{}' with options: {:?}",
             bucket_name, options
@@ -163,6 +176,10 @@ impl S3Client {
                     size: version.size(),
                     etag: version.e_tag().map(|e| e.to_string()),
                     storage_class: version.storage_class().map(|sc| sc.as_str().to_string()),
+                    checksum: ListedChecksum::from_sdk(
+                        version.checksum_algorithm(),
+                        version.checksum_type(),
+                    ),
                 },
             )
         }));
@@ -178,25 +195,31 @@ impl S3Client {
                     size: None,
                     etag: None,
                     storage_class: None,
+                    checksum: ListedChecksum::default(),
                 },
             )
         }));
 
         order_by_key_then_newest(&mut ordered);
 
-        let entries = ordered
+        let (entries, checksums): (Vec<_>, Vec<_>) = ordered
             .into_iter()
-            .map(|(key, last_modified, body)| VersionEntry {
-                key,
-                version_id: body.version_id,
-                is_latest: body.is_latest,
-                is_delete_marker: body.is_delete_marker,
-                last_modified: last_modified.as_ref().and_then(format_timestamp),
-                size: body.size,
-                etag: body.etag,
-                storage_class: body.storage_class,
+            .map(|(key, last_modified, body)| {
+                (
+                    VersionEntry {
+                        key,
+                        version_id: body.version_id,
+                        is_latest: body.is_latest,
+                        is_delete_marker: body.is_delete_marker,
+                        last_modified: last_modified.as_ref().and_then(format_timestamp),
+                        size: body.size,
+                        etag: body.etag,
+                        storage_class: body.storage_class,
+                    },
+                    body.checksum,
+                )
             })
-            .collect();
+            .unzip();
 
         let common_prefixes: Vec<String> = response
             .common_prefixes()
@@ -221,7 +244,7 @@ impl S3Client {
             bucket_name
         );
 
-        Ok(result)
+        Ok((result, checksums))
     }
 }
 
@@ -379,6 +402,7 @@ mod tests {
             size: None,
             etag: None,
             storage_class: None,
+            checksum: ListedChecksum::default(),
         }
     }
 

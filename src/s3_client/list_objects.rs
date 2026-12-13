@@ -18,7 +18,7 @@ use std::borrow::Cow;
 use tracing::debug;
 
 use super::S3Client;
-use super::types::{ListObjectsOptions, ListObjectsResult, ObjectInfo};
+use super::types::{ListObjectsOptions, ListObjectsResult, ListedChecksum, ObjectInfo};
 
 impl S3Client {
     /// List objects in a bucket with optional pagination/filtering.
@@ -27,6 +27,17 @@ impl S3Client {
         bucket_name: &str,
         options: ListObjectsOptions,
     ) -> Result<ListObjectsResult> {
+        let (result, _) = self
+            .list_objects_v2_with_checksums(bucket_name, options)
+            .await?;
+        Ok(result)
+    }
+
+    pub(crate) async fn list_objects_v2_with_checksums(
+        &self,
+        bucket_name: &str,
+        options: ListObjectsOptions,
+    ) -> Result<(ListObjectsResult, Vec<ListedChecksum>)> {
         debug!(
             "Listing objects in bucket '{}' with options: {:?}",
             bucket_name, options
@@ -79,11 +90,13 @@ impl S3Client {
                 value
             }
         };
-        let objects: Vec<ObjectInfo> = response
+        let (objects, checksums): (Vec<_>, Vec<_>) = response
             .contents
             .unwrap_or_default()
             .into_iter()
             .map(|obj| {
+                let checksum =
+                    ListedChecksum::from_sdk(obj.checksum_algorithm(), obj.checksum_type());
                 let last_modified = obj.last_modified.and_then(|dt| {
                     dt.fmt(aws_sdk_s3::primitives::DateTimeFormat::DateTime)
                         .ok()
@@ -95,16 +108,17 @@ impl S3Client {
                         (name, id) => name.or(id),
                     });
 
-                ObjectInfo {
+                let entry = ObjectInfo {
                     key: key(obj.key.unwrap_or_else(|| "unknown".to_string())),
                     size: obj.size,
                     last_modified,
                     etag: obj.e_tag,
                     storage_class: obj.storage_class.map(|class| class.as_str().to_string()),
                     owner,
-                }
+                };
+                (entry, checksum)
             })
-            .collect();
+            .unzip();
 
         let common_prefixes: Vec<String> = response
             .common_prefixes
@@ -133,7 +147,7 @@ impl S3Client {
             bucket_name
         );
 
-        Ok(result)
+        Ok((result, checksums))
     }
 }
 
