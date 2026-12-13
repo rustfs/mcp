@@ -10918,6 +10918,71 @@ impl RustfsMcpServer {
     }
 
     #[tool(
+        description = "Admin: fetch the raw stored bytes of one object through the RustFS admin inspect-data route and write them to a local file, for diagnosing objects the S3 path reads oddly (needs the InspectData admin permission and, for SSE-KMS objects, kms:Decrypt). Writes the local file, so --read-only servers do not serve it. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_inspect_object(
+        &self,
+        Parameters(req): Parameters<AdminInspectObjectRequest>,
+    ) -> String {
+        let bucket = match Self::admin_bucket_segment(&req.bucket_name) {
+            Ok(bucket) => bucket,
+            Err(refusal) => return refusal,
+        };
+        let key = &req.object_key;
+        if key.is_empty()
+            || key.len() > 1024
+            || key.starts_with('/')
+            || key.contains("//")
+            || key.contains('\0')
+            || key
+                .split(['/', '\\'])
+                .any(|part| matches!(part.trim(), "." | ".."))
+        {
+            return "❌ **Invalid inspect object key**. Supply a non-empty object key of up to 1024 bytes without a leading slash, empty path components, NUL, or traversal segments."
+                .to_string();
+        }
+        if req.file_path.trim().is_empty() {
+            return "❌ **Invalid inspect object file path**. Supply the local file path to write the raw object bytes to."
+                .to_string();
+        }
+        let path = format!(
+            "/rustfs/admin/v3/inspect-data?bucket={bucket}&object={}",
+            urlencoding::encode(key)
+        );
+        let (destination, size) = match self
+            .save_admin_archive(
+                &path,
+                &req.file_path,
+                None,
+                Some("application/octet-stream"),
+                crate::admin_client::MAX_INSPECT_DATA_BODY,
+                false,
+                false,
+            )
+            .await
+        {
+            Ok(saved) => saved,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to save the raw bytes of {}/{} to '{}'",
+                        req.bucket_name, req.object_key, req.file_path
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Bucket", req.bucket_name.clone()),
+            ("Object", req.object_key.clone()),
+            ("Bytes", size.to_string()),
+            ("Saved", destination),
+        ];
+        Self::admin_json_answer("Raw object bytes saved!", fields, &serde_json::Value::Null)
+    }
+
+    #[tool(
         description = "Admin: read the host and storage telemetry of the server node (CPU, memory, process, OS, and per-drive throughput and latency). Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
     )]
@@ -23530,7 +23595,7 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 344);
+        assert_eq!(router.list_all().len(), 345);
 
         // The credential-minting tools are not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
@@ -28463,6 +28528,122 @@ mod tests {
         );
         assert_eq!(tokio::fs::read(path).await.unwrap(), b"previous archive");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_inspect_object_streams_bytes_and_refuses_locally() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        // The fake endpoint frames every answer without an explicit content
+        // type as application/xml, which the media-type check would refuse,
+        // so the happy path answers with the type the route really sends.
+        const RAW_BYTES: &str = "RAW\u{0}\u{1}BYTES";
+        let endpoint = FakeS3::start({
+            move |request| match (request.method.as_str(), request.target.as_str()) {
+                ("GET", "/rustfs/admin/v3/inspect-data?bucket=raw.bucket&object=logs%2Fa.bin") => {
+                    Answer::with_headers(
+                        200,
+                        RAW_BYTES,
+                        [("content-type", "application/octet-stream")],
+                    )
+                }
+                (
+                    "GET",
+                    "/rustfs/admin/v3/inspect-data?bucket=raw.bucket&object=logs%2Fwrong.bin",
+                ) => Answer::with_headers(
+                    200,
+                    "<html>not raw bytes</html>",
+                    [("content-type", "text/html")],
+                ),
+                _ => panic!("unexpected request: {} {}", request.method, request.target),
+            }
+        });
+        let server = admin_server(&endpoint).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("raw.bin");
+        let out = server
+            .admin_inspect_object(Parameters(AdminInspectObjectRequest {
+                bucket_name: "raw.bucket".into(),
+                object_key: "logs/a.bin".into(),
+                file_path: file_path.display().to_string(),
+            }))
+            .await;
+        assert!(out.contains("Raw object bytes saved!"), "{out}");
+        assert!(out.contains("**Bytes:** 10"), "{out}");
+        assert_eq!(
+            tokio::fs::read(&file_path).await.unwrap(),
+            RAW_BYTES.as_bytes()
+        );
+        let request = &endpoint.requests()[0];
+        assert_eq!(request.method, "GET");
+        assert_eq!(
+            request.target,
+            "/rustfs/admin/v3/inspect-data?bucket=raw.bucket&object=logs%2Fa.bin"
+        );
+
+        // A mismatched media type is refused and leaves an existing file intact.
+        tokio::fs::write(&file_path, b"previous bytes")
+            .await
+            .unwrap();
+        let err = server
+            .admin_inspect_object(Parameters(AdminInspectObjectRequest {
+                bucket_name: "raw.bucket".into(),
+                object_key: "logs/wrong.bin".into(),
+                file_path: file_path.display().to_string(),
+            }))
+            .await;
+        assert!(
+            err.contains("did not have content type application/octet-stream"),
+            "{err}"
+        );
+        assert_eq!(
+            tokio::fs::read(&file_path).await.unwrap(),
+            b"previous bytes"
+        );
+
+        // Local refusals sign and send nothing.
+        let refused = dir.path().join("refused.bin").display().to_string();
+        for (bucket, key, file, expected) in [
+            (
+                "bad/bucket",
+                "logs/a.bin",
+                refused.as_str(),
+                "Invalid bucket name",
+            ),
+            (
+                "raw.bucket",
+                "logs/../a.bin",
+                refused.as_str(),
+                "Invalid inspect object key",
+            ),
+            (
+                "raw.bucket",
+                "",
+                refused.as_str(),
+                "Invalid inspect object key",
+            ),
+            (
+                "raw.bucket",
+                "logs/a.bin",
+                "",
+                "Invalid inspect object file path",
+            ),
+        ] {
+            let err = server
+                .admin_inspect_object(Parameters(AdminInspectObjectRequest {
+                    bucket_name: bucket.into(),
+                    object_key: key.into(),
+                    file_path: file.into(),
+                }))
+                .await;
+            assert!(err.contains(expected), "{expected}: {err}");
+        }
+        assert_eq!(
+            endpoint.requests().len(),
+            2,
+            "no invalid requests were sent"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

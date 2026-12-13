@@ -752,7 +752,7 @@ mod tests {
     /// `admin_` prefix counts as a read for `--read-only`, so a tool that
     /// changes something has to be named here — or start with `add_`,
     /// `delete_`, or `set_`, which the guard reads as a change too.
-    const CHANGING_ADMIN_TOOLS: [&str; 140] = [
+    const CHANGING_ADMIN_TOOLS: [&str; 141] = [
         "admin_add_user",
         "admin_delete_user",
         "admin_set_user_policy",
@@ -851,6 +851,7 @@ mod tests {
         "admin_remove_plugin_instance",
         "admin_flush_object_data_cache",
         "admin_inspect_archive",
+        "admin_inspect_object",
         "admin_publish_tls_certificate",
         "admin_force_unlock",
         "admin_speedtest",
@@ -935,8 +936,8 @@ mod tests {
             );
         }
         // Reads and changes together: the admin surface of this release.
-        assert_eq!(admin_tools.len(), 260);
-        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 140);
+        assert_eq!(admin_tools.len(), 261);
+        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 141);
     }
 
     /// `--denied-tools` hides and refuses exactly the tools it names, in an

@@ -67,6 +67,8 @@ pub(crate) const MAX_IAM_EXPORT_ARCHIVE_BODY: u64 = 256 * 1024 * 1024;
 pub(crate) const MAX_BUCKET_META_EXPORT_ARCHIVE_BODY: u64 = 512 * 1024 * 1024;
 /// Upper bound for streamed object ZIP downloads.
 pub(crate) const MAX_OBJECT_ZIP_ARCHIVE_BODY: u64 = 1024 * 1024 * 1024;
+/// The inspect-data route refuses to stream more object bytes than this.
+pub(crate) const MAX_INSPECT_DATA_BODY: u64 = 64 * 1024 * 1024;
 /// Bound the reservation made from a response length before reading any bytes.
 const MAX_INITIAL_BODY_CAPACITY: usize = 64 * 1024;
 /// How much of a failed answer's body the error quotes.
