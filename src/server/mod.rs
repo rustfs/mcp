@@ -25362,7 +25362,7 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 356);
+        assert_eq!(router.list_all().len(), 363);
 
         // The credential-minting tools are not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
@@ -38286,7 +38286,9 @@ mod tests {
         assert!(listed.contains("**Count:** 1"), "{listed}");
         assert!(listed.contains("**Names:** good"), "{listed}");
         assert!(listed.contains("**Buckets Probed:** 2"), "{listed}");
-||||||| parent of 3626a47 (feat(mcp): add the Iceberg catalog backup and restore tools)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn test_admin_iceberg_catalog_backup_status_create_export_import_prepare_and_backfill() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
