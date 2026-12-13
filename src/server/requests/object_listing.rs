@@ -50,6 +50,11 @@ pub struct ListObjectsRequest {
     #[serde(default)]
     #[schemars(description = "Ask the listing to name each object's owner (default: false)")]
     pub fetch_owner: bool,
+    #[serde(default)]
+    #[schemars(
+        description = "RustFS/MinIO extension: fetch each object's user metadata, tags, and erasure layout with the listing instead of one HEAD per object (set true; on backends without the extension the listing degrades to the standard result). Requires --endpoint-url"
+    )]
+    pub include_metadata: Option<bool>,
 }
 
 /// Request payload for the legacy ListObjects V1 listing of a bucket,

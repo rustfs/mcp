@@ -66,6 +66,11 @@ pub struct ListObjectVersionsRequest {
         description = "Optional S3 response encoding: url. Names and key pagination markers are decoded when the backend declares URL encoding"
     )]
     pub encoding_type: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "RustFS/MinIO extension: fetch each version's user metadata, tags, and erasure layout with the listing instead of one HEAD per version (set true; on backends without the extension the listing degrades to the standard result). Requires --endpoint-url"
+    )]
+    pub include_metadata: Option<bool>,
 }
 
 /// Request payload for permanently deleting specific object versions.

@@ -65,6 +65,11 @@ mod upload_part;
 mod versioning;
 mod website;
 
+/// The RustFS metadata-listing extension: raw listing queries and the
+/// parser for the extension elements the typed SDK drops. The server layer
+/// drives it directly; nothing here is re-exported as a public type.
+pub(crate) mod metadata_listing;
+
 // Re-export the operation-specific types so external paths
 // (`rustfs_mcp::s3_client::*`) stay stable across the split.
 pub use accelerate::*;
