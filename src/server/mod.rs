@@ -24038,24 +24038,28 @@ impl RustfsMcpServer {
         {
             Ok(v) => v,
             Err(e) => {
-                let mut text = Self::admin_error(
+                // The rendered answer keeps the backend reason: the preflight
+                // names its condition in the body, and only one of those
+                // names is the replacement-required conflict. A bare 409 is
+                // not that — an unrelated conflict (the catalog changed
+                // under the backup, a race in the preflight) must not be
+                // answered with advice to overwrite the live catalog.
+                let text = Self::admin_error(
                     &format!(
                         "Failed to restore Iceberg warehouse '{}' from catalog backup '{backup_id}'",
                         req.warehouse
                     ),
                     e,
                 );
-                // Only a 409 conflict means the live catalog no longer
-                // matches the backup; every other failure (a restore in
-                // progress answers 503, a missing backup 404) has its own
-                // cause and gains nothing from the replace hint.
-                if text.contains("answered 409") {
+                if text.contains("catalog restore would replace existing catalog objects") {
+                    let mut text = text;
                     text.push_str(
-                        "\nℹ️ **Note:** A conflict answer means the live catalog no longer \
-                         matches the backup. The restore only replaces a differing catalog \
+                        "\nℹ️ **Note:** The server refused because the live catalog does not \
+                         match the backup: the restore only replaces a differing catalog \
                          when the request carries `allow_replace: true`, which overwrites \
                          the live catalog entries.\n",
                     );
+                    return text;
                 }
                 return text;
             }
@@ -25362,7 +25366,7 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 363);
+        assert_eq!(router.list_all().len(), 364);
 
         // The credential-minting tools are not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
@@ -38633,18 +38637,43 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_admin_iceberg_restore_conflict_reported_with_allow_replace_hint() {
+    async fn test_admin_iceberg_restore_hint_names_only_the_replacement_conflict() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|_| {
-            Answer::with_headers(
-                409,
-                r#"{"code":409,"message":"the live catalog differs from backup bk-1"}"#,
-                [("Content-Type", "application/json")],
-            )
-        });
+        // The served replacement-required conflict carries its reason in the
+        // body; the hint rides only on that exact reason. The fake serves
+        // the three conditions in call order.
+        let call = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let endpoint = {
+            let call = std::sync::Arc::clone(&call);
+            FakeS3::start(move |req| {
+                let route = req.target.split('?').next().unwrap_or("");
+                if route != "/iceberg/v1/wh-a/catalog/restore" {
+                    return Answer::with_headers(404, "unexpected route", []);
+                }
+                match call.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                    0 => Answer::with_headers(
+                        409,
+                        r#"{"code":409,"message":"catalog restore would replace existing catalog objects; set allow-replace"}"#,
+                        [("Content-Type", "application/json")],
+                    ),
+                    1 => Answer::with_headers(
+                        409,
+                        r#"{"code":409,"message":"catalog changed before object backup capture"}"#,
+                        [("Content-Type", "application/json")],
+                    ),
+                    _ => Answer::with_headers(
+                        503,
+                        r#"{"code":503,"message":"a restore is already in progress"}"#,
+                        [("Content-Type", "application/json")],
+                    ),
+                }
+            })
+        };
         let server = admin_server(&endpoint).await;
 
+        // The genuine replacement-required conflict: the backend reason
+        // stays in the answer and the overwrite hint rides with it.
         let refused = server
             .admin_iceberg_restore_catalog_backup(Parameters(
                 AdminIcebergRestoreCatalogBackupRequest {
@@ -38658,11 +38687,49 @@ mod tests {
             ))
             .await;
         assert!(
-            refused.contains("the live catalog differs from backup bk-1"),
+            refused.contains(
+                "catalog restore would replace existing catalog objects; set allow-replace"
+            ),
             "{refused}"
         );
         assert!(refused.contains("allow_replace: true"), "{refused}");
-        assert_eq!(endpoint.requests().len(), 1);
+
+        // An unrelated 409 keeps its own reason and never suggests
+        // overwriting the catalog.
+        let unrelated = server
+            .admin_iceberg_restore_catalog_backup(Parameters(
+                AdminIcebergRestoreCatalogBackupRequest {
+                    warehouse: "wh-a".into(),
+                    backup_id: "bk-1".into(),
+                    restore_id: None,
+                    expected_snapshot_etag: None,
+                    allow_replace: None,
+                    confirm_table_bucket: "wh-a".into(),
+                },
+            ))
+            .await;
+        assert!(
+            unrelated.contains("catalog changed before object backup capture"),
+            "{unrelated}"
+        );
+        assert!(!unrelated.contains("allow_replace: true"), "{unrelated}");
+
+        // A non-conflict failure answers its own cause, likewise without
+        // the hint.
+        let busy = server
+            .admin_iceberg_restore_catalog_backup(Parameters(
+                AdminIcebergRestoreCatalogBackupRequest {
+                    warehouse: "wh-a".into(),
+                    backup_id: "bk-1".into(),
+                    restore_id: None,
+                    expected_snapshot_etag: None,
+                    allow_replace: None,
+                    confirm_table_bucket: "wh-a".into(),
+                },
+            ))
+            .await;
+        assert!(busy.contains("a restore is already in progress"), "{busy}");
+        assert!(!busy.contains("allow_replace: true"), "{busy}");
     }
 
     /// The local upload reader behind the import and prepare tools: regular

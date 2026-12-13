@@ -33,7 +33,7 @@ pub(super) const BUCKET_ARGUMENT_FIELDS: [&str; 6] = [
 ];
 
 /// Admin tools that only read but whose names carry no read verb prefix.
-const NAMED_ADMIN_READ_TOOLS: [&str; 76] = [
+const NAMED_ADMIN_READ_TOOLS: [&str; 77] = [
     "admin_server_info",
     "admin_storage_info",
     "admin_cluster_usage",
