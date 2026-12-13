@@ -358,6 +358,14 @@ pub struct ListVectorsRequest {
     #[serde(default)]
     #[schemars(description = "Include the metadata in the answer (default: false)")]
     pub return_metadata: Option<bool>,
+    #[serde(default)]
+    #[schemars(
+        description = "Number of segments the index's vectors are split into for this listing, 1-16; pass segment_index with it (both together, or neither)"
+    )]
+    pub segment_count: Option<i32>,
+    #[serde(default)]
+    #[schemars(description = "The segment to list, 0 to segment_count-1; requires segment_count")]
+    pub segment_index: Option<i32>,
 }
 
 /// Request payload for deleting vectors by key.
@@ -416,7 +424,12 @@ pub struct QueryVectorsRequest {
     pub return_metadata: Option<bool>,
     #[serde(default)]
     #[schemars(
-        description = "Token from a previous truncated answer; the result snapshot behind it lives 900 seconds and any write to the index invalidates it — pass it verbatim"
+        description = "Include each match's similarity distance in the answer (default: false; the backend omits every distance unless this is set)"
+    )]
+    pub return_distance: Option<bool>,
+    #[serde(default)]
+    #[schemars(
+        description = "Opaque token from a previous truncated answer; pass it back verbatim. The snapshot behind it lives about 900 seconds, after which the server answers an expired-token error and the query starts over"
     )]
     pub next_token: Option<String>,
 }

@@ -256,6 +256,13 @@ impl RustfsMcpServer {
             None
         };
 
+        // The S3 Vectors client rides beside the S3 one: same credentials
+        // and region, its own SDK signing as the `s3vectors` service. A
+        // failure to build it stops the server the same way the S3 client
+        // does - the vectors tools are part of the tool surface, not an
+        // optional extra.
+        let vector_client = crate::vector_client::VectorClient::new(&config)?;
+
         let guard = guard::ToolGuard::new(
             config.read_only,
             config.enable_admin,
@@ -26172,11 +26179,17 @@ impl RustfsMcpServer {
                     keys.len()
                 );
             }
-            if let Some(long) = keys.iter().find(|key| key.len() > 63) {
+            // The cap names characters, not bytes: a multi-byte key within
+            // its character cap is valid.
+            if let Some(long) = keys
+                .iter()
+                .find(|key| key.chars().count() > 63)
+                .map(|key| (key, key.chars().count()))
+            {
+                let (key, characters) = long;
                 return format!(
                     "❌ **Invalid non_filterable_metadata_keys for vector index '{target}'**\n\n\
-                     **Error:** keys are at most 63 characters, got {}: '{long}'",
-                    long.len()
+                     **Error:** keys are at most 63 characters, got {characters}: '{key}'"
                 );
             }
             request = request.metadata_configuration(
@@ -26673,6 +26686,40 @@ impl RustfsMcpServer {
                 return format!("❌ **Invalid list_vectors request**\n\n**Error:** {message}");
             }
         };
+        // Segmented listing travels as a pair: a segment without its count
+        // (or the reverse) names nothing the backend can route, and the
+        // index must fit inside the segmentation.
+        let segments = match (req.segment_count, req.segment_index) {
+            (None, None) => None,
+            (Some(count), Some(index)) => {
+                if !(1..=16).contains(&count) {
+                    return format!(
+                        "❌ **Invalid segment_count for list_vectors**\n\n\
+                         **Error:** segment_count must be between 1 and 16, got {count}"
+                    );
+                }
+                if index < 0 || index >= count {
+                    return format!(
+                        "❌ **Invalid segment_index for list_vectors**\n\n\
+                         **Error:** segment_index must be between 0 and segment_count - 1 \
+                         ({count}), got {index}"
+                    );
+                }
+                Some((count, index))
+            }
+            (Some(_), None) => {
+                return "❌ **Invalid segment_count for list_vectors**\n\n\
+                       **Error:** segment_count without segment_index names no segment; \
+                       pass both together (or neither)"
+                    .to_string();
+            }
+            (None, Some(_)) => {
+                return "❌ **Invalid segment_index for list_vectors**\n\n\
+                       **Error:** segment_index without segment_count names no segmentation; \
+                       pass both together (or neither)"
+                    .to_string();
+            }
+        };
 
         let mut request = self
             .vector_client
@@ -26681,6 +26728,9 @@ impl RustfsMcpServer {
             .set_max_results(max_results)
             .set_return_data(req.return_data)
             .set_return_metadata(req.return_metadata);
+        if let Some((count, index)) = segments {
+            request = request.segment_count(count).segment_index(index);
+        }
         if let Some(ref next_token) = req.next_token {
             request = request.next_token(next_token);
         }
@@ -26864,7 +26914,10 @@ impl RustfsMcpServer {
                 req.query_vector.float32.clone(),
             ))
             .set_filter(filter)
-            .set_return_metadata(req.return_metadata);
+            .set_return_metadata(req.return_metadata)
+            // The backend defaults to omitting every similarity distance;
+            // the answer only carries distances when the request says so.
+            .set_return_distance(req.return_distance);
         if let Some(ref next_token) = req.next_token {
             request = request.next_token(next_token);
         }
@@ -43303,9 +43356,17 @@ mod tests {
                     );
                     assert_eq!(body["filter"]["team"], "storage");
                     assert_eq!(body["returnMetadata"], true);
-                    json_answer(
-                        "{\"vectors\":[{\"key\":\"hot\",\"distance\":\"NaN\",\"metadata\":{\"team\":\"storage\"}},{\"key\":\"far\",\"distance\":\"Infinity\"}],\"distanceMetric\":\"euclidean\",\"nextToken\":\"snapshot-2\"}",
-                    )
+                    // The backend omits every distance unless the request
+                    // carries returnDistance: true.
+                    let with_distances = body["returnDistance"] == serde_json::json!(true);
+                    let vectors = if with_distances {
+                        "[{\"key\":\"hot\",\"distance\":\"NaN\",\"metadata\":{\"team\":\"storage\"}},{\"key\":\"far\",\"distance\":\"Infinity\"}]"
+                    } else {
+                        "[{\"key\":\"hot\",\"metadata\":{\"team\":\"storage\"}},{\"key\":\"far\"}]"
+                    };
+                    json_answer(&format!(
+                        "{{\"vectors\":{vectors},\"distanceMetric\":\"euclidean\",\"nextToken\":\"snapshot-2\"}}"
+                    ))
                 }
                 other => panic!("unexpected target {other:?}"),
             }
@@ -43507,7 +43568,8 @@ mod tests {
                     "query_vector": {"float32": [0.1, 0.2, 0.3]},
                     "top_k": 5,
                     "filter": {"team": "storage"},
-                    "return_metadata": true
+                    "return_metadata": true,
+                    "return_distance": true
                 }))
                 .unwrap(),
             ))
@@ -43522,6 +43584,24 @@ mod tests {
         assert!(receipt.contains("distance: NaN"), "{receipt}");
         assert!(receipt.contains("distance: Infinity"), "{receipt}");
         assert!(receipt.contains("`snapshot-2`"), "{receipt}");
+
+        // Without return_distance the request never asks for distances and
+        // the answer carries none.
+        let plain = server
+            .query_vectors(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "vector_bucket_name": "vec-prod",
+                    "index_name": "docs",
+                    "query_vector": {"float32": [0.1, 0.2, 0.3]},
+                    "top_k": 5,
+                    "filter": {"team": "storage"},
+                    "return_metadata": true
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(plain.contains("Found 2 match(es)"), "{plain}");
+        assert!(!plain.contains("distance"), "{plain}");
 
         let arn = "arn:aws:s3vectors:us-east-1:123456789012:bucket/vec-prod";
         let receipt = server

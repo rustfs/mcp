@@ -27,7 +27,6 @@ use serde_json::Value;
 /// their own: the whole S3 Vectors group is hidden and refused under
 /// `--allowed-buckets` before these fields are read.
 pub(super) const BUCKET_ARGUMENT_FIELDS: [&str; 8] = [
-
     "bucket_name",
     "confirm_bucket",
     "source_bucket",
