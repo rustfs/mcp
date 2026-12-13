@@ -4122,9 +4122,9 @@ Plan or run an Iceberg table's metadata maintenance: retain recent metadata file
 - `table` (required, string) — Name of the table
 - `retain_recent_metadata_files` (optional, integer or null) — Number of recent metadata files to retain beyond the plan (default: 0)
 - `delete` (optional, boolean or null) — Set true to delete the files the plan names (default: false; needs confirm: true)
-- `snapshot_expiration` (optional, object or null) — Optional snapshot-expiration plan as a JSON object validated by RustFS (e.g. {"older-than-ms": 86400000})
+- `snapshot_expiration` (optional, object or null) — Optional snapshot-expiration plan as a JSON object validated by RustFS; both keys are required and no other key is accepted (e.g. {"min-snapshots-to-keep": 1, "max-snapshot-age-ms": 86400000})
 - `commit_snapshot_expiration` (optional, boolean or null) — Set true to commit the snapshot-expiration plan (default: false; needs confirm: true)
-- `compaction` (optional, object or null) — Optional compaction plan as a JSON object validated by RustFS (e.g. {"target-file-size-bytes": 134217728})
+- `compaction` (optional, object or null) — Optional compaction plan as a JSON object validated by RustFS; all four keys are required and no other key is accepted (e.g. {"target-file-size-bytes": 134217728, "small-file-threshold-bytes": 16777216, "min-input-files": 4, "max-rewrite-bytes-per-job": 536870912})
 - `commit_compaction` (optional, boolean or null) — Set true to commit the compaction plan; requires compaction (default: false; needs confirm: true)
 - `confirm` (optional, boolean or null) — Set true when delete, commit_snapshot_expiration, or commit_compaction is true. Refused locally otherwise
 

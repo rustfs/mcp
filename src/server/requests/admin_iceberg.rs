@@ -813,7 +813,7 @@ pub struct AdminIcebergRunTableMaintenanceRequest {
     pub delete: Option<bool>,
     #[serde(default)]
     #[schemars(
-        description = "Optional snapshot-expiration plan as a JSON object validated by RustFS (e.g. {\"older-than-ms\": 86400000})"
+        description = "Optional snapshot-expiration plan as a JSON object validated by RustFS; both keys are required and no other key is accepted (e.g. {\"min-snapshots-to-keep\": 1, \"max-snapshot-age-ms\": 86400000})"
     )]
     pub snapshot_expiration: Option<serde_json::Value>,
     #[serde(default)]
@@ -823,7 +823,7 @@ pub struct AdminIcebergRunTableMaintenanceRequest {
     pub commit_snapshot_expiration: Option<bool>,
     #[serde(default)]
     #[schemars(
-        description = "Optional compaction plan as a JSON object validated by RustFS (e.g. {\"target-file-size-bytes\": 134217728})"
+        description = "Optional compaction plan as a JSON object validated by RustFS; all four keys are required and no other key is accepted (e.g. {\"target-file-size-bytes\": 134217728, \"small-file-threshold-bytes\": 16777216, \"min-input-files\": 4, \"max-rewrite-bytes-per-job\": 536870912})"
     )]
     pub compaction: Option<serde_json::Value>,
     #[serde(default)]

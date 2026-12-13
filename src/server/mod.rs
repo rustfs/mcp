@@ -22040,20 +22040,21 @@ impl RustfsMcpServer {
         Ok(())
     }
 
-    /// Validate an external-catalog bridge mode against the exact spellings
-    /// the server accepts.
+    /// Validate an external-catalog bridge mode against the one spelling
+    /// the server accepts for that field.
     fn admin_iceberg_bridge_mode(
         value: Option<&str>,
         label: &str,
+        accepted: &str,
     ) -> Result<Option<String>, String> {
         let Some(value) = value else {
             return Ok(None);
         };
-        if !ICEBERG_BRIDGE_MODES.contains(&value) {
+        if value != accepted {
             return Err(format!(
                 "❌ **Invalid {label} '{value}'**\n\n\
-                 It must be exactly one of: {}.",
-                ICEBERG_BRIDGE_MODES.join(", ")
+                 Until additional external catalog modes are implemented, the server \
+                 accepts only '{accepted}' for the {label}; omit it for that default."
             ));
         }
         Ok(Some(value.to_string()))
@@ -23750,6 +23751,17 @@ impl RustfsMcpServer {
             .unwrap_or_else(|| "?".to_string())
     }
 
+    /// The count under a nested object (the maintenance reports carry their
+    /// counters inside `job`), rendered like [`Self::admin_count_field`].
+    fn admin_nested_count_field(value: &serde_json::Value, container: &str, name: &str) -> String {
+        value
+            .get(container)
+            .and_then(|container| container.get(name))
+            .and_then(|v| v.as_u64())
+            .map(|count| count.to_string())
+            .unwrap_or_else(|| "?".to_string())
+    }
+
     /// The curated fields of a `TableCatalogBackupReport` (create, import):
     /// status and identity first, then the counts an operator compares.
     fn catalog_backup_report_fields(
@@ -24624,7 +24636,11 @@ impl RustfsMcpServer {
             ),
             (
                 "Supported Import",
-                Self::admin_bool_word(&value, "supported_import", "yes", "no"),
+                value
+                    .get("supported-import")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
             ),
             (
                 "Configured Bridge",
@@ -24644,7 +24660,7 @@ impl RustfsMcpServer {
             (
                 "Unsupported Bridges",
                 value
-                    .get("unsupported_bridges")
+                    .get("unsupported-bridges")
                     .and_then(|v| v.as_array())
                     .map(|items| items.len().to_string())
                     .unwrap_or_else(|| "?".to_string()),
@@ -24699,20 +24715,27 @@ impl RustfsMcpServer {
                 return refusal;
             }
         }
-        let policy_mode =
-            match Self::admin_iceberg_bridge_mode(req.policy_mode.as_deref(), "policy_mode") {
-                Ok(mode) => mode,
-                Err(refusal) => return refusal,
-            };
-        let credential_mode = match Self::admin_iceberg_bridge_mode(
-            req.credential_mode.as_deref(),
-            "credential_mode",
+        let policy_mode = match Self::admin_iceberg_bridge_mode(
+            req.policy_mode.as_deref(),
+            "policy_mode",
+            ICEBERG_BRIDGE_POLICY_MODE,
         ) {
             Ok(mode) => mode,
             Err(refusal) => return refusal,
         };
-        let sync_mode = match Self::admin_iceberg_bridge_mode(req.sync_mode.as_deref(), "sync_mode")
-        {
+        let credential_mode = match Self::admin_iceberg_bridge_mode(
+            req.credential_mode.as_deref(),
+            "credential_mode",
+            ICEBERG_BRIDGE_CREDENTIAL_MODE,
+        ) {
+            Ok(mode) => mode,
+            Err(refusal) => return refusal,
+        };
+        let sync_mode = match Self::admin_iceberg_bridge_mode(
+            req.sync_mode.as_deref(),
+            "sync_mode",
+            ICEBERG_BRIDGE_SYNC_MODE,
+        ) {
             Ok(mode) => mode,
             Err(refusal) => return refusal,
         };
@@ -24860,7 +24883,6 @@ impl RustfsMcpServer {
                 "external_version_token",
                 req.external_version_token.as_deref(),
             ),
-            ("rollback_strategy", req.rollback_strategy.as_deref()),
         ] {
             if let Some(value) = value
                 && let Err(refusal) = Self::admin_iceberg_bridge_field(value, label)
@@ -24868,6 +24890,14 @@ impl RustfsMcpServer {
                 return refusal;
             }
         }
+        let rollback_strategy = match Self::admin_iceberg_bridge_mode(
+            req.rollback_strategy.as_deref(),
+            "rollback_strategy",
+            ICEBERG_BRIDGE_ROLLBACK_STRATEGY,
+        ) {
+            Ok(mode) => mode,
+            Err(refusal) => return refusal,
+        };
         match (
             req.expected_version_token.as_deref(),
             req.expected_metadata_location.as_deref(),
@@ -24899,14 +24929,18 @@ impl RustfsMcpServer {
         {
             return refusal;
         }
-        let policy_mode =
-            match Self::admin_iceberg_bridge_mode(req.policy_mode.as_deref(), "policy_mode") {
-                Ok(mode) => mode,
-                Err(refusal) => return refusal,
-            };
+        let policy_mode = match Self::admin_iceberg_bridge_mode(
+            req.policy_mode.as_deref(),
+            "policy_mode",
+            ICEBERG_BRIDGE_POLICY_MODE,
+        ) {
+            Ok(mode) => mode,
+            Err(refusal) => return refusal,
+        };
         let credential_mode = match Self::admin_iceberg_bridge_mode(
             req.credential_mode.as_deref(),
             "credential_mode",
+            ICEBERG_BRIDGE_CREDENTIAL_MODE,
         ) {
             Ok(mode) => mode,
             Err(refusal) => return refusal,
@@ -24973,12 +25007,14 @@ impl RustfsMcpServer {
                 serde_json::json!(credential_mode),
             );
         }
-        if let Some(rollback_strategy) = req.rollback_strategy.as_deref() {
-            body.insert(
-                "rollback-strategy".to_string(),
-                serde_json::json!(rollback_strategy),
-            );
-        }
+        // The validated spelling rides along (None keeps the server's own
+        // default); an arbitrary strategy was refused above.
+        let rollback_strategy =
+            rollback_strategy.unwrap_or_else(|| ICEBERG_BRIDGE_ROLLBACK_STRATEGY.to_string());
+        body.insert(
+            "rollback-strategy".to_string(),
+            serde_json::json!(rollback_strategy),
+        );
         if let Some(properties) = req.properties {
             for location in properties.values() {
                 if let Err(refusal) = self.ensure_iceberg_location_allowed("properties", location) {
@@ -25009,6 +25045,9 @@ impl RustfsMcpServer {
                 );
             }
         };
+        // The sync answer carries {action, table, bridge}: the load response
+        // names the metadata location, and the bridge state names the
+        // external version token. There is no top-level member for either.
         let fields = vec![
             ("Warehouse", req.warehouse.clone()),
             ("Namespace", req.namespace.clone()),
@@ -25016,18 +25055,26 @@ impl RustfsMcpServer {
             (
                 "Metadata Location",
                 value
-                    .get("metadata-location")
+                    .get("table")
+                    .and_then(|table| table.get("metadata-location"))
                     .and_then(|v| v.as_str())
+                    .or_else(|| {
+                        value
+                            .get("bridge")
+                            .and_then(|bridge| bridge.get("metadata-location"))
+                            .and_then(|v| v.as_str())
+                    })
                     .unwrap_or(&req.metadata_location)
                     .to_string(),
             ),
             (
                 "Version Token",
                 value
-                    .get("version-token")
+                    .get("bridge")
+                    .and_then(|bridge| bridge.get("external-version-token"))
                     .and_then(|v| v.as_str())
-                    .unwrap_or("?")
-                    .to_string(),
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "?".to_string()),
             ),
         ];
         Self::admin_json_answer("Iceberg external catalog sync committed!", fields, &value)
@@ -25220,12 +25267,12 @@ impl RustfsMcpServer {
                     .to_string(),
             ),
             (
-                "Deleted Files",
-                Self::admin_count_field(&value, "deleted_files"),
+                "Deleted Metadata Files",
+                Self::admin_nested_count_field(&value, "job", "deleted_metadata_file_count"),
             ),
             (
-                "Remaining Files",
-                Self::admin_count_field(&value, "remaining_files"),
+                "Retained Metadata Files",
+                Self::admin_nested_count_field(&value, "job", "retained_metadata_file_count"),
             ),
         ];
         let mut text = Self::admin_json_answer(
@@ -25296,8 +25343,12 @@ impl RustfsMcpServer {
                     .to_string(),
             ),
             (
-                "Deleted Files",
-                Self::admin_count_field(&value, "deleted_files"),
+                "Deleted Metadata Files",
+                Self::admin_nested_count_field(&value, "job", "deleted_metadata_file_count"),
+            ),
+            (
+                "Retained Metadata Files",
+                Self::admin_nested_count_field(&value, "job", "retained_metadata_file_count"),
             ),
         ];
         Self::admin_json_answer("Iceberg table maintenance job retrieved!", fields, &value)
@@ -25385,7 +25436,10 @@ impl RustfsMcpServer {
                 "Delete Enabled",
                 Self::admin_bool_word(&value, "delete_enabled", "yes", "no"),
             ),
-            ("Retries", Self::admin_number(&value, "retries", "?")),
+            (
+                "Max Retry Attempts",
+                Self::admin_number(&value, "max_retry_attempts", "?"),
+            ),
             ("Recommended Actions", recommended_actions),
             (
                 "Current Job",
@@ -25623,9 +25677,14 @@ const KMS_RESTORE_CONFLICT_POLICIES: [&str; 2] = ["fail", "restore-into-empty-ta
 /// the requests carry them.
 const ICEBERG_EXTERNAL_CATALOGS: [&str; 4] = ["polaris", "glue", "dlf", "hive-metastore"];
 
-/// Mode spellings an Iceberg external catalog bridge accepts, exactly.
-const ICEBERG_BRIDGE_MODES: [&str; 3] =
-    ["rustfs-authoritative", "rustfs-table-credentials", "manual"];
+/// The one spelling each external-catalog bridge mode field accepts: the
+/// server validates every mode against a single fixed constant until more
+/// modes are implemented, so an accepted-but-wrong spelling here would only
+/// move the refusal to the backend.
+const ICEBERG_BRIDGE_POLICY_MODE: &str = "rustfs-authoritative";
+const ICEBERG_BRIDGE_CREDENTIAL_MODE: &str = "rustfs-table-credentials";
+const ICEBERG_BRIDGE_SYNC_MODE: &str = "manual";
+const ICEBERG_BRIDGE_ROLLBACK_STRATEGY: &str = "retain-current-pointer";
 
 /// Validate a single-component KMS backup bundle name, mirroring RustFS's
 /// server-side `validated_bundle_name` check so traversal attempts are
@@ -40007,7 +40066,7 @@ mod tests {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
         let idempotency_key = "0f8e5d3a-9c1b-4e2f-8a7d-6b5c4d3e2f10";
-        let export = r#"{"table_bucket":"wh-a","namespace":"analytics","table":"events","backing_manifest":{"version":7,"current":true,"ha":true,"scale_validation":"passed"},"tombstones":[{"table":"events.old"}]}"#;
+        let export = r#"{"table_bucket":"wh-a","namespace":"analytics","table":"events","backing_manifest":{"version":7,"current":true,"ha":true,"scale_validation":"passed"}}"#;
         let endpoint = FakeS3::start(move |request| {
             let path = request.target.split('?').next().unwrap_or("");
             match (request.method.as_str(), path) {
@@ -40077,7 +40136,7 @@ mod tests {
             exported.contains("**Backing Manifest Scale Validation:** \"passed\""),
             "{exported}"
         );
-        assert!(exported.contains("tombstones"), "{exported}");
+        assert!(!exported.contains("tombstones"), "{exported}");
 
         let recovered = server
             .admin_iceberg_recover_table_catalog(Parameters(AdminIcebergTableRequest {
@@ -40261,7 +40320,7 @@ mod tests {
             match (request.method.as_str(), path) {
                 ("GET", "/iceberg/v1/wh-a/namespaces/analytics/tables/events/catalog/external") => {
                     Answer::ok(
-                        r#"{"table_bucket":"wh-a","namespace":"analytics","table":"events","status":"bridge-configured","supported_import":true,"capabilities":[{"catalog":"polaris","status":"supported","reason":""},{"catalog":"glue","status":"unavailable","reason":"region unsupported"}],"unsupported_bridges":["hive-metastore"],"bridge":{"catalog":"polaris","external-namespace":"ext.analytics","external-table":"events"}}"#,
+                        r#"{"table_bucket":"wh-a","namespace":"analytics","table":"events","status":"bridge-configured","supported-import":"supported","capabilities":[{"catalog":"polaris","status":"supported","reason":""},{"catalog":"glue","status":"unavailable","reason":"region unsupported"}],"unsupported-bridges":[{"catalog":"hive-metastore","status":"unsupported","reason":"no mapper"}],"bridge":{"catalog":"polaris","external-catalog-id":"ext-1","external-namespace":"ext.analytics","external-table":"events","external-table-uuid":null,"metadata-location":"s3://wh-a/metadata/v1.json","external-version-token":"tok-1","policy-mode":"rustfs-authoritative","credential-mode":"rustfs-table-credentials","sync-mode":"manual","rollback-strategy":"retain-current-pointer","last-sync-status":null,"last-synced-metadata-location":null,"properties":{}}}"#,
                     )
                 }
                 ("PUT", "/iceberg/v1/wh-a/namespaces/analytics/tables/events/catalog/external") => {
@@ -40292,7 +40351,11 @@ mod tests {
             "{bridge}"
         );
         assert!(bridge.contains("**Status:** bridge-configured"), "{bridge}");
-        assert!(bridge.contains("**Supported Import:** yes"), "{bridge}");
+        assert!(
+            bridge.contains("**Supported Import:** supported"),
+            "{bridge}"
+        );
+        assert!(bridge.contains("**Unsupported Bridges:** 1"), "{bridge}");
         assert!(
             bridge.contains("**Configured Bridge:** polaris"),
             "{bridge}"
@@ -40312,9 +40375,9 @@ mod tests {
                     external_table_uuid: Some(external_uuid.into()),
                     metadata_location: Some("s3://wh-a/metadata/v1.json".into()),
                     external_version_token: Some("ext-token-1".into()),
-                    policy_mode: Some("manual".into()),
+                    policy_mode: Some("rustfs-authoritative".into()),
                     credential_mode: Some("rustfs-table-credentials".into()),
-                    sync_mode: Some("rustfs-authoritative".into()),
+                    sync_mode: Some("manual".into()),
                     properties: Some(
                         [("owner".to_string(), "data-eng".to_string())]
                             .into_iter()
@@ -40351,7 +40414,7 @@ mod tests {
                     idempotency_key: Some(idempotency_key.into()),
                     policy_mode: None,
                     credential_mode: None,
-                    rollback_strategy: Some("keep-previous".into()),
+                    rollback_strategy: Some("retain-current-pointer".into()),
                     properties: None,
                 },
             ))
@@ -40486,6 +40549,68 @@ mod tests {
             ))
             .await;
         assert!(bad_mode.contains("Invalid policy_mode"), "{bad_mode}");
+        assert!(
+            bad_mode.contains("accepts only 'rustfs-authoritative'"),
+            "{bad_mode}"
+        );
+
+        // A cross-field spelling (the credential constant on the policy
+        // field) is refused too: the constants are per-field.
+        let swapped = server
+            .admin_iceberg_put_external_catalog_bridge(Parameters(
+                AdminIcebergPutExternalCatalogBridgeRequest {
+                    warehouse: "wh-a".into(),
+                    namespace: "analytics".into(),
+                    table: "events".into(),
+                    catalog: "Polaris".into(),
+                    external_catalog_id: None,
+                    external_namespace: "ext.analytics".into(),
+                    external_table: "events".into(),
+                    external_table_uuid: None,
+                    metadata_location: Some("s3://wh-a/metadata/v1.json".into()),
+                    external_version_token: None,
+                    policy_mode: Some("rustfs-table-credentials".into()),
+                    credential_mode: None,
+                    sync_mode: None,
+                    properties: None,
+                },
+            ))
+            .await;
+        assert!(
+            swapped.contains("accepts only 'rustfs-authoritative'"),
+            "{swapped}"
+        );
+
+        // An arbitrary rollback strategy is refused; the served spelling is
+        // the only one.
+        let bad_rollback = server
+            .admin_iceberg_sync_external_catalog(Parameters(
+                AdminIcebergSyncExternalCatalogRequest {
+                    warehouse: "wh-a".into(),
+                    namespace: "analytics".into(),
+                    table: "events".into(),
+                    catalog: "glue".into(),
+                    external_namespace: "ext.analytics".into(),
+                    external_table: "events".into(),
+                    metadata_location: "s3://wh-a/metadata/v9.json".into(),
+                    external_table_uuid: None,
+                    external_catalog_id: None,
+                    external_version_token: None,
+                    expected_version_token: None,
+                    expected_metadata_location: None,
+                    commit_id: None,
+                    idempotency_key: None,
+                    policy_mode: None,
+                    credential_mode: None,
+                    rollback_strategy: Some("recreate-table".into()),
+                    properties: None,
+                },
+            ))
+            .await;
+        assert!(
+            bad_rollback.contains("accepts only 'retain-current-pointer'"),
+            "{bad_rollback}"
+        );
 
         let separator = server
             .admin_iceberg_put_external_catalog_bridge(Parameters(
@@ -40525,9 +40650,9 @@ mod tests {
         assert_eq!(put_body["external-table-uuid"], external_uuid);
         assert_eq!(put_body["metadata-location"], "s3://wh-a/metadata/v1.json");
         assert_eq!(put_body["external-version-token"], "ext-token-1");
-        assert_eq!(put_body["policy-mode"], "manual");
+        assert_eq!(put_body["policy-mode"], "rustfs-authoritative");
         assert_eq!(put_body["credential-mode"], "rustfs-table-credentials");
-        assert_eq!(put_body["sync-mode"], "rustfs-authoritative");
+        assert_eq!(put_body["sync-mode"], "manual");
         assert_eq!(put_body["properties"]["owner"], "data-eng");
         assert_eq!(reqs[2].method, "POST");
         assert_eq!(
@@ -40542,7 +40667,7 @@ mod tests {
             sync_body["expected-metadata-location"],
             "s3://wh-a/metadata/v3.json"
         );
-        assert_eq!(sync_body["rollback-strategy"], "keep-previous");
+        assert_eq!(sync_body["rollback-strategy"], "retain-current-pointer");
         assert_eq!(sync_body["idempotency-key"], idempotency_key);
         assert_eq!(
             reqs[2].header("idempotency-key"),
@@ -40649,23 +40774,25 @@ mod tests {
                         serde_json::from_slice(&request.body).unwrap_or_default();
                     if body.get("delete").and_then(|v| v.as_bool()) == Some(true) {
                         Answer::ok(
-                            r#"{"status":"COMPLETED","deleted_files":3,"remaining_files":0}"#,
+                            r#"{"status":"COMPLETED","job":{"job_id":"2b1c0d9e-8f7a-4b6c-9d0e-1f2a3b4c5d6e","operation":"metadata_cleanup","status":"COMPLETED","deleted_metadata_file_count":3,"retained_metadata_file_count":4},"current_metadata_location":"s3://wh-a/metadata/v3.json","retained_metadata_locations":[],"cleanup_candidate_locations":[],"deletable_metadata_locations":[]}"#,
                         )
                     } else {
-                        Answer::ok(r#"{"status":"PLANNED","deleted_files":0,"remaining_files":3}"#)
+                        Answer::ok(
+                            r#"{"status":"PLANNED","job":{"job_id":"plan-1","operation":"metadata_cleanup","status":"PLANNED","deleted_metadata_file_count":0,"retained_metadata_file_count":3},"current_metadata_location":"s3://wh-a/metadata/v3.json","retained_metadata_locations":[],"cleanup_candidate_locations":[],"deletable_metadata_locations":[]}"#,
+                        )
                     }
                 }
                 (
                     "GET",
                     "/iceberg/v1/wh-a/namespaces/analytics/tables/events/maintenance/jobs/current",
                 ) => Answer::ok(
-                    r#"{"status":"COMPLETED","deleted_files":3,"remaining_files":0,"job":"current"}"#,
+                    r#"{"status":"COMPLETED","job":{"job_id":"current-job","operation":"metadata_cleanup","status":"COMPLETED","deleted_metadata_file_count":3,"retained_metadata_file_count":4},"current_metadata_location":"s3://wh-a/metadata/v3.json","retained_metadata_locations":[],"cleanup_candidate_locations":[],"deletable_metadata_locations":[]}"#,
                 ),
                 (
                     "GET",
                     "/iceberg/v1/wh-a/namespaces/analytics/tables/events/maintenance/jobs/2b1c0d9e-8f7a-4b6c-9d0e-1f2a3b4c5d6e",
                 ) => Answer::ok(
-                    r#"{"status":"COMPLETED","deleted_files":5,"remaining_files":1,"job":"2b1c0d9e-8f7a-4b6c-9d0e-1f2a3b4c5d6e"}"#,
+                    r#"{"status":"COMPLETED","job":{"job_id":"2b1c0d9e-8f7a-4b6c-9d0e-1f2a3b4c5d6e","operation":"metadata_cleanup","status":"COMPLETED","deleted_metadata_file_count":5,"retained_metadata_file_count":1},"current_metadata_location":"s3://wh-a/metadata/v4.json","retained_metadata_locations":[],"cleanup_candidate_locations":[],"deletable_metadata_locations":[]}"#,
                 ),
                 (
                     "GET",
@@ -40679,7 +40806,7 @@ mod tests {
                     "GET",
                     "/iceberg/v1/wh-a/namespaces/analytics/tables/events/maintenance/scheduler",
                 ) => Answer::ok(
-                    r#"{"status":"healthy","config_source":"warehouse-overrides","background_enabled":true,"worker_paused":false,"delete_enabled":true,"retries":2,"recommended_actions":["raise the retention window"],"current_job":{"job":"2b1c0d9e-8f7a-4b6c-9d0e-1f2a3b4c5d6e"},"quarantine":{"entries":1},"audit_timeline":[]}"#,
+                    r#"{"table_bucket":"wh-a","namespace":"analytics","table":"events","table_id":"tb-1","status":"healthy","config_source":"warehouse-overrides","background_enabled":true,"worker_paused":false,"delete_enabled":true,"worker_lease_timeout_seconds":120,"max_retry_attempts":2,"retry_initial_backoff_seconds":5,"retry_max_backoff_seconds":300,"recommended_actions":["raise the retention window"],"current_job":null,"quarantine":{"entries":1},"audit_timeline":[]}"#,
                 ),
                 _ => Answer::with_headers(404, "unexpected route", []),
             }
@@ -40751,7 +40878,14 @@ mod tests {
             ))
             .await;
         assert!(deleted.contains("**Status:** COMPLETED"), "{deleted}");
-        assert!(deleted.contains("**Deleted Files:** 3"), "{deleted}");
+        assert!(
+            deleted.contains("**Deleted Metadata Files:** 3"),
+            "{deleted}"
+        );
+        assert!(
+            deleted.contains("**Retained Metadata Files:** 4"),
+            "{deleted}"
+        );
 
         // Mutual exclusion: two committing flags in one run are refused.
         let both = server
@@ -40805,7 +40939,12 @@ mod tests {
                     delete: None,
                     snapshot_expiration: None,
                     commit_snapshot_expiration: None,
-                    compaction: Some(serde_json::json!({"target-file-size-bytes": 134217728})),
+                    compaction: Some(serde_json::json!({
+                        "target-file-size-bytes": 134217728,
+                        "small-file-threshold-bytes": 16777216,
+                        "min-input-files": 4,
+                        "max-rewrite-bytes-per-job": 536870912
+                    })),
                     commit_compaction: Some(true),
                     confirm: Some(true),
                 },
@@ -40896,13 +41035,12 @@ mod tests {
         );
         assert!(scheduler.contains("**Worker Paused:** no"), "{scheduler}");
         assert!(scheduler.contains("**Delete Enabled:** yes"), "{scheduler}");
-        assert!(scheduler.contains("**Retries:** 2"), "{scheduler}");
         assert!(
-            scheduler.contains("raise the retention window"),
+            scheduler.contains("**Max Retry Attempts:** 2"),
             "{scheduler}"
         );
         assert!(
-            scheduler.contains("2b1c0d9e-8f7a-4b6c-9d0e-1f2a3b4c5d6e"),
+            scheduler.contains("raise the retention window"),
             "{scheduler}"
         );
 
@@ -40939,7 +41077,12 @@ mod tests {
                 "retain-recent-metadata-files": 0,
                 "delete": false,
                 "commit-snapshot-expiration": false,
-                "compaction": {"target-file-size-bytes": 134217728},
+                "compaction": {
+                    "target-file-size-bytes": 134217728,
+                    "small-file-threshold-bytes": 16777216,
+                    "min-input-files": 4,
+                    "max-rewrite-bytes-per-job": 536870912
+                },
                 "commit-compaction": true,
             })
         );

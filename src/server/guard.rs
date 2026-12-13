@@ -33,7 +33,7 @@ pub(super) const BUCKET_ARGUMENT_FIELDS: [&str; 6] = [
 ];
 
 /// Admin tools that only read but whose names carry no read verb prefix.
-const NAMED_ADMIN_READ_TOOLS: [&str; 79] = [
+const NAMED_ADMIN_READ_TOOLS: [&str; 81] = [
     "admin_server_info",
     "admin_storage_info",
     "admin_cluster_usage",
@@ -769,7 +769,7 @@ mod tests {
     /// `admin_` prefix counts as a read for `--read-only`, so a tool that
     /// changes something has to be named here — or start with `add_`,
     /// `delete_`, or `set_`, which the guard reads as a change too.
-    const CHANGING_ADMIN_TOOLS: [&str; 153] = [
+    const CHANGING_ADMIN_TOOLS: [&str; 155] = [
         "admin_add_user",
         "admin_delete_user",
         "admin_set_user_policy",
@@ -967,8 +967,8 @@ mod tests {
             );
         }
         // Reads and changes together: the admin surface of this release.
-        assert_eq!(admin_tools.len(), 278);
-        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 153);
+        assert_eq!(admin_tools.len(), 286);
+        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 155);
     }
 
     /// `--denied-tools` hides and refuses exactly the tools it names, in an
