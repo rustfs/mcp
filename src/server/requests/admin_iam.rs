@@ -160,6 +160,11 @@ pub struct AdminListAccessKeysBulkRequest {
         description = "Which keys to include: all (default), users-only (IAM users), sts-only (temporary credentials), or svcacc-only (service accounts)"
     )]
     pub list_type: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "`ldap` or `openid` to query that provider's bulk route instead of the provider-agnostic one; the caller needs the users-listing permission when `all` is set"
+    )]
+    pub provider: Option<String>,
 }
 
 /// Request payload for adding or removing IAM group members.

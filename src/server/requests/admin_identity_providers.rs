@@ -277,6 +277,20 @@ pub struct AdminIdpLdapListPolicyEntitiesRequest {
     pub policies: Option<Vec<String>>,
 }
 
+/// Request payload for listing builtin IDP policy entity mappings.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminListBuiltinPolicyEntitiesRequest {
+    #[serde(default)]
+    #[schemars(description = "Optional builtin IAM user names to query policy mappings for")]
+    pub users: Option<Vec<String>>,
+    #[serde(default)]
+    #[schemars(description = "Optional builtin IAM group names to query policy mappings for")]
+    pub groups: Option<Vec<String>>,
+    #[serde(default)]
+    #[schemars(description = "Optional policy names to filter the returned policy mappings by")]
+    pub policies: Option<Vec<String>>,
+}
+
 /// Request payload for attaching or detaching policies on an LDAP user or group.
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct AdminIdpLdapPolicyActionRequest {
