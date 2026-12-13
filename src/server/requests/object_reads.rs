@@ -62,6 +62,11 @@ pub struct GetObjectRequest {
     )]
     pub mode: GetObjectMode,
     #[serde(default)]
+    #[schemars(
+        description = "RustFS extension: read the object through an Object Lambda webhook target (ARN of the form arn:<partition>:<service>:<region>:<account>:webhook[-name]); the server transforms the content server-side. Not supported by AWS S3 or MinIO; the read refuses part_number when this is set"
+    )]
+    pub lambda_arn: Option<String>,
+    #[serde(default)]
     #[schemars(description = "Local file path for download mode (required when mode is download)")]
     pub local_path: Option<String>,
     #[serde(default = "default_max_content_size")]
@@ -130,6 +135,7 @@ impl GetObjectRequest {
             sse_customer_algorithm: self.sse_customer_algorithm.take(),
             sse_customer_key: self.sse_customer_key.take(),
             sse_customer_key_md5: None,
+            lambda_arn: self.lambda_arn.take(),
         }
     }
 }
@@ -343,6 +349,7 @@ mod tests {
             if_unmodified_since: None,
             mode: default_operation_mode(),
             local_path: None,
+            lambda_arn: None,
             max_content_size: default_max_content_size(),
             response_content_type: None,
             response_content_language: None,
@@ -390,6 +397,7 @@ mod tests {
             checksum_mode: false,
             sse_customer_algorithm: None,
             sse_customer_key: None,
+            lambda_arn: None,
         };
 
         let json = serde_json::to_string(&request).unwrap();

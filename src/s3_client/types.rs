@@ -253,6 +253,10 @@ pub struct GetObjectOptions {
     pub sse_customer_key: Option<String>,
     /// The MD5 of the SSE-C key, computed before the request.
     pub sse_customer_key_md5: Option<String>,
+    /// RustFS Object Lambda: read the object through a webhook target
+    /// (`lambdaArn` query member, appended before signing because the SDK
+    /// does not model it). Mutually exclusive with `part_number`.
+    pub lambda_arn: Option<String>,
 }
 
 impl std::fmt::Debug for GetObjectOptions {

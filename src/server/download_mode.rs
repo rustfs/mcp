@@ -29,6 +29,8 @@ impl RustfsMcpServer {
             }
         };
 
+        let via_lambda = req.lambda_arn.is_some();
+        let lambda_arn = req.lambda_arn.clone().unwrap_or_default();
         let options = req.take_s3_options();
         match self
             .s3_client
@@ -56,6 +58,11 @@ impl RustfsMcpServer {
                         .push_str(&format!("**Part Number:** {part_number} (partial read)\n"));
                 }
                 append_get_checksum(&mut result_text, checksum.as_ref());
+                if via_lambda {
+                    result_text.push_str(&format!(
+                        "\n**Object Lambda:** transformed server-side via target `{lambda_arn}`\n"
+                    ));
+                }
                 result_text.push_str(&format!(
                     "**File Size:** {} bytes ({:.2} MB)\n\n\
                      **✨ File saved successfully!** You can now access it at:\n\
@@ -145,6 +152,7 @@ mod tests {
                 checksum_mode: false,
                 sse_customer_algorithm: Some("AES256".to_string()),
                 sse_customer_key: Some("c2hvcnQ=".to_string()),
+                lambda_arn: None,
             })
             .await;
 
@@ -199,6 +207,7 @@ mod tests {
                 checksum_mode: false,
                 sse_customer_algorithm: Some("AES256".to_string()),
                 sse_customer_key: None,
+                lambda_arn: None,
             })
             .await;
 

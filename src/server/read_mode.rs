@@ -54,6 +54,8 @@ impl RustfsMcpServer {
             );
         }
 
+        let via_lambda = req.lambda_arn.is_some();
+        let lambda_arn = req.lambda_arn.clone().unwrap_or_default();
         let options = req.take_s3_options();
         match self
             .s3_client
@@ -89,6 +91,11 @@ impl RustfsMcpServer {
                         )
                         .expect("writing to a String cannot fail");
                         append_get_checksum(&mut result_text, result.checksum.as_ref());
+                        if via_lambda {
+                            result_text.push_str(&format!(
+                                "\n**Object Lambda:** transformed server-side via target `{lambda_arn}`\n"
+                            ));
+                        }
                         result_text.push_str("\n**Content:**\n```\n");
                         let closing_fence = "\n```";
                         result_text.reserve(text_content.len() + closing_fence.len());
@@ -97,7 +104,7 @@ impl RustfsMcpServer {
                         result_text
                     }
                     InlineObjectContent::InvalidUtf8 => {
-                        format!(
+                        let base = format!(
                             "⚠️ **Text file detected but content could not be decoded!**\n\n\
                                  **S3 Location:** s3://{}/{}\n\
                                  **File Size:** {} bytes\n\
@@ -105,7 +112,14 @@ impl RustfsMcpServer {
                                  **Note:** Could not decode file as UTF-8 text. \
                                  Try using download mode instead.",
                             req.bucket_name, req.object_key, result.size, result.content_type
-                        )
+                        );
+                        if via_lambda {
+                            return format!(
+                                "{base}\n**Object Lambda:** transformed server-side via \
+                                 target `{lambda_arn}`\n"
+                            );
+                        }
+                        base
                     }
                     InlineObjectContent::NonText(mime_type) => {
                         let file_category = if mime_type.starts_with("image/") {
@@ -118,7 +132,7 @@ impl RustfsMcpServer {
                             "Binary"
                         };
 
-                        format!(
+                        let mut result_text = format!(
                             "⚠️ **Non-text file detected!**\n\n\
                              **S3 Location:** s3://{}/{}\n\
                              **File Type:** {} ({})\n\
@@ -132,7 +146,14 @@ impl RustfsMcpServer {
                             mime_type,
                             result.size,
                             result.size as f64 / 1_048_576.0
-                        )
+                        );
+                        if via_lambda {
+                            result_text.push_str(&format!(
+                                "\n**Object Lambda:** transformed server-side via target \
+                                 `{lambda_arn}`\n"
+                            ));
+                        }
+                        result_text
                     }
                 }
             }
@@ -167,6 +188,7 @@ mod tests {
             if_unmodified_since: None,
             mode: GetObjectMode::Read,
             local_path: None,
+            lambda_arn: None,
             max_content_size,
             response_content_type: None,
             response_content_language: None,

@@ -225,6 +225,19 @@ impl S3Client {
             // a bare `InvalidArgument`.
             super::ensure_part_number(part_number)?;
         }
+        // The Object Lambda read travels beside the part read, not through
+        // it: the server transforms the whole object (or the requested
+        // range), never one stored part of a multipart object.
+        if let Some(lambda_arn) = options.lambda_arn.as_deref() {
+            validate_lambda_arn(lambda_arn)?;
+            if options.part_number.is_some() {
+                anyhow::bail!(
+                    "lambda_arn and part_number are mutually exclusive: the Object Lambda \
+                     read transforms the object server-side, not one stored part; send \
+                     lambda_arn alone, or part_number for a plain part read"
+                );
+            }
+        }
         let modified_since = options
             .if_modified_since
             .as_deref()
@@ -265,6 +278,32 @@ impl S3Client {
             .set_sse_customer_algorithm(options.sse_customer_algorithm)
             .set_sse_customer_key(options.sse_customer_key)
             .set_sse_customer_key_md5(sse_key_md5)
+            .customize()
+            .mutate_request({
+                // The SDK does not model the RustFS Object Lambda `lambdaArn`
+                // query member, so it is appended to the request target
+                // before it is signed, exactly like the torrent's
+                // unmodeled `versionId`.
+                let lambda_arn = options
+                    .lambda_arn
+                    .as_deref()
+                    .map(urlencoding::encode)
+                    .map(|encoded| encoded.into_owned());
+                move |request| {
+                    if let Some(encoded) = &lambda_arn {
+                        let full = request.uri().to_string();
+                        let target = match full.split_once('?') {
+                            Some((prefix, query)) => {
+                                format!("{prefix}?{query}&lambdaArn={encoded}")
+                            }
+                            None => format!("{full}?lambdaArn={encoded}"),
+                        };
+                        if let Ok(new_uri) = target.parse::<http::Uri>() {
+                            *request.uri_mut() = new_uri.into();
+                        }
+                    }
+                }
+            })
             .send()
             .await
             .map_err(|error| {
@@ -275,6 +314,36 @@ impl S3Client {
                 })
             })
     }
+}
+
+/// Check the shape of the RustFS Object Lambda target ARN before a read:
+/// `arn:<partition>:<service>:<region>:<account>:<target>`, exactly six
+/// `:`-separated members, whose target names a webhook target (`webhook`
+/// or `webhook-…`). The server refuses anything else; refusing here keeps
+/// the answer precise about which member is wrong.
+fn validate_lambda_arn(lambda_arn: &str) -> Result<()> {
+    let invalid = |reason: &str| {
+        anyhow::bail!(
+            "Invalid lambda_arn '{lambda_arn}': {reason}. The Object Lambda target ARN is              arn:<partition>:<service>:<region>:<account>:<target>, and the target must              name a webhook target (`webhook` or `webhook-<name>`) the server has              configured and enabled"
+        )
+    };
+    if !lambda_arn.starts_with("arn:") {
+        return invalid("it does not start with 'arn:'");
+    }
+    let members: Vec<&str> = lambda_arn.split(':').collect();
+    if members.len() != 6 {
+        return invalid(&format!(
+            "it has {} members where the shape takes 6",
+            members.len()
+        ));
+    }
+    let target = members[5];
+    if target != "webhook" && !target.starts_with("webhook-") {
+        return invalid(&format!(
+            "its target '{target}' does not name a webhook target"
+        ));
+    }
+    Ok(())
 }
 
 /// Check the spelling of the `Range` header of a read. S3 serves one byte

@@ -3370,7 +3370,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Get/download an object from an S3 bucket - supports read mode for text files, download mode for all files, byte-range reads (range), and conditional reads (if_modified_since / if_unmodified_since)",
+        description = "Get/download an object from an S3 bucket - supports read mode for text files, download mode for all files, byte-range reads (range), conditional reads (if_modified_since / if_unmodified_since), single-part reads (part_number), and RustFS's Object Lambda transform (lambda_arn; server-side transform, not verifiable from the response)",
         annotations(destructive_hint = true, idempotent_hint = true)
     )]
     pub async fn get_object(&self, Parameters(req): Parameters<GetObjectRequest>) -> String {
@@ -31868,6 +31868,106 @@ mod tests {
     /// The torrent tool writes the torrent file where the caller asked,
     /// and names a requested version on the wire.
     #[tokio::test]
+    async fn test_get_object_lambda_read_appends_the_parameter_and_annotates() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            if request.target.contains("lambdaArn=") {
+                Answer::ok("transformed-by-webhook")
+            } else {
+                Answer::ok("plain-object-body")
+            }
+        });
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".into()),
+            secret_access_key: Some("secret".into()),
+            endpoint_url: Some(endpoint.endpoint().into()),
+            force_path_style: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        // Malformed ARNs and the part-number combination are refused before
+        // anything is signed.
+        for bad in [
+            "not-arn",
+            "arn:webhook",
+            "arn:aws:s3:us-east-1:123456789012:queue",
+            "arn:aws:s3:us-east-1:123456789012",
+        ] {
+            let out = server
+                .get_object(Parameters(
+                    serde_json::from_value(serde_json::json!({
+                        "bucket_name": "lambda.bucket",
+                        "object_key": "doc.txt",
+                        "lambda_arn": bad,
+                    }))
+                    .unwrap(),
+                ))
+                .await;
+            assert!(out.contains("Invalid lambda_arn"), "{bad}: {out}");
+        }
+        let out = server
+            .get_object(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "bucket_name": "lambda.bucket",
+                    "object_key": "doc.txt",
+                    "lambda_arn": "arn:aws:s3:us-east-1:123456789012:webhook",
+                    "part_number": 2,
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(
+            out.contains("lambda_arn and part_number are mutually exclusive"),
+            "{out}"
+        );
+        assert!(endpoint.requests().is_empty());
+
+        // A well-formed ARN goes out as the lambdaArn query member and the
+        // answer says which target transformed the content.
+        let out = server
+            .get_object(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "bucket_name": "lambda.bucket",
+                    "object_key": "doc.txt",
+                    "lambda_arn": "arn:aws:s3:us-east-1:123456789012:webhook-1",
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(out.contains("transformed-by-webhook"), "{out}");
+        assert!(
+            out.contains("**Object Lambda:** transformed server-side via target `arn:aws:s3:us-east-1:123456789012:webhook-1`"),
+            "{out}"
+        );
+
+        // The same read without lambda_arn stays byte-identical to before:
+        // no query member, no note.
+        let out = server
+            .get_object(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "bucket_name": "lambda.bucket",
+                    "object_key": "doc.txt",
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(out.contains("plain-object-body"), "{out}");
+        assert!(!out.contains("Object Lambda:"), "{out}");
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[0]
+                .target
+                .contains("lambdaArn=arn%3Aaws%3As3%3Aus-east-1%3A123456789012%3Awebhook-1")
+        );
+        assert!(!requests[1].target.contains("lambdaArn"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn test_get_object_torrent_tool_writes_the_local_file() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
