@@ -29,6 +29,7 @@ On top of the annotations, the server enforces its own guardrails at every call:
 - **[Object Lock (WORM Retention & Legal Hold)](#object-lock-worm-retention--legal-hold)** (6): [`get_bucket_lock_configuration`](#get_bucket_lock_configuration), [`put_bucket_lock_configuration`](#put_bucket_lock_configuration), [`get_object_retention`](#get_object_retention), [`put_object_retention`](#put_object_retention), [`get_object_legal_hold`](#get_object_legal_hold), [`put_object_legal_hold`](#put_object_legal_hold)
 - **[Bucket Lifecycle](#bucket-lifecycle)** (3): [`get_bucket_lifecycle`](#get_bucket_lifecycle), [`put_bucket_lifecycle`](#put_bucket_lifecycle), [`delete_bucket_lifecycle`](#delete_bucket_lifecycle)
 - **[Cross-Bucket Replication](#cross-bucket-replication)** (3): [`get_bucket_replication`](#get_bucket_replication), [`put_bucket_replication`](#put_bucket_replication), [`delete_bucket_replication`](#delete_bucket_replication)
+- **[Replication Extensions & Event Listening (RustFS)](#replication-extensions--event-listening-rustfs)** (5): [`get_bucket_replication_metrics`](#get_bucket_replication_metrics), [`get_bucket_replication_reset_status`](#get_bucket_replication_reset_status), [`start_bucket_replication_reset`](#start_bucket_replication_reset), [`check_bucket_replication`](#check_bucket_replication), [`listen_bucket_notifications`](#listen_bucket_notifications)
 - **[Access Control (Bucket Policies & ACLs)](#access-control-bucket-policies--acls)** (11): [`get_bucket_policy`](#get_bucket_policy), [`put_bucket_policy`](#put_bucket_policy), [`delete_bucket_policy`](#delete_bucket_policy), [`get_bucket_policy_status`](#get_bucket_policy_status), [`get_public_access_block`](#get_public_access_block), [`put_public_access_block`](#put_public_access_block), [`delete_public_access_block`](#delete_public_access_block), [`get_bucket_acl`](#get_bucket_acl), [`put_bucket_acl`](#put_bucket_acl), [`get_object_acl`](#get_object_acl), [`put_object_acl`](#put_object_acl)
 - **[Server-Side Encryption](#server-side-encryption)** (3): [`get_bucket_encryption`](#get_bucket_encryption), [`put_bucket_encryption`](#put_bucket_encryption), [`delete_bucket_encryption`](#delete_bucket_encryption)
 - **[Bucket & Object Tagging](#bucket--object-tagging)** (6): [`get_bucket_tagging`](#get_bucket_tagging), [`put_bucket_tagging`](#put_bucket_tagging), [`delete_bucket_tagging`](#delete_bucket_tagging), [`get_object_tagging`](#get_object_tagging), [`put_object_tagging`](#put_object_tagging), [`delete_object_tagging`](#delete_object_tagging)
@@ -783,6 +784,65 @@ Remove every replication rule written through S3 from a bucket, then read the co
 **Parameters:**
 
 - `bucket_name` (string): Name of the S3 bucket
+
+---
+
+## Replication Extensions & Event Listening (RustFS)
+
+Five tools for RustFS's replication extensions and its bucket event stream. These are **not admin tools**: every one is an ordinary S3 request — signed with the `s3` service and the same credentials as every other data-plane call, against the same endpoint, addressed as a path-style bucket subresource — that the server's admin router serves beside the S3 API. An S3 action authorizes each of them (`s3:GetReplicationConfiguration` for the metrics read, `s3:ResetBucketReplicationState` for the reset status and reset start, `s3:PutReplicationConfiguration` for the replication check, `s3:ListenBucketNotification` for the event listener), so no `--enable-admin` is needed. The server does require `--endpoint-url` (the tools sign and send to the same listener the S3 API is served on), and every tool takes `bucket_name`, so the `--allowed-buckets` allowlist applies as usual. The metrics, reset-status, and check reads answer with a summary plus the raw JSON the server returned, so nothing the summary leaves out is lost. On AWS S3 these subresources do not exist and the tools report the backend's error.
+
+### `get_bucket_replication_metrics`
+
+Read the replication metrics of a bucket through the S3-shaped `replication-metrics` subresource: per-target and aggregate counters for what has been replicated, failed, and queued. `metrics_version` "2" (the default) asks for the answer version that adds the server's runtime fields; "1" asks for the base answer. The bucket must have a replication configuration, otherwise the server answers `ReplicationConfigurationNotFoundError`.
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the S3 bucket
+- `metrics_version` (string, optional): `"1"` or `"2"` (default `"2"`); anything else is refused before a request is sent
+
+### `get_bucket_replication_reset_status`
+
+Read the resync (replication reset) state of the bucket's remote targets: per target the reset id, when the reset started and ended, its current status, and the replicated, completed, and failed counters and sizes. Narrow the answer to one target with `arn`.
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the S3 bucket
+- `arn` (string, optional): Replication target ARN, e.g. `arn:rustfs:replication::<deployment-id>:<bucket>`; only that target's state is reported
+
+### `start_bucket_replication_reset`
+
+Start a replication reset (resync) through the `replication-reset` subresource: the server re-copies the object versions a remote target is missing in a background job, so the call returns the started target list while the copying continues server-side. Narrow it to one target with `arn` — the server requires the ARN when several resettable targets exist and answers `OperationAborted` with guidance otherwise (the tool surfaces that text). `older_than` (e.g. `"24h"`) skips object versions last modified within the duration; `reset_id` continues a previous reset by its UUID instead of starting a new one, and must be a UUID (refused locally otherwise). The server refuses a target an active resync already runs on, naming the active reset id. Watch the reset with `get_bucket_replication_reset_status`.
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the S3 bucket
+- `arn` (string, optional): Replication target ARN to reset
+- `older_than` (string, optional): Skip versions modified within this duration, e.g. `"24h"`
+- `reset_id` (string, optional): UUID of a previous reset to continue
+
+### `check_bucket_replication`
+
+Check the replication health of a bucket through the `replication-check` subresource. **This is not a read**: the server performs real probe writes against every configured remote target — probe objects are written (and deleted again) on each destination — which is why the tool needs `confirm: true` and is not annotated read-only. The bucket needs versioning enabled, or the server refuses the check. The answer reports the overall status, whether a mutation is active, the probe namespace, and per target which phases work: bucket metadata, versioning, object lock, put, version fidelity, SSE-C passthrough, delete markers, versioned deletes, and cleanup. Failed targets and failed phases (with their errors) are listed per target.
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the S3 bucket
+- `confirm` (boolean): Must be `true`; the tool refuses the call before anything is sent otherwise
+
+### `listen_bucket_notifications`
+
+Listen to a bucket's live event stream (an S3 `ListenBucketNotification` request) and collect a bounded sample of the events it serves: each event arrives as one JSON record naming what happened and to which key. `events` names what to listen for (e.g. `"s3:ObjectCreated:*"`, `"s3:ObjectRemoved:*"`); each name travels as its own repeatable `events` parameter, which is how the server classifies subscriptions. `prefix` and `suffix` filter by object key (each limited to 1024 bytes).
+
+The server never ends the stream — only the client can stop listening — so the tool bounds the collection itself: it stops after `duration_secs` (1-30, default 10) or `max_events` (1-500, default 100), whichever comes first, and reports whether the sample was cut short. The server interleaves keepalive lines on a quiet stream; the tool skips them and counts unparseable lines as malformed instead of failing. The tool is read-only: it subscribes and reads, it writes nothing.
+
+**Parameters:**
+
+- `bucket_name` (string): Name of the S3 bucket to listen on
+- `events` (array): One or more event names, e.g. `"s3:ObjectCreated:*"`; non-empty, no whitespace
+- `prefix` (string, optional): Only events for keys beginning with it
+- `suffix` (string, optional): Only events for keys ending with it
+- `duration_secs` (number, optional): Collection window, 1-30 seconds (default 10)
+- `max_events` (number, optional): Event cap, 1-500 (default 100)
 
 ---
 
