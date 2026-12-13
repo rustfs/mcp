@@ -201,16 +201,19 @@ pub(crate) fn validate_tags(tags: &BTreeMap<String, String>) -> std::result::Res
         if key.is_empty() {
             return Err("tag keys must not be empty".to_string());
         }
-        if key.len() > 128 {
+        // The limits name characters, not bytes: a multi-byte key or value
+        // within its character cap is valid and must not be rejected for
+        // its UTF-8 width.
+        let key_characters = key.chars().count();
+        if key_characters > 128 {
             return Err(format!(
-                "tag keys are at most 128 characters, got {}: '{key}'",
-                key.len()
+                "tag keys are at most 128 characters, got {key_characters}: '{key}'"
             ));
         }
-        if value.len() > 256 {
+        let value_characters = value.chars().count();
+        if value_characters > 256 {
             return Err(format!(
-                "tag values are at most 256 characters, got {} (key '{key}')",
-                value.len()
+                "tag values are at most 256 characters, got {value_characters} (key '{key}')"
             ));
         }
     }
@@ -232,10 +235,10 @@ pub(crate) fn validate_tag_keys(keys: &[String]) -> std::result::Result<(), Stri
         if key.is_empty() {
             return Err("tag keys must not be empty".to_string());
         }
-        if key.len() > 128 {
+        let key_characters = key.chars().count();
+        if key_characters > 128 {
             return Err(format!(
-                "tag keys are at most 128 characters, got {}: '{key}'",
-                key.len()
+                "tag keys are at most 128 characters, got {key_characters}: '{key}'"
             ));
         }
     }
