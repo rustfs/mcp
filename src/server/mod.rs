@@ -30996,16 +30996,41 @@ mod tests {
                 ("GET", "/plain.bucket?list-type=2&metadata=true") => {
                     Answer::error(404, "NoSuchBucket", "not served")
                 }
+                // RustFS writes `EncodingType` after its V2 entries: the
+                // raw page answers with URL-encoded keys and the document's
+                // own encoding element trailing them, and the SDK page
+                // carries the same encoded names.
+                ("GET", "/encoded.bucket?list-type=2&metadata=true&encoding-type=url") => {
+                    Answer::ok(
+                        r#"<ListBucketResult><Name>encoded.bucket</Name><IsTruncated>false</IsTruncated>
+<Contents><Key>logs%2Fa%20b.txt</Key><Size>11</Size>
+<UserMetadata><project>alpha</project></UserMetadata>
+</Contents>
+<EncodingType>url</EncodingType>
+</ListBucketResult>"#,
+                    )
+                }
                 // The SDK's own versions request (the raw one matched above).
                 (_, target) if target.contains("versions") => Answer::ok(
                     r#"<ListVersionsResult><Name>b</Name><IsTruncated>false</IsTruncated>
 <Version><Key>logs/a.txt</Key><VersionId>v1</VersionId><IsLatest>true</IsLatest><Size>11</Size></Version>
 </ListVersionsResult>"#,
                 ),
+                // The SDK's own page for the encoded bucket: the same
+                // URL-encoded names, with the document's encoding element.
+                (_, target) if target.starts_with("/encoded.bucket") => Answer::ok(
+                    r#"<ListBucketResult><Name>b</Name><IsTruncated>false</IsTruncated><EncodingType>url</EncodingType>
+<Contents><Key>logs%2Fa%20b.txt</Key><Size>11</Size></Contents>
+</ListBucketResult>"#,
+                ),
                 (_, target)
                     if target.starts_with("/meta.bucket")
                         || target.starts_with("/plain.bucket") =>
                 {
+                    Answer::ok(
+                        r#"<ListBucketResult><Name>b</Name><IsTruncated>false</IsTruncated>
+<Contents><Key>logs/a.txt</Key><Size>11</Size></Contents>
+<Contents><Key>logs/b.txt</Key><Size>5</Size></Contents>
                     Answer::ok(
                         r#"<ListBucketResult><Name>b</Name><IsTruncated>false</IsTruncated>
 <Contents><Key>logs/a.txt</Key><Size>11</Size></Contents>
@@ -31087,6 +31112,26 @@ mod tests {
         assert!(out.contains("Found 2 object(s)"), "{out}");
         assert!(out.contains("Metadata extension unavailable"), "{out}");
         assert!(out.contains("did not serve the metadata listing"), "{out}");
+
+        // A RustFS-shaped V2 page names its keys URL-encoded and writes the
+        // document's `EncodingType` element after the entries: the overlay
+        // still joins by the decoded key the typed listing reports.
+        let out = server
+            .list_objects(Parameters(ListObjectsRequest {
+                bucket_name: "encoded.bucket".into(),
+                prefix: None,
+                delimiter: None,
+                max_keys: None,
+                continuation_token: None,
+                start_after: None,
+                encoding_type: Some("url".into()),
+                fetch_owner: false,
+                include_metadata: Some(true),
+            }))
+            .await;
+        assert!(out.contains("logs/a b.txt"), "{out}");
+        assert!(out.contains("- Metadata: project: alpha"), "{out}");
+        assert!(!out.contains("Metadata extension unavailable"), "{out}");
 
         // An invalid `encoding_type` fails the typed listing without firing
         // the extra raw document read: the request is validated first.

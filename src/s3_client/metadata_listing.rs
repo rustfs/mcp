@@ -180,8 +180,9 @@ fn push_encoded(query: &mut String, value: &str) {
 }
 
 /// One entry of the raw document while it is being parsed. The key stays
-/// verbatim until the entry closes: the document's own `EncodingType`
-/// element, which precedes its entries, decides the decoding.
+/// verbatim until the whole document closes: the document's own
+/// `EncodingType` element decides the decoding, and RustFS writes it after
+/// its V2 entries where AWS writes it before them.
 #[derive(Debug, Default)]
 struct RawEntry {
     key: String,
@@ -204,11 +205,12 @@ fn is_entry_container(name: &str) -> bool {
 /// `Internal` children — the entry-level names only as direct children of
 /// the entry, so the same-named element under `UserMetadata` folds into
 /// the user metadata instead of posing as an entry member. The document's
-/// keys are decoded when the document's own `EncodingType` element marks
-/// them URL-encoded — the request's option does not decide this, a backend
-/// may ignore it — so the overlay keys match the typed result's decoded
-/// keys; `UserTags` is always the backend's URL-encoded tag string and is
-/// decoded either way.
+/// keys are decoded once the whole document closes, from the document's
+/// own `EncodingType` element — the request's option does not decide this,
+/// a backend may ignore it, and backends write the element before (AWS)
+/// or after (RustFS) its entries — so the overlay keys match the typed
+/// result's decoded keys; `UserTags` is always the backend's URL-encoded
+/// tag string and is decoded either way.
 pub(crate) fn parse_listing_metadata(xml: &str) -> Result<ListingMetadataOverlay, String> {
     use quick_xml::Reader;
     use quick_xml::events::Event;
@@ -226,6 +228,11 @@ pub(crate) fn parse_listing_metadata(xml: &str) -> Result<ListingMetadataOverlay
     let mut stack: Vec<(String, String, bool)> = Vec::new();
     let mut entry: Option<RawEntry> = None;
     let mut overlay = ListingMetadataOverlay::default();
+    // Closed entries, held until the document closes: the decoding depends
+    // on the document's own `EncodingType` element, which RustFS writes
+    // after its V2 entries and AWS before them, so no entry can decide
+    // before the document says how it named its keys.
+    let mut closed_entries: Vec<RawEntry> = Vec::new();
     // The document's own answer to `encoding-type`: `url` in any spelling
     // makes its keys and prefixes percent-escapes.
     let mut url_encoded_keys = false;
@@ -270,7 +277,7 @@ pub(crate) fn parse_listing_metadata(xml: &str) -> Result<ListingMetadataOverlay
                 current.pending_metadata_key = Some(text);
             }
             // The object's own key is kept verbatim here and decoded when
-            // the entry closes, from the document's `EncodingType`.
+            // the document closes, from the document's `EncodingType`.
             "Key" if is_entry_container(parent) => current.key = text,
             "Value" if parent == "MetadataEntry" => {
                 if let Some(key) = current.pending_metadata_key.take() {
@@ -374,7 +381,7 @@ pub(crate) fn parse_listing_metadata(xml: &str) -> Result<ListingMetadataOverlay
                 if is_entry_container(&name)
                     && let Some(finished) = entry.take()
                 {
-                    finish_entry(finished, &mut overlay, url_encoded_keys);
+                    closed_entries.push(finished);
                 }
             }
             Ok(Event::End(_)) => {
@@ -390,7 +397,12 @@ pub(crate) fn parse_listing_metadata(xml: &str) -> Result<ListingMetadataOverlay
                     .nth(1)
                     .map(|(name, _, _)| name.as_str())
                     .unwrap_or("");
-                if name == "EncodingType" {
+                // Only the listing's own `EncodingType` element decides the
+                // decoding — the one the document root carries — so a
+                // user-metadata key of the same name cannot toggle it.
+                if name == "EncodingType"
+                    && matches!(parent, "ListBucketResult" | "ListVersionsResult")
+                {
                     url_encoded_keys = text.trim().eq_ignore_ascii_case("url");
                 }
                 if let Some(current) = entry.as_mut() {
@@ -399,10 +411,18 @@ pub(crate) fn parse_listing_metadata(xml: &str) -> Result<ListingMetadataOverlay
                 if is_entry_container(&name)
                     && let Some(finished) = entry.take()
                 {
-                    finish_entry(finished, &mut overlay, url_encoded_keys);
+                    closed_entries.push(finished);
                 }
             }
-            Ok(Event::Eof) => break,
+            Ok(Event::Eof) => {
+                // The document has said how it named its keys: decode the
+                // buffered entries once, whatever order the backend wrote
+                // `EncodingType` in.
+                for entry in closed_entries {
+                    finish_entry(entry, &mut overlay, url_encoded_keys);
+                }
+                break;
+            }
             Ok(_) => {}
             Err(error) => return Err(format!("malformed listing document: {error}")),
         }
@@ -419,9 +439,12 @@ fn name_of(element: &quick_xml::events::BytesStart<'_>) -> String {
 mod tests {
     use super::*;
 
+    // The V2 document places `EncodingType` after the entries, like RustFS
+    // serializes it; the versions document places it before them, like
+    // RustFS serializes that one. Both orders must decode the same way.
     const V2_DOCUMENT: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
-<Name>demo-bucket</Name><Prefix>logs/</Prefix><KeyCount>3</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated><EncodingType>url</EncodingType>
+<Name>demo-bucket</Name><Prefix>logs/</Prefix><KeyCount>3</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>
 <Contents><Key>logs/obj-a.txt</Key><LastModified>2025-01-03T00:00:00Z</LastModified><ETag>&quot;a1&quot;</ETag><Size>11</Size>
 <UserMetadata><project>alpha</project><env>prod</env></UserMetadata>
 <UserTags>env%3Dprod%26project%3Dalpha</UserTags>
@@ -431,6 +454,7 @@ mod tests {
 <Contents><Key>logs/weird%20key.txt</Key><LastModified>2025-01-05T00:00:00Z</LastModified><ETag>&quot;c3&quot;</ETag><Size>7</Size>
 <UserMetadata><MetadataEntry><Key>bad name</Key><Value><String>value one</String></Value></MetadataEntry></UserMetadata>
 </Contents>
+<EncodingType>url</EncodingType>
 </ListBucketResult>"#;
 
     const VERSIONS_DOCUMENT: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -594,6 +618,24 @@ mod tests {
             .for_key("logs/a b+c.txt")
             .expect("metadata reported");
         assert_eq!(meta.user_metadata.get("k").map(String::as_str), Some("v"));
+    }
+
+    #[test]
+    fn a_user_metadata_key_named_encoding_type_cannot_toggle_decoding() {
+        let document = r#"<ListBucketResult><Name>b</Name><IsTruncated>false</IsTruncated>
+<Contents><Key>logs/pose%20d.txt</Key>
+<UserMetadata><EncodingType>url</EncodingType></UserMetadata>
+</Contents></ListBucketResult>"#;
+        let overlay = parse_listing_metadata(document).expect("document parses");
+        // The element the entry carries is user metadata, not the
+        // document's encoding answer: the key stays verbatim.
+        let meta = overlay
+            .for_key("logs/pose%20d.txt")
+            .expect("metadata reported");
+        assert_eq!(
+            meta.user_metadata.get("EncodingType").map(String::as_str),
+            Some("url")
+        );
     }
 
     #[test]
