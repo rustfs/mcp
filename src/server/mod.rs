@@ -25045,13 +25045,20 @@ impl RustfsMcpServer {
                 );
             }
         };
-        // The sync answer carries {action, table, bridge}: the load response
-        // names the metadata location, and the bridge state names the
-        // external version token. There is no top-level member for either.
+        // The sync answer carries {action, table, bridge}: `bridge` is the
+        // response envelope, and the bridge state lives under its own
+        // `bridge` member - so the external version token is two levels in.
+        // The load response names the new metadata location.
+        let action = value
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("?")
+            .to_string();
         let fields = vec![
             ("Warehouse", req.warehouse.clone()),
             ("Namespace", req.namespace.clone()),
             ("Table", req.table.clone()),
+            ("Action", action.clone()),
             (
                 "Metadata Location",
                 value
@@ -25061,23 +25068,30 @@ impl RustfsMcpServer {
                     .or_else(|| {
                         value
                             .get("bridge")
-                            .and_then(|bridge| bridge.get("metadata-location"))
+                            .and_then(|bridge| bridge.get("bridge"))
+                            .and_then(|state| state.get("metadata-location"))
                             .and_then(|v| v.as_str())
                     })
                     .unwrap_or(&req.metadata_location)
                     .to_string(),
             ),
             (
-                "Version Token",
+                "External Version Token",
                 value
                     .get("bridge")
-                    .and_then(|bridge| bridge.get("external-version-token"))
+                    .and_then(|bridge| bridge.get("bridge"))
+                    .and_then(|state| state.get("external-version-token"))
                     .and_then(|v| v.as_str())
                     .map(str::to_string)
                     .unwrap_or_else(|| "?".to_string()),
             ),
         ];
-        Self::admin_json_answer("Iceberg external catalog sync committed!", fields, &value)
+        let title = if action == "registered" {
+            "Iceberg external catalog registered!"
+        } else {
+            "Iceberg external catalog sync committed!"
+        };
+        Self::admin_json_answer(title, fields, &value)
     }
 
     #[tool(
@@ -40315,6 +40329,8 @@ mod tests {
 
         let idempotency_key = "0f8e5d3a-9c1b-4e2f-8a7d-6b5c4d3e2f10";
         let external_uuid = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d";
+        let syncs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let syncs = std::sync::Arc::clone(&syncs);
         let endpoint = FakeS3::start(move |request| {
             let path = request.target.split('?').next().unwrap_or("");
             match (request.method.as_str(), path) {
@@ -40331,9 +40347,20 @@ mod tests {
                 (
                     "POST",
                     "/iceberg/v1/wh-a/namespaces/analytics/tables/events/catalog/external/sync",
-                ) => Answer::ok(
-                    r#"{"metadata-location":"s3://wh-a/metadata/v9.json","version-token":"token-sync","generation":9,"commit-id":"c-sync"}"#,
-                ),
+                ) => {
+                    // The sync response nests the bridge envelope under
+                    // `bridge`, and the bridge state under the envelope's own
+                    // `bridge` member; the token lives two levels in. The two
+                    // calls answer the two action spellings.
+                    let call = syncs.load(std::sync::atomic::Ordering::SeqCst);
+                    syncs.store(call + 1, std::sync::atomic::Ordering::SeqCst);
+                    let action = if call == 0 { "committed" } else { "registered" };
+                    // The response's location differs from the request's, so
+                    // the summary proves it read the answer, not the input.
+                    Answer::ok(format!(
+                        r#"{{"action":"{action}","table":{{"table-bucket":"wh-a","namespace":"analytics","table":"events","metadata-location":"s3://wh-a/metadata/v10.json","version-token":"token-cas-10"}},"bridge":{{"table_bucket":"wh-a","namespace":"analytics","table":"events","status":"bridge-configured","supported-import":"supported","capabilities":[],"unsupported-bridges":[],"bridge":{{"catalog":"glue","external-catalog-id":"ext-table-1","external-namespace":"ext.analytics","external-table":"events","external-table-uuid":null,"metadata-location":"s3://wh-a/metadata/v10.json","external-version-token":"token-sync","policy-mode":"rustfs-authoritative","credential-mode":"rustfs-table-credentials","sync-mode":"manual","rollback-strategy":"retain-current-pointer","last-sync-status":null,"last-synced-metadata-location":null,"properties":{{}}}}}}}}"#
+                    ))
+                }
                 _ => Answer::with_headers(404, "unexpected route", []),
             }
         });
@@ -40423,8 +40450,15 @@ mod tests {
             synced.contains("Iceberg external catalog sync committed!"),
             "{synced}"
         );
+        assert!(synced.contains("**Action:** committed"), "{synced}");
+        // The summary reads the answer's location (v10), not the request's
+        // (v9): the fallback to the input would mask a wrong shape.
         assert!(
-            synced.contains("**Metadata Location:** s3://wh-a/metadata/v9.json"),
+            synced.contains("**Metadata Location:** s3://wh-a/metadata/v10.json"),
+            "{synced}"
+        );
+        assert!(
+            synced.contains("**External Version Token:** token-sync"),
             "{synced}"
         );
 
@@ -40453,7 +40487,11 @@ mod tests {
             ))
             .await;
         assert!(
-            registered.contains("Iceberg external catalog sync committed!"),
+            registered.contains("Iceberg external catalog registered!"),
+            "{registered}"
+        );
+        assert!(
+            registered.contains("**Action:** registered"),
             "{registered}"
         );
 
