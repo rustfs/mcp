@@ -73,6 +73,9 @@ pub(crate) const MAX_BUCKET_META_EXPORT_ARCHIVE_BODY: u64 = 512 * 1024 * 1024;
 pub(crate) const MAX_OBJECT_ZIP_ARCHIVE_BODY: u64 = 1024 * 1024 * 1024;
 /// The inspect-data route refuses to stream more object bytes than this.
 pub(crate) const MAX_INSPECT_DATA_BODY: u64 = 64 * 1024 * 1024;
+/// Upper bound for an Iceberg catalog backup artifact, sent or received:
+/// the server accepts at most 64 MiB on the export and import routes.
+pub(crate) const MAX_CATALOG_BACKUP_BODY: u64 = 64 * 1024 * 1024;
 /// Bound the reservation made from a response length before reading any bytes.
 const MAX_INITIAL_BODY_CAPACITY: usize = 64 * 1024;
 /// The internal ceiling of one streamed NDJSON collection (realtime metrics
@@ -645,6 +648,14 @@ impl AdminClient {
     /// Upload archive bytes and parse the JSON import response.
     pub(crate) async fn put_archive(&self, path: &str, archive: Vec<u8>) -> Result<Value> {
         self.request_with_content_type("PUT", path, "application/zip", archive)
+            .await
+    }
+
+    /// POST raw artifact bytes to an admin path and parse the JSON answer:
+    /// the Iceberg catalog-backup import route reads the artifact as the
+    /// request body, byte for byte, not as a JSON request value.
+    pub(crate) async fn post_archive(&self, path: &str, archive: Vec<u8>) -> Result<Value> {
+        self.request_with_content_type("POST", path, "application/octet-stream", archive)
             .await
     }
 

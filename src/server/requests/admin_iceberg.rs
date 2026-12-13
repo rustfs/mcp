@@ -475,3 +475,104 @@ pub struct AdminIcebergPutTableMaintenanceConfigRequest {
     )]
     pub config: std::collections::BTreeMap<String, serde_json::Value>,
 }
+
+/// Request payload for reading a warehouse's table-catalog directory status.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIcebergTableDirectoryStatusRequest {
+    #[schemars(description = "Name of the S3 bucket acting as the Iceberg warehouse")]
+    pub warehouse: String,
+}
+
+/// Request payload for creating a warehouse-level Iceberg catalog backup.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIcebergCreateCatalogBackupRequest {
+    #[schemars(description = "Name of the S3 bucket acting as the Iceberg warehouse")]
+    pub warehouse: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional ETag of the source snapshot the backup must still carry; the server refuses the backup when the snapshot changed"
+    )]
+    pub expected_snapshot_etag: Option<String>,
+}
+
+/// Request payload for exporting an Iceberg catalog backup artifact to a local file.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIcebergExportCatalogBackupRequest {
+    #[schemars(description = "Name of the S3 bucket acting as the Iceberg warehouse")]
+    pub warehouse: String,
+    #[schemars(
+        description = "Backup ID from admin_iceberg_create_catalog_backup whose artifact to export"
+    )]
+    pub backup_id: String,
+    #[schemars(
+        description = "Local path where the backup artifact (JSON, at most 64 MiB) is written atomically (replaces an existing file)"
+    )]
+    pub file_path: String,
+}
+
+/// Request payload for importing a local Iceberg catalog backup artifact into a warehouse.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIcebergImportCatalogBackupRequest {
+    #[schemars(description = "Name of the S3 bucket acting as the Iceberg warehouse")]
+    pub warehouse: String,
+    #[schemars(
+        description = "Local path of the backup artifact (JSON, at most 64 MiB) previously saved by admin_iceberg_export_catalog_backup"
+    )]
+    pub file_path: String,
+}
+
+/// Request payload for staging one object of an Iceberg catalog backup from a local file.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIcebergPrepareCatalogBackupObjectRequest {
+    #[schemars(description = "Name of the S3 bucket acting as the Iceberg warehouse")]
+    pub warehouse: String,
+    #[schemars(
+        description = "Backup ID from admin_iceberg_create_catalog_backup the object belongs to"
+    )]
+    pub backup_id: String,
+    #[schemars(
+        description = "Object path inside the backup, exactly as the artifact names it (e.g. a metadata JSON path)"
+    )]
+    pub object: String,
+    #[schemars(
+        description = "Local path of the object's content (at most 16 MiB); the file bytes are Base64-encoded into the request"
+    )]
+    pub file_path: String,
+}
+
+/// Request payload for restoring a warehouse's live catalog from an Iceberg catalog backup.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIcebergRestoreCatalogBackupRequest {
+    #[schemars(description = "Name of the S3 bucket acting as the Iceberg warehouse")]
+    pub warehouse: String,
+    #[schemars(
+        description = "Backup ID from admin_iceberg_create_catalog_backup or admin_iceberg_import_catalog_backup to restore"
+    )]
+    pub backup_id: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional caller-chosen id (at most 128 characters) that makes restore retries idempotent: repeating the restore with the same restore_id answers ALREADY_RESTORED instead of overwriting again"
+    )]
+    pub restore_id: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional ETag the live catalog snapshot must still carry; the server refuses the restore when the catalog changed underneath"
+    )]
+    pub expected_snapshot_etag: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Set true to replace a live catalog that differs from the backup (default: false). Destructive: the restore overwrites the warehouse's live catalog entries"
+    )]
+    pub allow_replace: Option<bool>,
+    #[schemars(
+        description = "Confirmation: repeat the warehouse name exactly. Refused locally when it does not match 'warehouse'"
+    )]
+    pub confirm_table_bucket: String,
+}
+
+/// Request payload for backfilling a warehouse's table-catalog index.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminIcebergBackfillWarehouseIndexRequest {
+    #[schemars(description = "Name of the S3 bucket acting as the Iceberg warehouse")]
+    pub warehouse: String,
+}
