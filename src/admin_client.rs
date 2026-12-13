@@ -219,13 +219,12 @@ impl AdminClient {
 
     /// Sign and send one request, leaving its response body unread.
     /// The caller uses the same deadline when consuming the body.
-    /// `signing_service` is the SigV4 credential-scope service name the
-    /// signature names: the admin routes expect `s3`, while the S3 Tables
-    /// protocol on the same listener dispatches on the `s3tables` scope.
+    /// Every admin route is signed with the `s3` credential-scope service
+    /// name: RustFS's gateway dispatches its routes on the path, not on the
+    /// signing scope.
     #[allow(clippy::too_many_arguments)]
     async fn send_signed_response(
         &self,
-        signing_service: &'static str,
         method: &str,
         path_and_query: &str,
         content_type: &str,
@@ -273,7 +272,7 @@ impl AdminClient {
         let params = v4::SigningParams::builder()
             .identity(&self.identity)
             .region(&self.region)
-            .name(signing_service)
+            .name("s3")
             .time(SystemTime::now())
             .settings(settings)
             .build()
@@ -312,7 +311,6 @@ impl AdminClient {
 
     async fn send_signed(
         &self,
-        signing_service: &'static str,
         method: &str,
         path_and_query: &str,
         content_type: &str,
@@ -322,7 +320,6 @@ impl AdminClient {
         let deadline = Instant::now() + REQUEST_TIMEOUT;
         let (parts, body) = self
             .send_signed_response(
-                signing_service,
                 method,
                 path_and_query,
                 content_type,
@@ -408,29 +405,6 @@ impl AdminClient {
         self.request("GET", path_and_query, Vec::new()).await
     }
 
-    /// GET a path outside the `rustfs/admin` routes and parse the JSON
-    /// answer, signed as another SigV4 service name. The S3 Tables protocol
-    /// rides the same listener as S3 and dispatches on the signing scope:
-    /// a request signed as `s3` would be routed by the ordinary S3 stack,
-    /// so `/buckets` has to go out with the `s3tables` credential scope.
-    pub(crate) async fn get_json_signed_as(
-        &self,
-        signing_service: &'static str,
-        path_and_query: &str,
-    ) -> Result<Value> {
-        let (parts, body) = self
-            .send_signed(
-                signing_service,
-                "GET",
-                path_and_query,
-                "application/json",
-                &[],
-                Vec::new(),
-            )
-            .await?;
-        Self::parse_json_answer(&parts, &body)
-    }
-
     /// Open a signed archive export response and validate status, media type,
     /// and declared content length before the caller stages a local file.
     pub(crate) async fn open_archive_stream(
@@ -450,7 +424,6 @@ impl AdminClient {
         let deadline = Instant::now() + REQUEST_TIMEOUT;
         let (parts, body) = self
             .send_signed_response(
-                "s3",
                 method,
                 path_and_query,
                 "application/json",
@@ -591,7 +564,6 @@ impl AdminClient {
     pub async fn get_text(&self, path_and_query: &str) -> Result<String> {
         let (_, body) = self
             .send_signed(
-                "s3",
                 "GET",
                 path_and_query,
                 "text/plain; charset=utf-8",
@@ -658,14 +630,7 @@ impl AdminClient {
         payload: Vec<u8>,
     ) -> Result<Value> {
         let (parts, body) = self
-            .send_signed(
-                "s3",
-                method,
-                path_and_query,
-                content_type,
-                extra_headers,
-                payload,
-            )
+            .send_signed(method, path_and_query, content_type, extra_headers, payload)
             .await?;
         Self::parse_json_answer(&parts, &body)
     }
@@ -860,43 +825,6 @@ mod tests {
             endpoint.requests()[1].target,
             "/rustfs/admin/v3/quota/a%2Fb?prefix=a%20b"
         );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_get_json_signed_as_names_the_service_scope() {
-        let endpoint = FakeS3::start(|request| match request.target.as_str() {
-            "/buckets?prefix=wh" => Answer::ok(r#"{"tableBuckets":[]}"#),
-            _ => Answer::with_headers(404, "unexpected route", []),
-        });
-        let client = client(endpoint.endpoint(), None);
-
-        let value = client
-            .get_json_signed_as("s3tables", "/buckets?prefix=wh")
-            .await
-            .expect("the S3 Tables answer parses");
-        assert_eq!(value["tableBuckets"], serde_json::json!([]));
-
-        let request = &endpoint.requests()[0];
-        assert_eq!(request.method, "GET");
-        assert_eq!(request.target, "/buckets?prefix=wh");
-        let authorization = request
-            .header("authorization")
-            .expect("the request is signed");
-        // The credential scope names the s3tables service, not s3.
-        assert!(
-            authorization.contains("/us-east-1/s3tables/aws4_request"),
-            "{authorization}"
-        );
-
-        // The shared path validation still refuses traversal before a
-        // request is signed or sent.
-        let error = client
-            .get_json_signed_as("s3tables", "/buckets/..")
-            .await
-            .expect_err("traversal paths are refused")
-            .to_string();
-        assert!(error.contains("dot segments"), "{error}");
-        assert_eq!(endpoint.requests().len(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]

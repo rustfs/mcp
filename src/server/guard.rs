@@ -1862,14 +1862,13 @@ mod tests {
 
     #[test]
     fn test_bucket_argument_fields_cover_every_tool_schema() {
-        const NON_BUCKET_NAME_FIELDS: [&str; 7] = [
+        const NON_BUCKET_NAME_FIELDS: [&str; 6] = [
             "acknowledge_bucket_incarnation_mismatch",
             "bucket_key_enabled",
             "bucket_region",
             "expected_bucket_incarnation_id",
             "max_buckets",
             "restrict_public_buckets",
-            "table_bucket_type",
         ];
 
         let router = RustfsMcpServer::tool_router();

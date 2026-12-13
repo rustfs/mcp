@@ -2657,7 +2657,7 @@ Transition job status, transaction reconciliation status, and recovery record an
 
 All 28 tools in this chapter (27 `admin_iceberg_*` tools plus `admin_list_table_buckets`) require `--enable-admin`. With `--allowed-buckets` configured, the warehouse must be allowed when supplied, and `admin_list_table_buckets` is unavailable because its listing is site-wide. The same check applies to `s3://`, `s3a://`, and `s3n://` locations in table and view creation (including properties), table registration, and table commits (including nested `updates` and the legacy `new_metadata_location`).
 
-- **Catalog Config & Warehouses (5):** `admin_iceberg_get_config` (read-only), `admin_iceberg_get_warehouse` (read-only), `admin_list_table_buckets` (read-only; native S3 Tables protocol), `admin_iceberg_create_warehouse`, `admin_iceberg_delete_warehouse`.
+- **Catalog Config & Warehouses (5):** `admin_iceberg_get_config` (read-only), `admin_iceberg_get_warehouse` (read-only), `admin_list_table_buckets` (read-only; probes the served per-warehouse read), `admin_iceberg_create_warehouse`, `admin_iceberg_delete_warehouse`.
 - **Namespaces (5):** `admin_iceberg_list_namespaces` (read-only), `admin_iceberg_create_namespace`, `admin_iceberg_get_namespace` (read-only), `admin_iceberg_update_namespace_properties`, `admin_iceberg_delete_namespace`.
 - **Tables & Views (11):** `admin_iceberg_list_tables` (read-only), `admin_iceberg_create_table`, `admin_iceberg_get_table` (read-only), `admin_iceberg_commit_table`, `admin_iceberg_delete_table`, `admin_iceberg_rename_table`, `admin_iceberg_register_table`, `admin_iceberg_list_views` (read-only), `admin_iceberg_create_view`, `admin_iceberg_get_view` (read-only), `admin_iceberg_delete_view`.
 - **Refs, Metadata & Maintenance/Diagnostics (7):** `admin_iceberg_list_table_refs` (read-only), `admin_iceberg_put_table_ref`, `admin_iceberg_delete_table_ref`, `admin_iceberg_get_table_metadata_location` (read-only), `admin_iceberg_get_table_maintenance_config` (read-only), `admin_iceberg_put_table_maintenance_config`, `admin_iceberg_get_table_diagnostics` (read-only).
@@ -3776,16 +3776,14 @@ Inspect an Iceberg warehouse (table bucket), including whether table-bucket mode
 
 #### `admin_list_table_buckets`
 
-List the table buckets of this deployment through the native S3 Tables protocol (`GET /buckets`), signed as the `s3tables` SigV4 service — distinct from the Iceberg REST catalog tools in this chapter, which sign as `s3`. Each entry carries the bucket name, ARN, owner account, and creation time. Read-only: the tool never changes stored state.
+List the table buckets of this deployment. RustFS serves no deployment-wide table-bucket listing: the tool enumerates the S3 buckets (`ListBuckets`) and probes each through the served admin table-catalog read (`GET /iceberg/v1/buckets/{warehouse}`, the same route `admin_iceberg_get_warehouse` uses). A bucket is listed when its table-bucket metadata is enabled (`enabled: true`); every probed bucket answers the shape, so plain buckets are classified locally. Each entry carries the warehouse name, location, catalog URIs, and properties. Read-only: the tool never changes stored state.
 
 **Parameters**
 
-- `prefix` (optional, string or null) — Only table buckets whose name starts with this prefix
-- `max_buckets` (optional, integer or null) — Page size, 1-1000 (the server defaults to 100)
-- `continuation_token` (optional, string or null) — Opaque continuation token from a previous page; pass it back verbatim
-- `table_bucket_type` (optional, string or null) — Filter: "customer" (user-created) or "aws" (system); omit for all
+- `prefix` (optional, string or null) — Only buckets whose name starts with this prefix (applied to the S3 listing)
+- `max_buckets` (optional, integer or null) — At most this many table buckets in the answer, 1-1000; the answer says when the cap stopped the search early
 
-Pagination follows the server's continuation token: while an answer carries one, pass it back as `continuation_token` to fetch the next page; the last page answers without one. Unavailable with `--allowed-buckets` (the listing is site-wide). A 404 from the backend can mean it does not serve the S3 Tables protocol, or the caller lacks permission for it; the tool's error says so.
+Unavailable with `--allowed-buckets` (the listing is site-wide). The probe cost is one admin read per bucket, so deployments with many buckets answer slower than a single call. A probe that fails for any reason other than a bucket removed in between fails the listing rather than answering a partial list.
 
 #### `admin_iceberg_create_warehouse`
 
