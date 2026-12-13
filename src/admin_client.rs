@@ -155,6 +155,21 @@ pub struct AdminClient {
 impl AdminClient {
     /// Build the client from validated configuration.
     pub fn new(config: &Config) -> Result<Self> {
+        Self::build(config, true)
+    }
+
+    /// A second client for raw S3 data-plane document reads, used by the
+    /// metadata listings. It is [`Self::new`] without the admin-only
+    /// transport restriction: a listing-document read is an ordinary S3
+    /// read, so plain HTTP to any endpoint the S3 tools accept is fine.
+    /// Like `new`, it needs a configured endpoint — the metadata-listing
+    /// extension is a RustFS/MinIO feature, and on a default AWS endpoint
+    /// the listing tools degrade to the typed result instead.
+    pub(crate) fn new_s3_document_client(config: &Config) -> Result<Self> {
+        Self::build(config, false)
+    }
+
+    fn build(config: &Config, require_admin_transport: bool) -> Result<Self> {
         info!("Initializing the admin API client");
 
         let endpoint = config.endpoint_url.as_deref().context(
@@ -179,10 +194,12 @@ impl AdminClient {
             );
         }
 
-        anyhow::ensure!(
-            crate::s3_client::https_or_loopback_uri_allowed(&uri),
-            "The admin API requires HTTPS or a loopback IP for local HTTP"
-        );
+        if require_admin_transport {
+            anyhow::ensure!(
+                crate::s3_client::https_or_loopback_uri_allowed(&uri),
+                "The admin API requires HTTPS or a loopback IP for local HTTP"
+            );
+        }
 
         let builder = Connector::builder().connector_settings(
             HttpConnectorSettings::builder()
@@ -399,6 +416,30 @@ impl AdminClient {
     /// GET an admin path and parse the JSON answer.
     pub async fn get_json(&self, path_and_query: &str) -> Result<Value> {
         self.request("GET", path_and_query, Vec::new()).await
+    }
+
+    /// GET one S3 data-plane path and return the raw answer body, checked
+    /// for status but not parsed. The metadata listings read the backend's
+    /// listing document through this: the document is a standard S3 GET
+    /// (signed with the `s3` service like every data-plane request), and
+    /// only its bucket-path hygiene is checked here — no admin prefix.
+    pub(crate) async fn get_raw_document(&self, path_and_query: &str) -> Result<Vec<u8>> {
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        let (parts, body) = self
+            .send_signed_response(
+                "GET",
+                path_and_query,
+                "application/xml",
+                &[],
+                Vec::new(),
+                deadline,
+            )
+            .await?;
+        if !parts.status.is_success() {
+            let body = Self::read_body(body, deadline).await?;
+            return Err(Self::status_error(&parts, &body));
+        }
+        Self::read_body(body, deadline).await
     }
 
     /// Open a signed archive export response and validate status, media type,

@@ -58,6 +58,10 @@ pub struct RustfsMcpServer {
     s3_client: S3Client,
     _config: Config,
     admin_client: Option<crate::admin_client::AdminClient>,
+    /// Raw S3 data-plane document reads for the metadata-listing
+    /// extension. Present whenever an endpoint is configured — admin
+    /// enabled or not; the listing tools degrade gracefully without it.
+    metadata_client: Option<crate::admin_client::AdminClient>,
     tool_router: ToolRouter<Self>,
     guard: guard::ToolGuard,
 }
@@ -72,6 +76,31 @@ fn append_upload_checksums(receipt: &mut String, result: &UploadResult) {
     }
     if let Some(ref kind) = result.checksum_type {
         let _ = writeln!(receipt, "• Type: {kind}");
+    }
+}
+
+/// The metadata-listing extension elements of one entry, as answer lines
+/// under the entry the server is already rendering.
+fn append_listed_metadata_lines(
+    result_text: &mut String,
+    meta: &crate::s3_client::metadata_listing::ListedEntryMetadata,
+) {
+    if !meta.user_metadata.is_empty() {
+        let pairs = meta
+            .user_metadata
+            .iter()
+            .map(|(key, value)| format!("{key}: {value}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        result_text.push_str(&format!("   - Metadata: {pairs}\n"));
+    }
+    if let Some(tags) = &meta.user_tags {
+        result_text.push_str(&format!("   - Tags: {tags}\n"));
+    }
+    if let Some((data, parity)) = &meta.internal {
+        result_text.push_str(&format!(
+            "   - Erasure Layout: {data} data + {parity} parity\n"
+        ));
     }
 }
 
@@ -207,10 +236,18 @@ impl RustfsMcpServer {
             denied_tools,
         );
 
+        // Raw S3 data-plane reads for the metadata-listing extension. It
+        // only works against a configured endpoint (RustFS/MinIO serve the
+        // extension; AWS does not), so a client without one stays `None`
+        // and the listing tools degrade to the typed result.
+        let metadata_client =
+            crate::admin_client::AdminClient::new_s3_document_client(&config).ok();
+
         Ok(Self {
             s3_client,
             _config: config,
             admin_client,
+            metadata_client,
             tool_router: Self::tool_router(),
             guard,
         })
@@ -2087,6 +2124,21 @@ impl RustfsMcpServer {
             fetch_owner: req.fetch_owner,
         };
 
+        // The metadata-listing extension rides the same page: the raw query
+        // mirrors the SDK request's members, so both name the same page.
+        let url_encoded_keys = options.encoding_type.as_deref() == Some("url");
+        let overlay = if req.include_metadata == Some(true) && max_keys != Some(0) {
+            let path_and_query = format!(
+                "/{}?{}",
+                urlencoding::encode(&req.bucket_name),
+                crate::s3_client::metadata_listing::v2_query(&options)
+            );
+            self.listing_metadata_overlay(&path_and_query, url_encoded_keys)
+                .await
+        } else {
+            Default::default()
+        };
+
         match self
             .s3_client
             .list_objects_v2_with_checksums(&req.bucket_name, options)
@@ -2167,6 +2219,9 @@ impl RustfsMcpServer {
                         if let Some(ref owner) = obj.owner {
                             result_text.push_str(&format!("   - Owner: {owner}\n"));
                         }
+                        if let Some(meta) = overlay.for_key(&obj.key) {
+                            append_listed_metadata_lines(&mut result_text, meta);
+                        }
 
                         result_text.push('\n');
                     }
@@ -2199,6 +2254,12 @@ impl RustfsMcpServer {
                             .push_str("The backend did not return a next continuation token.\n");
                     }
                     result_text.push('\n');
+                }
+
+                if let Some(note) = &overlay.note {
+                    result_text.push_str(&format!(
+                        "ℹ️ **Metadata extension unavailable:** {note}\n\n"
+                    ));
                 }
 
                 result_text.push_str("---\n");
@@ -2545,6 +2606,19 @@ impl RustfsMcpServer {
             encoding_type: req.encoding_type.clone(),
         };
 
+        let url_encoded_keys = options.encoding_type.as_deref() == Some("url");
+        let overlay = if req.include_metadata == Some(true) && max_keys != Some(0) {
+            let path_and_query = format!(
+                "/{}?{}",
+                urlencoding::encode(&req.bucket_name),
+                crate::s3_client::metadata_listing::versions_query(&options)
+            );
+            self.listing_metadata_overlay(&path_and_query, url_encoded_keys)
+                .await
+        } else {
+            Default::default()
+        };
+
         match self
             .s3_client
             .list_object_versions_with_checksums(&req.bucket_name, options)
@@ -2621,6 +2695,10 @@ impl RustfsMcpServer {
                     if let Some(ref storage_class) = entry.storage_class {
                         result_text.push_str(&format!("   - Storage Class: {storage_class}\n"));
                     }
+                    if let Some(meta) = overlay.for_version(&entry.key, entry.version_id.as_deref())
+                    {
+                        append_listed_metadata_lines(&mut result_text, meta);
+                    }
                     checksum.append_to(&mut result_text);
                     result_text.push('\n');
                 }
@@ -2655,6 +2733,12 @@ impl RustfsMcpServer {
                             result_text.push_str("The backend did not return a next key marker.\n")
                         }
                     }
+                }
+
+                if let Some(note) = &overlay.note {
+                    result_text.push_str(&format!(
+                        "ℹ️ **Metadata extension unavailable:** {note}\n\n"
+                    ));
                 }
 
                 info!(
@@ -7411,6 +7495,41 @@ impl RustfsMcpServer {
              admin_get_config_kv to see the rest.",
         );
         result_text
+    }
+
+    /// The metadata-listing overlay of one page: a signed raw GET of the
+    /// backend's listing document through the data-plane document client,
+    /// parsed for the extension elements the typed SDK drops. A failed
+    /// fetch degrades to a note instead of failing the listing.
+    async fn listing_metadata_overlay(
+        &self,
+        path_and_query: &str,
+        url_encoded_keys: bool,
+    ) -> crate::s3_client::metadata_listing::ListingMetadataOverlay {
+        use crate::s3_client::metadata_listing::ListingMetadataOverlay;
+
+        let Some(client) = self.metadata_client.as_ref() else {
+            return ListingMetadataOverlay::unavailable(
+                "no --endpoint-url is configured; the extension is a RustFS/MinIO feature",
+            );
+        };
+        match client.get_raw_document(path_and_query).await {
+            Ok(document) => {
+                let document = String::from_utf8_lossy(&document);
+                match crate::s3_client::metadata_listing::parse_listing_metadata(
+                    &document,
+                    url_encoded_keys,
+                ) {
+                    Ok(overlay) => overlay,
+                    Err(error) => ListingMetadataOverlay::unavailable(format!(
+                        "the backend's listing document could not be parsed ({error})"
+                    )),
+                }
+            }
+            Err(error) => ListingMetadataOverlay::unavailable(format!(
+                "the backend did not serve the metadata listing ({error:#})"
+            )),
+        }
     }
 
     /// A number the backend reports, or what to say when it does not: the
@@ -30837,7 +30956,132 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_list_objects_metadata_extension_extends_and_degrades() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            match (request.method.as_str(), request.target.as_str()) {
+                // The raw metadata listing rides the same endpoint; the
+                // metadata=true flag is what distinguishes it from the SDK's
+                // own request for the same page.
+                ("GET", "/meta.bucket?list-type=2&metadata=true") => Answer::ok(
+                    r#"<ListBucketResult><Name>meta.bucket</Name><IsTruncated>false</IsTruncated>
+<Contents><Key>logs/a.txt</Key><Size>11</Size>
+<UserMetadata><project>alpha</project></UserMetadata>
+<UserTags>env%3Dprod</UserTags>
+<Internal><K>4</K><M>2</M></Internal>
+</Contents>
+<Contents><Key>logs/b.txt</Key><Size>5</Size></Contents>
+</ListBucketResult>"#,
+                ),
+                ("GET", "/meta.bucket?versions&metadata=true") => Answer::ok(
+                    r#"<ListVersionsResult><Name>meta.bucket</Name><IsTruncated>false</IsTruncated>
+<Version><Key>logs/a.txt</Key><VersionId>v1</VersionId><IsLatest>true</IsLatest><Size>11</Size>
+<UserMetadata><project>alpha</project></UserMetadata>
+</Version>
+</ListVersionsResult>"#,
+                ),
+                // A backend that does not serve the extension: the SDK page
+                // still works, the raw page fails with 404, and the answer
+                // degrades with a note instead of failing.
+                ("GET", "/plain.bucket?list-type=2&metadata=true") => {
+                    Answer::error(404, "NoSuchBucket", "not served")
+                }
+                // The SDK's own versions request (the raw one matched above).
+                (_, target) if target.contains("versions") => Answer::ok(
+                    r#"<ListVersionsResult><Name>b</Name><IsTruncated>false</IsTruncated>
+<Version><Key>logs/a.txt</Key><VersionId>v1</VersionId><IsLatest>true</IsLatest><Size>11</Size></Version>
+</ListVersionsResult>"#,
+                ),
+                (_, target)
+                    if target.starts_with("/meta.bucket")
+                        || target.starts_with("/plain.bucket") =>
+                {
+                    Answer::ok(
+                        r#"<ListBucketResult><Name>b</Name><IsTruncated>false</IsTruncated>
+<Contents><Key>logs/a.txt</Key><Size>11</Size></Contents>
+<Contents><Key>logs/b.txt</Key><Size>5</Size></Contents>
+</ListBucketResult>"#,
+                    )
+                }
+                other => unreachable!("unexpected request {other:?}"),
+            }
+        });
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".into()),
+            secret_access_key: Some("secret".into()),
+            endpoint_url: Some(endpoint.endpoint().into()),
+            force_path_style: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        // The V2 listing carries the extension elements of the entries that
+        // have them and stays silent about the entry that has none.
+        let out = server
+            .list_objects(Parameters(ListObjectsRequest {
+                bucket_name: "meta.bucket".into(),
+                prefix: None,
+                delimiter: None,
+                max_keys: None,
+                continuation_token: None,
+                start_after: None,
+                encoding_type: None,
+                fetch_owner: false,
+                include_metadata: Some(true),
+            }))
+            .await;
+        assert!(out.contains("Found 2 object(s)"), "{out}");
+        assert!(out.contains("- Metadata: project: alpha"), "{out}");
+        assert!(out.contains("- Tags: env=prod"), "{out}");
+        assert!(out.contains("- Erasure Layout: 4 data + 2 parity"), "{out}");
+        assert!(out.contains("logs/b.txt"), "{out}");
+        assert!(!out.contains("Metadata extension unavailable"), "{out}");
+        // Exactly one raw document request and one SDK page request: the raw
+        // document read happens first, then the typed listing.
+        assert_eq!(endpoint.requests().len(), 2);
+        assert!(endpoint.requests()[0].target.contains("metadata=true"));
+        assert!(!endpoint.requests()[1].target.contains("metadata=true"));
+
+        // The versions listing joins by key + version id.
+        let out = server
+            .list_object_versions(Parameters(ListObjectVersionsRequest {
+                bucket_name: "meta.bucket".into(),
+                prefix: None,
+                delimiter: None,
+                max_keys: None,
+                key_marker: None,
+                version_id_marker: None,
+                encoding_type: None,
+                include_metadata: Some(true),
+            }))
+            .await;
+        assert!(out.contains("version"), "{out}");
+        assert!(out.contains("- Metadata: project: alpha"), "{out}");
+
+        // A backend without the extension: the listing still answers, with
+        // a note explaining what was not fetched.
+        let out = server
+            .list_objects(Parameters(ListObjectsRequest {
+                bucket_name: "plain.bucket".into(),
+                prefix: None,
+                delimiter: None,
+                max_keys: None,
+                continuation_token: None,
+                start_after: None,
+                encoding_type: None,
+                fetch_owner: false,
+                include_metadata: Some(true),
+            }))
+            .await;
+        assert!(out.contains("Found 2 object(s)"), "{out}");
+        assert!(out.contains("Metadata extension unavailable"), "{out}");
+        assert!(out.contains("did not serve the metadata listing"), "{out}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn test_list_objects_v2_zero_limit_is_forwarded_without_hiding_backend_errors() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
@@ -35366,6 +35610,7 @@ mod tests {
                 start_after: None,
                 encoding_type: None,
                 fetch_owner: false,
+                include_metadata: None,
             }))
             .await;
         assert!(
@@ -35383,6 +35628,7 @@ mod tests {
                 start_after: None,
                 encoding_type: None,
                 fetch_owner: false,
+                include_metadata: None,
             }))
             .await;
         assert!(dir_out.contains("Found 0 object(s)"), "{dir_out}");

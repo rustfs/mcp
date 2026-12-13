@@ -15,6 +15,11 @@ All notable changes to this project will be documented in this file.
 - `admin_inspect_object`: fetches the raw stored bytes of one object through the RustFS admin inspect-data route and writes them to a local `file_path` (up to 64 MiB, an existing file is atomically replaced) for diagnosing objects the S3 path reads oddly. It needs the `InspectData` admin permission and, for SSE-KMS objects, `kms:Decrypt`; it writes the local file, so a `--read-only` server hides and refuses it.
 - `admin_get_storage_units` and `admin_set_storage_units` read and set the deployment-wide storage-unit preference (`binary` 1024-based or `decimal` 1000-based) behind `--enable-admin`; the read reports whether the caller may change it, and the write refuses anything but the two modes before a request is signed.
 - `admin_get_on_demand_migration`, `admin_on_demand_backfill_status`, and `admin_delete_on_demand_migration` complete the on-demand migration surface behind `--enable-admin`: read back the saved configuration of a bucket, report the recorded backfill checkpoint, and remove the configuration (`confirm_bucket` must repeat `bucket_name`). A 404 on the reads names both possible causes — a missing bucket, or nothing recorded yet (no configuration saved, or no backfill job started) — instead of a bare failure.
+- `list_objects` and `list_object_versions` accept `include_metadata`: MCP reads the RustFS/MinIO metadata-listing extension (`metadata=true`) and renders each entry's user metadata, tags, and erasure layout with the listing instead of one HEAD per entry. The raw document read mirrors the typed page's query, so pagination is unchanged; on AWS S3 or a backend that does not serve the extension, the listing answers from the standard API with a note. Requires `--endpoint-url`.
+
+### Changed
+
+- `ListObjectsRequest` and `ListObjectVersionsRequest` gained an optional `include_metadata` field. Rust callers using exhaustive literals should add `include_metadata: None` or construct with `..Default::default()`.
 
 ### Fixed
 

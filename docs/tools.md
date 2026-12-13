@@ -118,6 +118,8 @@ List objects in an S3 bucket with optional prefix filtering, directory-style bro
 
 When returned by the backend, entries include checksum algorithms and type. This is listing metadata, not a checksum value or byte verification.
 
+With `include_metadata`, MCP reads the RustFS/MinIO metadata-listing extension (`list-type=2&metadata=true`): each entry gains the object's user metadata, its tags, and the erasure layout (data + parity blocks), fetched with the listing instead of one `head_object` per object. The raw query mirrors this call's page, so the continuation token behaves as usual. The extension needs a configured `--endpoint-url`; on AWS S3 or a backend that does not serve it, the listing still answers from the standard API and the tool appends a note explaining that the extension was unavailable. Entries the backend reports no extension for (unset, or the caller lacks `GetObjectMetadata`-class permission) simply carry no extra lines.
+
 **Parameters:**
 
 - `bucket_name` (string): Name of the S3 bucket
@@ -128,6 +130,7 @@ When returned by the backend, entries include checksum algorithms and type. This
 - `start_after` (string, optional): Key to start listing after (ignored when a continuation token is provided)
 - `encoding_type` (string, optional): `url` requests URL encoding for keys with characters XML cannot carry. Keys and common prefixes are decoded when the response declares URL encoding. Continuation tokens remain opaque.
 - `fetch_owner` (boolean, optional): Name each object's owner in the listing (default: false)
+- `include_metadata` (boolean, optional): RustFS/MinIO extension — fetch each object's user metadata, tags, and erasure layout with the listing (see above; requires `--endpoint-url`)
 
 ### `list_objects_v1`
 
@@ -593,6 +596,8 @@ List versions and delete markers of the objects in a bucket. MCP displays each p
 
 When returned by the backend, entries include checksum algorithms and type. This is listing metadata, not a checksum value or byte verification.
 
+With `include_metadata`, MCP reads the RustFS/MinIO metadata-listing extension (`versions&metadata=true`): each version or delete marker gains the object's user metadata, its tags, and the erasure layout. The same `--endpoint-url` requirement and the degrade-with-a-note behavior of `list_objects` apply.
+
 **Parameters:**
 
 - `bucket_name` (string): Name of the S3 bucket
@@ -602,6 +607,7 @@ When returned by the backend, entries include checksum algorithms and type. This
 - `key_marker` (string, optional): Key marker from a truncated response to fetch the next page
 - `version_id_marker` (string, optional): Version ID marker from a truncated response (used together with `key_marker`)
 - `encoding_type` (string, optional): `url` requests URL encoding on the backend. MCP decodes version and delete-marker keys, common prefixes, and the next key marker only when the backend declares URL encoding. Version IDs and their markers remain unchanged. Use the same encoding option on the next page.
+- `include_metadata` (boolean, optional): RustFS/MinIO extension — fetch each entry's user metadata, tags, and erasure layout with the listing (see above; requires `--endpoint-url`)
 
 ### `delete_object_versions`
 
