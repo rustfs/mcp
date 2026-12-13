@@ -2125,18 +2125,14 @@ impl RustfsMcpServer {
         };
 
         // The metadata-listing extension rides the same page: the raw query
-        // mirrors the SDK request's members, so both name the same page.
-        let url_encoded_keys = options.encoding_type.as_deref() == Some("url");
-        let overlay = if req.include_metadata == Some(true) && max_keys != Some(0) {
-            let path_and_query = format!(
-                "/{}?{}",
-                urlencoding::encode(&req.bucket_name),
-                crate::s3_client::metadata_listing::v2_query(&options)
-            );
-            self.listing_metadata_overlay(&path_and_query, url_encoded_keys)
-                .await
+        // mirrors the SDK request's members, so both name the same page. It
+        // is built here but read after the typed listing — the typed call
+        // validates the request first, so an invalid option (an unknown
+        // `encoding_type`) never fires the extra raw GET.
+        let raw_query = if req.include_metadata == Some(true) && max_keys != Some(0) {
+            Some(crate::s3_client::metadata_listing::v2_query(&options))
         } else {
-            Default::default()
+            None
         };
 
         match self
@@ -2151,6 +2147,15 @@ impl RustfsMcpServer {
                     result.common_prefixes.len(),
                     req.bucket_name
                 );
+
+                let overlay = match raw_query {
+                    Some(query) => {
+                        let path_and_query =
+                            format!("/{}?{}", urlencoding::encode(&req.bucket_name), query);
+                        self.listing_metadata_overlay(&path_and_query).await
+                    }
+                    None => Default::default(),
+                };
 
                 if !result.is_truncated
                     && result.objects.is_empty()
@@ -2606,17 +2611,15 @@ impl RustfsMcpServer {
             encoding_type: req.encoding_type.clone(),
         };
 
-        let url_encoded_keys = options.encoding_type.as_deref() == Some("url");
-        let overlay = if req.include_metadata == Some(true) && max_keys != Some(0) {
-            let path_and_query = format!(
-                "/{}?{}",
-                urlencoding::encode(&req.bucket_name),
-                crate::s3_client::metadata_listing::versions_query(&options)
-            );
-            self.listing_metadata_overlay(&path_and_query, url_encoded_keys)
-                .await
+        // The metadata-listing extension rides the same page: the raw query
+        // mirrors the SDK request's members, so both name the same page. It
+        // is built here but read after the typed listing — the typed call
+        // validates the request first, so an invalid option (an unknown
+        // `encoding_type`) never fires the extra raw GET.
+        let raw_query = if req.include_metadata == Some(true) && max_keys != Some(0) {
+            Some(crate::s3_client::metadata_listing::versions_query(&options))
         } else {
-            Default::default()
+            None
         };
 
         match self
@@ -2631,6 +2634,15 @@ impl RustfsMcpServer {
                     result.common_prefixes.len(),
                     req.bucket_name
                 );
+
+                let overlay = match raw_query {
+                    Some(query) => {
+                        let path_and_query =
+                            format!("/{}?{}", urlencoding::encode(&req.bucket_name), query);
+                        self.listing_metadata_overlay(&path_and_query).await
+                    }
+                    None => Default::default(),
+                };
 
                 if !result.is_truncated
                     && result.entries.is_empty()
@@ -7504,7 +7516,6 @@ impl RustfsMcpServer {
     async fn listing_metadata_overlay(
         &self,
         path_and_query: &str,
-        url_encoded_keys: bool,
     ) -> crate::s3_client::metadata_listing::ListingMetadataOverlay {
         use crate::s3_client::metadata_listing::ListingMetadataOverlay;
 
@@ -7516,10 +7527,7 @@ impl RustfsMcpServer {
         match client.get_raw_document(path_and_query).await {
             Ok(document) => {
                 let document = String::from_utf8_lossy(&document);
-                match crate::s3_client::metadata_listing::parse_listing_metadata(
-                    &document,
-                    url_encoded_keys,
-                ) {
+                match crate::s3_client::metadata_listing::parse_listing_metadata(&document) {
                     Ok(overlay) => overlay,
                     Err(error) => ListingMetadataOverlay::unavailable(format!(
                         "the backend's listing document could not be parsed ({error})"
@@ -31039,11 +31047,11 @@ mod tests {
         assert!(out.contains("- Erasure Layout: 4 data + 2 parity"), "{out}");
         assert!(out.contains("logs/b.txt"), "{out}");
         assert!(!out.contains("Metadata extension unavailable"), "{out}");
-        // Exactly one raw document request and one SDK page request: the raw
-        // document read happens first, then the typed listing.
+        // Exactly one SDK page request and one raw document request: the
+        // typed listing answers first, then the raw document read follows.
         assert_eq!(endpoint.requests().len(), 2);
-        assert!(endpoint.requests()[0].target.contains("metadata=true"));
-        assert!(!endpoint.requests()[1].target.contains("metadata=true"));
+        assert!(!endpoint.requests()[0].target.contains("metadata=true"));
+        assert!(endpoint.requests()[1].target.contains("metadata=true"));
 
         // The versions listing joins by key + version id.
         let out = server
@@ -31079,6 +31087,26 @@ mod tests {
         assert!(out.contains("Found 2 object(s)"), "{out}");
         assert!(out.contains("Metadata extension unavailable"), "{out}");
         assert!(out.contains("did not serve the metadata listing"), "{out}");
+
+        // An invalid `encoding_type` fails the typed listing without firing
+        // the extra raw document read: the request is validated first.
+        let before = endpoint.requests().len();
+        let out = server
+            .list_objects(Parameters(ListObjectsRequest {
+                bucket_name: "meta.bucket".into(),
+                prefix: None,
+                delimiter: None,
+                max_keys: None,
+                continuation_token: None,
+                start_after: None,
+                encoding_type: Some("xml".into()),
+                fetch_owner: false,
+                include_metadata: Some(true),
+            }))
+            .await;
+        assert!(out.contains("Failed to list objects"), "{out}");
+        assert!(out.contains("Invalid encoding_type"), "{out}");
+        assert_eq!(endpoint.requests().len(), before);
     }
 
     #[tokio::test(flavor = "multi_thread")]
