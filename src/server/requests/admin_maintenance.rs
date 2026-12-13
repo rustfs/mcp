@@ -56,6 +56,21 @@ pub struct AdminInspectArchiveRequest {
     pub file_path: String,
 }
 
+/// Request payload for fetching an object's raw stored bytes for inspection.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminInspectObjectRequest {
+    #[schemars(description = "Name of the S3 bucket that holds the object")]
+    pub bucket_name: String,
+    #[schemars(
+        description = "Key of the object to inspect (its stored bytes are fetched, up to 64 MiB)"
+    )]
+    pub object_key: String,
+    #[schemars(
+        description = "Local file path to write the raw bytes to (an existing file is atomically replaced)"
+    )]
+    pub file_path: String,
+}
+
 /// Request payload flushing the object data cache.
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct AdminFlushObjectDataCacheRequest {

@@ -12,6 +12,7 @@ All notable changes to this project will be documented in this file.
 ### Added
 
 - Iceberg table and view creation accepts a caller-supplied `idempotency_key` when the catalog advertises a key lifetime. MCP signs the header and does not retry automatically. Rust callers using exhaustive literals for either create request should set `idempotency_key: None` if they do not use it. ([#157](https://github.com/rustfs/mcp/pull/157))
+- `admin_inspect_object`: fetches the raw stored bytes of one object through the RustFS admin inspect-data route and writes them to a local `file_path` (up to 64 MiB, an existing file is atomically replaced) for diagnosing objects the S3 path reads oddly. It needs the `InspectData` admin permission and, for SSE-KMS objects, `kms:Decrypt`; it writes the local file, so a `--read-only` server hides and refuses it.
 
 ### Fixed
 
