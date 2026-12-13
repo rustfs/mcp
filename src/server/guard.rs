@@ -23,8 +23,9 @@ use serde_json::Value;
 /// The top-level request fields of this crate's tools that name a bucket. A
 /// tool call may carry several of them (a copy names a source and a
 /// destination), and every one it carries must be allowed.
-pub(super) const BUCKET_ARGUMENT_FIELDS: [&str; 5] = [
+pub(super) const BUCKET_ARGUMENT_FIELDS: [&str; 6] = [
     "bucket_name",
+    "confirm_bucket",
     "source_bucket",
     "destination_bucket",
     "target_bucket",
@@ -32,7 +33,7 @@ pub(super) const BUCKET_ARGUMENT_FIELDS: [&str; 5] = [
 ];
 
 /// Admin tools that only read but whose names carry no read verb prefix.
-const NAMED_ADMIN_READ_TOOLS: [&str; 73] = [
+const NAMED_ADMIN_READ_TOOLS: [&str; 74] = [
     "admin_server_info",
     "admin_storage_info",
     "admin_cluster_usage",
@@ -62,6 +63,7 @@ const NAMED_ADMIN_READ_TOOLS: [&str; 73] = [
     "admin_site_replication_remove_capabilities",
     "admin_bucket_durability",
     "admin_on_demand_migration_status",
+    "admin_on_demand_backfill_status",
     "admin_integrity_readiness",
     "admin_integrity_inventory",
     "admin_integrity_job_status",
@@ -752,7 +754,7 @@ mod tests {
     /// `admin_` prefix counts as a read for `--read-only`, so a tool that
     /// changes something has to be named here — or start with `add_`,
     /// `delete_`, or `set_`, which the guard reads as a change too.
-    const CHANGING_ADMIN_TOOLS: [&str; 141] = [
+    const CHANGING_ADMIN_TOOLS: [&str; 142] = [
         "admin_add_user",
         "admin_delete_user",
         "admin_set_user_policy",
@@ -795,6 +797,7 @@ mod tests {
         "admin_put_hourly_lifecycle",
         "admin_on_demand_migrate",
         "admin_on_demand_backfill",
+        "admin_delete_on_demand_migration",
         "admin_integrity_job_create",
         "admin_integrity_job_control",
         "admin_site_replication_resync",
@@ -936,8 +939,8 @@ mod tests {
             );
         }
         // Reads and changes together: the admin surface of this release.
-        assert_eq!(admin_tools.len(), 261);
-        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 141);
+        assert_eq!(admin_tools.len(), 264);
+        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 142);
     }
 
     /// `--denied-tools` hides and refuses exactly the tools it names, in an

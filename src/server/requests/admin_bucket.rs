@@ -136,6 +136,20 @@ pub struct AdminOnDemandBackfillRequest {
     pub dry_run: Option<bool>,
 }
 
+/// Request payload for removing the on-demand migration configuration of a
+/// bucket.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminDeleteOnDemandMigrationRequest {
+    #[schemars(
+        description = "Name of the S3 bucket whose on-demand migration configuration is removed"
+    )]
+    pub bucket_name: String,
+    #[schemars(
+        description = "Confirmation: repeat bucket_name exactly, so the removal cannot run on the wrong bucket"
+    )]
+    pub confirm_bucket: String,
+}
+
 /// Request payload for the integrity inventory of a bucket.
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct AdminIntegrityInventoryRequest {

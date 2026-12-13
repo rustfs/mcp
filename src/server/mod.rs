@@ -7423,6 +7423,15 @@ impl RustfsMcpServer {
         }
     }
 
+    /// Like [`Self::admin_number`] for a field nested under a JSON pointer
+    /// such as `/job/pulled`.
+    fn admin_number_at(value: &serde_json::Value, pointer: &str, unset: &str) -> String {
+        match value.pointer(pointer) {
+            Some(number) if !number.is_null() => number.to_string(),
+            _ => unset.to_string(),
+        }
+    }
+
     /// A boolean the backend reports, said in the words the tool's answer
     /// uses, or what to say when it was not reported at all.
     fn admin_bool_word(
@@ -13537,6 +13546,170 @@ impl RustfsMcpServer {
             fields,
             &value,
         )
+    }
+
+    #[tool(
+        description = "Admin: read the on-demand migration configuration saved for one bucket (the server answers with the redacted configuration, its probe summary, and the updated-at stamp). A 404 means the bucket does not exist or has no configuration. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_get_on_demand_migration(
+        &self,
+        Parameters(req): Parameters<AdminBucketRequest>,
+    ) -> String {
+        let bucket = match Self::admin_bucket_segment(&req.bucket_name) {
+            Ok(bucket) => bucket,
+            Err(refusal) => return refusal,
+        };
+        let path = format!("/rustfs/admin/v3/on-demand-migration/{bucket}");
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                let mut out = Self::admin_error(
+                    &format!(
+                        "Failed to read the on-demand migration configuration of bucket '{}'",
+                        req.bucket_name
+                    ),
+                    e,
+                );
+                if out.contains("answered 404") {
+                    out.push_str(
+                        "\nℹ️ **Note:** A 404 can mean the bucket does not exist, or that no \
+                         on-demand migration is configured for it. Configure one with \
+                         `admin_on_demand_migrate`.",
+                    );
+                }
+                return out;
+            }
+        };
+        let fields = vec![
+            ("Bucket", req.bucket_name.clone()),
+            (
+                "Provider",
+                value
+                    .pointer("/config/provider")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-")
+                    .to_string(),
+            ),
+            (
+                "Updated At",
+                value
+                    .get("updated_at")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-")
+                    .to_string(),
+            ),
+        ];
+        Self::admin_json_answer(
+            "On-demand migration configuration retrieved!",
+            fields,
+            &value,
+        )
+    }
+
+    #[tool(
+        description = "Admin: show the recorded checkpoint of the on-demand backfill job of one bucket (job id, state, listed/enqueued/pulled/skipped/failed counters, bytes, updated-at). Start or cancel the job with admin_on_demand_backfill. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_on_demand_backfill_status(
+        &self,
+        Parameters(req): Parameters<AdminBucketRequest>,
+    ) -> String {
+        let bucket = match Self::admin_bucket_segment(&req.bucket_name) {
+            Ok(bucket) => bucket,
+            Err(refusal) => return refusal,
+        };
+        let path = format!("/rustfs/admin/v3/on-demand-migration/{bucket}/backfill");
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                let mut out = Self::admin_error(
+                    &format!(
+                        "Failed to read the on-demand backfill state of bucket '{}'",
+                        req.bucket_name
+                    ),
+                    e,
+                );
+                if out.contains("answered 404") {
+                    out.push_str(
+                        "\nℹ️ **Note:** A 404 can mean the bucket does not exist, or that no \
+                         on-demand migration is configured for it.",
+                    );
+                }
+                return out;
+            }
+        };
+        let fields = vec![
+            ("Bucket", req.bucket_name.clone()),
+            (
+                "Job",
+                value
+                    .pointer("/job/job_id")
+                    .or_else(|| value.pointer("/job/id"))
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into()),
+            ),
+            (
+                "State",
+                value
+                    .pointer("/job/state")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-")
+                    .to_string(),
+            ),
+            ("Pulled", Self::admin_number_at(&value, "/job/pulled", "0")),
+            ("Failed", Self::admin_number_at(&value, "/job/failed", "0")),
+            ("Bytes", Self::admin_number_at(&value, "/job/bytes", "0")),
+        ];
+        Self::admin_json_answer("On-demand backfill state retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: remove the on-demand migration configuration of one bucket; already pulled objects stay, the external source is untouched. confirm_bucket must repeat bucket_name exactly. Needs --enable-admin and admin-grade credentials",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_delete_on_demand_migration(
+        &self,
+        Parameters(req): Parameters<AdminDeleteOnDemandMigrationRequest>,
+    ) -> String {
+        if req.confirm_bucket.trim() != req.bucket_name.trim() {
+            return format!(
+                "❌ **Confirmation mismatch**\n\n\
+                 `confirm_bucket` must repeat `bucket_name` exactly: '{}' != '{}'. \
+                 Repeat the bucket name to confirm the removal.",
+                req.confirm_bucket, req.bucket_name
+            );
+        }
+        let bucket = match Self::admin_bucket_segment(&req.bucket_name) {
+            Ok(bucket) => bucket,
+            Err(refusal) => return refusal,
+        };
+        let path = format!("/rustfs/admin/v3/on-demand-migration/{bucket}");
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        let value = match admin.delete_json(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to remove the on-demand migration configuration of bucket '{}'",
+                        req.bucket_name
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Bucket", req.bucket_name.clone()),
+            ("Configuration", "removed".to_string()),
+            (
+                "Pulled Objects",
+                "kept (the external source is untouched)".to_string(),
+            ),
+        ];
+        Self::admin_json_answer("On-demand migration configuration removed!", fields, &value)
     }
 
     #[tool(
@@ -23595,7 +23768,7 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 345);
+        assert_eq!(router.list_all().len(), 348);
 
         // The credential-minting tools are not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
@@ -27972,6 +28145,19 @@ mod tests {
             "/rustfs/admin/v3/on-demand-migration/src.bucket-1/backfill?op=start" => Answer::ok(
                 r#"{"bucket":"src.bucket-1","job":{"job_id":"7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c"}}"#,
             ),
+            "/rustfs/admin/v3/on-demand-migration/src.bucket-1/backfill" => Answer::ok(
+                r#"{"bucket":"src.bucket-1","job":{"job_id":"7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c","state":"running","listed":120,"enqueued":120,"pulled":97,"skipped_existing":3,"failed":2,"bytes":5242880,"updated_at":"2026-12-13T10:00:00Z"}}"#,
+            ),
+            "/rustfs/admin/v3/on-demand-migration/src.bucket-1" => match request.method.as_str() {
+                "GET" => Answer::ok(
+                    r#"{"bucket":"src.bucket-1","config":{"provider":"aws","region":"us-east-1","bucket":"source"},"updated_at":"2026-12-13T09:00:00Z"}"#,
+                ),
+                "DELETE" => Answer::ok(r#"{"bucket":"src.bucket-1"}"#),
+                other => unreachable!("unexpected method {other}"),
+            },
+            "/rustfs/admin/v3/on-demand-migration/plain.bucket" => {
+                Answer::error(404, "NotFound", "no on-demand migration configuration")
+            }
             other => unreachable!("unexpected target {other}"),
         });
         let server = admin_server(&endpoint).await;
@@ -28052,6 +28238,82 @@ mod tests {
         assert_eq!(
             request.body_text(),
             r#"{"prefix":"photos/","skip_existing":"etag_or_size"}"#
+        );
+
+        // The confirmation must repeat the bucket name exactly; a mismatch is
+        // refused before anything is sent.
+        let output = server
+            .admin_delete_on_demand_migration(Parameters(AdminDeleteOnDemandMigrationRequest {
+                bucket_name: "src.bucket-1".to_string(),
+                confirm_bucket: "src.bucket-2".to_string(),
+            }))
+            .await;
+        assert!(output.contains("Confirmation mismatch"), "{output}");
+        assert_eq!(endpoint.requests().len(), 3);
+
+        // The saved configuration reads back with its provider and stamp.
+        let output = server
+            .admin_get_on_demand_migration(Parameters(AdminBucketRequest {
+                bucket_name: "src.bucket-1".to_string(),
+            }))
+            .await;
+        assert!(
+            output.contains("On-demand migration configuration retrieved!"),
+            "{output}"
+        );
+        assert!(output.contains("**Provider:** aws"), "{output}");
+        let request = &endpoint.requests()[3];
+        assert_eq!(request.method, "GET");
+        assert_eq!(
+            request.target,
+            "/rustfs/admin/v3/on-demand-migration/src.bucket-1"
+        );
+
+        // The backfill checkpoint reports the counters the server records.
+        let output = server
+            .admin_on_demand_backfill_status(Parameters(AdminBucketRequest {
+                bucket_name: "src.bucket-1".to_string(),
+            }))
+            .await;
+        assert!(
+            output.contains("On-demand backfill state retrieved!"),
+            "{output}"
+        );
+        assert!(output.contains("**State:** running"), "{output}");
+        assert!(output.contains("**Pulled:** 97"), "{output}");
+        assert!(output.contains("**Failed:** 2"), "{output}");
+
+        // A 404 from the server is reported as a failure and the answer
+        // explains the two possible causes.
+        let output = server
+            .admin_get_on_demand_migration(Parameters(AdminBucketRequest {
+                bucket_name: "plain.bucket".to_string(),
+            }))
+            .await;
+        assert!(output.contains("Failed to read"), "{output}");
+        assert!(output.contains("answered 404"), "{output}");
+        assert!(
+            output.contains("no on-demand migration is configured"),
+            "{output}"
+        );
+
+        // The removal sends DELETE and keeps the pulled objects.
+        let output = server
+            .admin_delete_on_demand_migration(Parameters(AdminDeleteOnDemandMigrationRequest {
+                bucket_name: "src.bucket-1".to_string(),
+                confirm_bucket: "src.bucket-1".to_string(),
+            }))
+            .await;
+        assert!(
+            output.contains("On-demand migration configuration removed!"),
+            "{output}"
+        );
+        assert!(output.contains("kept"), "{output}");
+        let request = &endpoint.requests()[6];
+        assert_eq!(request.method, "DELETE");
+        assert_eq!(
+            request.target,
+            "/rustfs/admin/v3/on-demand-migration/src.bucket-1"
         );
     }
 
