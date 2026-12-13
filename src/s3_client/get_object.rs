@@ -15,6 +15,7 @@
 use anyhow::{Context, Result};
 use aws_sdk_s3::operation::get_object::GetObjectOutput;
 use aws_sdk_s3::types::ChecksumMode;
+use std::sync::{Arc, Mutex};
 use tracing::{debug, info};
 
 use super::types::{DetectedFileType, GetObjectOptions, GetObjectResult};
@@ -237,6 +238,16 @@ impl S3Client {
                      lambda_arn alone, or part_number for a plain part read"
                 );
             }
+            // RustFS admits an Object Lambda read only on a path-style
+            // `/{bucket}/{object}` request target: a virtual-hosted target
+            // falls through to the ordinary S3 read and answers the plain
+            // object, which would look like a transform that never ran.
+            anyhow::ensure!(
+                self.path_style,
+                "lambda_arn needs a path-style request target: configure --endpoint-url or \
+                 force-path-style, or drop lambda_arn; the server answers a virtual-hosted \
+                 Object Lambda read as a plain S3 read"
+            );
         }
         let modified_since = options
             .if_modified_since
@@ -257,7 +268,13 @@ impl S3Client {
             .transpose()
             .context("Failed to parse response_expires date")?;
 
-        self.client
+        // The SDK does not model the Object Lambda `lambdaArn` member, so
+        // the append below happens on the assembled request target; a
+        // failure there is collected here to refuse the plain-object answer.
+        let failed_append = Arc::new(Mutex::new(None::<String>));
+
+        let response = self
+            .client
             .get_object()
             .bucket(bucket_name)
             .key(object_key)
@@ -283,12 +300,15 @@ impl S3Client {
                 // The SDK does not model the RustFS Object Lambda `lambdaArn`
                 // query member, so it is appended to the request target
                 // before it is signed, exactly like the torrent's
-                // unmodeled `versionId`.
+                // unmodeled `versionId`. A failed append is remembered: the
+                // read that then goes out is the plain object, and the
+                // caller must not see it as a transform.
                 let lambda_arn = options
                     .lambda_arn
                     .as_deref()
                     .map(urlencoding::encode)
                     .map(|encoded| encoded.into_owned());
+                let remember = Arc::clone(&failed_append);
                 move |request| {
                     if let Some(encoded) = &lambda_arn {
                         let full = request.uri().to_string();
@@ -298,8 +318,12 @@ impl S3Client {
                             }
                             None => format!("{full}?lambdaArn={encoded}"),
                         };
-                        if let Ok(new_uri) = target.parse::<http::Uri>() {
-                            *request.uri_mut() = new_uri.into();
+                        match target.parse::<http::Uri>() {
+                            Ok(new_uri) => *request.uri_mut() = new_uri.into(),
+                            Err(error) => {
+                                *remember.lock().expect("the append lock is sound") =
+                                    Some(error.to_string());
+                            }
                         }
                     }
                 }
@@ -312,21 +336,42 @@ impl S3Client {
                     anyhow::Error::new(error)
                         .context(format!("Failed to get object from {resource}"))
                 })
-            })
+            })?;
+        // The append runs before the request is signed; if it could not
+        // produce a request target, the answer above is the plain object —
+        // not the Object Lambda transform — so it is refused outright.
+        if let Some(error) = failed_append
+            .lock()
+            .expect("the append lock is sound")
+            .take()
+        {
+            anyhow::bail!(
+                "Failed to append lambdaArn to the request target ({error}): the read would \
+                 return the plain object instead of the Object Lambda transform, so its \
+                 answer was discarded"
+            );
+        }
+        Ok(response)
     }
 }
 
 /// Check the shape of the RustFS Object Lambda target ARN before a read:
 /// `arn:<partition>:<service>:<region>:<account>:<target>`, exactly six
-/// `:`-separated members, whose target names a webhook target (`webhook`
-/// or `webhook-…`). The server refuses anything else; refusing here keeps
-/// the answer precise about which member is wrong.
+/// non-empty `:`-separated members, whose target names a webhook target
+/// (`webhook` or `webhook-<name>`). The server refuses anything else;
+/// refusing here keeps the answer precise about which member is wrong.
 fn validate_lambda_arn(lambda_arn: &str) -> Result<()> {
     let invalid = |reason: &str| {
         anyhow::bail!(
-            "Invalid lambda_arn '{lambda_arn}': {reason}. The Object Lambda target ARN is              arn:<partition>:<service>:<region>:<account>:<target>, and the target must              name a webhook target (`webhook` or `webhook-<name>`) the server has              configured and enabled"
+            "Invalid lambda_arn '{lambda_arn}': {reason}. The Object Lambda target ARN is \
+             arn:<partition>:<service>:<region>:<account>:<target>, and the target must \
+             name a webhook target (`webhook` or `webhook-<name>`) the server has \
+             configured and enabled"
         )
     };
+    if lambda_arn.trim() != lambda_arn || lambda_arn.is_empty() {
+        return invalid("it is empty or carries leading/trailing whitespace");
+    }
     if !lambda_arn.starts_with("arn:") {
         return invalid("it does not start with 'arn:'");
     }
@@ -337,8 +382,22 @@ fn validate_lambda_arn(lambda_arn: &str) -> Result<()> {
             members.len()
         ));
     }
+    let empty_members: Vec<usize> = members
+        .iter()
+        .enumerate()
+        .filter_map(|(index, member)| member.is_empty().then_some(index))
+        .collect();
+    if !empty_members.is_empty() {
+        let named = ["partition", "service", "region", "account", "target"];
+        let rendered = empty_members
+            .iter()
+            .map(|index| named[*index - 1])
+            .collect::<Vec<_>>()
+            .join(", ");
+        return invalid(&format!("its {rendered} member(s) are empty"));
+    }
     let target = members[5];
-    if target != "webhook" && !target.starts_with("webhook-") {
+    if target != "webhook" && !(target.starts_with("webhook-") && target.len() > "webhook-".len()) {
         return invalid(&format!(
             "its target '{target}' does not name a webhook target"
         ));

@@ -125,6 +125,11 @@ pub(super) const S3_READ_TIMEOUT: Duration = Duration::from_secs(60);
 pub struct S3Client {
     client: Client,
     multipart_sse_endpoint_allowed: bool,
+    /// Whether the requests travel as path-style `/{bucket}/{key}` targets:
+    /// RustFS admits its Object Lambda reads only on those, so a virtual
+    /// hosted read would answer the plain object where a transform was
+    /// asked for.
+    path_style: bool,
 }
 
 impl S3Client {
@@ -186,6 +191,7 @@ impl S3Client {
             multipart_sse_endpoint_allowed: https_or_loopback_endpoint_allowed(
                 config.endpoint_url.as_deref(),
             ),
+            path_style: should_force_path_style,
         })
     }
 
@@ -308,6 +314,7 @@ impl S3Client {
         Self {
             client: Client::from_conf(config),
             multipart_sse_endpoint_allowed: https_or_loopback_endpoint_allowed(Some(endpoint)),
+            path_style: true,
         }
     }
 }

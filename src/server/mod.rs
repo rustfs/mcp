@@ -31872,6 +31872,16 @@ mod tests {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
         let endpoint = FakeS3::start(|request| {
+            if request.key == "absent.txt" {
+                return Answer::error(404, "NoSuchKey", "The specified key does not exist.");
+            }
+            if request.key == "binary.bin" {
+                return if request.target.contains("lambdaArn=") {
+                    Answer::binary([0xFF, 0xFE, 0x00, 0xD8].to_vec())
+                } else {
+                    Answer::ok("plain-object-body")
+                };
+            }
             if request.target.contains("lambdaArn=") {
                 Answer::ok("transformed-by-webhook")
             } else {
@@ -31895,6 +31905,17 @@ mod tests {
             "arn:webhook",
             "arn:aws:s3:us-east-1:123456789012:queue",
             "arn:aws:s3:us-east-1:123456789012",
+            // Empty partition/service/region/account members: the shape has
+            // six members and none of them may be empty.
+            "arn:::::webhook",
+            "arn::s3:us-east-1:123456789012:webhook",
+            "arn:aws:s3::123456789012:webhook",
+            "arn:aws:s3:us-east-1::webhook",
+            // Padded ARNs and an unnamed `webhook-` target are typos, not
+            // targets.
+            " arn:aws:s3:us-east-1:123456789012:webhook",
+            "arn:aws:s3:us-east-1:123456789012:webhook\n",
+            "arn:aws:s3:us-east-1:123456789012:webhook-",
         ] {
             let out = server
                 .get_object(Parameters(
@@ -31921,6 +31942,31 @@ mod tests {
             .await;
         assert!(
             out.contains("lambda_arn and part_number are mutually exclusive"),
+            "{out}"
+        );
+
+        // Without a path-style target the server answers the plain object
+        // where a transform was asked for, so the read refuses up front.
+        let virtual_hosted = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".into()),
+            secret_access_key: Some("secret".into()),
+            force_path_style: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let out = virtual_hosted
+            .get_object(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "bucket_name": "lambda.bucket",
+                    "object_key": "doc.txt",
+                    "lambda_arn": "arn:aws:s3:us-east-1:123456789012:webhook",
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(
+            out.contains("lambda_arn needs a path-style request target"),
             "{out}"
         );
         assert!(endpoint.requests().is_empty());
@@ -31957,14 +32003,93 @@ mod tests {
         assert!(out.contains("plain-object-body"), "{out}");
         assert!(!out.contains("Object Lambda:"), "{out}");
 
+        // Download mode carries the lambda member too, and its note lands on
+        // the download receipt.
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("doc.txt");
+        let out = server
+            .get_object(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "bucket_name": "lambda.bucket",
+                    "object_key": "doc.txt",
+                    "mode": "download",
+                    "local_path": destination.to_str().unwrap(),
+                    "lambda_arn": "arn:aws:s3:us-east-1:123456789012:webhook-1",
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(out.contains("File saved successfully"), "{out}");
+        assert!(
+            out.contains("**Object Lambda:** transformed server-side via target `arn:aws:s3:us-east-1:123456789012:webhook-1`"),
+            "{out}"
+        );
+        assert_eq!(
+            std::fs::read(&destination).unwrap(),
+            b"transformed-by-webhook".to_vec()
+        );
+
+        // A binary answer under a lambda read keeps the note: the content
+        // came from the transform even when it is not decodable text.
+        let out = server
+            .get_object(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "bucket_name": "lambda.bucket",
+                    "object_key": "binary.bin",
+                    "lambda_arn": "arn:aws:s3:us-east-1:123456789012:webhook-1",
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(out.contains("could not be decoded"), "{out}");
+        assert!(
+            out.contains("**Object Lambda:** transformed server-side via target `arn:aws:s3:us-east-1:123456789012:webhook-1`"),
+            "{out}"
+        );
+
+        // A failing lambda read reports the failure without the Object
+        // Lambda note: nothing was transformed.
+        let out = server
+            .get_object(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "bucket_name": "lambda.bucket",
+                    "object_key": "absent.txt",
+                    "lambda_arn": "arn:aws:s3:us-east-1:123456789012:webhook-1",
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(
+            out.contains("Failed to get object from s3://lambda.bucket/absent.txt"),
+            "{out}"
+        );
+        assert!(!out.contains("Object Lambda:"), "{out}");
+
         let requests = endpoint.requests();
-        assert_eq!(requests.len(), 2);
+        // The happy read, the plain read, the download, the binary read, and
+        // the failing read; every refusal above went out empty-handed.
+        assert_eq!(requests.len(), 5);
         assert!(
             requests[0]
                 .target
                 .contains("lambdaArn=arn%3Aaws%3As3%3Aus-east-1%3A123456789012%3Awebhook-1")
         );
         assert!(!requests[1].target.contains("lambdaArn"));
+        assert!(
+            requests[2]
+                .target
+                .contains("lambdaArn=arn%3Aaws%3As3%3Aus-east-1%3A123456789012%3Awebhook-1")
+        );
+        assert!(
+            requests[3]
+                .target
+                .contains("lambdaArn=arn%3Aaws%3As3%3Aus-east-1%3A123456789012%3Awebhook-1")
+        );
+        assert!(
+            requests[4]
+                .target
+                .contains("lambdaArn=arn%3Aaws%3As3%3Aus-east-1%3A123456789012%3Awebhook-1")
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
