@@ -51,11 +51,18 @@ use crate::s3_client::{
     ListObjectsV1Options, PresignMethod, S3Client, UploadFileOptions, UploadPartOptions,
     UploadResult,
 };
+use crate::vector_client::{
+    BucketSelector, IndexSelector, bucket_selector, document_to_json, format_distance,
+    index_selector, json_to_document, parse_encryption_configuration, query_vector_error,
+    validate_index_name, validate_tag_keys, validate_tags, validate_vector_bucket_name,
+    validate_vector_data, vector_error,
+};
 use shell_quote::shell_single_quote;
 
 #[derive(Debug, Clone)]
 pub struct RustfsMcpServer {
     s3_client: S3Client,
+    vector_client: crate::vector_client::VectorClient,
     _config: Config,
     admin_client: Option<crate::admin_client::AdminClient>,
     tool_router: ToolRouter<Self>,
@@ -258,6 +265,7 @@ impl RustfsMcpServer {
 
         Ok(Self {
             s3_client,
+            vector_client,
             _config: config,
             admin_client,
             tool_router: Self::tool_router(),
@@ -25591,6 +25599,1474 @@ impl RustfsMcpServer {
             _ => "not reported".to_string(),
         }
     }
+
+    /// Check an optional page limit of the S3 Vectors protocol against its
+    /// per-operation maximum.
+    fn vector_page_limit(value: Option<i32>, max: i32) -> Result<Option<i32>, String> {
+        match value {
+            None => Ok(None),
+            Some(count) if (1..=max).contains(&count) => Ok(Some(count)),
+            Some(count) => Err(format!("max_results must be 1-{max}, got {count}")),
+        }
+    }
+
+    /// The encryption line of a get receipt: what the resource encrypts
+    /// with, or that the backend did not report it.
+    fn vector_encryption_line(
+        configuration: Option<&aws_sdk_s3vectors::types::EncryptionConfiguration>,
+    ) -> String {
+        match configuration {
+            Some(configuration) => {
+                let sse_type = configuration.sse_type().as_str().to_string();
+                match configuration.kms_key_arn() {
+                    Some(kms_key_arn) => format!("{sse_type} (KMS key {kms_key_arn})"),
+                    None => sse_type,
+                }
+            }
+            None => "not reported".to_string(),
+        }
+    }
+
+    /// The metadata line of a vector in a get/list/query receipt: the JSON
+    /// the backend stored, kept compact on one line.
+    fn vector_metadata_line(metadata: Option<&aws_smithy_types::Document>) -> Option<String> {
+        metadata.map(|document| {
+            serde_json::to_string(&document_to_json(document)).unwrap_or_else(|_| "?".into())
+        })
+    }
+
+    /// The vector data line of a get/list receipt: the components inline.
+    fn vector_data_line(data: Option<&aws_sdk_s3vectors::types::VectorData>) -> String {
+        match data.and_then(|data| data.as_float32().ok()) {
+            Some(values) => serde_json::to_string(&values).unwrap_or_else(|_| "?".into()),
+            None => "not returned".to_string(),
+        }
+    }
+
+    #[tool(
+        description = "Create a vector bucket (S3 Vectors protocol; RustFS serves it on the same S3 endpoint), optionally with server-side encryption and tags. Vector buckets are a namespace of their own next to S3 buckets",
+        annotations(destructive_hint = true)
+    )]
+    pub async fn create_vector_bucket(
+        &self,
+        Parameters(req): Parameters<CreateVectorBucketRequest>,
+    ) -> String {
+        info!(
+            "Executing create_vector_bucket tool for bucket: {}",
+            req.vector_bucket_name
+        );
+
+        if let Err(message) = validate_vector_bucket_name(&req.vector_bucket_name) {
+            return format!("❌ **Invalid vector bucket name**\n\n**Error:** {message}");
+        }
+        let mut request = self
+            .vector_client
+            .client()
+            .create_vector_bucket()
+            .vector_bucket_name(req.vector_bucket_name.clone());
+        if let Some(encryption) = &req.encryption {
+            let configuration = match parse_encryption_configuration(
+                &encryption.sse_type,
+                encryption.kms_key_arn.as_deref(),
+            ) {
+                Ok(configuration) => configuration,
+                Err(message) => {
+                    return format!(
+                        "❌ **Invalid encryption configuration for vector bucket '{}'**\n\n\
+                         **Error:** {message}",
+                        req.vector_bucket_name
+                    );
+                }
+            };
+            request = request.encryption_configuration(configuration);
+        }
+        if let Some(tags) = &req.tags {
+            if let Err(message) = validate_tags(tags) {
+                return format!(
+                    "❌ **Invalid tags for vector bucket '{}'**\n\n**Error:** {message}",
+                    req.vector_bucket_name
+                );
+            }
+            request = request.set_tags(Some(tags.clone().into_iter().collect()));
+        }
+
+        match request.send().await {
+            Ok(output) => {
+                let mut receipt = format!(
+                    "✅ **Vector bucket created!**\n\n\
+                     **Bucket:** {}\n",
+                    req.vector_bucket_name
+                );
+                if let Some(arn) = output.vector_bucket_arn() {
+                    receipt.push_str(&format!("**ARN:** {arn}\n"));
+                }
+                receipt
+            }
+            Err(e) => {
+                error!(
+                    "Failed to create vector bucket '{}': {:?}",
+                    req.vector_bucket_name, e
+                );
+                format!(
+                    "❌ **Failed to create vector bucket '{}'**\n\n\
+                     **Error:** {}\n\n\
+                     **Possible causes:**\n\
+                     • The name is already taken (409 conflict) or violates the naming rules\n\
+                     • The credentials lack the s3vectors:CreateVectorBucket permission\n\
+                     • A service quota for vector buckets is exhausted",
+                    req.vector_bucket_name,
+                    vector_error(&format!("vector bucket '{}'", req.vector_bucket_name), &e)
+                )
+            }
+        }
+    }
+
+    #[tool(
+        description = "Read one vector bucket (S3 Vectors): name, ARN, creation time, encryption, and default index mode. Address it by vector_bucket_name or vector_bucket_arn — exactly one of the two",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn get_vector_bucket(
+        &self,
+        Parameters(req): Parameters<GetVectorBucketRequest>,
+    ) -> String {
+        info!("Executing get_vector_bucket tool");
+
+        let selector = match bucket_selector(
+            req.vector_bucket_name.as_deref(),
+            req.vector_bucket_arn.as_deref(),
+        ) {
+            Ok(selector) => selector,
+            Err(message) => {
+                return format!(
+                    "❌ **Invalid selector for get_vector_bucket**\n\n**Error:** {message}"
+                );
+            }
+        };
+
+        let mut request = self.vector_client.client().get_vector_bucket();
+        request = match selector {
+            BucketSelector::Name(name) => request.vector_bucket_name(name),
+            BucketSelector::Arn(arn) => request.vector_bucket_arn(arn),
+        };
+
+        match request.send().await {
+            Ok(output) => {
+                let Some(bucket) = output.vector_bucket() else {
+                    return "⚠️ **The backend answered the read without the vector bucket.**"
+                        .to_string();
+                };
+                let mut receipt = format!(
+                    "✅ **Vector bucket found!**\n\n\
+                     **Bucket:** {}\n\
+                     **ARN:** {}\n\
+                     **Created:** {}\n",
+                    bucket.vector_bucket_name(),
+                    bucket.vector_bucket_arn(),
+                    bucket.creation_time()
+                );
+                receipt.push_str(&format!(
+                    "**Encryption:** {}\n",
+                    Self::vector_encryption_line(bucket.encryption_configuration())
+                ));
+                if let Some(mode) = bucket.default_index_mode() {
+                    receipt.push_str(&format!("**Default index mode:** {}\n", mode.as_str()));
+                }
+                receipt
+            }
+            Err(e) => {
+                error!("Failed to read vector bucket: {:?}", e);
+                format!(
+                    "❌ **Failed to read the vector bucket**\n\n\
+                     **Error:** {}\n\n\
+                     **Possible causes:**\n\
+                     • The vector bucket does not exist or is not accessible\n\
+                     • The credentials lack the s3vectors:GetVectorBucket permission\n\
+                     • The selector was ambiguous — pass vector_bucket_name or vector_bucket_arn, not both",
+                    vector_error("the vector bucket", &e)
+                )
+            }
+        }
+    }
+
+    #[tool(
+        description = "List vector buckets (S3 Vectors) visible to the configured credentials, with prefix filtering and pagination",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn list_vector_buckets(
+        &self,
+        Parameters(req): Parameters<ListVectorBucketsRequest>,
+    ) -> String {
+        info!("Executing list_vector_buckets tool");
+
+        let max_results = match Self::vector_page_limit(req.max_results, 500) {
+            Ok(max_results) => max_results,
+            Err(message) => {
+                return format!(
+                    "❌ **Invalid list_vector_buckets request**\n\n**Error:** {message}"
+                );
+            }
+        };
+
+        let mut request = self.vector_client.client().list_vector_buckets();
+        if let Some(max_results) = max_results {
+            request = request.max_results(max_results);
+        }
+        if let Some(ref next_token) = req.next_token {
+            request = request.next_token(next_token);
+        }
+        if let Some(ref prefix) = req.prefix {
+            request = request.prefix(prefix);
+        }
+
+        match request.send().await {
+            Ok(output) => {
+                let mut receipt = format!(
+                    "✅ **Found {} vector bucket(s)**\n",
+                    output.vector_buckets().len()
+                );
+                for bucket in output.vector_buckets() {
+                    receipt.push_str(&format!(
+                        "\n- **{}** — `{}` — created {}",
+                        bucket.vector_bucket_name(),
+                        bucket.vector_bucket_arn(),
+                        bucket.creation_time()
+                    ));
+                    receipt.push('\n');
+                }
+                if let Some(next_token) = output.next_token() {
+                    receipt.push_str(&format!(
+                        "\n**Next token:** `{next_token}` (pass it as next_token for the next page)\n"
+                    ));
+                }
+                receipt
+            }
+            Err(e) => {
+                error!("Failed to list vector buckets: {:?}", e);
+                format!(
+                    "❌ **Failed to list vector buckets**\n\n\
+                     **Error:** {}\n\n\
+                     **Possible causes:**\n\
+                     • The credentials lack the s3vectors:ListVectorBuckets permission\n\
+                     • The backend is temporarily unavailable",
+                    vector_error("the vector bucket list", &e)
+                )
+            }
+        }
+    }
+
+    #[tool(
+        description = "Delete an empty vector bucket (S3 Vectors). Address it by vector_bucket_name or vector_bucket_arn — exactly one of the two",
+        annotations(destructive_hint = true)
+    )]
+    pub async fn delete_vector_bucket(
+        &self,
+        Parameters(req): Parameters<DeleteVectorBucketRequest>,
+    ) -> String {
+        info!("Executing delete_vector_bucket tool");
+
+        let selector = match bucket_selector(
+            req.vector_bucket_name.as_deref(),
+            req.vector_bucket_arn.as_deref(),
+        ) {
+            Ok(selector) => selector,
+            Err(message) => {
+                return format!(
+                    "❌ **Invalid selector for delete_vector_bucket**\n\n**Error:** {message}"
+                );
+            }
+        };
+        let target = selector.display().to_string();
+
+        let mut request = self.vector_client.client().delete_vector_bucket();
+        request = match selector {
+            BucketSelector::Name(name) => request.vector_bucket_name(name),
+            BucketSelector::Arn(arn) => request.vector_bucket_arn(arn),
+        };
+
+        match request.send().await {
+            Ok(_) => {
+                format!("✅ **Vector bucket deleted!**\n\n**Bucket:** {target}")
+            }
+            Err(e) => {
+                error!("Failed to delete vector bucket '{target}': {:?}", e);
+                format!(
+                    "❌ **Failed to delete vector bucket '{target}'**\n\n\
+                     **Error:** {}\n\n\
+                     **Possible causes:**\n\
+                     • The vector bucket still contains indexes — delete them first\n\
+                     • The credentials lack the s3vectors:DeleteVectorBucket permission",
+                    vector_error(&format!("vector bucket '{target}'"), &e)
+                )
+            }
+        }
+    }
+
+    #[tool(
+        description = "Read the resource policy of a vector bucket (S3 Vectors) as a JSON document. Address it by vector_bucket_name or vector_bucket_arn — exactly one of the two",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn get_vector_bucket_policy(
+        &self,
+        Parameters(req): Parameters<GetVectorBucketPolicyRequest>,
+    ) -> String {
+        info!("Executing get_vector_bucket_policy tool");
+
+        let selector = match bucket_selector(
+            req.vector_bucket_name.as_deref(),
+            req.vector_bucket_arn.as_deref(),
+        ) {
+            Ok(selector) => selector,
+            Err(message) => {
+                return format!(
+                    "❌ **Invalid selector for get_vector_bucket_policy**\n\n**Error:** {message}"
+                );
+            }
+        };
+        let target = selector.display().to_string();
+
+        let mut request = self.vector_client.client().get_vector_bucket_policy();
+        request = match selector {
+            BucketSelector::Name(name) => request.vector_bucket_name(name),
+            BucketSelector::Arn(arn) => request.vector_bucket_arn(arn),
+        };
+
+        match request.send().await {
+            Ok(output) => {
+                let Some(policy) = output.policy() else {
+                    return format!(
+                        "⚠️ **The backend answered without a policy document for vector bucket '{target}'.**"
+                    );
+                };
+                let pretty = serde_json::from_str::<serde_json::Value>(policy)
+                    .and_then(|value| serde_json::to_string_pretty(&value))
+                    .unwrap_or_else(|_| policy.to_string());
+                format!(
+                    "✅ **Vector bucket policy retrieved!**\n\n\
+                     **Bucket:** {target}\n\n\
+                     ```json\n{pretty}\n```"
+                )
+            }
+            Err(e) => {
+                error!(
+                    "Failed to read the policy of vector bucket '{target}': {:?}",
+                    e
+                );
+                format!(
+                    "❌ **Failed to read the policy of vector bucket '{target}'**\n\n\
+                     **Error:** {}\n\n\
+                     **Possible causes:**\n\
+                     • No policy is set on the vector bucket\n\
+                     • The credentials lack the s3vectors:GetVectorBucketPolicy permission",
+                    vector_error(&format!("vector bucket '{target}'"), &e)
+                )
+            }
+        }
+    }
+
+    #[tool(
+        description = "Replace the resource policy of a vector bucket (S3 Vectors) with the given JSON document (idempotent: the same policy can be re-applied). Address it by vector_bucket_name or vector_bucket_arn — exactly one of the two",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn put_vector_bucket_policy(
+        &self,
+        Parameters(req): Parameters<PutVectorBucketPolicyRequest>,
+    ) -> String {
+        info!("Executing put_vector_bucket_policy tool");
+
+        let selector = match bucket_selector(
+            req.vector_bucket_name.as_deref(),
+            req.vector_bucket_arn.as_deref(),
+        ) {
+            Ok(selector) => selector,
+            Err(message) => {
+                return format!(
+                    "❌ **Invalid selector for put_vector_bucket_policy**\n\n**Error:** {message}"
+                );
+            }
+        };
+        let target = selector.display().to_string();
+
+        if req.policy.is_empty() || req.policy.len() > 20 * 1024 {
+            return format!(
+                "❌ **Invalid policy for vector bucket '{target}'**\n\n\
+                 **Error:** the policy document must be 1-20 KiB as sent, got {} bytes",
+                req.policy.len()
+            );
+        }
+        if serde_json::from_str::<serde_json::Value>(&req.policy).is_err() {
+            return format!(
+                "❌ **Invalid policy for vector bucket '{target}'**\n\n\
+                 **Error:** the policy document must be a JSON document that parses"
+            );
+        }
+
+        let mut request = self
+            .vector_client
+            .client()
+            .put_vector_bucket_policy()
+            .policy(req.policy.clone());
+        request = match selector {
+            BucketSelector::Name(name) => request.vector_bucket_name(name),
+            BucketSelector::Arn(arn) => request.vector_bucket_arn(arn),
+        };
+
+        match request.send().await {
+            Ok(_) => {
+                format!(
+                    "✅ **Vector bucket policy applied!**\n\n\
+                     **Bucket:** {target}\n\n\
+                     ℹ️ **Note:** The policy replaces any previous one."
+                )
+            }
+            Err(e) => {
+                error!(
+                    "Failed to apply the policy of vector bucket '{target}': {:?}",
+                    e
+                );
+                format!(
+                    "❌ **Failed to apply the policy of vector bucket '{target}'**\n\n\
+                     **Error:** {}\n\n\
+                     **Possible causes:**\n\
+                     • The policy document is not valid for the backend\n\
+                     • The credentials lack the s3vectors:PutVectorBucketPolicy permission",
+                    vector_error(&format!("vector bucket '{target}'"), &e)
+                )
+            }
+        }
+    }
+
+    #[tool(
+        description = "Delete the resource policy of a vector bucket (S3 Vectors). Address it by vector_bucket_name or vector_bucket_arn — exactly one of the two",
+        annotations(destructive_hint = true)
+    )]
+    pub async fn delete_vector_bucket_policy(
+        &self,
+        Parameters(req): Parameters<DeleteVectorBucketPolicyRequest>,
+    ) -> String {
+        info!("Executing delete_vector_bucket_policy tool");
+
+        let selector = match bucket_selector(
+            req.vector_bucket_name.as_deref(),
+            req.vector_bucket_arn.as_deref(),
+        ) {
+            Ok(selector) => selector,
+            Err(message) => {
+                return format!(
+                    "❌ **Invalid selector for delete_vector_bucket_policy**\n\n**Error:** {message}"
+                );
+            }
+        };
+        let target = selector.display().to_string();
+
+        let mut request = self.vector_client.client().delete_vector_bucket_policy();
+        request = match selector {
+            BucketSelector::Name(name) => request.vector_bucket_name(name),
+            BucketSelector::Arn(arn) => request.vector_bucket_arn(arn),
+        };
+
+        match request.send().await {
+            Ok(_) => {
+                format!(
+                    "✅ **Vector bucket policy deleted!**\n\n\
+                     **Bucket:** {target}"
+                )
+            }
+            Err(e) => {
+                error!(
+                    "Failed to delete the policy of vector bucket '{target}': {:?}",
+                    e
+                );
+                format!(
+                    "❌ **Failed to delete the policy of vector bucket '{target}'**\n\n\
+                     **Error:** {}\n\n\
+                     **Possible causes:**\n\
+                     • No policy is set on the vector bucket\n\
+                     • The credentials lack the s3vectors:DeleteVectorBucketPolicy permission",
+                    vector_error(&format!("vector bucket '{target}'"), &e)
+                )
+            }
+        }
+    }
+
+    #[tool(
+        description = "Create a vector index inside a vector bucket (S3 Vectors): a dimension, a distance metric (euclidean or cosine), an optional set of non-filterable metadata keys, encryption, and tags. Address the bucket by vector_bucket_name or vector_bucket_arn and name the index",
+        annotations(destructive_hint = true)
+    )]
+    pub async fn create_vector_index(
+        &self,
+        Parameters(req): Parameters<CreateVectorIndexRequest>,
+    ) -> String {
+        info!("Executing create_vector_index tool");
+
+        let selector = match bucket_selector(
+            req.vector_bucket_name.as_deref(),
+            req.vector_bucket_arn.as_deref(),
+        ) {
+            Ok(selector) => selector,
+            Err(message) => {
+                return format!(
+                    "❌ **Invalid selector for create_vector_index**\n\n**Error:** {message}"
+                );
+            }
+        };
+        let index_name = match req.index_name.trim() {
+            "" => {
+                return "❌ **index_name is required**: name the new vector index.".to_string();
+            }
+            name => match validate_index_name(name) {
+                Ok(name) => name.to_string(),
+                Err(message) => {
+                    return format!(
+                        "❌ **Invalid index name for create_vector_index**\n\n**Error:** {message}"
+                    );
+                }
+            },
+        };
+        let target = format!("{}/{}", selector.display(), index_name);
+
+        if !(1..=4096).contains(&req.dimension) {
+            return format!(
+                "❌ **Invalid dimension for vector index '{target}'**\n\n\
+                 **Error:** dimension must be 1-4096, got {}",
+                req.dimension
+            );
+        }
+        let data_type = req.data_type.as_deref().unwrap_or("float32");
+        let data_type = match data_type.trim().to_ascii_lowercase().as_str() {
+            "float32" => aws_sdk_s3vectors::types::DataType::Float32,
+            other => {
+                return format!(
+                    "❌ **Invalid data type for vector index '{target}'**\n\n\
+                     **Error:** only 'float32' exists, got '{other}'"
+                );
+            }
+        };
+        let distance_metric = match req.distance_metric.trim().to_ascii_lowercase().as_str() {
+            "euclidean" => aws_sdk_s3vectors::types::DistanceMetric::Euclidean,
+            "cosine" => aws_sdk_s3vectors::types::DistanceMetric::Cosine,
+            other => {
+                return format!(
+                    "❌ **Invalid distance metric for vector index '{target}'**\n\n\
+                     **Error:** distance_metric accepts 'euclidean' or 'cosine', got '{other}'"
+                );
+            }
+        };
+
+        let mut request = self
+            .vector_client
+            .client()
+            .create_index()
+            .index_name(index_name)
+            .data_type(data_type)
+            .dimension(req.dimension)
+            .distance_metric(distance_metric);
+        request = match selector {
+            BucketSelector::Name(name) => request.vector_bucket_name(name),
+            BucketSelector::Arn(arn) => request.vector_bucket_arn(arn),
+        };
+        if let Some(keys) = &req.non_filterable_metadata_keys {
+            if keys.is_empty() || keys.len() > 10 {
+                return format!(
+                    "❌ **Invalid non_filterable_metadata_keys for vector index '{target}'**\n\n\
+                     **Error:** 1-10 keys are allowed, got {}",
+                    keys.len()
+                );
+            }
+            if let Some(long) = keys.iter().find(|key| key.len() > 63) {
+                return format!(
+                    "❌ **Invalid non_filterable_metadata_keys for vector index '{target}'**\n\n\
+                     **Error:** keys are at most 63 characters, got {}: '{long}'",
+                    long.len()
+                );
+            }
+            request = request.metadata_configuration(
+                aws_sdk_s3vectors::types::MetadataConfiguration::builder()
+                    .set_non_filterable_metadata_keys(Some(keys.clone()))
+                    .build(),
+            );
+        }
+        if let Some(encryption) = &req.encryption {
+            let configuration = match parse_encryption_configuration(
+                &encryption.sse_type,
+                encryption.kms_key_arn.as_deref(),
+            ) {
+                Ok(configuration) => configuration,
+                Err(message) => {
+                    return format!(
+                        "❌ **Invalid encryption configuration for vector index '{target}'**\n\n\
+                         **Error:** {message}"
+                    );
+                }
+            };
+            request = request.encryption_configuration(configuration);
+        }
+        if let Some(tags) = &req.tags {
+            if let Err(message) = validate_tags(tags) {
+                return format!(
+                    "❌ **Invalid tags for vector index '{target}'**\n\n**Error:** {message}"
+                );
+            }
+            request = request.set_tags(Some(tags.clone().into_iter().collect()));
+        }
+
+        match request.send().await {
+            Ok(output) => {
+                let mut receipt = format!(
+                    "✅ **Vector index created!**\n\n\
+                     **Index:** {target}\n\
+                     **Dimension:** {}\n",
+                    req.dimension
+                );
+                if let Some(arn) = output.index_arn() {
+                    receipt.push_str(&format!("**ARN:** {arn}\n"));
+                }
+                receipt
+            }
+            Err(e) => {
+                error!("Failed to create vector index '{target}': {:?}", e);
+                format!(
+                    "❌ **Failed to create vector index '{target}'**\n\n\
+                     **Error:** {}\n\n\
+                     **Possible causes:**\n\
+                     • An index with the same name exists (409 conflict)\n\
+                     • The vector bucket does not exist or the credentials lack permissions\n\
+                     • A service quota for indexes or vectors is exhausted",
+                    vector_error(&format!("vector index '{target}'"), &e)
+                )
+            }
+        }
+    }
+
+    #[tool(
+        description = "Read one vector index (S3 Vectors): name, ARN, creation time, data type, dimension, distance metric, metadata configuration, and encryption. Pass index_arn alone, or the vector bucket name together with index_name",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn get_vector_index(
+        &self,
+        Parameters(req): Parameters<GetVectorIndexRequest>,
+    ) -> String {
+        info!("Executing get_vector_index tool");
+
+        let selector = match index_selector(
+            req.index_arn.as_deref(),
+            req.vector_bucket_name.as_deref(),
+            req.index_name.as_deref(),
+        ) {
+            Ok(selector) => selector,
+            Err(message) => {
+                return format!(
+                    "❌ **Invalid selector for get_vector_index**\n\n**Error:** {message}"
+                );
+            }
+        };
+        let target = selector.display();
+
+        let request = match selector {
+            IndexSelector::Arn(arn) => self.vector_client.client().get_index().index_arn(arn),
+            IndexSelector::Name {
+                vector_bucket_name,
+                index_name,
+            } => self
+                .vector_client
+                .client()
+                .get_index()
+                .vector_bucket_name(vector_bucket_name)
+                .index_name(index_name),
+        };
+
+        match request.send().await {
+            Ok(output) => {
+                let Some(index) = output.index() else {
+                    return "⚠️ **The backend answered the read without the vector index.**"
+                        .to_string();
+                };
+                let mut receipt = format!(
+                    "✅ **Vector index found!**\n\n\
+                     **Index:** {}\n\
+                     **ARN:** {}\n\
+                     **Vector bucket:** {}\n\
+                     **Created:** {}\n\
+                     **Data type:** {}\n\
+                     **Dimension:** {}\n\
+                     **Distance metric:** {}\n",
+                    index.index_name(),
+                    index.index_arn(),
+                    index.vector_bucket_name(),
+                    index.creation_time(),
+                    index.data_type().as_str(),
+                    index.dimension(),
+                    index.distance_metric().as_str()
+                );
+                if let Some(metadata) = index.metadata_configuration() {
+                    let keys = metadata.non_filterable_metadata_keys();
+                    if !keys.is_empty() {
+                        receipt.push_str(&format!(
+                            "**Non-filterable metadata keys:** {}\n",
+                            keys.join(", ")
+                        ));
+                    }
+                }
+                receipt.push_str(&format!(
+                    "**Encryption:** {}\n",
+                    Self::vector_encryption_line(index.encryption_configuration())
+                ));
+                receipt
+            }
+            Err(e) => {
+                error!("Failed to read vector index '{target}': {:?}", e);
+                format!(
+                    "❌ **Failed to read the vector index**\n\n\
+                     **Error:** {}\n\n\
+                     **Possible causes:**\n\
+                     • The index does not exist or is not accessible\n\
+                     • The credentials lack the s3vectors:GetIndex permission",
+                    vector_error(&format!("vector index '{target}'"), &e)
+                )
+            }
+        }
+    }
+
+    #[tool(
+        description = "List the vector indexes of a vector bucket (S3 Vectors), with prefix filtering and pagination. Address the bucket by vector_bucket_name or vector_bucket_arn — exactly one of the two",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn list_vector_indexes(
+        &self,
+        Parameters(req): Parameters<ListVectorIndexesRequest>,
+    ) -> String {
+        info!("Executing list_vector_indexes tool");
+
+        let selector = match bucket_selector(
+            req.vector_bucket_name.as_deref(),
+            req.vector_bucket_arn.as_deref(),
+        ) {
+            Ok(selector) => selector,
+            Err(message) => {
+                return format!(
+                    "❌ **Invalid selector for list_vector_indexes**\n\n**Error:** {message}"
+                );
+            }
+        };
+        let max_results = match Self::vector_page_limit(req.max_results, 500) {
+            Ok(max_results) => max_results,
+            Err(message) => {
+                return format!(
+                    "❌ **Invalid list_vector_indexes request**\n\n**Error:** {message}"
+                );
+            }
+        };
+
+        let mut request = self.vector_client.client().list_indexes();
+        request = match selector {
+            BucketSelector::Name(name) => request.vector_bucket_name(name),
+            BucketSelector::Arn(arn) => request.vector_bucket_arn(arn),
+        };
+        if let Some(max_results) = max_results {
+            request = request.max_results(max_results);
+        }
+        if let Some(ref next_token) = req.next_token {
+            request = request.next_token(next_token);
+        }
+        if let Some(ref prefix) = req.prefix {
+            request = request.prefix(prefix);
+        }
+
+        match request.send().await {
+            Ok(output) => {
+                let mut receipt =
+                    format!("✅ **Found {} vector index(es)**\n", output.indexes().len());
+                for index in output.indexes() {
+                    receipt.push_str(&format!(
+                        "\n- **{}** — `{}` — created {}",
+                        index.index_name(),
+                        index.index_arn(),
+                        index.creation_time()
+                    ));
+                    receipt.push('\n');
+                }
+                if let Some(next_token) = output.next_token() {
+                    receipt.push_str(&format!(
+                        "\n**Next token:** `{next_token}` (pass it as next_token for the next page)\n"
+                    ));
+                }
+                receipt
+            }
+            Err(e) => {
+                error!("Failed to list vector indexes: {:?}", e);
+                format!(
+                    "❌ **Failed to list vector indexes**\n\n\
+                     **Error:** {}\n\n\
+                     **Possible causes:**\n\
+                     • The vector bucket does not exist or is not accessible\n\
+                     • The credentials lack the s3vectors:ListIndexes permission",
+                    vector_error("the vector bucket", &e)
+                )
+            }
+        }
+    }
+
+    #[tool(
+        description = "Delete a vector index (S3 Vectors). Pass index_arn alone, or the vector bucket name together with index_name",
+        annotations(destructive_hint = true)
+    )]
+    pub async fn delete_vector_index(
+        &self,
+        Parameters(req): Parameters<DeleteVectorIndexRequest>,
+    ) -> String {
+        info!("Executing delete_vector_index tool");
+
+        let selector = match index_selector(
+            req.index_arn.as_deref(),
+            req.vector_bucket_name.as_deref(),
+            req.index_name.as_deref(),
+        ) {
+            Ok(selector) => selector,
+            Err(message) => {
+                return format!(
+                    "❌ **Invalid selector for delete_vector_index**\n\n**Error:** {message}"
+                );
+            }
+        };
+        let target = selector.display();
+
+        let request = match selector {
+            IndexSelector::Arn(arn) => self.vector_client.client().delete_index().index_arn(arn),
+            IndexSelector::Name {
+                vector_bucket_name,
+                index_name,
+            } => self
+                .vector_client
+                .client()
+                .delete_index()
+                .vector_bucket_name(vector_bucket_name)
+                .index_name(index_name),
+        };
+
+        match request.send().await {
+            Ok(_) => {
+                format!("✅ **Vector index deleted!**\n\n**Index:** {target}")
+            }
+            Err(e) => {
+                error!("Failed to delete vector index '{target}': {:?}", e);
+                format!(
+                    "❌ **Failed to delete vector index '{target}'**\n\n\
+                     **Error:** {}\n\n\
+                     **Possible causes:**\n\
+                     • The index does not exist or is not accessible\n\
+                     • The credentials lack the s3vectors:DeleteIndex permission",
+                    vector_error(&format!("vector index '{target}'"), &e)
+                )
+            }
+        }
+    }
+
+    #[tool(
+        description = "Write a batch of 1-500 vectors into a vector index (S3 Vectors). A repeated key overwrites its vector in place, so the call is idempotent. Pass index_arn alone, or the vector bucket name together with index_name",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn put_vectors(&self, Parameters(req): Parameters<PutVectorsRequest>) -> String {
+        info!("Executing put_vectors tool");
+
+        let selector = match index_selector(
+            req.index_arn.as_deref(),
+            req.vector_bucket_name.as_deref(),
+            req.index_name.as_deref(),
+        ) {
+            Ok(selector) => selector,
+            Err(message) => {
+                return format!("❌ **Invalid selector for put_vectors**\n\n**Error:** {message}");
+            }
+        };
+        let target = selector.display();
+
+        if req.vectors.is_empty() || req.vectors.len() > 500 {
+            return format!(
+                "❌ **Invalid put_vectors batch for index '{target}'**\n\n\
+                 **Error:** a batch carries 1-500 vectors, got {}",
+                req.vectors.len()
+            );
+        }
+        let mut vectors = Vec::with_capacity(req.vectors.len());
+        for item in &req.vectors {
+            if item.key.trim().is_empty() {
+                return format!(
+                    "❌ **Invalid put_vectors batch for index '{target}'**\n\n\
+                     **Error:** every vector needs a non-empty key"
+                );
+            }
+            if let Err(message) = validate_vector_data(&item.data.float32) {
+                return format!(
+                    "❌ **Invalid vector '{}' for index '{target}'**\n\n\
+                     **Error:** {message}",
+                    item.key
+                );
+            }
+            let metadata = match &item.metadata {
+                None => None,
+                Some(value) if value.is_object() => match json_to_document(value) {
+                    Ok(document) => Some(document),
+                    Err(e) => {
+                        return format!(
+                            "❌ **Invalid metadata for vector '{}' of index '{target}'**\n\n\
+                             **Error:** {:#}",
+                            item.key, e
+                        );
+                    }
+                },
+                Some(_) => {
+                    return format!(
+                        "❌ **Invalid metadata for vector '{}' of index '{target}'**\n\n\
+                         **Error:** the metadata must be a JSON object",
+                        item.key
+                    );
+                }
+            };
+            let mut vector = aws_sdk_s3vectors::types::PutInputVector::builder()
+                .key(item.key.clone())
+                .data(aws_sdk_s3vectors::types::VectorData::Float32(
+                    item.data.float32.clone(),
+                ));
+            vector = vector.set_metadata(metadata);
+            // The key and the data are always set above, so the build cannot
+            // fail.
+            vectors.push(vector.build().expect("key and data are set"));
+        }
+
+        let mut request = self
+            .vector_client
+            .client()
+            .put_vectors()
+            .set_vectors(Some(vectors));
+        request = match selector {
+            IndexSelector::Arn(arn) => request.index_arn(arn),
+            IndexSelector::Name {
+                vector_bucket_name,
+                index_name,
+            } => request
+                .vector_bucket_name(vector_bucket_name)
+                .index_name(index_name),
+        };
+
+        match request.send().await {
+            Ok(_) => {
+                format!(
+                    "✅ **Vectors written!**\n\n\
+                     **Index:** {target}\n\
+                     **Vectors:** {} (repeated keys overwrote their vectors in place)",
+                    req.vectors.len()
+                )
+            }
+            Err(e) => {
+                error!("Failed to write vectors to index '{target}': {:?}", e);
+                format!(
+                    "❌ **Failed to write vectors to index '{target}'**\n\n\
+                     **Error:** {}\n\n\
+                     **Possible causes:**\n\
+                     • The index does not exist or is not accessible\n\
+                     • A vector's dimension does not match the index dimension\n\
+                     • The credentials lack the s3vectors:PutVectors permission",
+                    vector_error(&format!("index '{target}'"), &e)
+                )
+            }
+        }
+    }
+
+    #[tool(
+        description = "Read 1-100 vectors of a vector index by key (S3 Vectors), optionally with their data and metadata. Pass index_arn alone, or the vector bucket name together with index_name",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn get_vectors(&self, Parameters(req): Parameters<GetVectorsRequest>) -> String {
+        info!("Executing get_vectors tool");
+
+        let selector = match index_selector(
+            req.index_arn.as_deref(),
+            req.vector_bucket_name.as_deref(),
+            req.index_name.as_deref(),
+        ) {
+            Ok(selector) => selector,
+            Err(message) => {
+                return format!("❌ **Invalid selector for get_vectors**\n\n**Error:** {message}");
+            }
+        };
+        let target = selector.display();
+
+        if req.keys.is_empty() || req.keys.len() > 100 {
+            return format!(
+                "❌ **Invalid get_vectors request for index '{target}'**\n\n\
+                 **Error:** 1-100 keys are allowed, got {}",
+                req.keys.len()
+            );
+        }
+
+        let mut request = self
+            .vector_client
+            .client()
+            .get_vectors()
+            .set_keys(Some(req.keys.clone()))
+            .set_return_data(req.return_data)
+            .set_return_metadata(req.return_metadata);
+        request = match selector {
+            IndexSelector::Arn(arn) => request.index_arn(arn),
+            IndexSelector::Name {
+                vector_bucket_name,
+                index_name,
+            } => request
+                .vector_bucket_name(vector_bucket_name)
+                .index_name(index_name),
+        };
+
+        match request.send().await {
+            Ok(output) => {
+                let mut receipt = format!(
+                    "✅ **Found {} of {} vector(s)**\n",
+                    output.vectors().len(),
+                    req.keys.len()
+                );
+                for vector in output.vectors() {
+                    receipt.push_str(&format!(
+                        "\n- **{}** — data: {}",
+                        vector.key(),
+                        Self::vector_data_line(vector.data())
+                    ));
+                    if let Some(metadata) = Self::vector_metadata_line(vector.metadata()) {
+                        receipt.push_str(&format!(", metadata: {metadata}"));
+                    }
+                    receipt.push('\n');
+                }
+                receipt
+            }
+            Err(e) => {
+                error!("Failed to read vectors from index '{target}': {:?}", e);
+                format!(
+                    "❌ **Failed to read vectors from index '{target}'**\n\n\
+                     **Error:** {}\n\n\
+                     **Possible causes:**\n\
+                     • The index does not exist or is not accessible\n\
+                     • The credentials lack the s3vectors:GetVectors permission",
+                    vector_error(&format!("index '{target}'"), &e)
+                )
+            }
+        }
+    }
+
+    #[tool(
+        description = "List the vectors of a vector index (S3 Vectors) with pagination, optionally including data and metadata. Pass index_arn alone, or the vector bucket name together with index_name",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn list_vectors(&self, Parameters(req): Parameters<ListVectorsRequest>) -> String {
+        info!("Executing list_vectors tool");
+
+        let selector = match index_selector(
+            req.index_arn.as_deref(),
+            req.vector_bucket_name.as_deref(),
+            req.index_name.as_deref(),
+        ) {
+            Ok(selector) => selector,
+            Err(message) => {
+                return format!("❌ **Invalid selector for list_vectors**\n\n**Error:** {message}");
+            }
+        };
+        let target = selector.display();
+        let max_results = match Self::vector_page_limit(req.max_results, 1000) {
+            Ok(max_results) => max_results,
+            Err(message) => {
+                return format!("❌ **Invalid list_vectors request**\n\n**Error:** {message}");
+            }
+        };
+
+        let mut request = self
+            .vector_client
+            .client()
+            .list_vectors()
+            .set_max_results(max_results)
+            .set_return_data(req.return_data)
+            .set_return_metadata(req.return_metadata);
+        if let Some(ref next_token) = req.next_token {
+            request = request.next_token(next_token);
+        }
+        request = match selector {
+            IndexSelector::Arn(arn) => request.index_arn(arn),
+            IndexSelector::Name {
+                vector_bucket_name,
+                index_name,
+            } => request
+                .vector_bucket_name(vector_bucket_name)
+                .index_name(index_name),
+        };
+
+        match request.send().await {
+            Ok(output) => {
+                let mut receipt = format!("✅ **Found {} vector(s)**\n", output.vectors().len());
+                for vector in output.vectors() {
+                    receipt.push_str(&format!("\n- **{}**", vector.key()));
+                    if req.return_data.unwrap_or(false) {
+                        receipt.push_str(&format!(
+                            " — data: {}",
+                            Self::vector_data_line(vector.data())
+                        ));
+                    }
+                    if let Some(metadata) = Self::vector_metadata_line(vector.metadata()) {
+                        receipt.push_str(&format!(", metadata: {metadata}"));
+                    }
+                    receipt.push('\n');
+                }
+                if let Some(next_token) = output.next_token() {
+                    receipt.push_str(&format!(
+                        "\n**Next token:** `{next_token}` (pass it as next_token for the next page)\n"
+                    ));
+                }
+                receipt
+            }
+            Err(e) => {
+                error!("Failed to list vectors of index '{target}': {:?}", e);
+                format!(
+                    "❌ **Failed to list the vectors of index '{target}'**\n\n\
+                     **Error:** {}\n\n\
+                     **Possible causes:**\n\
+                     • The index does not exist or is not accessible\n\
+                     • The credentials lack the s3vectors:ListVectors permission",
+                    vector_error(&format!("index '{target}'"), &e)
+                )
+            }
+        }
+    }
+
+    #[tool(
+        description = "Delete 1-500 vectors of a vector index by key (S3 Vectors). Pass index_arn alone, or the vector bucket name together with index_name",
+        annotations(destructive_hint = true)
+    )]
+    pub async fn delete_vectors(
+        &self,
+        Parameters(req): Parameters<DeleteVectorsRequest>,
+    ) -> String {
+        info!("Executing delete_vectors tool");
+
+        let selector = match index_selector(
+            req.index_arn.as_deref(),
+            req.vector_bucket_name.as_deref(),
+            req.index_name.as_deref(),
+        ) {
+            Ok(selector) => selector,
+            Err(message) => {
+                return format!(
+                    "❌ **Invalid selector for delete_vectors**\n\n**Error:** {message}"
+                );
+            }
+        };
+        let target = selector.display();
+
+        if req.keys.is_empty() || req.keys.len() > 500 {
+            return format!(
+                "❌ **Invalid delete_vectors request for index '{target}'**\n\n\
+                 **Error:** a batch carries 1-500 keys, got {}",
+                req.keys.len()
+            );
+        }
+
+        let mut request = self
+            .vector_client
+            .client()
+            .delete_vectors()
+            .set_keys(Some(req.keys.clone()));
+        request = match selector {
+            IndexSelector::Arn(arn) => request.index_arn(arn),
+            IndexSelector::Name {
+                vector_bucket_name,
+                index_name,
+            } => request
+                .vector_bucket_name(vector_bucket_name)
+                .index_name(index_name),
+        };
+
+        match request.send().await {
+            Ok(_) => {
+                format!(
+                    "✅ **Vectors deleted!**\n\n\
+                     **Index:** {target}\n\
+                     **Keys:** {}",
+                    req.keys.len()
+                )
+            }
+            Err(e) => {
+                error!("Failed to delete vectors from index '{target}': {:?}", e);
+                format!(
+                    "❌ **Failed to delete vectors from index '{target}'**\n\n\
+                     **Error:** {}\n\n\
+                     **Possible causes:**\n\
+                     • The index does not exist or is not accessible\n\
+                     • The credentials lack the s3vectors:DeleteVectors permission",
+                    vector_error(&format!("index '{target}'"), &e)
+                )
+            }
+        }
+    }
+
+    #[tool(
+        description = "Run a similarity search (QueryVectors) on a vector index (S3 Vectors): the query vector, top_k matches, and an optional metadata filter. Pagination tokens are server state with a 900-second lifetime that writes invalidate — pass next_token verbatim. Pass index_arn alone, or the vector bucket name together with index_name",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn query_vectors(&self, Parameters(req): Parameters<QueryVectorsRequest>) -> String {
+        info!("Executing query_vectors tool");
+
+        let selector = match index_selector(
+            req.index_arn.as_deref(),
+            req.vector_bucket_name.as_deref(),
+            req.index_name.as_deref(),
+        ) {
+            Ok(selector) => selector,
+            Err(message) => {
+                return format!(
+                    "❌ **Invalid selector for query_vectors**\n\n**Error:** {message}"
+                );
+            }
+        };
+        let target = selector.display();
+
+        if !(1..=10000).contains(&req.top_k) {
+            return format!(
+                "❌ **Invalid query_vectors request for index '{target}'**\n\n\
+                 **Error:** top_k must be 1-10000, got {}",
+                req.top_k
+            );
+        }
+        if let Err(message) = validate_vector_data(&req.query_vector.float32) {
+            return format!(
+                "❌ **Invalid query vector for index '{target}'**\n\n\
+                 **Error:** {message}"
+            );
+        }
+        let filter = match &req.filter {
+            None => None,
+            Some(value) if value.is_object() => match json_to_document(value) {
+                Ok(document) => Some(document),
+                Err(e) => {
+                    return format!(
+                        "❌ **Invalid filter for query_vectors on index '{target}'**\n\n\
+                         **Error:** {:#}",
+                        e
+                    );
+                }
+            },
+            Some(_) => {
+                return format!(
+                    "❌ **Invalid filter for query_vectors on index '{target}'**\n\n\
+                     **Error:** the filter must be a JSON object"
+                );
+            }
+        };
+
+        let mut request = self
+            .vector_client
+            .client()
+            .query_vectors()
+            .top_k(req.top_k)
+            .query_vector(aws_sdk_s3vectors::types::VectorData::Float32(
+                req.query_vector.float32.clone(),
+            ))
+            .set_filter(filter)
+            .set_return_metadata(req.return_metadata);
+        if let Some(ref next_token) = req.next_token {
+            request = request.next_token(next_token);
+        }
+        request = match selector {
+            IndexSelector::Arn(arn) => request.index_arn(arn),
+            IndexSelector::Name {
+                vector_bucket_name,
+                index_name,
+            } => request
+                .vector_bucket_name(vector_bucket_name)
+                .index_name(index_name),
+        };
+
+        match request.send().await {
+            Ok(output) => {
+                let mut receipt = format!("✅ **Found {} match(es)**\n", output.vectors().len());
+                if let Some(distance_metric) = output.distance_metric() {
+                    receipt.push_str(&format!(
+                        "**Distance metric:** {}\n",
+                        distance_metric.as_str()
+                    ));
+                }
+                for vector in output.vectors() {
+                    receipt.push_str(&format!("\n- **{}**", vector.key()));
+                    if let Some(distance) = vector.distance() {
+                        receipt.push_str(&format!(" — distance: {}", format_distance(distance)));
+                    }
+                    if let Some(metadata) = Self::vector_metadata_line(vector.metadata()) {
+                        receipt.push_str(&format!(", metadata: {metadata}"));
+                    }
+                    receipt.push('\n');
+                }
+                if let Some(next_token) = output.next_token() {
+                    receipt.push_str(&format!(
+                        "\n**Next token:** `{next_token}` — the result snapshot behind it lives 900 seconds and any write to the index invalidates it. Pass it as next_token verbatim for the next page.\n"
+                    ));
+                }
+                receipt
+            }
+            Err(e) => {
+                error!("Failed to query index '{target}': {:?}", e);
+                format!(
+                    "❌ **Failed to query index '{target}'**\n\n\
+                     **Error:** {}\n\n\
+                     **Possible causes:**\n\
+                     • The index does not exist or is not accessible\n\
+                     • The query vector's dimension does not match the index dimension\n\
+                     • The credentials lack the s3vectors:QueryVectors permission",
+                    query_vector_error(&e)
+                )
+            }
+        }
+    }
+
+    #[tool(
+        description = "List the tags of a vector bucket or vector index (S3 Vectors), addressed by ARN",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn list_vector_resource_tags(
+        &self,
+        Parameters(req): Parameters<ListVectorResourceTagsRequest>,
+    ) -> String {
+        info!("Executing list_vector_resource_tags tool");
+
+        let resource_arn = req.resource_arn.trim();
+        if resource_arn.is_empty() {
+            return "❌ **resource_arn is required**: name the vector bucket or index by ARN."
+                .to_string();
+        }
+
+        match self
+            .vector_client
+            .client()
+            .list_tags_for_resource()
+            .resource_arn(resource_arn)
+            .send()
+            .await
+        {
+            Ok(output) => {
+                let mut tags: Vec<(&String, &String)> = output.tags().iter().collect();
+                tags.sort();
+                let mut receipt =
+                    format!("✅ **Found {} tag(s)** on `{resource_arn}`\n", tags.len());
+                for (key, value) in tags {
+                    receipt.push_str(&format!("\n- **{key}**: {value}"));
+                }
+                receipt.push('\n');
+                receipt
+            }
+            Err(e) => {
+                error!("Failed to list the tags of '{resource_arn}': {:?}", e);
+                format!(
+                    "❌ **Failed to list the tags of `{resource_arn}`**\n\n\
+                     **Error:** {}\n\n\
+                     **Possible causes:**\n\
+                     • The resource does not exist or is not accessible\n\
+                     • The credentials lack the s3vectors:ListTagsForResource permission",
+                    vector_error(&format!("resource '{resource_arn}'"), &e)
+                )
+            }
+        }
+    }
+
+    #[tool(
+        description = "Tag a vector bucket or vector index (S3 Vectors), addressed by ARN. Existing keys among the given tags are overwritten, the rest keep theirs (up to 50 tags, keys ≤128, values ≤256 characters)",
+        annotations(destructive_hint = true)
+    )]
+    pub async fn tag_vector_resource(
+        &self,
+        Parameters(req): Parameters<TagVectorResourceRequest>,
+    ) -> String {
+        info!("Executing tag_vector_resource tool");
+
+        let resource_arn = req.resource_arn.trim();
+        if resource_arn.is_empty() {
+            return "❌ **resource_arn is required**: name the vector bucket or index by ARN."
+                .to_string();
+        }
+        if let Err(message) = validate_tags(&req.tags) {
+            return format!("❌ **Invalid tags for `{resource_arn}`**\n\n**Error:** {message}");
+        }
+
+        match self
+            .vector_client
+            .client()
+            .tag_resource()
+            .resource_arn(resource_arn)
+            .set_tags(Some(req.tags.clone().into_iter().collect()))
+            .send()
+            .await
+        {
+            Ok(_) => {
+                format!(
+                    "✅ **Tags applied!**\n\n\
+                     **Resource:** `{resource_arn}`\n\
+                     **Tags:** {} (existing keys among them were overwritten)",
+                    req.tags.len()
+                )
+            }
+            Err(e) => {
+                error!("Failed to tag '{resource_arn}': {:?}", e);
+                format!(
+                    "❌ **Failed to tag `{resource_arn}`**\n\n\
+                     **Error:** {}\n\n\
+                     **Possible causes:**\n\
+                     • The resource does not exist or is not accessible\n\
+                     • The credentials lack the s3vectors:TagResource permission",
+                    vector_error(&format!("resource '{resource_arn}'"), &e)
+                )
+            }
+        }
+    }
+
+    #[tool(
+        description = "Remove tags from a vector bucket or vector index (S3 Vectors), addressed by ARN. Unknown keys are ignored, so the call is idempotent",
+        annotations(destructive_hint = true, idempotent_hint = true)
+    )]
+    pub async fn untag_vector_resource(
+        &self,
+        Parameters(req): Parameters<UntagVectorResourceRequest>,
+    ) -> String {
+        info!("Executing untag_vector_resource tool");
+
+        let resource_arn = req.resource_arn.trim();
+        if resource_arn.is_empty() {
+            return "❌ **resource_arn is required**: name the vector bucket or index by ARN."
+                .to_string();
+        }
+        if let Err(message) = validate_tag_keys(&req.tag_keys) {
+            return format!("❌ **Invalid tag keys for `{resource_arn}`**\n\n**Error:** {message}");
+        }
+
+        match self
+            .vector_client
+            .client()
+            .untag_resource()
+            .resource_arn(resource_arn)
+            .set_tag_keys(Some(req.tag_keys.clone()))
+            .send()
+            .await
+        {
+            Ok(_) => {
+                format!(
+                    "✅ **Tags removed!**\n\n\
+                     **Resource:** `{resource_arn}`\n\
+                     **Keys:** {} (unknown keys are ignored)",
+                    req.tag_keys.len()
+                )
+            }
+            Err(e) => {
+                error!("Failed to remove tags from '{resource_arn}': {:?}", e);
+                format!(
+                    "❌ **Failed to remove tags from `{resource_arn}`**\n\n\
+                     **Error:** {}\n\n\
+                     **Possible causes:**\n\
+                     • The resource does not exist or is not accessible\n\
+                     • The credentials lack the s3vectors:UntagResource permission",
+                    vector_error(&format!("resource '{resource_arn}'"), &e)
+                )
+            }
+        }
+    }
 }
 
 /// Whether one config component — a subsystem, a target, or a key — is
@@ -26717,7 +28193,7 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 375);
+        assert_eq!(router.list_all().len(), 394);
 
         // The credential-minting tools are not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
@@ -41613,5 +43089,793 @@ mod tests {
         assert_eq!(read_only, None);
         assert_eq!(destructive, Some(true));
         assert_eq!(idempotent, Some(false));
+    }
+
+    /// The JSON body of the one recorded request whose path is `target`.
+    /// The protocol is REST-JSON1: every operation is one POST to its own
+    /// path, `/{OperationName}`, so the target alone names the operation.
+    fn vector_request_body(
+        endpoint: &crate::s3_client::fake_s3::FakeS3,
+        target: &str,
+    ) -> serde_json::Value {
+        let requests = endpoint.requests();
+        let request = requests
+            .iter()
+            .find(|request| request.target == target)
+            .unwrap_or_else(|| panic!("no recorded request for {target}"));
+        assert_eq!(request.method, "POST", "{target}");
+        serde_json::from_str(&request.body_text()).unwrap_or_else(|e| panic!("{target}: {e}"))
+    }
+
+    /// Every S3 Vectors tool against the in-process endpoint, which answers
+    /// per request path in the protocol's JSON envelope. This is the wire
+    /// round trip: the official SDK signs (service `s3vectors`), serializes,
+    /// and parses for real, and the receipts render what came back —
+    /// including the `NaN` and `Infinity` distances the protocol spells as
+    /// strings.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_vector_tools_round_trip_through_the_sdk_json_protocol() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            let json_answer = |body: &str| {
+                Answer::with_headers(200, body, [("content-type", "application/json")])
+            };
+            // The REST-JSON1 protocol routes the operation through the
+            // path. The three tag operations hang off the resource route
+            // `/tags/{resourceArn}` (GET to list, POST to apply, DELETE
+            // with a `tagKeys` query to remove); every other call is a POST
+            // to its own operation path.
+            if let Some(resource_arn) = request.target.strip_prefix("/tags/") {
+                return match request.method.as_str() {
+                    "GET" => {
+                        assert_eq!(
+                            resource_arn,
+                            "arn%3Aaws%3As3vectors%3Aus-east-1%3A123456789012%3Abucket%2Fvec-prod"
+                        );
+                        json_answer("{\"tags\":{\"team\":\"storage\"}}")
+                    }
+                    "POST" => {
+                        let body: serde_json::Value =
+                            serde_json::from_slice(&request.body).unwrap();
+                        assert_eq!(body["tags"]["team"], "storage");
+                        json_answer("{}")
+                    }
+                    "DELETE" => {
+                        assert_eq!(request.query("tagKeys"), Some("team"));
+                        json_answer("{}")
+                    }
+                    other => panic!("unexpected tag method {other}"),
+                };
+            }
+            assert_eq!(request.method, "POST", "{}", request.target);
+            match request.target.as_str() {
+                "/CreateVectorBucket" => {
+                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                    assert_eq!(body["vectorBucketName"], "vec-prod");
+                    assert_eq!(body["encryptionConfiguration"]["sseType"], "aws:kms");
+                    assert_eq!(
+                        body["encryptionConfiguration"]["kmsKeyArn"],
+                        "arn:aws:kms:us-east-1:123456789012:key/abc"
+                    );
+                    assert_eq!(body["tags"]["team"], "storage");
+                    json_answer(
+                        "{\"vectorBucketArn\":\"arn:aws:s3vectors:us-east-1:123456789012:bucket/vec-prod\"}",
+                    )
+                }
+                "/GetVectorBucket" => {
+                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                    assert_eq!(body["vectorBucketName"], "vec-prod");
+                    assert!(body.get("vectorBucketArn").is_none());
+                    json_answer(
+                        "{\"vectorBucket\":{\"vectorBucketName\":\"vec-prod\",\"vectorBucketArn\":\"arn:aws:s3vectors:us-east-1:123456789012:bucket/vec-prod\",\"creationTime\":1733993000,\"encryptionConfiguration\":{\"sseType\":\"AES256\"},\"defaultIndexMode\":\"ENHANCED\"}}",
+                    )
+                }
+                "/ListVectorBuckets" => {
+                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                    assert_eq!(body["maxResults"], 2);
+                    assert_eq!(body["prefix"], "vec-");
+                    json_answer(
+                        "{\"vectorBuckets\":[{\"vectorBucketName\":\"vec-a\",\"vectorBucketArn\":\"arn:aws:s3vectors:us-east-1:123456789012:bucket/vec-a\",\"creationTime\":1733993000},{\"vectorBucketName\":\"vec-b\",\"vectorBucketArn\":\"arn:aws:s3vectors:us-east-1:123456789012:bucket/vec-b\",\"creationTime\":1733994000}],\"nextToken\":\"page-2\"}",
+                    )
+                }
+                "/DeleteVectorBucket" => {
+                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                    assert_eq!(
+                        body["vectorBucketArn"],
+                        "arn:aws:s3vectors:us-east-1:123456789012:bucket/vec-prod"
+                    );
+                    json_answer("{}")
+                }
+                "/GetVectorBucketPolicy" => {
+                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                    assert_eq!(body["vectorBucketName"], "vec-prod");
+                    json_answer(
+                        "{\"policy\":\"{\\\"Version\\\":\\\"2012-10-17\\\",\\\"Statement\\\":[]}\"}",
+                    )
+                }
+                "/PutVectorBucketPolicy" => {
+                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                    assert_eq!(body["vectorBucketName"], "vec-prod");
+                    assert!(body["policy"].as_str().unwrap().contains("2012-10-17"));
+                    json_answer("{}")
+                }
+                "/DeleteVectorBucketPolicy" => {
+                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                    assert_eq!(
+                        body["vectorBucketArn"],
+                        "arn:aws:s3vectors:us-east-1:123456789012:bucket/vec-prod"
+                    );
+                    json_answer("{}")
+                }
+                "/CreateIndex" => {
+                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                    assert_eq!(body["vectorBucketName"], "vec-prod");
+                    assert_eq!(body["indexName"], "docs");
+                    assert_eq!(body["dataType"], "float32");
+                    assert_eq!(body["dimension"], 3);
+                    assert_eq!(body["distanceMetric"], "euclidean");
+                    assert_eq!(
+                        body["metadataConfiguration"]["nonFilterableMetadataKeys"],
+                        serde_json::json!(["team"])
+                    );
+                    json_answer(
+                        "{\"indexArn\":\"arn:aws:s3vectors:us-east-1:123456789012:index/vec-prod/docs\"}",
+                    )
+                }
+                "/GetIndex" => {
+                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                    assert_eq!(
+                        body["indexArn"],
+                        "arn:aws:s3vectors:us-east-1:123456789012:index/vec-prod/docs"
+                    );
+                    json_answer(
+                        "{\"index\":{\"indexName\":\"docs\",\"indexArn\":\"arn:aws:s3vectors:us-east-1:123456789012:index/vec-prod/docs\",\"vectorBucketName\":\"vec-prod\",\"creationTime\":1733993000,\"dataType\":\"float32\",\"dimension\":3,\"distanceMetric\":\"euclidean\"}}",
+                    )
+                }
+                "/ListIndexes" => {
+                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                    assert_eq!(body["vectorBucketName"], "vec-prod");
+                    assert_eq!(body["maxResults"], 10);
+                    json_answer(
+                        "{\"indexes\":[{\"indexName\":\"docs\",\"indexArn\":\"arn:aws:s3vectors:us-east-1:123456789012:index/vec-prod/docs\",\"creationTime\":1733993000}]}",
+                    )
+                }
+                "/DeleteIndex" => {
+                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                    assert_eq!(body["vectorBucketName"], "vec-prod");
+                    assert_eq!(body["indexName"], "docs");
+                    json_answer("{}")
+                }
+                "/PutVectors" => {
+                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                    assert_eq!(
+                        body["indexArn"],
+                        "arn:aws:s3vectors:us-east-1:123456789012:index/vec-prod/docs"
+                    );
+                    assert_eq!(body["vectors"].as_array().unwrap().len(), 1);
+                    assert_eq!(body["vectors"][0]["key"], "a");
+                    assert_eq!(
+                        body["vectors"][0]["data"]["float32"],
+                        serde_json::json!([0.25, -1.5, 2.0])
+                    );
+                    assert_eq!(body["vectors"][0]["metadata"]["team"], "storage");
+                    json_answer("{}")
+                }
+                "/GetVectors" => {
+                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                    assert_eq!(body["vectorBucketName"], "vec-prod");
+                    assert_eq!(body["indexName"], "docs");
+                    assert_eq!(body["keys"], serde_json::json!(["a", "b"]));
+                    assert_eq!(body["returnData"], true);
+                    assert_eq!(body["returnMetadata"], true);
+                    json_answer(
+                        "{\"vectors\":[{\"key\":\"a\",\"data\":{\"float32\":[0.25,-1.5]},\"metadata\":{\"team\":\"storage\"}}]}",
+                    )
+                }
+                "/ListVectors" => {
+                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                    assert_eq!(
+                        body["indexArn"],
+                        "arn:aws:s3vectors:us-east-1:123456789012:index/vec-prod/docs"
+                    );
+                    assert_eq!(body["maxResults"], 100);
+                    assert_eq!(body["returnMetadata"], true);
+                    json_answer("{\"vectors\":[{\"key\":\"a\"}],\"nextToken\":\"more\"}")
+                }
+                "/DeleteVectors" => {
+                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                    assert_eq!(
+                        body["indexArn"],
+                        "arn:aws:s3vectors:us-east-1:123456789012:index/vec-prod/docs"
+                    );
+                    assert_eq!(body["keys"], serde_json::json!(["a", "b"]));
+                    json_answer("{}")
+                }
+                "/QueryVectors" => {
+                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                    assert_eq!(body["vectorBucketName"], "vec-prod");
+                    assert_eq!(body["indexName"], "docs");
+                    assert_eq!(body["topK"], 5);
+                    assert_eq!(
+                        body["queryVector"]["float32"],
+                        serde_json::json!([0.1, 0.2, 0.3])
+                    );
+                    assert_eq!(body["filter"]["team"], "storage");
+                    assert_eq!(body["returnMetadata"], true);
+                    json_answer(
+                        "{\"vectors\":[{\"key\":\"hot\",\"distance\":\"NaN\",\"metadata\":{\"team\":\"storage\"}},{\"key\":\"far\",\"distance\":\"Infinity\"}],\"distanceMetric\":\"euclidean\",\"nextToken\":\"snapshot-2\"}",
+                    )
+                }
+                other => panic!("unexpected target {other:?}"),
+            }
+        });
+        let server = test_admin_server(endpoint.endpoint(), false).await;
+
+        let receipt = server
+            .create_vector_bucket(Parameters(
+                serde_json::from_value(serde_json::json!({
+            "vector_bucket_name": "vec-prod",
+            "encryption": {"sse_type": "aws:kms", "kms_key_arn": "arn:aws:kms:us-east-1:123456789012:key/abc"},
+            "tags": {"team": "storage"}
+        }),
+                )
+            .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("Vector bucket created"), "{receipt}");
+        assert!(
+            receipt.contains("arn:aws:s3vectors:us-east-1:123456789012:bucket/vec-prod"),
+            "{receipt}"
+        );
+
+        let receipt = server
+            .get_vector_bucket(Parameters(
+                serde_json::from_value(serde_json::json!({"vector_bucket_name": "vec-prod"}))
+                    .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("Vector bucket found"), "{receipt}");
+        assert!(receipt.contains("**Encryption:** AES256"), "{receipt}");
+        assert!(
+            receipt.contains("**Default index mode:** ENHANCED"),
+            "{receipt}"
+        );
+
+        let receipt = server
+            .list_vector_buckets(Parameters(
+                serde_json::from_value(serde_json::json!({"max_results": 2, "prefix": "vec-"}))
+                    .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("Found 2 vector bucket(s)"), "{receipt}");
+        assert!(receipt.contains("**vec-a**"), "{receipt}");
+        assert!(receipt.contains("`page-2`"), "{receipt}");
+
+        let receipt = server
+            .delete_vector_bucket(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "vector_bucket_arn": "arn:aws:s3vectors:us-east-1:123456789012:bucket/vec-prod"
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("Vector bucket deleted"), "{receipt}");
+
+        let receipt = server
+            .get_vector_bucket_policy(Parameters(
+                serde_json::from_value(serde_json::json!({"vector_bucket_name": "vec-prod"}))
+                    .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("policy retrieved"), "{receipt}");
+        assert!(receipt.contains("2012-10-17"), "{receipt}");
+
+        let receipt = server
+            .put_vector_bucket_policy(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "vector_bucket_name": "vec-prod",
+                    "policy": "{\"Version\":\"2012-10-17\",\"Statement\":[]}"
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("policy applied"), "{receipt}");
+
+        let receipt = server
+            .delete_vector_bucket_policy(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "vector_bucket_arn": "arn:aws:s3vectors:us-east-1:123456789012:bucket/vec-prod"
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("policy deleted"), "{receipt}");
+
+        let receipt = server
+            .create_vector_index(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "vector_bucket_name": "vec-prod",
+                    "index_name": "docs",
+                    "dimension": 3,
+                    "distance_metric": "euclidean",
+                    "non_filterable_metadata_keys": ["team"]
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("Vector index created"), "{receipt}");
+        assert!(
+            receipt.contains("arn:aws:s3vectors:us-east-1:123456789012:index/vec-prod/docs"),
+            "{receipt}"
+        );
+
+        let receipt = server
+            .get_vector_index(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "index_arn": "arn:aws:s3vectors:us-east-1:123456789012:index/vec-prod/docs"
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("Vector index found"), "{receipt}");
+        assert!(receipt.contains("**Dimension:** 3"), "{receipt}");
+        assert!(
+            receipt.contains("**Distance metric:** euclidean"),
+            "{receipt}"
+        );
+
+        let receipt = server
+            .list_vector_indexes(Parameters(
+                serde_json::from_value(
+                    serde_json::json!({"vector_bucket_name": "vec-prod", "max_results": 10}),
+                )
+                .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("Found 1 vector index(es)"), "{receipt}");
+
+        let receipt = server
+            .delete_vector_index(Parameters(
+                serde_json::from_value(
+                    serde_json::json!({"vector_bucket_name": "vec-prod", "index_name": "docs"}),
+                )
+                .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("Vector index deleted"), "{receipt}");
+
+        let receipt = server
+            .put_vectors(Parameters(
+                serde_json::from_value(serde_json::json!({
+            "index_arn": "arn:aws:s3vectors:us-east-1:123456789012:index/vec-prod/docs",
+            "vectors": [
+                {"key": "a", "data": {"float32": [0.25, -1.5, 2.0]}, "metadata": {"team": "storage"}}
+            ]
+        }),
+                )
+            .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("Vectors written"), "{receipt}");
+
+        let receipt = server
+            .get_vectors(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "vector_bucket_name": "vec-prod",
+                    "index_name": "docs",
+                    "keys": ["a", "b"],
+                    "return_data": true,
+                    "return_metadata": true
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("Found 1 of 2 vector(s)"), "{receipt}");
+        assert!(receipt.contains("**a**"), "{receipt}");
+        assert!(receipt.contains("team"), "{receipt}");
+
+        let receipt = server
+            .list_vectors(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "index_arn": "arn:aws:s3vectors:us-east-1:123456789012:index/vec-prod/docs",
+                    "max_results": 100,
+                    "return_metadata": true
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("Found 1 vector(s)"), "{receipt}");
+        assert!(receipt.contains("`more`"), "{receipt}");
+
+        let receipt = server
+            .delete_vectors(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "index_arn": "arn:aws:s3vectors:us-east-1:123456789012:index/vec-prod/docs",
+                    "keys": ["a", "b"]
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("Vectors deleted"), "{receipt}");
+
+        let receipt = server
+            .query_vectors(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "vector_bucket_name": "vec-prod",
+                    "index_name": "docs",
+                    "query_vector": {"float32": [0.1, 0.2, 0.3]},
+                    "top_k": 5,
+                    "filter": {"team": "storage"},
+                    "return_metadata": true
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("Found 2 match(es)"), "{receipt}");
+        assert!(
+            receipt.contains("**Distance metric:** euclidean"),
+            "{receipt}"
+        );
+        // The protocol spells non-finite distances as strings; the receipt
+        // passes them through in that spelling.
+        assert!(receipt.contains("distance: NaN"), "{receipt}");
+        assert!(receipt.contains("distance: Infinity"), "{receipt}");
+        assert!(receipt.contains("`snapshot-2`"), "{receipt}");
+
+        let arn = "arn:aws:s3vectors:us-east-1:123456789012:bucket/vec-prod";
+        let receipt = server
+            .list_vector_resource_tags(Parameters(
+                serde_json::from_value(serde_json::json!({"resource_arn": arn})).unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("Found 1 tag(s)"), "{receipt}");
+
+        let receipt = server
+            .tag_vector_resource(Parameters(
+                serde_json::from_value(
+                    serde_json::json!({"resource_arn": arn, "tags": {"team": "storage"}}),
+                )
+                .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("Tags applied"), "{receipt}");
+
+        let receipt = server
+            .untag_vector_resource(Parameters(
+                serde_json::from_value(
+                    serde_json::json!({"resource_arn": arn, "tag_keys": ["team"]}),
+                )
+                .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("Tags removed"), "{receipt}");
+
+        // Every operation of the group went out as one JSON protocol POST
+        // to its own operation path (the tag operations excepted above).
+        let targets: Vec<String> = endpoint
+            .requests()
+            .iter()
+            .map(|request| request.target.clone())
+            .collect();
+        for target in [
+            "/CreateVectorBucket",
+            "/GetVectorBucket",
+            "/ListVectorBuckets",
+            "/DeleteVectorBucket",
+            "/GetVectorBucketPolicy",
+            "/PutVectorBucketPolicy",
+            "/DeleteVectorBucketPolicy",
+            "/CreateIndex",
+            "/GetIndex",
+            "/ListIndexes",
+            "/DeleteIndex",
+            "/PutVectors",
+            "/GetVectors",
+            "/ListVectors",
+            "/DeleteVectors",
+            "/QueryVectors",
+        ] {
+            assert!(
+                targets.contains(&target.to_string()),
+                "{target} never hit the wire: {targets:?}"
+            );
+        }
+        // The tag operations hang off the resource route, not an operation
+        // path: a GET to list, a POST to apply, and a DELETE with the keys
+        // in the query string to remove.
+        let requests = endpoint.requests();
+        let tag_methods: Vec<&String> = requests
+            .iter()
+            .filter(|request| request.target.starts_with("/tags/"))
+            .map(|request| &request.method)
+            .collect();
+        assert_eq!(tag_methods.len(), 3);
+        for method in ["GET", "POST", "DELETE"] {
+            assert!(
+                tag_methods
+                    .iter()
+                    .any(|tag_method| tag_method.as_str() == method),
+                "no {method} against /tags/: {tag_methods:?}"
+            );
+        }
+
+        // Spot-check the shapes the selectors produce on the wire.
+        assert_eq!(
+            vector_request_body(&endpoint, "/GetVectorBucket"),
+            serde_json::json!({"vectorBucketName": "vec-prod"})
+        );
+        assert_eq!(
+            vector_request_body(&endpoint, "/GetIndex")["indexArn"],
+            "arn:aws:s3vectors:us-east-1:123456789012:index/vec-prod/docs"
+        );
+        assert_eq!(
+            vector_request_body(&endpoint, "/DeleteIndex"),
+            serde_json::json!({"vectorBucketName": "vec-prod", "indexName": "docs"})
+        );
+    }
+
+    /// The `{"__type": code, "message"}` envelopes of the protocol come back
+    /// as receipt lines that name what the caller can do: not found, quota,
+    /// service unavailable, and the expired result snapshot of a query.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_vector_tool_receipts_translate_the_json_error_envelopes() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            let error = |status: u16, code: &'static str, message: &'static str| {
+                Answer::with_headers(
+                    status,
+                    format!("{{\"__type\":\"{code}\",\"message\":\"{message}\"}}"),
+                    [
+                        ("content-type", "application/json"),
+                        ("x-amzn-ErrorType", code),
+                    ],
+                )
+            };
+            assert_eq!(request.method, "POST");
+            match request.target.as_str() {
+                "/GetVectorBucket" => error(
+                    404,
+                    "NotFoundException",
+                    "The specified vector bucket could not be found",
+                ),
+                "/CreateVectorBucket" => error(
+                    402,
+                    "ServiceQuotaExceededException",
+                    "The number of vector buckets exceeds the service quota",
+                ),
+                "/ListVectorBuckets" => error(
+                    503,
+                    "ServiceUnavailableException",
+                    "The service is unavailable. Wait briefly and retry",
+                ),
+                "/QueryVectors" => error(
+                    400,
+                    "ValidationException",
+                    "The next token is no longer valid: the result snapshot expired",
+                ),
+                other => panic!("unexpected target {other:?}"),
+            }
+        });
+        let server = test_admin_server(endpoint.endpoint(), false).await;
+
+        let receipt = server
+            .get_vector_bucket(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "vector_bucket_name": "vec-missing"
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("was not found"), "{receipt}");
+        assert!(receipt.contains("NotFoundException"), "{receipt}");
+
+        let receipt = server
+            .create_vector_bucket(Parameters(
+                serde_json::from_value(serde_json::json!({"vector_bucket_name": "vec-prod"}))
+                    .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("exceeded a service quota"), "{receipt}");
+
+        let receipt = server
+            .list_vector_buckets(Parameters(
+                serde_json::from_value(serde_json::json!({})).unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("temporarily unavailable"), "{receipt}");
+
+        let receipt = server
+            .query_vectors(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "vector_bucket_name": "vec-prod",
+                    "index_name": "docs",
+                    "query_vector": {"float32": [1.0]},
+                    "top_k": 5,
+                    "next_token": "expired-token"
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(
+            receipt.contains("The result snapshot expired; re-run the query"),
+            "{receipt}"
+        );
+    }
+
+    /// Refusals before anything is signed: ambiguous selectors, oversized
+    /// batches, non-finite vector values, limits out of range, and tag or
+    /// policy shapes the protocol rejects — none of these reach the wire.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_vector_tools_refuse_bad_input_before_anything_is_signed() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            panic!("a refused request must not reach the wire: {request:?}");
+            #[allow(unreachable_code)]
+            Answer::ok("")
+        });
+        let server = test_admin_server(endpoint.endpoint(), false).await;
+
+        // Bucket selector: exactly one of name and ARN.
+        let receipt = server
+            .get_vector_bucket(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "vector_bucket_name": "vec-prod",
+                    "vector_bucket_arn": "arn:aws:s3vectors:us-east-1:123456789012:bucket/vec-prod"
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("not both"), "{receipt}");
+
+        // Index selector: the ARN excludes the bucket and index names.
+        let receipt = server
+            .get_vectors(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "index_arn": "arn:aws:s3vectors:us-east-1:123456789012:index/vec-prod/docs",
+                    "vector_bucket_name": "vec-prod",
+                    "index_name": "docs",
+                    "keys": ["a"]
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("pass neither"), "{receipt}");
+
+        // An S3 bucket name is not a vector bucket name: no dots.
+        let receipt = server
+            .create_vector_bucket(Parameters(
+                serde_json::from_value(serde_json::json!({"vector_bucket_name": "vec.prod"}))
+                    .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("must not carry dots"), "{receipt}");
+
+        // Encryption pairing.
+        let receipt = server
+            .create_vector_bucket(Parameters(
+                serde_json::from_value(serde_json::json!({
+            "vector_bucket_name": "vec-prod",
+            "encryption": {"sse_type": "AES256", "kms_key_arn": "arn:aws:kms:us-east-1:123456789012:key/abc"}
+        }),
+                )
+            .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("pairs with"), "{receipt}");
+
+        // The index name has the same shape.
+        let receipt = server
+            .create_vector_index(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "vector_bucket_name": "vec-prod",
+                    "index_name": "no",
+                    "dimension": 3,
+                    "distance_metric": "euclidean"
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("3-63"), "{receipt}");
+
+        // A batch of 501 vectors exceeds the protocol limit.
+        let vectors: Vec<serde_json::Value> = (0..501)
+            .map(
+                |index| serde_json::json!({"key": format!("v{index}"), "data": {"float32": [0.5]}}),
+            )
+            .collect();
+        let receipt = server
+            .put_vectors(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "vector_bucket_name": "vec-prod",
+                    "index_name": "docs",
+                    "vectors": vectors
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("1-500"), "{receipt}");
+
+        // A JSON number that f32 cannot represent arrives as a non-finite
+        // value and is refused before signing.
+        let receipt = server
+            .put_vectors(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "vector_bucket_name": "vec-prod",
+                    "index_name": "docs",
+                    "vectors": [{"key": "huge", "data": {"float32": [1e48]}}]
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("finite"), "{receipt}");
+
+        // top_k out of range.
+        let receipt = server
+            .query_vectors(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "vector_bucket_name": "vec-prod",
+                    "index_name": "docs",
+                    "query_vector": {"float32": [1.0]},
+                    "top_k": 0
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("top_k must be 1-10000"), "{receipt}");
+
+        // A page limit below 1.
+        let receipt = server
+            .list_vectors(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "vector_bucket_name": "vec-prod",
+                    "index_name": "docs",
+                    "max_results": 0
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("1-1000"), "{receipt}");
+
+        // 51 tags exceed the protocol limit.
+        let tags: serde_json::Map<String, serde_json::Value> = (0..51)
+            .map(|index| (format!("key-{index}"), serde_json::json!("v")))
+            .collect();
+        let receipt = server
+            .tag_vector_resource(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "resource_arn": "arn:aws:s3vectors:us-east-1:123456789012:bucket/vec-prod",
+                    "tags": tags
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("at most 50"), "{receipt}");
+
+        // A policy of 20 KiB + 1 byte is refused as sent.
+        let statement = "x".repeat(20 * 1024);
+        let receipt = server
+            .put_vector_bucket_policy(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "vector_bucket_name": "vec-prod",
+                    "policy": format!("{{\"statement\":\"{statement}\"}}")
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("1-20 KiB"), "{receipt}");
+
+        // Nothing reached the wire.
+        assert!(
+            endpoint.requests().is_empty(),
+            "refused requests leaked: {:?}",
+            endpoint
+                .requests()
+                .iter()
+                .map(|r| r.target.clone())
+                .collect::<Vec<_>>()
+        );
     }
 }

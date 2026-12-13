@@ -185,6 +185,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-sdk-s3vectors"
+version = "1.55.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c57c618d689300f5f7384cdbfe4db18253e07b68847481c86718731f66bef5f"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-types",
+ "fastrand",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
 name = "aws-sdk-sts"
 version = "1.133.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1829,6 +1852,7 @@ dependencies = [
  "anyhow",
  "aws-credential-types",
  "aws-sdk-s3",
+ "aws-sdk-s3vectors",
  "aws-sdk-sts",
  "aws-sigv4",
  "aws-smithy-http-client",

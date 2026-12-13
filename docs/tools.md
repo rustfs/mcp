@@ -1,4 +1,4 @@
-# RustFS MCP Server — Complete Tools Reference (342 Tools)
+# RustFS MCP Server — Complete Tools Reference (363 Tools)
 
 <p>
   <a href="../README.md">← Back to README (English)</a> ·
@@ -12,7 +12,7 @@
   <a href="./i18n/README.ar.md">العربية</a>
 </p>
 
-This reference documents all **342 tools** (84 S3-compatible, 258 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
+This reference documents all **363 tools** (103 S3-compatible, 260 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
 
 ## MCP Tool Safety Annotations
 
@@ -41,6 +41,7 @@ On top of the annotations, the server enforces its own guardrails at every call:
 - **[Transfer Acceleration](#transfer-acceleration)** (2): [`get_bucket_accelerate_configuration`](#get_bucket_accelerate_configuration), [`put_bucket_accelerate_configuration`](#put_bucket_accelerate_configuration)
 - **[Bucket Ownership Controls](#bucket-ownership-controls)** (3): [`get_bucket_ownership_controls`](#get_bucket_ownership_controls), [`put_bucket_ownership_controls`](#put_bucket_ownership_controls), [`delete_bucket_ownership_controls`](#delete_bucket_ownership_controls)
 - **[Temporary Credentials (STS)](#temporary-credentials-sts)** (2): [`assume_role`](#assume_role), [`assume_role_with_web_identity`](#assume_role_with_web_identity)
+- **[S3 Vectors (Vector Buckets, Indexes & Queries)](#s3-vectors-vector-buckets-indexes--queries)** (19): [`create_vector_bucket`](#create_vector_bucket), [`get_vector_bucket`](#get_vector_bucket), [`list_vector_buckets`](#list_vector_buckets), [`delete_vector_bucket`](#delete_vector_bucket), [`get_vector_bucket_policy`](#get_vector_bucket_policy), [`put_vector_bucket_policy`](#put_vector_bucket_policy), [`delete_vector_bucket_policy`](#delete_vector_bucket_policy), [`create_vector_index`](#create_vector_index), [`get_vector_index`](#get_vector_index), [`list_vector_indexes`](#list_vector_indexes), [`delete_vector_index`](#delete_vector_index), [`put_vectors`](#put_vectors), [`get_vectors`](#get_vectors), [`list_vectors`](#list_vectors), [`delete_vectors`](#delete_vectors), [`query_vectors`](#query_vectors), [`list_vector_resource_tags`](#list_vector_resource_tags), [`tag_vector_resource`](#tag_vector_resource), [`untag_vector_resource`](#untag_vector_resource)
 - **[Admin (RustFS, behind --enable-admin)](#admin-rustfs-behind---enable-admin)** (6): [`admin_server_info`](#admin_server_info), [`admin_storage_info`](#admin_storage_info), [`admin_cluster_usage`](#admin_cluster_usage), [`admin_runtime_capabilities`](#admin_runtime_capabilities), [`admin_bucket_usage`](#admin_bucket_usage), [`admin_account_info`](#admin_account_info)
 - **[Admin IAM (RustFS, behind --enable-admin)](#admin-iam-rustfs-behind---enable-admin)** (27): [`admin_list_users`](#admin_list_users), [`admin_get_user`](#admin_get_user), [`admin_add_user`](#admin_add_user), [`admin_delete_user`](#admin_delete_user), [`admin_set_user_status`](#admin_set_user_status), [`admin_set_user_secret_key`](#admin_set_user_secret_key), [`admin_set_user_policy`](#admin_set_user_policy), [`admin_list_groups`](#admin_list_groups), [`admin_get_group`](#admin_get_group), [`admin_update_group_members`](#admin_update_group_members), [`admin_set_group_status`](#admin_set_group_status), [`admin_remove_group`](#admin_remove_group), [`admin_list_policies`](#admin_list_policies), [`admin_get_policy`](#admin_get_policy), [`admin_add_policy`](#admin_add_policy), [`admin_delete_policy`](#admin_delete_policy), [`admin_add_service_account`](#admin_add_service_account), [`admin_update_service_account`](#admin_update_service_account), [`admin_list_service_accounts`](#admin_list_service_accounts), [`admin_get_service_account`](#admin_get_service_account), [`admin_delete_service_account`](#admin_delete_service_account), [`admin_temporary_account_info`](#admin_temporary_account_info), [`admin_get_access_key`](#admin_get_access_key), [`admin_list_access_keys_bulk`](#admin_list_access_keys_bulk), [`admin_list_builtin_policy_entities`](#admin_list_builtin_policy_entities), [`admin_export_iam`](#admin_export_iam), [`admin_import_iam`](#admin_import_iam)
 - **[Admin Bucket Management (RustFS, behind --enable-admin)](#admin-bucket-management-rustfs-behind---enable-admin)** (11 — 8 below + 3 in [v0.9.5 additions](#admin-parity-completion-19-tools)): [`admin_get_bucket_quota`](#admin_get_bucket_quota), [`admin_set_bucket_quota`](#admin_set_bucket_quota), [`admin_delete_bucket_quota`](#admin_delete_bucket_quota), [`admin_bucket_quota_stats`](#admin_bucket_quota_stats), [`admin_quota_check`](#admin_quota_check), [`admin_quota_migration`](#admin_quota_migration), [`admin_list_remote_targets`](#admin_list_remote_targets), [`admin_list_notification_targets`](#admin_list_notification_targets), [`admin_list_notification_arns`](#admin_list_notification_arns), [`admin_list_notification_subscriptions`](#admin_list_notification_subscriptions), [`admin_list_tiers`](#admin_list_tiers)
@@ -1307,6 +1308,224 @@ The session policy follows the same rules as for `assume_role` and is checked be
 - `policy` (object, optional): Inline session policy as a JSON policy document that narrows the credentials below the identity's own permissions: `Version` `2012-10-17` and a `Statement` array (a single statement object is accepted), at most 2048 characters as sent
 
 **WARNING: Anyone holding the credentials can use the bucket as the identity the token proves until they expire — share them carefully!**
+## S3 Vectors (Vector Buckets, Indexes & Queries)
+
+Nineteen tools for the S3 Vectors protocol, backed by the official `aws-sdk-s3vectors` SDK. RustFS serves the protocol on the same S3 endpoint. Vector buckets are a namespace of their own next to S3 buckets; they hold vector indexes, which hold the vectors. Bucket tools are addressed by `vector_bucket_name` or `vector_bucket_arn` — exactly one of the two. Index and vector tools take `index_arn` alone, or the vector bucket name together with `index_name`; an ambiguous mix is refused locally before anything is signed.
+
+Local validation mirrors the protocol's limits: names 3-63 characters of `[a-z0-9-]` (dots allowed in index names only), at most 50 tags per resource with keys of up to 128 and values of up to 256 characters, 1-500 vectors per put/delete batch, 1-100 keys per get, page limits of 1-500 (`list_vector_buckets`, `list_vector_indexes`) and 1-1000 with a default of 500 (`list_vectors`), `top_k` 1-10000, vector data `{"float32": [...]}` with a dimension of 1-4096 and all-finite values, index data type `float32` only with `euclidean` or `cosine` distance, 1-10 non-filterable metadata keys of up to 63 characters, encryption `AES256` or `aws:kms` (with a KMS key ARN only for the latter), and a bucket policy of 1-20 KiB as sent. The result snapshot behind a `query_vectors` `next_token` lives 900 seconds on the server and any write to the index invalidates it: pass the token verbatim, and when it is gone the tool says "result snapshot expired; re-run the query". Distances may arrive as the protocol's `NaN`, `Infinity`, or `-Infinity` spellings and are passed through. Under `--read-only` the nine reads stay served. Under `--allowed-buckets` the whole group is hidden and refused, because vector buckets live outside the S3 bucket allowlist. Not exposed: `PutVectorBucketDefaultIndexMode` and `UpdateIndexMode` — the server accepts only `ENHANCED`, and there is no operator value to set.
+
+### `create_vector_bucket`
+
+Create a vector bucket, optionally with server-side encryption and tags. Write, not idempotent: an existing name answers a conflict.
+
+**Parameters:**
+
+- `vector_bucket_name` (string): Name of the vector bucket to create, 3-63 characters of lowercase letters, digits, and hyphens (no dots)
+- `encryption` (object, optional): `{"sse_type": "AES256"|"aws:kms", "kms_key_arn": ...}`; omitted uses the backend default (AES256), and `kms_key_arn` pairs with `aws:kms` only
+- `tags` (object, optional): Up to 50 tags as key/value pairs (keys ≤128, values ≤256 characters)
+
+### `get_vector_bucket`
+
+Read one vector bucket: name, ARN, creation time, encryption, and default index mode.
+
+**Parameters:**
+
+- `vector_bucket_name` (string, optional): Name of the vector bucket; exactly one of this or `vector_bucket_arn`
+- `vector_bucket_arn` (string, optional): ARN of the vector bucket; exactly one of this or `vector_bucket_name`
+
+### `list_vector_buckets`
+
+List the vector buckets visible to the configured credentials, with prefix filtering and pagination.
+
+**Parameters:**
+
+- `max_results` (number, optional): Maximum buckets per page, 1-500
+- `next_token` (string, optional): Token from a previous truncated response
+- `prefix` (string, optional): Only buckets whose names begin with this prefix
+
+### `delete_vector_bucket`
+
+Delete an empty vector bucket — its indexes must be deleted first. The backend answers a conflict while anything is left inside.
+
+**WARNING: This operation will permanently delete the vector bucket!**
+
+**Parameters:**
+
+- `vector_bucket_name` (string, optional): Name of the vector bucket; exactly one of this or `vector_bucket_arn`
+- `vector_bucket_arn` (string, optional): ARN of the vector bucket; exactly one of this or `vector_bucket_name`
+
+### `get_vector_bucket_policy`
+
+Read the resource policy of a vector bucket as a JSON document.
+
+**Parameters:**
+
+- `vector_bucket_name` (string, optional): Name of the vector bucket; exactly one of this or `vector_bucket_arn`
+- `vector_bucket_arn` (string, optional): ARN of the vector bucket; exactly one of this or `vector_bucket_name`
+
+### `put_vector_bucket_policy`
+
+Replace the resource policy of a vector bucket with the given JSON document. Idempotent: the same policy can be re-applied.
+
+**Parameters:**
+
+- `vector_bucket_name` (string, optional): Name of the vector bucket; exactly one of this or `vector_bucket_arn`
+- `vector_bucket_arn` (string, optional): ARN of the vector bucket; exactly one of this or `vector_bucket_name`
+- `policy` (string): The policy document as a JSON string, 1-20 KiB as sent; it replaces the previous policy
+
+### `delete_vector_bucket_policy`
+
+Delete the resource policy of a vector bucket.
+
+**WARNING: This operation will permanently remove the policy!**
+
+**Parameters:**
+
+- `vector_bucket_name` (string, optional): Name of the vector bucket; exactly one of this or `vector_bucket_arn`
+- `vector_bucket_arn` (string, optional): ARN of the vector bucket; exactly one of this or `vector_bucket_name`
+
+### `create_vector_index`
+
+Create a vector index inside a vector bucket: a dimension of 1-4096, a distance metric, an optional set of non-filterable metadata keys, encryption, and tags. Write, not idempotent: a repeated name answers a conflict.
+
+**Parameters:**
+
+- `vector_bucket_name` (string, optional): Vector bucket name; exactly one of this or `vector_bucket_arn`
+- `vector_bucket_arn` (string, optional): Vector bucket ARN; exactly one of this or `vector_bucket_name`
+- `index_name` (string): Name of the new index, 3-63 characters, dots allowed as separators
+- `dimension` (number): Dimension of the vectors the index stores, 1-4096; every vector must match it exactly
+- `distance_metric` (string): `euclidean` or `cosine` (case-insensitive)
+- `data_type` (string, optional): Data type of the vectors; only `float32` exists (default)
+- `non_filterable_metadata_keys` (array, optional): 1-10 metadata keys queries cannot filter on, each up to 63 characters
+- `encryption` (object, optional): Server-side encryption for the index; omitted follows the bucket's configuration
+- `tags` (object, optional): Up to 50 tags as key/value pairs
+
+### `get_vector_index`
+
+Read one vector index: name, ARN, creation time, data type, dimension, distance metric, metadata configuration, and encryption.
+
+**Parameters:**
+
+- `index_arn` (string, optional): ARN of the index; pass it alone, without the bucket and index names
+- `vector_bucket_name` (string, optional): Vector bucket name; pair with `index_name`, or pass `index_arn` instead
+- `index_name` (string, optional): Name of the index; pair with `vector_bucket_name`, or pass `index_arn` instead
+
+### `list_vector_indexes`
+
+List the vector indexes of a vector bucket, with prefix filtering and pagination.
+
+**Parameters:**
+
+- `vector_bucket_name` (string, optional): Vector bucket name; exactly one of this or `vector_bucket_arn`
+- `vector_bucket_arn` (string, optional): Vector bucket ARN; exactly one of this or `vector_bucket_name`
+- `max_results` (number, optional): Maximum indexes per page, 1-500
+- `next_token` (string, optional): Token from a previous truncated response
+- `prefix` (string, optional): Only indexes whose names begin with this prefix
+
+### `delete_vector_index`
+
+Delete a vector index together with its vectors.
+
+**WARNING: This operation will permanently delete the index and its vectors!**
+
+**Parameters:**
+
+- `index_arn` (string, optional): ARN of the index; pass it alone, without the bucket and index names
+- `vector_bucket_name` (string, optional): Vector bucket name; pair with `index_name`, or pass `index_arn` instead
+- `index_name` (string, optional): Name of the index; pair with `vector_bucket_name`, or pass `index_arn` instead
+
+### `put_vectors`
+
+Write a batch of 1-500 vectors into a vector index, each with a key, `{"float32": [...]}` data matching the index dimension (1-4096, all values finite), and optional metadata as a JSON object. Idempotent: a repeated key overwrites its vector in place.
+
+**Parameters:**
+
+- `index_arn` (string, optional): ARN of the index; pass it alone, without the bucket and index names
+- `vector_bucket_name` (string, optional): Vector bucket name; pair with `index_name`, or pass `index_arn` instead
+- `index_name` (string, optional): Name of the index; pair with `vector_bucket_name`, or pass `index_arn` instead
+- `vectors` (array): 1-500 vectors of `{"key": ..., "data": {"float32": [...]}, "metadata": {...}}`
+
+### `get_vectors`
+
+Read 1-100 vectors of an index by key, optionally with their data and metadata.
+
+**Parameters:**
+
+- `index_arn` (string, optional): ARN of the index; pass it alone, without the bucket and index names
+- `vector_bucket_name` (string, optional): Vector bucket name; pair with `index_name`, or pass `index_arn` instead
+- `index_name` (string, optional): Name of the index; pair with `vector_bucket_name`, or pass `index_arn` instead
+- `keys` (array): 1-100 keys to read
+- `return_data` (boolean, optional): Include the vector data in the answer (default: false)
+- `return_metadata` (boolean, optional): Include the metadata in the answer (default: false)
+
+### `list_vectors`
+
+List the vectors of an index with pagination, optionally including data and metadata.
+
+**Parameters:**
+
+- `index_arn` (string, optional): ARN of the index; pass it alone, without the bucket and index names
+- `vector_bucket_name` (string, optional): Vector bucket name; pair with `index_name`, or pass `index_arn` instead
+- `index_name` (string, optional): Name of the index; pair with `vector_bucket_name`, or pass `index_arn` instead
+- `max_results` (number, optional): Maximum vectors per page, 1-1000 (default: 500)
+- `next_token` (string, optional): Token from a previous truncated response
+- `return_data` (boolean, optional): Include the vector data in the answer (default: false)
+- `return_metadata` (boolean, optional): Include the metadata in the answer (default: false)
+
+### `delete_vectors`
+
+Delete 1-500 vectors of an index by key.
+
+**WARNING: This operation will permanently delete the named vectors!**
+
+**Parameters:**
+
+- `index_arn` (string, optional): ARN of the index; pass it alone, without the bucket and index names
+- `vector_bucket_name` (string, optional): Vector bucket name; pair with `index_name`, or pass `index_arn` instead
+- `index_name` (string, optional): Name of the index; pair with `vector_bucket_name`, or pass `index_arn` instead
+- `keys` (array): 1-500 keys to delete
+
+### `query_vectors`
+
+Run a similarity search on a vector index: the query vector, up to `top_k` matches ranked by distance, and an optional metadata filter. The result snapshot behind `next_token` lives 900 seconds and any write to the index invalidates it — pass the token verbatim; when it is gone the tool says "result snapshot expired; re-run the query". Distances pass through in the protocol's spelling, including `NaN`, `Infinity`, and `-Infinity`.
+
+**Parameters:**
+
+- `index_arn` (string, optional): ARN of the index; pass it alone, without the bucket and index names
+- `vector_bucket_name` (string, optional): Vector bucket name; pair with `index_name`, or pass `index_arn` instead
+- `index_name` (string, optional): Name of the index; pair with `vector_bucket_name`, or pass `index_arn` instead
+- `query_vector` (object): The query vector as `{"float32": [...]}`, matching the index dimension, all values finite
+- `top_k` (number): Maximum matches to return, 1-10000
+- `filter` (object, optional): Metadata filter as a JSON object; keys listed as non-filterable on the index cannot be filtered on
+- `return_metadata` (boolean, optional): Include the metadata of each match in the answer (default: false)
+- `next_token` (string, optional): Token from a previous truncated answer; pass it verbatim
+
+### `list_vector_resource_tags`
+
+List the tags of a vector bucket or vector index, addressed by ARN.
+
+**Parameters:**
+
+- `resource_arn` (string): ARN of the vector bucket or index
+
+### `tag_vector_resource`
+
+Tag a vector bucket or vector index, addressed by ARN. Existing keys among the given tags are overwritten, the rest keep theirs.
+
+**Parameters:**
+
+- `resource_arn` (string): ARN of the vector bucket or index
+- `tags` (object): Up to 50 tags as key/value pairs (keys ≤128, values ≤256 characters)
+
+### `untag_vector_resource`
+
+Remove tags from a vector bucket or vector index, addressed by ARN. Unknown keys are ignored, so the call is idempotent.
+
+**Parameters:**
+
+- `resource_arn` (string): ARN of the vector bucket or index
+- `tag_keys` (array): 1-50 tag keys to remove (each ≤128 characters)
+
 ---
 
 ## Admin (RustFS, behind --enable-admin)

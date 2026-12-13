@@ -22,14 +22,20 @@ use serde_json::Value;
 
 /// The top-level request fields of this crate's tools that name a bucket. A
 /// tool call may carry several of them (a copy names a source and a
-/// destination), and every one it carries must be allowed.
-pub(super) const BUCKET_ARGUMENT_FIELDS: [&str; 6] = [
+/// destination), and every one it carries must be allowed. The
+/// `vector_bucket_*` fields name vector buckets, which are a namespace of
+/// their own: the whole S3 Vectors group is hidden and refused under
+/// `--allowed-buckets` before these fields are read.
+pub(super) const BUCKET_ARGUMENT_FIELDS: [&str; 8] = [
+
     "bucket_name",
     "confirm_bucket",
     "source_bucket",
     "destination_bucket",
     "target_bucket",
     "warehouse",
+    "vector_bucket_name",
+    "vector_bucket_arn",
 ];
 
 /// Admin tools that only read but whose names carry no read verb prefix.
@@ -135,6 +141,9 @@ pub(super) fn is_read_only_tool(name: &str) -> bool {
         // server pushes at it; it writes nothing, and its collection is
         // bounded by the caller's duration and event cap.
         || name == "listen_bucket_notifications"
+        // `query_vectors` is the one S3 Vectors read whose name carries no
+        // read verb prefix; the other eight reads have list_/get_ names.
+        || name == "query_vectors"
         // An admin tool is a read when its name carries a read verb prefix
         // or it is one of the named reads above; every other admin tool
         // changes something. The list works in this direction so a new
@@ -241,7 +250,33 @@ impl ToolGuard {
 
     fn bucket_allowlist_refusal(&self, name: &str) -> Option<&'static str> {
         self.allowed_buckets.as_ref()?;
+        // Vector buckets are a namespace of their own, outside the S3
+        // bucket allowlist: no vector tool can be scoped to it, so the
+        // whole group hides and refuses whenever an allowlist is set.
         if matches!(
+            name,
+            "create_vector_bucket"
+                | "get_vector_bucket"
+                | "list_vector_buckets"
+                | "delete_vector_bucket"
+                | "get_vector_bucket_policy"
+                | "put_vector_bucket_policy"
+                | "delete_vector_bucket_policy"
+                | "create_vector_index"
+                | "get_vector_index"
+                | "list_vector_indexes"
+                | "delete_vector_index"
+                | "put_vectors"
+                | "get_vectors"
+                | "list_vectors"
+                | "delete_vectors"
+                | "query_vectors"
+                | "list_vector_resource_tags"
+                | "tag_vector_resource"
+                | "untag_vector_resource"
+        ) {
+            Some("vector buckets live outside the S3 bucket allowlist.")
+        } else if matches!(
             name,
             "admin_site_replication_resync"
                 | "admin_site_replication_repair"
@@ -465,7 +500,7 @@ impl ToolGuard {
                     format!(
                         "The server runs in read-only mode (--read-only): the '{}' tool changes \
                          stored state, writes a local file, or issues access and is disabled. Only the listing and reading tools are \
-                         served: list_*, get_*, head_*, select_object_content, and the admin_* \
+                         served: list_*, get_*, head_*, select_object_content, query_vectors, and the admin_* \
                          reads when --enable-admin is set.",
                         request.name
                     ),
@@ -1928,6 +1963,119 @@ mod tests {
             ),
             "{err}"
         );
+    }
+
+    /// The S3 Vectors tools: under `--read-only` the nine reads stay served
+    /// (query_vectors without a read verb prefix included) and the ten
+    /// writes hide; under `--allowed-buckets` the whole group hides and
+    /// refuses because vector buckets live outside the S3 bucket namespace.
+    #[test]
+    fn test_vector_tools_respect_read_only_and_bucket_allowlist() {
+        let router = RustfsMcpServer::tool_router();
+        let reads = [
+            "get_vector_bucket",
+            "list_vector_buckets",
+            "get_vector_bucket_policy",
+            "get_vector_index",
+            "list_vector_indexes",
+            "get_vectors",
+            "list_vectors",
+            "query_vectors",
+            "list_vector_resource_tags",
+        ];
+        let writes = [
+            "create_vector_bucket",
+            "delete_vector_bucket",
+            "put_vector_bucket_policy",
+            "delete_vector_bucket_policy",
+            "create_vector_index",
+            "delete_vector_index",
+            "put_vectors",
+            "delete_vectors",
+            "tag_vector_resource",
+            "untag_vector_resource",
+        ];
+
+        // Without any restriction every tool is served.
+        let unrestricted = ToolGuard::new(false, false, Vec::new(), Vec::new());
+        for name in reads.iter().chain(writes.iter()) {
+            assert!(
+                unrestricted.check_request(&request(name, None)).is_ok(),
+                "{name}"
+            );
+            assert!(
+                unrestricted.is_tool_visible(router.get(name).unwrap()),
+                "{name}"
+            );
+        }
+
+        // Read-only mode keeps the nine reads (query_vectors named in the
+        // guard, since its name carries no read verb prefix) and refuses
+        // the ten writes.
+        let readonly = ToolGuard::new(true, false, Vec::new(), Vec::new());
+        for name in reads {
+            assert!(
+                readonly.check_request(&request(name, None)).is_ok(),
+                "{name} must be allowed under --read-only"
+            );
+            assert!(
+                readonly.is_tool_visible(router.get(name).unwrap()),
+                "{name}"
+            );
+        }
+        for name in writes {
+            assert!(
+                is_read_only_tool(name) == reads.contains(&name),
+                "{name} must be classified exactly once"
+            );
+            let error = readonly
+                .check_request(&request(name, None))
+                .unwrap_err()
+                .message;
+            assert!(error.contains("read-only mode"), "{name}: {error}");
+            assert!(
+                !readonly.is_tool_visible(router.get(name).unwrap()),
+                "{name}"
+            );
+        }
+
+        // An allowlist hides and refuses the whole group before any bucket
+        // argument is read: vector buckets live outside it.
+        let restricted = ToolGuard::new(false, false, vec!["prod-data".into()], Vec::new());
+        for name in reads.iter().chain(writes.iter()) {
+            let tool_arguments = match *name {
+                "get_vector_bucket"
+                | "delete_vector_bucket"
+                | "get_vector_bucket_policy"
+                | "put_vector_bucket_policy"
+                | "delete_vector_bucket_policy"
+                | "list_vector_indexes" => Some(arguments(&[("vector_bucket_name", "prod-data")])),
+                "get_vectors"
+                | "list_vectors"
+                | "delete_vectors"
+                | "put_vectors"
+                | "get_vector_index"
+                | "delete_vector_index"
+                | "query_vectors" => Some(arguments(&[(
+                    "index_arn",
+                    "arn:aws:s3vectors:us-east-1:123456789012:index/vec-prod/docs",
+                )])),
+                _ => None,
+            };
+            let error = restricted
+                .check_request(&request(name, tool_arguments))
+                .unwrap_err()
+                .message;
+            assert!(
+                error.contains("--allowed-buckets")
+                    && error.contains("vector buckets live outside the S3 bucket allowlist"),
+                "{name}: {error}"
+            );
+            assert!(
+                !restricted.is_tool_visible(router.get(name).unwrap()),
+                "{name}"
+            );
+        }
     }
 
     #[test]
