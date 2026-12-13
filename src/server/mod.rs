@@ -58,10 +58,6 @@ pub struct RustfsMcpServer {
     s3_client: S3Client,
     _config: Config,
     admin_client: Option<crate::admin_client::AdminClient>,
-    /// Raw S3 data-plane document reads for the metadata-listing
-    /// extension. Present whenever an endpoint is configured — admin
-    /// enabled or not; the listing tools degrade gracefully without it.
-    metadata_client: Option<crate::admin_client::AdminClient>,
     tool_router: ToolRouter<Self>,
     guard: guard::ToolGuard,
 }
@@ -236,18 +232,10 @@ impl RustfsMcpServer {
             denied_tools,
         );
 
-        // Raw S3 data-plane reads for the metadata-listing extension. It
-        // only works against a configured endpoint (RustFS/MinIO serve the
-        // extension; AWS does not), so a client without one stays `None`
-        // and the listing tools degrade to the typed result.
-        let metadata_client =
-            crate::admin_client::AdminClient::new_s3_document_client(&config).ok();
-
         Ok(Self {
             s3_client,
             _config: config,
             admin_client,
-            metadata_client,
             tool_router: Self::tool_router(),
             guard,
         })
@@ -2124,23 +2112,15 @@ impl RustfsMcpServer {
             fetch_owner: req.fetch_owner,
         };
 
-        // The metadata-listing extension rides the same page: the raw query
-        // mirrors the SDK request's members, so both name the same page. It
-        // is built here but read after the typed listing — the typed call
-        // validates the request first, so an invalid option (an unknown
-        // `encoding_type`) never fires the extra raw GET.
-        let raw_query = if req.include_metadata == Some(true) && max_keys != Some(0) {
-            Some(crate::s3_client::metadata_listing::v2_query(&options))
-        } else {
-            None
-        };
+        let requested_metadata = req.include_metadata == Some(true) && max_keys != Some(0);
+        let include_metadata = requested_metadata && self._config.endpoint_url.is_some();
 
         match self
             .s3_client
-            .list_objects_v2_with_checksums(&req.bucket_name, options)
+            .list_objects_v2_page(&req.bucket_name, options, include_metadata)
             .await
         {
-            Ok((result, checksums)) => {
+            Ok((result, checksums, mut overlay)) => {
                 debug!(
                     "Successfully retrieved {} objects and {} common prefixes from bucket '{}'",
                     result.objects.len(),
@@ -2148,14 +2128,9 @@ impl RustfsMcpServer {
                     req.bucket_name
                 );
 
-                let overlay = match raw_query {
-                    Some(query) => {
-                        let path_and_query =
-                            format!("/{}?{}", urlencoding::encode(&req.bucket_name), query);
-                        self.listing_metadata_overlay(&path_and_query).await
-                    }
-                    None => Default::default(),
-                };
+                if requested_metadata && !include_metadata {
+                    overlay.note = Some("no --endpoint-url is configured".into());
+                }
 
                 if !result.is_truncated
                     && result.objects.is_empty()
@@ -2611,23 +2586,15 @@ impl RustfsMcpServer {
             encoding_type: req.encoding_type.clone(),
         };
 
-        // The metadata-listing extension rides the same page: the raw query
-        // mirrors the SDK request's members, so both name the same page. It
-        // is built here but read after the typed listing — the typed call
-        // validates the request first, so an invalid option (an unknown
-        // `encoding_type`) never fires the extra raw GET.
-        let raw_query = if req.include_metadata == Some(true) && max_keys != Some(0) {
-            Some(crate::s3_client::metadata_listing::versions_query(&options))
-        } else {
-            None
-        };
+        let requested_metadata = req.include_metadata == Some(true) && max_keys != Some(0);
+        let include_metadata = requested_metadata && self._config.endpoint_url.is_some();
 
         match self
             .s3_client
-            .list_object_versions_with_checksums(&req.bucket_name, options)
+            .list_object_versions_page(&req.bucket_name, options, include_metadata)
             .await
         {
-            Ok((result, checksums)) => {
+            Ok((result, checksums, mut overlay)) => {
                 debug!(
                     "Successfully retrieved {} versions/delete markers and {} common prefixes from bucket '{}'",
                     result.entries.len(),
@@ -2635,14 +2602,9 @@ impl RustfsMcpServer {
                     req.bucket_name
                 );
 
-                let overlay = match raw_query {
-                    Some(query) => {
-                        let path_and_query =
-                            format!("/{}?{}", urlencoding::encode(&req.bucket_name), query);
-                        self.listing_metadata_overlay(&path_and_query).await
-                    }
-                    None => Default::default(),
-                };
+                if requested_metadata && !include_metadata {
+                    overlay.note = Some("no --endpoint-url is configured".into());
+                }
 
                 if !result.is_truncated
                     && result.entries.is_empty()
@@ -7507,37 +7469,6 @@ impl RustfsMcpServer {
              admin_get_config_kv to see the rest.",
         );
         result_text
-    }
-
-    /// The metadata-listing overlay of one page: a signed raw GET of the
-    /// backend's listing document through the data-plane document client,
-    /// parsed for the extension elements the typed SDK drops. A failed
-    /// fetch degrades to a note instead of failing the listing.
-    async fn listing_metadata_overlay(
-        &self,
-        path_and_query: &str,
-    ) -> crate::s3_client::metadata_listing::ListingMetadataOverlay {
-        use crate::s3_client::metadata_listing::ListingMetadataOverlay;
-
-        let Some(client) = self.metadata_client.as_ref() else {
-            return ListingMetadataOverlay::unavailable(
-                "no --endpoint-url is configured; the extension is a RustFS/MinIO feature",
-            );
-        };
-        match client.get_raw_document(path_and_query).await {
-            Ok(document) => {
-                let document = String::from_utf8_lossy(&document);
-                match crate::s3_client::metadata_listing::parse_listing_metadata(&document) {
-                    Ok(overlay) => overlay,
-                    Err(error) => ListingMetadataOverlay::unavailable(format!(
-                        "the backend's listing document could not be parsed ({error})"
-                    )),
-                }
-            }
-            Err(error) => ListingMetadataOverlay::unavailable(format!(
-                "the backend did not serve the metadata listing ({error:#})"
-            )),
-        }
     }
 
     /// A number the backend reports, or what to say when it does not: the
@@ -30965,80 +30896,49 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_list_objects_metadata_extension_extends_and_degrades() {
+    async fn test_metadata_listings_use_one_signed_response_per_page() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let endpoint = FakeS3::start(|request| {
-            match (request.method.as_str(), request.target.as_str()) {
-                // The raw metadata listing rides the same endpoint; the
-                // metadata=true flag is what distinguishes it from the SDK's
-                // own request for the same page.
-                ("GET", "/meta.bucket?list-type=2&metadata=true") => Answer::ok(
-                    r#"<ListBucketResult><Name>meta.bucket</Name><IsTruncated>false</IsTruncated>
-<Contents><Key>logs/a.txt</Key><Size>11</Size>
-<UserMetadata><project>alpha</project></UserMetadata>
-<UserTags>env%3Dprod</UserTags>
-<Internal><K>4</K><M>2</M></Internal>
-</Contents>
-<Contents><Key>logs/b.txt</Key><Size>5</Size></Contents>
-</ListBucketResult>"#,
-                ),
-                ("GET", "/meta.bucket?versions&metadata=true") => Answer::ok(
-                    r#"<ListVersionsResult><Name>meta.bucket</Name><IsTruncated>false</IsTruncated>
-<Version><Key>logs/a.txt</Key><VersionId>v1</VersionId><IsLatest>true</IsLatest><Size>11</Size>
-<UserMetadata><project>alpha</project></UserMetadata>
-</Version>
+        let object_reads = AtomicUsize::new(0);
+        let endpoint = FakeS3::start(move |request| {
+            match request.bucket.as_str() {
+                "meta.bucket" if request.has("versions") => Answer::ok(
+                    r#"<ListVersionsResult><IsTruncated>true</IsTruncated>
+<Version><Key>logs/a.txt</Key><VersionId>v1%2B+==</VersionId><IsLatest>false</IsLatest><Size>11</Size>
+<ChecksumAlgorithm>SHA256</ChecksumAlgorithm><ChecksumType>FULL_OBJECT</ChecksumType>
+<UserMetadata><project>alpha</project></UserMetadata></Version>
+<DeleteMarker><Key>logs/a.txt</Key><VersionId>marker</VersionId><IsLatest>true</IsLatest></DeleteMarker>
+<Version><Key>logs/a.txt</Key><VersionId>v2</VersionId><Size>5</Size></Version>
+<NextKeyMarker>logs/a.txt</NextKeyMarker><NextVersionIdMarker>next%2B+==</NextVersionIdMarker>
 </ListVersionsResult>"#,
                 ),
-                // A backend that does not serve the extension: the SDK page
-                // still works, the raw page fails with 404, and the answer
-                // degrades with a note instead of failing.
-                ("GET", "/plain.bucket?list-type=2&metadata=true") => {
-                    Answer::error(404, "NoSuchBucket", "not served")
-                }
-                // RustFS writes `EncodingType` after its V2 entries: the
-                // raw page answers with URL-encoded keys and the document's
-                // own encoding element trailing them, and the SDK page
-                // carries the same encoded names.
-                ("GET", "/encoded.bucket?list-type=2&metadata=true&encoding-type=url") => {
-                    Answer::ok(
-                        r#"<ListBucketResult><Name>encoded.bucket</Name><IsTruncated>false</IsTruncated>
-<Contents><Key>logs%2Fa%20b.txt</Key><Size>11</Size>
-<UserMetadata><project>alpha</project></UserMetadata>
-</Contents>
-<EncodingType>url</EncodingType>
-</ListBucketResult>"#,
-                    )
-                }
-                // The SDK's own versions request (the raw one matched above).
-                (_, target) if target.contains("versions") => Answer::ok(
-                    r#"<ListVersionsResult><Name>b</Name><IsTruncated>false</IsTruncated>
-<Version><Key>logs/a.txt</Key><VersionId>v1</VersionId><IsLatest>true</IsLatest><Size>11</Size></Version>
-</ListVersionsResult>"#,
-                ),
-                // The SDK's own page for the encoded bucket: the same
-                // URL-encoded names, with the document's encoding element.
-                (_, target) if target.starts_with("/encoded.bucket") => Answer::ok(
-                    r#"<ListBucketResult><Name>b</Name><IsTruncated>false</IsTruncated><EncodingType>url</EncodingType>
-<Contents><Key>logs%2Fa%20b.txt</Key><Size>11</Size></Contents>
+                "meta.bucket" if object_reads.fetch_add(1, Ordering::Relaxed) == 0 => Answer::ok(
+                    r#"<ListBucketResult><IsTruncated>true</IsTruncated>
+<Contents><Key>logs%2Fa+b.txt</Key><ETag>old-etag</ETag><Size>11</Size>
+<ChecksumAlgorithm>SHA256</ChecksumAlgorithm><ChecksumType>FULL_OBJECT</ChecksumType>
+<Owner><ID>owner-id</ID><DisplayName>Alice</DisplayName></Owner>
+<UserMetadata><project>alpha</project></UserMetadata><UserTags>env%3Dprod</UserTags>
+<Internal><K>4</K><M>2</M></Internal></Contents>
+<Contents><Key>logs%2Fb.txt</Key><Size>5</Size></Contents>
+<CommonPrefixes><Prefix>logs%2Fdir%2F</Prefix></CommonPrefixes>
+<EncodingType>url</EncodingType><NextContinuationToken>opaque+%2F==</NextContinuationToken>
 </ListBucketResult>"#,
                 ),
-                (_, target)
-                    if target.starts_with("/meta.bucket")
-                        || target.starts_with("/plain.bucket") =>
-                {
-                    Answer::ok(
-                        r#"<ListBucketResult><Name>b</Name><IsTruncated>false</IsTruncated>
-<Contents><Key>logs/a.txt</Key><Size>11</Size></Contents>
-<Contents><Key>logs/b.txt</Key><Size>5</Size></Contents>
-                    Answer::ok(
-                        r#"<ListBucketResult><Name>b</Name><IsTruncated>false</IsTruncated>
-<Contents><Key>logs/a.txt</Key><Size>11</Size></Contents>
-<Contents><Key>logs/b.txt</Key><Size>5</Size></Contents>
+                // If a second list gets through, the same key now has a
+                // different generation, even though its cursor is unchanged.
+                "meta.bucket" => Answer::ok(
+                    r#"<ListBucketResult><IsTruncated>true</IsTruncated>
+<Contents><Key>logs%2Fa+b.txt</Key><ETag>new-etag</ETag><Size>99</Size>
+<UserMetadata><project>beta</project></UserMetadata></Contents>
+<EncodingType>url</EncodingType><NextContinuationToken>opaque+%2F==</NextContinuationToken>
 </ListBucketResult>"#,
-                    )
-                }
-                other => unreachable!("unexpected request {other:?}"),
+                ),
+                "plain.bucket" => Answer::ok(
+                    "<ListBucketResult><Contents><Key>plain</Key></Contents></ListBucketResult>",
+                ),
+                "invalid.bucket" => Answer::error(403, "AccessDenied", "denied"),
+                _ => unreachable!("unexpected request {}", request.target),
             }
         });
         let server = RustfsMcpServer::new(Config {
@@ -31050,108 +30950,112 @@ mod tests {
         })
         .await
         .unwrap();
+        let object_request = |bucket: &str, encoding: &str, include_metadata: bool| {
+            Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "bucket_name": bucket,
+                    "prefix": "logs/",
+                    "delimiter": "/",
+                    "continuation_token": "previous+%2F==",
+                    "max_keys": 3,
+                    "encoding_type": encoding,
+                    "fetch_owner": true,
+                    "include_metadata": include_metadata
+                }))
+                .unwrap(),
+            )
+        };
 
-        // The V2 listing carries the extension elements of the entries that
-        // have them and stays silent about the entry that has none.
         let out = server
-            .list_objects(Parameters(ListObjectsRequest {
-                bucket_name: "meta.bucket".into(),
-                prefix: None,
-                delimiter: None,
-                max_keys: None,
-                continuation_token: None,
-                start_after: None,
-                encoding_type: None,
-                fetch_owner: false,
-                include_metadata: Some(true),
-            }))
+            .list_objects(object_request("meta.bucket", " URL ", true))
             .await;
-        assert!(out.contains("Found 2 object(s)"), "{out}");
-        assert!(out.contains("- Metadata: project: alpha"), "{out}");
-        assert!(out.contains("- Tags: env=prod"), "{out}");
-        assert!(out.contains("- Erasure Layout: 4 data + 2 parity"), "{out}");
-        assert!(out.contains("logs/b.txt"), "{out}");
-        assert!(!out.contains("Metadata extension unavailable"), "{out}");
-        // Exactly one SDK page request and one raw document request: the
-        // typed listing answers first, then the raw document read follows.
-        assert_eq!(endpoint.requests().len(), 2);
-        assert!(!endpoint.requests()[0].target.contains("metadata=true"));
-        assert!(endpoint.requests()[1].target.contains("metadata=true"));
+        for expected in [
+            "logs/a b.txt",
+            "old-etag",
+            "11 bytes",
+            "SHA256",
+            "FULL_OBJECT",
+            "Alice (owner-id)",
+            "- Metadata: project: alpha",
+            "- Tags: env=prod",
+            "4 data + 2 parity",
+            "logs/dir/",
+            "continuation_token=\"opaque+%2F==\"",
+        ] {
+            assert!(out.contains(expected), "missing {expected}: {out}");
+        }
+        assert!(
+            !out.contains("new-etag") && !out.contains("project: beta"),
+            "{out}"
+        );
+        assert_eq!(endpoint.requests().len(), 1);
+        let req = &endpoint.requests()[0];
+        assert_eq!(req.query("metadata"), Some("true"));
+        assert_eq!(req.query("list-type"), Some("2"));
+        assert_eq!(req.query("encoding-type"), Some("url"));
+        assert_eq!(req.query("prefix"), Some("logs/"));
+        assert_eq!(req.query("delimiter"), Some("/"));
+        assert_eq!(req.query("max-keys"), Some("3"));
+        assert_eq!(req.query("fetch-owner"), Some("true"));
+        assert_eq!(req.query("continuation-token"), Some("previous+%2F=="));
+        assert!(req.header("authorization").is_some());
 
-        // The versions listing joins by key + version id.
         let out = server
-            .list_object_versions(Parameters(ListObjectVersionsRequest {
-                bucket_name: "meta.bucket".into(),
-                prefix: None,
-                delimiter: None,
-                max_keys: None,
-                key_marker: None,
-                version_id_marker: None,
-                encoding_type: None,
-                include_metadata: Some(true),
-            }))
+            .list_object_versions(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "bucket_name": "meta.bucket",
+                    "key_marker": "logs/old.txt",
+                    "version_id_marker": "before%2B+==",
+                    "include_metadata": true
+                }))
+                .unwrap(),
+            ))
             .await;
-        assert!(out.contains("version"), "{out}");
-        assert!(out.contains("- Metadata: project: alpha"), "{out}");
+        let (marker, versions) = out.split_once("Version ID: `v1%2B+==`").unwrap();
+        assert!(
+            marker.contains("delete marker") && !marker.contains("project: alpha"),
+            "{out}"
+        );
+        assert!(
+            versions.contains("project: alpha") && versions.contains("SHA256"),
+            "{out}"
+        );
+        assert_eq!(out.matches("project: alpha").count(), 1);
+        assert!(out.contains("version_id_marker=\"next%2B+==\""), "{out}");
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].has("versions") && requests[1].header("authorization").is_some());
+        assert_eq!(requests[1].query("metadata"), Some("true"));
+        assert_eq!(requests[1].query("key-marker"), Some("logs/old.txt"));
+        assert_eq!(requests[1].query("version-id-marker"), Some("before%2B+=="));
 
-        // A backend without the extension: the listing still answers, with
-        // a note explaining what was not fetched.
+        // A backend may ignore the extension or omit it for this caller.
         let out = server
-            .list_objects(Parameters(ListObjectsRequest {
-                bucket_name: "plain.bucket".into(),
-                prefix: None,
-                delimiter: None,
-                max_keys: None,
-                continuation_token: None,
-                start_after: None,
-                encoding_type: None,
-                fetch_owner: false,
-                include_metadata: Some(true),
-            }))
+            .list_objects(object_request("plain.bucket", "url", true))
             .await;
-        assert!(out.contains("Found 2 object(s)"), "{out}");
-        assert!(out.contains("Metadata extension unavailable"), "{out}");
-        assert!(out.contains("did not serve the metadata listing"), "{out}");
-
-        // A RustFS-shaped V2 page names its keys URL-encoded and writes the
-        // document's `EncodingType` element after the entries: the overlay
-        // still joins by the decoded key the typed listing reports.
+        assert!(
+            out.contains("**plain**") && !out.contains("- Metadata:"),
+            "{out}"
+        );
+        assert_eq!(endpoint.requests().len(), 3);
         let out = server
-            .list_objects(Parameters(ListObjectsRequest {
-                bucket_name: "encoded.bucket".into(),
-                prefix: None,
-                delimiter: None,
-                max_keys: None,
-                continuation_token: None,
-                start_after: None,
-                encoding_type: Some("url".into()),
-                fetch_owner: false,
-                include_metadata: Some(true),
-            }))
+            .list_objects(object_request("plain.bucket", "url", false))
             .await;
-        assert!(out.contains("logs/a b.txt"), "{out}");
-        assert!(out.contains("- Metadata: project: alpha"), "{out}");
-        assert!(!out.contains("Metadata extension unavailable"), "{out}");
+        assert!(out.contains("**plain**"), "{out}");
+        assert_eq!(endpoint.requests().len(), 4);
+        assert!(!endpoint.requests()[3].has("metadata"));
 
-        // An invalid `encoding_type` fails the typed listing without firing
-        // the extra raw document read: the request is validated first.
-        let before = endpoint.requests().len();
         let out = server
-            .list_objects(Parameters(ListObjectsRequest {
-                bucket_name: "meta.bucket".into(),
-                prefix: None,
-                delimiter: None,
-                max_keys: None,
-                continuation_token: None,
-                start_after: None,
-                encoding_type: Some("xml".into()),
-                fetch_owner: false,
-                include_metadata: Some(true),
-            }))
+            .list_objects(object_request("invalid.bucket", "url", true))
             .await;
         assert!(out.contains("Failed to list objects"), "{out}");
+        assert_eq!(endpoint.requests().len(), 5);
+
+        let out = server
+            .list_objects(object_request("meta.bucket", "xml", true))
+            .await;
         assert!(out.contains("Invalid encoding_type"), "{out}");
-        assert_eq!(endpoint.requests().len(), before);
+        assert_eq!(endpoint.requests().len(), 5);
     }
 
     #[tokio::test(flavor = "multi_thread")]

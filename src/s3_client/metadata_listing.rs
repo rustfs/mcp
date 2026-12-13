@@ -23,23 +23,95 @@
 //! names), the URL-encoded user tags (`UserTags`), and the erasure-coding
 //! layout (`Internal` with `K` data and `M` parity blocks).
 //!
-//! Responsible for: building the raw listing query that mirrors an SDK
-//! request's page (`v2_query` / `versions_query`), parsing the document's
-//! extension elements (`parse_listing_metadata`), and the
-//! [`ListingMetadataOverlay`] the server merges into its answer. The signed
-//! raw GET itself lives on the admin client's transport
-//! (`AdminClient::get_raw_document`); the overlay is keyed by key (V2) and
-//! by key + version id (versions), and a failed fetch degrades to a note
-//! instead of failing the listing.
-//!
-//! Not responsible for: issuing the SDK listing (the typed result stays the
-//! source of truth), the transport, or the answer's rendering.
+//! The SDK deserializes the standard listing; a per-operation interceptor
+//! extracts extensions from that very same response before it is dropped.
+//! Keys and version IDs match rows within the response, never across reads.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
-use crate::s3_client::list_objects::{decode_listed_name, requests_url_encoding};
-use crate::s3_client::types::ListObjectsOptions;
-use crate::s3_client::versioning::ListObjectVersionsOptions;
+use aws_smithy_runtime_api::box_error::BoxError;
+use aws_smithy_runtime_api::client::interceptors::Intercept;
+use aws_smithy_runtime_api::client::interceptors::context::AfterDeserializationInterceptorContextRef;
+use aws_smithy_runtime_api::client::orchestrator::HttpRequest;
+use aws_smithy_runtime_api::client::runtime_components::RuntimeComponents;
+use aws_smithy_types::config_bag::ConfigBag;
+
+use crate::s3_client::list_objects::decode_listed_name;
+
+/// Bound extension parsing even if an S3 endpoint emits an unusually large page.
+const MAX_EXTENSION_DOCUMENT_BYTES: usize = 8 * 1024 * 1024;
+
+pub(crate) fn request_metadata(
+    mut request: HttpRequest,
+) -> Result<HttpRequest, http::uri::InvalidUri> {
+    let uri = request.uri();
+    let separator = if uri.contains('?') { '&' } else { '?' };
+    let uri: http::Uri = format!("{uri}{separator}metadata=true").parse()?;
+    *request.uri_mut() = uri.into();
+    Ok(request)
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct ListingMetadataCapture(Arc<Mutex<Option<ListingMetadataOverlay>>>);
+
+impl std::fmt::Debug for ListingMetadataCapture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ListingMetadataCapture")
+            .finish_non_exhaustive()
+    }
+}
+
+impl ListingMetadataCapture {
+    pub(crate) fn take(&self) -> ListingMetadataOverlay {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .unwrap_or_else(|| {
+                ListingMetadataOverlay::unavailable("the SDK did not buffer the listing document")
+            })
+    }
+}
+
+impl Intercept for ListingMetadataCapture {
+    fn name(&self) -> &'static str {
+        "ListingMetadataCapture"
+    }
+
+    fn read_after_deserialization(
+        &self,
+        context: &AfterDeserializationInterceptorContextRef<'_>,
+        _: &RuntimeComponents,
+        _: &mut ConfigBag,
+    ) -> Result<(), BoxError> {
+        // Nonstreaming listings have a buffered body here. Failed attempts
+        // must never supply metadata for a later successful retry.
+        let overlay = if context.output_or_error().is_ok() {
+            let parsed = context
+                .response()
+                .body()
+                .bytes()
+                .ok_or_else(|| "the SDK did not buffer the listing document".to_string())
+                .and_then(|bytes| {
+                    if bytes.len() > MAX_EXTENSION_DOCUMENT_BYTES {
+                        return Err("the listing exceeds the extension parser's 8 MiB limit".into());
+                    }
+                    std::str::from_utf8(bytes)
+                        .map_err(|_| "the listing document is not UTF-8".to_string())
+                })
+                .and_then(parse_listing_metadata);
+            Some(parsed.unwrap_or_else(ListingMetadataOverlay::unavailable))
+        } else {
+            None
+        };
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = overlay;
+        Ok(())
+    }
+}
 
 /// The extension elements of one listing entry.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -62,8 +134,7 @@ impl ListedEntryMetadata {
     }
 }
 
-/// The extension elements of one raw listing page, joinable against the
-/// typed listing result.
+/// The extension elements of the same document read by the SDK.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ListingMetadataOverlay {
     /// V2 listings: keyed by the decoded object key.
@@ -103,82 +174,6 @@ impl ListingMetadataOverlay {
     }
 }
 
-/// The raw query of the V2 metadata listing: the same members as the SDK
-/// request, so both name the same page, plus `metadata=true`.
-pub(crate) fn v2_query(options: &ListObjectsOptions) -> String {
-    let mut query = String::from("list-type=2&metadata=true");
-    if let Some(prefix) = &options.prefix {
-        query.push_str("&prefix=");
-        push_encoded(&mut query, prefix);
-    }
-    if let Some(delimiter) = &options.delimiter {
-        query.push_str("&delimiter=");
-        push_encoded(&mut query, delimiter);
-    }
-    if let Some(max_keys) = options.max_keys {
-        query.push_str(&format!("&max-keys={max_keys}"));
-    }
-    if let Some(token) = &options.continuation_token {
-        query.push_str("&continuation-token=");
-        push_encoded(&mut query, token);
-    }
-    if let Some(start_after) = &options.start_after {
-        query.push_str("&start-after=");
-        push_encoded(&mut query, start_after);
-    }
-    // Mirror the SDK request's encoding choice — the same setting, in
-    // whatever spelling `requests_url_encoding` admits — so the opaque
-    // continuation token names the same page shape. Whether the answer's
-    // keys are URL-encoded is decided by the document's own `EncodingType`
-    // element when the overlay is parsed.
-    if matches!(
-        requests_url_encoding(options.encoding_type.as_deref()),
-        Ok(true)
-    ) {
-        query.push_str("&encoding-type=url");
-    }
-    if options.fetch_owner {
-        query.push_str("&fetch-owner=true");
-    }
-    query
-}
-
-/// The raw query of the versions metadata listing.
-pub(crate) fn versions_query(options: &ListObjectVersionsOptions) -> String {
-    let mut query = String::from("versions&metadata=true");
-    if let Some(prefix) = &options.prefix {
-        query.push_str("&prefix=");
-        push_encoded(&mut query, prefix);
-    }
-    if let Some(delimiter) = &options.delimiter {
-        query.push_str("&delimiter=");
-        push_encoded(&mut query, delimiter);
-    }
-    if let Some(max_keys) = options.max_keys {
-        query.push_str(&format!("&max-keys={max_keys}"));
-    }
-    if let Some(marker) = &options.key_marker {
-        query.push_str("&key-marker=");
-        push_encoded(&mut query, marker);
-    }
-    if let Some(marker) = &options.version_id_marker {
-        query.push_str("&version-id-marker=");
-        push_encoded(&mut query, marker);
-    }
-    if matches!(
-        requests_url_encoding(options.encoding_type.as_deref()),
-        Ok(true)
-    ) {
-        query.push_str("&encoding-type=url");
-    }
-    query
-}
-
-fn push_encoded(query: &mut String, value: &str) {
-    let encoded = urlencoding::encode(value);
-    query.push_str(&encoded);
-}
-
 /// One entry of the raw document while it is being parsed. The key stays
 /// verbatim until the whole document closes: the document's own
 /// `EncodingType` element decides the decoding, and RustFS writes it after
@@ -194,8 +189,11 @@ struct RawEntry {
 }
 
 /// The elements whose children form one listing entry.
-fn is_entry_container(name: &str) -> bool {
-    matches!(name, "Contents" | "Version" | "DeleteMarker")
+fn is_listing_row(parent: &str, name: &str) -> bool {
+    matches!(
+        (parent, name),
+        ("ListBucketResult", "Contents") | ("ListVersionsResult", "Version" | "DeleteMarker")
+    )
 }
 
 /// Parse the extension elements out of a raw listing document
@@ -269,32 +267,35 @@ pub(crate) fn parse_listing_metadata(xml: &str) -> Result<ListingMetadataOverlay
                         text: String,
                         parent: &str,
                         grandparent: &str,
+                        depth: usize,
                         has_children: bool,
                         current: &mut RawEntry| {
         match name {
-            "VersionId" if is_entry_container(parent) => current.version_id = Some(text),
-            "Key" if parent == "MetadataEntry" => {
+            "VersionId" if depth == 2 && is_listing_row(grandparent, parent) => {
+                current.version_id = Some(text)
+            }
+            "Key" if depth == 4 && parent == "MetadataEntry" && grandparent == "UserMetadata" => {
                 current.pending_metadata_key = Some(text);
             }
             // The object's own key is kept verbatim here and decoded when
             // the document closes, from the document's `EncodingType`.
-            "Key" if is_entry_container(parent) => current.key = text,
-            "Value" if parent == "MetadataEntry" => {
+            "Key" if depth == 2 && is_listing_row(grandparent, parent) => current.key = text,
+            "Value" if depth == 4 && parent == "MetadataEntry" && grandparent == "UserMetadata" => {
                 if let Some(key) = current.pending_metadata_key.take() {
                     current.metadata.user_metadata.insert(key, text);
                 }
             }
-            "String" if parent == "Value" && grandparent == "MetadataEntry" => {
+            "String" if depth == 5 && parent == "Value" && grandparent == "MetadataEntry" => {
                 if let Some(key) = current.pending_metadata_key.take() {
                     current.metadata.user_metadata.insert(key, text);
                 }
             }
-            "UserTags" if is_entry_container(parent) => {
+            "UserTags" if depth == 2 && is_listing_row(grandparent, parent) => {
                 // The tags ride the document in the backend's URL-encoded
                 // form whatever the listing's key encoding is.
                 current.metadata.user_tags = Some(decode_listed_name(text));
             }
-            "K" | "M" if parent == "Internal" => {
+            "K" | "M" if depth == 3 && parent == "Internal" => {
                 let internal = current
                     .metadata
                     .internal
@@ -311,7 +312,10 @@ pub(crate) fn parse_listing_metadata(xml: &str) -> Result<ListingMetadataOverlay
             // deeper) has no value of its own and must not fold in under
             // its own name.
             key_name
-                if parent == "UserMetadata" && key_name != "MetadataEntry" && !has_children =>
+                if depth == 3
+                    && parent == "UserMetadata"
+                    && key_name != "MetadataEntry"
+                    && !has_children =>
             {
                 current
                     .metadata
@@ -329,7 +333,7 @@ pub(crate) fn parse_listing_metadata(xml: &str) -> Result<ListingMetadataOverlay
                 if let Some((_, _, has_children)) = stack.last_mut() {
                     *has_children = true;
                 }
-                if entry.is_none() && is_entry_container(&name) {
+                if stack.len() == 1 && is_listing_row(&stack[0].0, &name) {
                     entry = Some(RawEntry {
                         is_delete_marker: name == "DeleteMarker",
                         ..Default::default()
@@ -376,12 +380,15 @@ pub(crate) fn parse_listing_metadata(xml: &str) -> Result<ListingMetadataOverlay
                     .map(|(name, _, _)| name.as_str())
                     .unwrap_or("");
                 if let Some(current) = entry.as_mut() {
-                    apply_closed(&name, String::new(), parent, grandparent, false, current);
-                }
-                if is_entry_container(&name)
-                    && let Some(finished) = entry.take()
-                {
-                    closed_entries.push(finished);
+                    apply_closed(
+                        &name,
+                        String::new(),
+                        parent,
+                        grandparent,
+                        stack.len(),
+                        false,
+                        current,
+                    );
                 }
             }
             Ok(Event::End(_)) => {
@@ -400,15 +407,25 @@ pub(crate) fn parse_listing_metadata(xml: &str) -> Result<ListingMetadataOverlay
                 // Only the listing's own `EncodingType` element decides the
                 // decoding — the one the document root carries — so a
                 // user-metadata key of the same name cannot toggle it.
-                if name == "EncodingType"
+                if stack.len() == 1
+                    && name == "EncodingType"
                     && matches!(parent, "ListBucketResult" | "ListVersionsResult")
                 {
                     url_encoded_keys = text.trim().eq_ignore_ascii_case("url");
                 }
                 if let Some(current) = entry.as_mut() {
-                    apply_closed(&name, text, parent, grandparent, has_children, current);
+                    apply_closed(
+                        &name,
+                        text,
+                        parent,
+                        grandparent,
+                        stack.len(),
+                        has_children,
+                        current,
+                    );
                 }
-                if is_entry_container(&name)
+                if stack.len() == 1
+                    && is_listing_row(parent, &name)
                     && let Some(finished) = entry.take()
                 {
                     closed_entries.push(finished);
@@ -538,54 +555,6 @@ mod tests {
         assert!(overlay.by_key.is_empty());
         assert!(overlay.by_version.is_empty());
         assert!(overlay.note.is_none());
-    }
-
-    #[test]
-    fn queries_mirror_the_sdk_members_and_ask_for_url_encoding() {
-        let options = ListObjectsOptions {
-            prefix: Some("logs/".to_string()),
-            delimiter: Some("/".to_string()),
-            max_keys: Some(25),
-            continuation_token: Some("opaque/1".to_string()),
-            start_after: Some("logs/a".to_string()),
-            encoding_type: Some("url".to_string()),
-            fetch_owner: true,
-        };
-        let query = v2_query(&options);
-        assert!(query.starts_with("list-type=2&metadata=true&"));
-        for member in [
-            "prefix=logs%2F",
-            "delimiter=%2F",
-            "max-keys=25",
-            "continuation-token=opaque%2F1",
-            "start-after=logs%2Fa",
-            "encoding-type=url",
-            "fetch-owner=true",
-        ] {
-            assert!(query.contains(member), "{member} missing from {query}");
-        }
-
-        let versions = versions_query(&ListObjectVersionsOptions {
-            prefix: Some("logs/".to_string()),
-            delimiter: None,
-            max_keys: Some(10),
-            key_marker: Some("logs/a".to_string()),
-            version_id_marker: Some("v 1".to_string()),
-            encoding_type: Some("url".to_string()),
-        });
-        for member in [
-            "versions&metadata=true",
-            "prefix=logs%2F",
-            "max-keys=10",
-            "key-marker=logs%2Fa",
-            "version-id-marker=v%201",
-            "encoding-type=url",
-        ] {
-            assert!(
-                versions.contains(member),
-                "{member} missing from {versions}"
-            );
-        }
     }
 
     #[test]
@@ -752,6 +721,26 @@ mod tests {
         );
         assert!(meta.user_tags.is_none());
         assert!(overlay.for_version("posing", Some("v-posed")).is_none());
+    }
+
+    #[test]
+    fn entry_named_metadata_does_not_end_or_rename_the_listing_row() {
+        let xml = r#"<ListBucketResult><Contents><Key>real</Key><UserMetadata>
+            <Contents/><Version><Key>wrong</Key></Version><DeleteMarker/>
+            <project>alpha</project></UserMetadata><UserTags>env%3Dtest</UserTags>
+            </Contents></ListBucketResult>"#;
+        let overlay = parse_listing_metadata(xml).unwrap();
+        let metadata = overlay.for_key("real").unwrap();
+        assert_eq!(
+            metadata.user_metadata.get("Contents").map(String::as_str),
+            Some("")
+        );
+        assert_eq!(
+            metadata.user_metadata.get("project").map(String::as_str),
+            Some("alpha")
+        );
+        assert_eq!(metadata.user_tags.as_deref(), Some("env=test"));
+        assert!(overlay.for_key("wrong").is_none());
     }
 
     #[test]

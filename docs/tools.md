@@ -118,7 +118,7 @@ List objects in an S3 bucket with optional prefix filtering, directory-style bro
 
 When returned by the backend, entries include checksum algorithms and type. This is listing metadata, not a checksum value or byte verification.
 
-With `include_metadata`, MCP reads the RustFS/MinIO metadata-listing extension (`list-type=2&metadata=true`): each entry gains the object's user metadata, its tags, and the erasure layout (data + parity blocks), fetched with the listing instead of one `head_object` per object. The raw query mirrors this call's page, so the continuation token behaves as usual. The extension needs a configured `--endpoint-url`; on AWS S3 or a backend that does not serve it, the listing still answers from the standard API and the tool appends a note explaining that the extension was unavailable. Entries the backend reports no extension for (unset, or the caller lacks `GetObjectMetadata`-class permission) simply carry no extra lines.
+With `include_metadata`, MCP reads the RustFS/MinIO metadata-listing extension (`list-type=2&metadata=true`): each entry gains the object's user metadata, its tags, and the erasure layout (data + parity blocks), fetched with the listing instead of one `head_object` per object. The standard rows, extensions, and continuation token come from the same signed response. The extension needs a configured `--endpoint-url`; without one, MCP makes the standard request and notes that the extension was not requested. A backend that accepts the request but does not return extensions still yields the standard rows. Backend errors are reported normally. Entries the backend reports no extension for (unset, or the caller lacks `GetObjectMetadata`-class permission) simply carry no extra lines.
 
 **Parameters:**
 
@@ -596,7 +596,7 @@ List versions and delete markers of the objects in a bucket. MCP displays each p
 
 When returned by the backend, entries include checksum algorithms and type. This is listing metadata, not a checksum value or byte verification.
 
-With `include_metadata`, MCP reads the RustFS/MinIO metadata-listing extension (`versions&metadata=true`): each version or delete marker gains the object's user metadata, its tags, and the erasure layout. The same `--endpoint-url` requirement and the degrade-with-a-note behavior of `list_objects` apply.
+With `include_metadata`, MCP reads the RustFS/MinIO metadata-listing extension (`versions&metadata=true`): each version or delete marker gains the object's user metadata, its tags, and the erasure layout. The same single-response behavior and `--endpoint-url` requirement of `list_objects` apply.
 
 **Parameters:**
 
