@@ -145,7 +145,7 @@ pub struct AdminUpdateServiceAccountRequest {
 }
 
 /// Request payload for the bulk access key listing.
-#[derive(Serialize, Deserialize, JsonSchema)]
+#[derive(Serialize, Deserialize, JsonSchema, Default)]
 pub struct AdminListAccessKeysBulkRequest {
     #[serde(default)]
     #[schemars(

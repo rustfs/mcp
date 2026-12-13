@@ -1506,7 +1506,7 @@ Report the builtin IDP's user-policy-group bindings: which policies a user has a
 - `groups` (array of string, optional): Builtin IAM groups to report policy mappings for
 - `policies` (array of string, optional): Policy names to report user and group bindings for
 
-At least one of the three filters is required: the server answers an empty array for every dimension without a filter, so an all-empty request is refused before it is sent. Blank entries inside a filter are refused too; every remaining entry becomes its own `user=`, `group=`, or `policy=` query parameter.
+The filters are optional: an unfiltered call goes out without a query, and the server answers the `policyMappings` of every bound policy. Blank entries inside a filter are refused; every remaining entry becomes its own `user=`, `group=`, or `policy=` query parameter.
 
 ### `admin_remove_group`
 
