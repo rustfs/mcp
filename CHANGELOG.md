@@ -17,9 +17,11 @@ All notable changes to this project will be documented in this file.
 - `admin_list_table_buckets` lists the table buckets of a deployment: it enumerates the S3 buckets and probes each through the served admin table-catalog read (`GET /iceberg/v1/buckets/{warehouse}`), listing the buckets whose table-bucket metadata is enabled, with prefix and cap filters. Requires `--enable-admin`; unavailable with `--allowed-buckets`.
 - `admin_get_on_demand_migration`, `admin_on_demand_backfill_status`, and `admin_delete_on_demand_migration` complete the on-demand migration surface behind `--enable-admin`: read back the saved configuration of a bucket, report the recorded backfill checkpoint, and remove the configuration (`confirm_bucket` must repeat `bucket_name`). A 404 on the reads names both possible causes — a missing bucket, or nothing recorded yet (no configuration saved, or no backfill job started) — instead of a bare failure.
 - `list_objects` and `list_object_versions` accept `include_metadata`: MCP reads the RustFS/MinIO metadata-listing extension (`metadata=true`) and renders each entry's user metadata, tags, and erasure layout with the listing instead of one HEAD per entry. The SDK and extension parser use the same signed response for rows and cursors; missing extension fields are omitted. Requires `--endpoint-url`.
+- `get_object` accepts `lambda_arn`: MCP appends the `lambdaArn` query member before signing and RustFS serves the content transformed server-side through its Object Lambda webhook target (both read and download modes; mutually exclusive with `part_number`; the ARN is validated locally). RustFS-only, and the transformed response carries no client-visible marker of the transform — the tool names the target it read through and surfaces every server-side refusal as-is.
 
 ### Changed
 
+- `GetObjectRequest` and `GetObjectOptions` gained an optional `lambda_arn` field. Rust callers using exhaustive literals should add `lambda_arn: None` or construct with `..Default::default()`.
 - `ListObjectsRequest` and `ListObjectVersionsRequest` gained an optional `include_metadata` field. Rust callers using exhaustive literals should add `include_metadata: None` or construct with `..Default::default()`.
 
 ### Fixed

@@ -151,9 +151,11 @@ The V1 listing pages on a key `marker` instead of the V2 continuation token. A t
 
 ### `get_object`
 
-Retrieve an object from S3 with two operation modes: read content directly or download to a file. Supports byte-range partial reads and conditional reads.
+Retrieve an object from S3 with two operation modes: read content directly or download to a file. Supports byte-range partial reads, conditional reads, and RustFS's Object Lambda transform.
 
 Download mode streams to a temporary file next to the destination and replaces the destination after the body is fully read and any SDK-supported checksum is verified. The destination directory must be writable.
+
+With `lambda_arn`, the read goes out with the `lambdaArn` query member appended before signing, and RustFS serves the content transformed server-side through its Object Lambda webhook target (configured and enabled under the `lambda_webhook` config subsystem). Both modes work; the transform applies to the object (or the requested byte range), never to one stored part, so `lambda_arn` and `part_number` are mutually exclusive and refused together locally. The ARN is validated locally (`arn:<partition>:<service>:<region>:<account>:<target>`, six non-empty members, the target naming a `webhook` target), and the read refuses without a path-style request target (`--endpoint-url` or force-path-style): RustFS admits Object Lambda reads only on `/{bucket}/{object}` targets, so a virtual-hosted request would return the plain object as if no transform ran. If appending the member to the request target ever fails, the answer is discarded instead of served as an untransformed read. RustFS-only: AWS S3 and MinIO do not serve the member — and note the transformed response carries no client-visible marker, so MCP reports which target the read named and surfaces every server-side refusal (disabled target, empty endpoint, target not configured, unsupported target type) as-is rather than pretending to verify the transform.
 
 **Parameters:**
 
@@ -178,6 +180,7 @@ Download mode streams to a temporary file next to the destination and replaces t
 - `checksum_mode` (boolean, optional): Request the stored checksum so the SDK can verify the response when supported (both modes, default false). For a successful full-object read or download, MCP shows the checksum values and type that S3 returns, if any. A composite checksum combines the part checksums; it is not a direct hash of the returned bytes. MCP does not display checksums for byte-range or part-number reads
 - `sse_customer_algorithm` (string, optional): `AES256` (exact spelling); goes together with `sse_customer_key` (both modes; half-specified pairs and non-`AES256` algorithms fail locally)
 - `sse_customer_key` (string, optional): The base64-encoded 32-byte key an SSE-C-encrypted object was written with; the key's MD5 is computed locally and a bad key fails before the request (both modes)
+- `lambda_arn` (string, optional): RustFS Object Lambda webhook target ARN to read the object through (see above; both modes; mutually exclusive with `part_number`)
 
 ### `get_object_torrent`
 
