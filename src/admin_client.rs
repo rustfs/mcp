@@ -219,6 +219,10 @@ impl AdminClient {
 
     /// Sign and send one request, leaving its response body unread.
     /// The caller uses the same deadline when consuming the body.
+    /// Every admin route is signed with the `s3` credential-scope service
+    /// name: RustFS's gateway dispatches its routes on the path, not on the
+    /// signing scope.
+    #[allow(clippy::too_many_arguments)]
     async fn send_signed_response(
         &self,
         method: &str,
@@ -628,14 +632,18 @@ impl AdminClient {
         let (parts, body) = self
             .send_signed(method, path_and_query, content_type, extra_headers, payload)
             .await?;
+        Self::parse_json_answer(&parts, &body)
+    }
 
-        // Several admin writes answer `200` with an empty body; a
-        // successful call with nothing to say comes back as JSON null.
+    /// Parse one successful admin answer body as JSON. Several admin writes
+    /// answer `200` with an empty body; a successful call with nothing to
+    /// say comes back as JSON null.
+    fn parse_json_answer(parts: &http::response::Parts, body: &[u8]) -> Result<Value> {
         if body.is_empty() {
             return Ok(Value::Null);
         }
         let status = parts.status;
-        serde_json::from_slice(&body).with_context(|| {
+        serde_json::from_slice(body).with_context(|| {
             let content_type = parts
                 .headers
                 .get(CONTENT_TYPE)

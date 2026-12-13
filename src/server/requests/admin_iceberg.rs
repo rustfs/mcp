@@ -15,6 +15,19 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+/// Request payload for listing the deployment's table buckets: the S3
+/// buckets are enumerated and each is probed through the admin table-catalog
+/// API, and the buckets whose table-bucket metadata is enabled are listed.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminListTableBucketsRequest {
+    #[serde(default)]
+    #[schemars(description = "Only table buckets whose name starts with this prefix")]
+    pub prefix: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "At most this many table buckets in the answer, 1-1000")]
+    pub max_buckets: Option<i32>,
+}
+
 /// Request payload for reading the Iceberg REST Catalog configuration.
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct AdminIcebergGetConfigRequest {
