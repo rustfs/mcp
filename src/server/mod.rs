@@ -20462,7 +20462,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: report the builtin IDP policy entity mappings - which policies and group memberships a user has, and which users and groups a policy is bound to - filtered by user, group, or policy names. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: report the builtin IDP policy entity mappings - which policies and group memberships a user has, and which users and groups a policy is bound to - optionally filtered by user, group, or policy names; without a filter every bound policy's mappings are reported. Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
     )]
     pub async fn admin_list_builtin_policy_entities(
@@ -20487,17 +20487,16 @@ impl RustfsMcpServer {
                 query.push(format!("{param}={}", urlencoding::encode(trimmed)));
             }
         }
-        if query.is_empty() {
-            return "❌ **No filters given**\n\n\
-                    Name at least one of 'users', 'groups', or 'policies': the server \
-                    answers an empty list for every dimension without a filter, so an \
-                    all-empty request would answer nothing."
-                .to_string();
-        }
-        let path = format!(
-            "/rustfs/admin/v3/idp/builtin/policy-entities?{}",
-            query.join("&")
-        );
+        // An unfiltered call is a valid read: the server answers the
+        // policyMappings of every bound policy, so no filter is required.
+        let path = if query.is_empty() {
+            "/rustfs/admin/v3/idp/builtin/policy-entities".to_string()
+        } else {
+            format!(
+                "/rustfs/admin/v3/idp/builtin/policy-entities?{}",
+                query.join("&")
+            )
+        };
         let value = match self.admin_get(&path).await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to list builtin policy entities", e),
@@ -29774,13 +29773,9 @@ mod tests {
         });
         let server = admin_server(&endpoint).await;
 
-        // Local refusals: an all-empty request, and blank entries inside the filters.
+        // Local refusals: blank entries inside the filters. An all-empty
+        // request is a valid unfiltered read, not a refusal.
         for request in [
-            Parameters(AdminListBuiltinPolicyEntitiesRequest {
-                users: None,
-                groups: None,
-                policies: None,
-            }),
             Parameters(AdminListBuiltinPolicyEntitiesRequest {
                 users: Some(vec!["  ".to_string()]),
                 groups: Some(vec![]),
@@ -29796,6 +29791,25 @@ mod tests {
             assert!(output.starts_with("❌"), "{output}");
         }
         assert!(endpoint.requests().is_empty(), "refusals send nothing");
+
+        // The unfiltered call goes out without a query: the server answers
+        // the policyMappings of every bound policy.
+        let output = server
+            .admin_list_builtin_policy_entities(Parameters(AdminListBuiltinPolicyEntitiesRequest {
+                users: None,
+                groups: None,
+                policies: None,
+            }))
+            .await;
+        assert!(
+            output.contains("Builtin policy entities retrieved!"),
+            "{output}"
+        );
+        assert!(output.contains("**Policies:** 1"), "{output}");
+        assert_eq!(
+            endpoint.requests()[0].target,
+            "/rustfs/admin/v3/idp/builtin/policy-entities"
+        );
 
         // Every filter entry becomes its own repeated query parameter.
         let output = server
@@ -29813,7 +29827,7 @@ mod tests {
         assert!(output.contains("**Groups:** 1"), "{output}");
         assert!(output.contains("**Policies:** 1"), "{output}");
         assert_eq!(
-            endpoint.requests()[0].target,
+            endpoint.requests()[1].target,
             "/rustfs/admin/v3/idp/builtin/policy-entities?user=alice&user=bob&group=team&policy=p1"
         );
 
@@ -29830,7 +29844,7 @@ mod tests {
             "{output}"
         );
         assert_eq!(
-            endpoint.requests()[1].target,
+            endpoint.requests()[2].target,
             "/rustfs/admin/v3/idp/builtin/policy-entities?user=uid%3Dal%20ice&group=cn%3Ddevs"
         );
     }
