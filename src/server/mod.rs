@@ -2089,10 +2089,10 @@ impl RustfsMcpServer {
 
         match self
             .s3_client
-            .list_objects_v2(&req.bucket_name, options)
+            .list_objects_v2_with_checksums(&req.bucket_name, options)
             .await
         {
-            Ok(result) => {
+            Ok((result, checksums)) => {
                 debug!(
                     "Successfully retrieved {} objects and {} common prefixes from bucket '{}'",
                     result.objects.len(),
@@ -2142,7 +2142,9 @@ impl RustfsMcpServer {
 
                 if !result.objects.is_empty() {
                     result_text.push_str("**Objects:**\n");
-                    for (index, obj) in result.objects.iter().enumerate() {
+                    for (index, (obj, checksum)) in
+                        result.objects.iter().zip(&checksums).enumerate()
+                    {
                         result_text.push_str(&format!("{}. **{}**\n", index + 1, obj.key));
 
                         if let Some(size) = obj.size {
@@ -2160,6 +2162,7 @@ impl RustfsMcpServer {
                         if let Some(ref storage_class) = obj.storage_class {
                             result_text.push_str(&format!("   - Storage Class: {storage_class}\n"));
                         }
+                        checksum.append_to(&mut result_text);
 
                         if let Some(ref owner) = obj.owner {
                             result_text.push_str(&format!("   - Owner: {owner}\n"));
@@ -2262,10 +2265,10 @@ impl RustfsMcpServer {
 
         match self
             .s3_client
-            .list_objects_v1(&req.bucket_name, options)
+            .list_objects_v1_with_checksums(&req.bucket_name, options)
             .await
         {
-            Ok(result) => {
+            Ok((result, checksums)) => {
                 debug!(
                     "Successfully retrieved {} objects and {} common prefixes from bucket '{}' (V1)",
                     result.objects.len(),
@@ -2309,7 +2312,7 @@ impl RustfsMcpServer {
                     result_text.push('\n');
                 }
 
-                for (index, obj) in result.objects.iter().enumerate() {
+                for (index, (obj, checksum)) in result.objects.iter().zip(&checksums).enumerate() {
                     result_text.push_str(&format!("{}. **{}**\n", index + 1, obj.key));
 
                     if let Some(size) = obj.size {
@@ -2327,6 +2330,7 @@ impl RustfsMcpServer {
                     if let Some(ref storage_class) = obj.storage_class {
                         result_text.push_str(&format!("   - Storage Class: {storage_class}\n"));
                     }
+                    checksum.append_to(&mut result_text);
 
                     if let Some(ref owner) = obj.owner {
                         result_text.push_str(&format!("   - Owner: {owner}\n"));
@@ -2543,10 +2547,10 @@ impl RustfsMcpServer {
 
         match self
             .s3_client
-            .list_object_versions(&req.bucket_name, options)
+            .list_object_versions_with_checksums(&req.bucket_name, options)
             .await
         {
-            Ok(result) => {
+            Ok((result, checksums)) => {
                 debug!(
                     "Successfully retrieved {} versions/delete markers and {} common prefixes from bucket '{}'",
                     result.entries.len(),
@@ -2588,7 +2592,8 @@ impl RustfsMcpServer {
                     result_text.push('\n');
                 }
 
-                for (index, entry) in result.entries.iter().enumerate() {
+                for (index, (entry, checksum)) in result.entries.iter().zip(&checksums).enumerate()
+                {
                     let kind = if entry.is_delete_marker {
                         "delete marker"
                     } else {
@@ -2616,6 +2621,7 @@ impl RustfsMcpServer {
                     if let Some(ref storage_class) = entry.storage_class {
                         result_text.push_str(&format!("   - Storage Class: {storage_class}\n"));
                     }
+                    checksum.append_to(&mut result_text);
                     result_text.push('\n');
                 }
 
@@ -6542,10 +6548,10 @@ impl RustfsMcpServer {
 
         match self
             .s3_client
-            .list_multipart_uploads(&req.bucket_name, options)
+            .list_multipart_uploads_with_checksums(&req.bucket_name, options)
             .await
         {
-            Ok(result) => {
+            Ok((result, checksums)) => {
                 debug!(
                     "Successfully retrieved {} multipart upload(s) and {} common prefixes from bucket '{}'",
                     result.uploads.len(),
@@ -6582,7 +6588,8 @@ impl RustfsMcpServer {
                     result_text.push('\n');
                 }
 
-                for (index, upload) in result.uploads.iter().enumerate() {
+                for (index, (upload, checksum)) in result.uploads.iter().zip(&checksums).enumerate()
+                {
                     result_text.push_str(&format!("{}. **{}**\n", index + 1, upload.key));
                     result_text.push_str(&format!("   - Upload ID: `{}`\n", upload.upload_id));
 
@@ -6593,6 +6600,7 @@ impl RustfsMcpServer {
                     if let Some(ref storage_class) = upload.storage_class {
                         result_text.push_str(&format!("   - Storage Class: {storage_class}\n"));
                     }
+                    checksum.append_to(&mut result_text);
                     result_text.push('\n');
                 }
 
@@ -30431,6 +30439,133 @@ mod tests {
             assert_eq!(request.query("max-keys"), Some(limit));
             assert_eq!(request.query("continuation-token"), Some(TOKEN));
         }
+    }
+
+    #[tokio::test]
+    async fn test_s3_listings_show_only_returned_checksum_metadata() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            if request.has("uploads") {
+                Answer::ok(
+                    "<ListMultipartUploadsResult><IsTruncated>true</IsTruncated>\
+                     <NextKeyMarker>p/b</NextKeyMarker><NextUploadIdMarker>up%2B+==</NextUploadIdMarker>\
+                     <Upload><Key>p/a</Key><UploadId>a</UploadId><ChecksumAlgorithm>SHA256</ChecksumAlgorithm><ChecksumType>COMPOSITE</ChecksumType></Upload>\
+                     <Upload><Key>p/b</Key><UploadId>b</UploadId><ChecksumAlgorithm>CRC32</ChecksumAlgorithm><ChecksumType>FULL_OBJECT</ChecksumType></Upload>\
+                     <Upload><Key>p/c</Key><UploadId>c</UploadId></Upload></ListMultipartUploadsResult>",
+                )
+            } else if request.has("versions") {
+                Answer::ok(
+                    "<ListVersionsResult><IsTruncated>true</IsTruncated>\
+                     <NextKeyMarker>p/a</NextKeyMarker><NextVersionIdMarker>ver%2B+==</NextVersionIdMarker>\
+                     <Version><Key>p/a</Key><VersionId>old</VersionId><IsLatest>false</IsLatest>\
+                     <ChecksumAlgorithm>SHA256</ChecksumAlgorithm><ChecksumType>FULL_OBJECT</ChecksumType></Version>\
+                     <DeleteMarker><Key>p/a</Key><VersionId>marker</VersionId><IsLatest>true</IsLatest></DeleteMarker>\
+                     <Version><Key>p/b</Key><VersionId>plain</VersionId><IsLatest>true</IsLatest></Version></ListVersionsResult>",
+                )
+            } else {
+                let v2 = request.query("list-type") == Some("2");
+                let cursor = if v2 {
+                    "<NextContinuationToken>token%2B+==</NextContinuationToken>"
+                } else {
+                    "<NextMarker>p/c</NextMarker>"
+                };
+                Answer::ok(format!(
+                    "<ListBucketResult><IsTruncated>true</IsTruncated>{cursor}\
+                     <Contents><Key>p/a</Key><ChecksumAlgorithm>SHA256</ChecksumAlgorithm><ChecksumAlgorithm>CRC32</ChecksumAlgorithm><ChecksumType>FULL_OBJECT</ChecksumType></Contents>\
+                     <Contents><Key>p/b</Key><ChecksumAlgorithm>SHA1</ChecksumAlgorithm></Contents>\
+                     <Contents><Key>p/c</Key></Contents><CommonPrefixes><Prefix>p/dir/</Prefix></CommonPrefixes>\
+                     </ListBucketResult>",
+                ))
+            }
+        });
+        let server = RustfsMcpServer::new(Config {
+            access_key_id: Some("key".into()),
+            secret_access_key: Some("secret".into()),
+            endpoint_url: Some(endpoint.endpoint().into()),
+            force_path_style: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let req = serde_json::json!({"bucket_name": "bucket", "prefix": "p/", "delimiter": "/"});
+        let v2 = server
+            .list_objects(Parameters(serde_json::from_value(req.clone()).unwrap()))
+            .await;
+        let v1 = server
+            .list_objects_v1(Parameters(serde_json::from_value(req.clone()).unwrap()))
+            .await;
+        for (output, cursor) in [
+            (&v2, "continuation_token=\"token%2B+==\""),
+            (&v1, "marker=\"p/c\""),
+        ] {
+            let (first, tail) = output.split_once("**p/b**").unwrap();
+            let (second, third) = tail.split_once("**p/c**").unwrap();
+            assert!(
+                first.contains("**p/a**") && first.contains("Checksum Algorithms: SHA256, CRC32"),
+                "{output}"
+            );
+            assert!(
+                first.contains("Checksum Type: FULL_OBJECT") && first.contains("p/dir/"),
+                "{output}"
+            );
+            assert!(
+                second.contains("Checksum Algorithms: SHA1") && !second.contains("Checksum Type:"),
+                "{output}"
+            );
+            assert!(
+                !third.contains("Checksum") && third.contains(cursor),
+                "{output}"
+            );
+        }
+        let versions = server
+            .list_object_versions(Parameters(serde_json::from_value(req.clone()).unwrap()))
+            .await;
+        let (marker, tail) = versions.split_once("Version ID: `old`").unwrap();
+        let (old, plain) = tail.split_once("**p/b**").unwrap();
+        assert!(
+            marker.contains("delete marker") && !marker.contains("Checksum"),
+            "{versions}"
+        );
+        assert!(
+            old.contains("Checksum Algorithms: SHA256")
+                && old.contains("Checksum Type: FULL_OBJECT"),
+            "{versions}"
+        );
+        assert!(
+            !plain.contains("Checksum") && plain.contains("version_id_marker=\"ver%2B+==\""),
+            "{versions}"
+        );
+        let uploads = server
+            .list_multipart_uploads(Parameters(serde_json::from_value(req).unwrap()))
+            .await;
+        let (first, tail) = uploads.split_once("**p/b**").unwrap();
+        let (second, third) = tail.split_once("**p/c**").unwrap();
+        assert!(
+            first.contains("Checksum Algorithms: SHA256")
+                && first.contains("Checksum Type: COMPOSITE"),
+            "{uploads}"
+        );
+        assert!(
+            second.contains("Checksum Algorithms: CRC32")
+                && second.contains("Checksum Type: FULL_OBJECT"),
+            "{uploads}"
+        );
+        assert!(
+            !third.contains("Checksum") && third.contains("upload_id_marker=\"up%2B+==\""),
+            "{uploads}"
+        );
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 4);
+        assert!(requests.iter().all(|req| req.method == "GET"
+            && req.bucket == "bucket"
+            && req.query("prefix") == Some("p/")
+            && req.query("delimiter") == Some("/")));
+        assert_eq!(requests[0].query("list-type"), Some("2"));
+        assert!(!requests[1].has("list-type"));
+        assert!(requests[2].has("versions"));
+        assert!(requests[3].has("uploads"));
     }
 
     /// The legacy listing tool pages on a marker: a truncated page names

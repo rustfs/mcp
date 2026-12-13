@@ -17,7 +17,7 @@ use tracing::debug;
 
 use super::S3Client;
 use super::list_objects::{decode_listed_name, requests_url_encoding};
-use super::types::{ListObjectsV1Options, ListObjectsV1Result, ObjectInfo};
+use super::types::{ListObjectsV1Options, ListObjectsV1Result, ListedChecksum, ObjectInfo};
 use aws_sdk_s3::types::EncodingType;
 
 impl S3Client {
@@ -28,6 +28,17 @@ impl S3Client {
         bucket_name: &str,
         options: ListObjectsV1Options,
     ) -> Result<ListObjectsV1Result> {
+        let (result, _) = self
+            .list_objects_v1_with_checksums(bucket_name, options)
+            .await?;
+        Ok(result)
+    }
+
+    pub(crate) async fn list_objects_v1_with_checksums(
+        &self,
+        bucket_name: &str,
+        options: ListObjectsV1Options,
+    ) -> Result<(ListObjectsV1Result, Vec<ListedChecksum>)> {
         debug!(
             "Listing objects (V1) in bucket '{}' with options: {:?}",
             bucket_name, options
@@ -72,7 +83,7 @@ impl S3Client {
 
         // V1 answers the owner of every object; it is named the same way
         // the V2 listing names a fetched owner.
-        let objects: Vec<ObjectInfo> = response
+        let (objects, checksums): (Vec<_>, Vec<_>) = response
             .contents()
             .iter()
             .map(|obj| {
@@ -88,7 +99,9 @@ impl S3Client {
                             (name, id) => name.or(id),
                         });
 
-                ObjectInfo {
+                let checksum =
+                    ListedChecksum::from_sdk(obj.checksum_algorithm(), obj.checksum_type());
+                let entry = ObjectInfo {
                     key: name(obj.key().unwrap_or("unknown")),
                     size: obj.size,
                     last_modified,
@@ -98,9 +111,10 @@ impl S3Client {
                         .as_ref()
                         .map(|class| class.as_str().to_string()),
                     owner,
-                }
+                };
+                (entry, checksum)
             })
-            .collect();
+            .unzip();
 
         let common_prefixes: Vec<String> = response
             .common_prefixes()
@@ -124,7 +138,7 @@ impl S3Client {
             bucket_name
         );
 
-        Ok(result)
+        Ok((result, checksums))
     }
 }
 

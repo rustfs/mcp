@@ -116,6 +116,8 @@ Get the region a bucket lives in.
 
 List objects in an S3 bucket with optional prefix filtering, directory-style browsing, and pagination.
 
+When returned by the backend, entries include checksum algorithms and type. This is listing metadata, not a checksum value or byte verification.
+
 **Parameters:**
 
 - `bucket_name` (string): Name of the S3 bucket
@@ -130,6 +132,8 @@ List objects in an S3 bucket with optional prefix filtering, directory-style bro
 ### `list_objects_v1`
 
 List objects in an S3 bucket with the legacy ListObjects V1 API: optional prefix filtering, directory-style browsing, and marker pagination. Prefer `list_objects` unless a client or a backend integration requires the V1 wire format.
+
+When returned by the backend, entries include checksum algorithms and type. This is listing metadata, not a checksum value or byte verification.
 
 **Parameters:**
 
@@ -518,6 +522,8 @@ Some backends, including RustFS 1.0.7 for SSE-C uploads, can omit part checksums
 
 List the in-progress multipart uploads of a bucket — the uploads started with `initiate_multipart_upload` that are not yet completed or aborted — with optional prefix filtering, directory-style browsing, and pagination. Each entry carries the upload ID used by `upload_part`, `upload_part_copy`, `list_parts`, `complete_multipart_upload`, and `abort_multipart_upload`. Unfinished uploads keep consuming storage: cancel the ones you no longer need with `abort_multipart_upload`.
 
+When returned by the backend, uploads include their negotiated checksum algorithm and type. This does not verify any part or object bytes.
+
 **Parameters:**
 
 - `bucket_name` (string): Name of the S3 bucket
@@ -584,6 +590,8 @@ Enable or suspend versioning for a bucket. Suspending keeps the existing version
 ### `list_object_versions`
 
 List versions and delete markers of the objects in a bucket. MCP displays each page by key, with the entry flagged `IsLatest` first for its key, then by descending timestamp. Historical versions and delete markers with the same timestamp may not appear in the backend's original order. Use the server's next markers, not the last displayed row, to continue. Returns the version IDs used by `get_object`, `copy_object`, and `delete_object_versions`.
+
+When returned by the backend, entries include checksum algorithms and type. This is listing metadata, not a checksum value or byte verification.
 
 **Parameters:**
 
