@@ -53,8 +53,12 @@ use crate::config::Config;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long the transport waits for the TCP connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long the connector waits for the response headers.
-const RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+/// How quiet a connection may go before the connector gives up on it.
+/// Regular calls are bounded by their own [`REQUEST_TIMEOUT`] deadline long
+/// before this fires, but the realtime-metrics stream ticks per interval
+/// (up to 30 s each) inside a collection window of up to a minute, so the
+/// connector must outwait the longest quiet stretch a stream can have.
+const CONNECTOR_QUIET_TIMEOUT: Duration = Duration::from_secs(90);
 /// The biggest admin answer buffered in memory (JSON, text, and error bodies).
 const MAX_BODY: usize = 8 * 1024 * 1024;
 
@@ -71,6 +75,10 @@ pub(crate) const MAX_OBJECT_ZIP_ARCHIVE_BODY: u64 = 1024 * 1024 * 1024;
 pub(crate) const MAX_INSPECT_DATA_BODY: u64 = 64 * 1024 * 1024;
 /// Bound the reservation made from a response length before reading any bytes.
 const MAX_INITIAL_BODY_CAPACITY: usize = 64 * 1024;
+/// The internal ceiling of one streamed NDJSON collection (realtime metrics
+/// and trace): the per-call byte cap still applies, but it can never lift
+/// the read above this generous bound.
+const MAX_STREAM_LINES_BYTES: u64 = 8 * 1024 * 1024;
 /// How much of a failed answer's body the error quotes.
 const ERROR_EXCERPT_CHARS: usize = 400;
 
@@ -140,6 +148,30 @@ fn is_zip_magic(header: &[u8; 4]) -> bool {
     matches!(header, b"PK\x03\x04" | b"PK\x05\x06" | b"PK\x07\x08")
 }
 
+/// The whole lines one bounded NDJSON collection gathered, plus why the read
+/// stopped early when it did: a cap or the deadline cutting the stream off
+/// while lines had already arrived. A stream that ends by itself (the
+/// realtime route closes after its last frame) stops the loop without a
+/// reason even when it served fewer lines than asked for.
+pub(crate) struct BoundedLines {
+    pub lines: Vec<String>,
+    /// `Some` only when a cap or the deadline stopped the collection early
+    /// with lines in hand: the exact cap that fired, so callers can name it
+    /// instead of guessing between them.
+    pub stop_reason: Option<&'static str>,
+}
+
+impl BoundedLines {
+    /// Why the collection stopped, for the tool answers: `None` renders as
+    /// "the stream ended by itself", a reason renders as the cap that fired.
+    pub fn truncation(&self) -> String {
+        match self.stop_reason {
+            None => "no (the server ended the stream)".to_string(),
+            Some(reason) => format!("yes ({reason})"),
+        }
+    }
+}
+
 /// A SigV4-signed JSON client for the RustFS admin API.
 #[derive(Debug, Clone)]
 pub struct AdminClient {
@@ -187,7 +219,7 @@ impl AdminClient {
         let builder = Connector::builder().connector_settings(
             HttpConnectorSettings::builder()
                 .connect_timeout(CONNECT_TIMEOUT)
-                .read_timeout(RESPONSE_HEADER_TIMEOUT)
+                .read_timeout(CONNECTOR_QUIET_TIMEOUT)
                 .build(),
         );
         let connector = if scheme == "https" {
@@ -458,6 +490,107 @@ impl AdminClient {
             deadline,
             max_bytes,
         })
+    }
+
+    /// GET a streaming NDJSON admin route (the realtime metrics and trace
+    /// observability endpoints) and collect whole lines under three bounds:
+    /// the wall-clock `read_for` deadline, `max_lines` lines, and `max_bytes`
+    /// bytes (internally capped at [`MAX_STREAM_LINES_BYTES`]). The trace
+    /// route is an infinite stream that only the caller can bound, and it
+    /// interleaves `" \n"` keepalive lines; blank and whitespace-only lines
+    /// are skipped, everything else is pushed as the raw text it arrived as
+    /// (a trailing line without its newline included). `stop_reason` names
+    /// the exact cap or deadline that stopped the collection early with
+    /// lines in hand; a body that ends by itself first stops it without a
+    /// reason, even when it served fewer lines than asked for.
+    pub(crate) async fn get_lines_bounded(
+        &self,
+        path_and_query: &str,
+        read_for: Duration,
+        max_lines: usize,
+        max_bytes: u64,
+    ) -> Result<BoundedLines> {
+        let deadline = Instant::now() + read_for;
+        let (parts, body) = self
+            .send_signed_response(
+                "GET",
+                path_and_query,
+                "application/json",
+                &[],
+                Vec::new(),
+                deadline,
+            )
+            .await?;
+        if !parts.status.is_success() {
+            let body = Self::read_body(body, deadline).await?;
+            return Err(Self::status_error(&parts, &body));
+        }
+
+        let max_bytes = max_bytes.min(MAX_STREAM_LINES_BYTES);
+        let mut stream = ByteStream::new(body);
+        let mut lines = Vec::new();
+        let mut stop_reason: Option<&'static str> = None;
+        let mut line = Vec::new();
+        let mut consumed = 0u64;
+        loop {
+            if lines.len() >= max_lines {
+                stop_reason = Some("the record cap stopped the collection");
+                break;
+            }
+            if consumed >= max_bytes {
+                stop_reason = Some("the byte cap stopped the collection");
+                break;
+            }
+            if Instant::now() >= deadline {
+                // A quiet stream is not a truncated one: only mark the
+                // collection when the deadline cut off lines in hand.
+                stop_reason = (!lines.is_empty()).then_some("the collection deadline stopped it");
+                break;
+            }
+            let chunk = match timeout_at(deadline, stream.next()).await {
+                Err(_) => {
+                    stop_reason =
+                        (!lines.is_empty()).then_some("the collection deadline stopped it");
+                    break;
+                }
+                Ok(None) => {
+                    // The body ended. A trailing line without its newline is
+                    // still a line the server wrote: keep it.
+                    let text = String::from_utf8_lossy(&line).trim_end().to_string();
+                    if !text.trim().is_empty() {
+                        lines.push(text);
+                    }
+                    break;
+                }
+                Ok(Some(chunk)) => chunk.context("Failed to read the admin answer stream")?,
+            };
+            let mut stop: Option<&'static str> = None;
+            for byte in chunk.iter() {
+                if consumed >= max_bytes {
+                    stop = Some("the byte cap stopped the collection");
+                    break;
+                }
+                consumed += 1;
+                if *byte == b'\n' {
+                    let text = String::from_utf8_lossy(&line).trim_end().to_string();
+                    line.clear();
+                    if !text.trim().is_empty() {
+                        lines.push(text);
+                        if lines.len() >= max_lines {
+                            stop = Some("the record cap stopped the collection");
+                            break;
+                        }
+                    }
+                } else {
+                    line.push(*byte);
+                }
+            }
+            if let Some(reason) = stop {
+                stop_reason = Some(reason);
+                break;
+            }
+        }
+        Ok(BoundedLines { lines, stop_reason })
     }
 
     /// Upload archive bytes and parse the JSON import response.
@@ -1555,5 +1688,46 @@ mod tests {
             .expect("oversized archive must be refused")
             .to_string();
         assert!(err.contains("exceeds 16 bytes"), "{err}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_get_lines_bounded_keeps_the_trailing_line_and_names_the_stop() {
+        // A body that ends without its final newline still carries that
+        // line; the record cap and the byte cap are named for what they are.
+        let endpoint = FakeS3::start(|req| match req.target.as_str() {
+            "/lines/trailing" => Answer::ok("first\nsecond"),
+            "/lines/cap" => Answer::ok("one\ntwo\nthree\nfour\n"),
+            "/lines/bytes" => Answer::ok("aaaaaaaaaa\nbbbbbbbbbb\ncccccccccc\n"),
+            _ => Answer::with_headers(404, "unexpected route", []),
+        });
+        let client = client(endpoint.endpoint(), None);
+
+        let collected = client
+            .get_lines_bounded("/lines/trailing", Duration::from_secs(5), 10, 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(collected.lines, ["first", "second"]);
+        assert!(collected.stop_reason.is_none());
+        assert_eq!(collected.truncation(), "no (the server ended the stream)");
+
+        let collected = client
+            .get_lines_bounded("/lines/cap", Duration::from_secs(5), 3, 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(collected.lines, ["one", "two", "three"]);
+        assert_eq!(
+            collected.stop_reason,
+            Some("the record cap stopped the collection")
+        );
+
+        let collected = client
+            .get_lines_bounded("/lines/bytes", Duration::from_secs(5), 100, 15)
+            .await
+            .unwrap();
+        assert!(collected.lines.len() < 3, "{:?}", collected.lines);
+        assert_eq!(
+            collected.stop_reason,
+            Some("the byte cap stopped the collection")
+        );
     }
 }

@@ -42,7 +42,7 @@ use rmcp::{
     tool, tool_handler, tool_router,
 };
 use serde::{Serialize, Serializer};
-use std::{fmt::Write as _, io};
+use std::{fmt::Write as _, io, time::Duration};
 use tracing::{debug, error, info};
 
 use crate::config::Config;
@@ -11321,6 +11321,242 @@ impl RustfsMcpServer {
             ),
         ];
         Self::admin_json_answer("Speedtest completed!", fields, &value)
+    }
+
+    #[tool(
+        description = "Admin: collect a bounded sample of live realtime metrics - exactly n frames, one per interval tick, from the streaming /v3/realtime route (optional host and drive scoping, optional per-host/per-drive breakdowns; the sample window is capped at 60 seconds). Read-only. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_realtime_metrics(
+        &self,
+        Parameters(req): Parameters<AdminRealtimeMetricsRequest>,
+    ) -> String {
+        let interval_secs = req.interval_secs.unwrap_or(3);
+        if !(1..=30).contains(&interval_secs) {
+            return "❌ **Invalid interval_secs**\n\n\
+                    `interval_secs` must be between 1 and 30 seconds."
+                .to_string();
+        }
+        let samples = req.samples.unwrap_or(1);
+        if !(1..=120).contains(&samples) {
+            return "❌ **Invalid samples**\n\n\
+                    `samples` must be between 1 and 120 frames."
+                .to_string();
+        }
+        let window_secs = u64::from(samples) * interval_secs;
+        if window_secs > 60 {
+            return format!(
+                "❌ **The collection window is too long**\n\n\
+                 `samples` × `interval_secs` must stay within 60 seconds so one tool call \
+                 never hangs for minutes: {samples} samples every {interval_secs} seconds is \
+                 {window_secs}. Lower the sample count or the interval."
+            );
+        }
+        let mut query = Vec::new();
+        // The server splits the raw query on `,` and `/` without
+        // URL-decoding it, so the host and drive lists go out verbatim:
+        // percent-encoded separators would never match a real endpoint.
+        if let Some(hosts) = req
+            .hosts
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+        {
+            query.push(format!("hosts={hosts}"));
+        }
+        if let Some(disks) = req
+            .disks
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+        {
+            query.push(format!("disks={disks}"));
+        }
+        // The interval travels as a humantime duration: without the unit
+        // suffix the server's parser fails and quietly falls back to its
+        // own 3 s tick.
+        query.push(format!("interval={interval_secs}s"));
+        query.push(format!("n={samples}"));
+        if req.by_disk == Some(true) {
+            query.push("by-disk=true".to_string());
+        }
+        if req.by_host == Some(true) {
+            query.push("by-host=true".to_string());
+        }
+        let path = format!("/rustfs/admin/v3/realtime?{}", query.join("&"));
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        // The server ends the stream by itself after n frames; the deadline
+        // is only a safety margin in case it stalls mid-stream, and the
+        // line bound sits one past the sample count so a well-behaved full
+        // stream is not mistaken for a capped one.
+        let collected = match admin
+            .get_lines_bounded(
+                &path,
+                Duration::from_secs(window_secs + 5),
+                samples as usize + 1,
+                4 * 1024 * 1024,
+            )
+            .await
+        {
+            Ok(collected) => collected,
+            Err(e) => return Self::admin_error("Failed to read the realtime metrics", e),
+        };
+        let mut frames = Vec::new();
+        let mut malformed = 0usize;
+        for line in &collected.lines {
+            match serde_json::from_str::<serde_json::Value>(line) {
+                Ok(frame) => frames.push(frame),
+                Err(_) => malformed += 1,
+            }
+        }
+        let mut samples_field = format!("{} of {}", frames.len(), samples);
+        if collected.stop_reason.is_none() && frames.len() < samples as usize {
+            samples_field.push_str(" (the server ended the stream before every requested sample)");
+        }
+        let mut fields = vec![
+            ("Samples", samples_field),
+            ("Interval", format!("{interval_secs}s")),
+            ("Truncated", collected.truncation()),
+        ];
+        for (index, frame) in frames.iter().enumerate() {
+            fields.push((
+                "Sample",
+                Self::realtime_frame_summary(index + 1, frames.len(), frame),
+            ));
+        }
+        if malformed > 0 {
+            fields.push(("Malformed Lines", malformed.to_string()));
+        }
+        Self::admin_json_answer(
+            "Realtime metrics collected!",
+            fields,
+            &serde_json::Value::Array(frames),
+        )
+    }
+
+    /// One line of the per-sample summary: whether the frame was the final
+    /// one, plus the aggregated host, drive, and error counts when the frame
+    /// reports them. The drive count lives at `aggregated.disk.n_disks`, and
+    /// `by_disk` is an empty object when no per-drive breakdown was asked
+    /// for — neither an `aggregated.drives` array nor a non-empty `by_disk`.
+    fn realtime_frame_summary(index: usize, total: usize, frame: &serde_json::Value) -> String {
+        let final_frame = frame
+            .get("final")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let mut summary = format!("{index}/{total} — final: {final_frame}");
+        if let Some(hosts) = frame.get("hosts").and_then(|v| v.as_array()) {
+            summary.push_str(&format!(", hosts: {}", hosts.len()));
+        }
+        if let Some(n_disks) = frame
+            .get("aggregated")
+            .and_then(|aggregated| aggregated.get("disk"))
+            .and_then(|disk| disk.get("n_disks"))
+            .and_then(|n| n.as_u64())
+        {
+            summary.push_str(&format!(", drives: {n_disks}"));
+        }
+        if let Some(by_disk) = frame.get("by_disk").and_then(|v| v.as_object())
+            && !by_disk.is_empty()
+        {
+            summary.push_str(&format!(", per-disk entries: {}", by_disk.len()));
+        }
+        if let Some(errors) = frame.get("errors").and_then(|v| v.as_array())
+            && !errors.is_empty()
+        {
+            summary.push_str(&format!(", errors: {}", errors.len()));
+        }
+        summary
+    }
+
+    #[tool(
+        description = "Admin: collect a bounded sample of the live server trace stream (only heal and scanner events are carried on it; keepalive lines are skipped) for 1-30 seconds, stopped by a record cap of at most 2000, with an optional regular-expression filter. Read-only. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_trace(&self, Parameters(req): Parameters<AdminTraceRequest>) -> String {
+        let kind = req
+            .kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|kind| !kind.is_empty())
+            .map(|kind| kind.to_ascii_lowercase())
+            .unwrap_or_else(|| "all".to_string());
+        if !matches!(kind.as_str(), "heal" | "scanner" | "all") {
+            return format!(
+                "❌ **Invalid trace kind '{kind}'**\n\n\
+                 Supported kinds are: heal, scanner, or all."
+            );
+        }
+        let duration_secs = req.duration_secs.unwrap_or(10);
+        if !(1..=30).contains(&duration_secs) {
+            return "❌ **Invalid duration_secs**\n\n\
+                    `duration_secs` must be between 1 and 30 seconds."
+                .to_string();
+        }
+        let max_records = req.max_records.unwrap_or(500);
+        if !(1..=2000).contains(&max_records) {
+            return "❌ **Invalid max_records**\n\n\
+                    `max_records` must be between 1 and 2000."
+                .to_string();
+        }
+        let mut query = Vec::new();
+        if kind != "all" {
+            query.push(format!("kind={kind}"));
+        }
+        if let Some(filter) = req
+            .filter
+            .as_deref()
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+        {
+            query.push(format!("filter={}", urlencoding::encode(filter)));
+        }
+        let path = if query.is_empty() {
+            "/rustfs/admin/v3/trace".to_string()
+        } else {
+            format!("/rustfs/admin/v3/trace?{}", query.join("&"))
+        };
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("The admin API is not available", e),
+        };
+        // The trace stream never ends by itself; the deadline (with a small
+        // margin over the requested window) and the record cap bound it.
+        let collected = match admin
+            .get_lines_bounded(
+                &path,
+                Duration::from_secs(duration_secs + 2),
+                max_records,
+                8 * 1024 * 1024,
+            )
+            .await
+        {
+            Ok(collected) => collected,
+            Err(e) => return Self::admin_error("Failed to read the trace stream", e),
+        };
+        let mut records = Vec::new();
+        let mut malformed = 0usize;
+        for line in &collected.lines {
+            match serde_json::from_str::<serde_json::Value>(line) {
+                Ok(record) => records.push(record),
+                Err(_) => malformed += 1,
+            }
+        }
+        let truncated = collected.truncation();
+        let fields = vec![
+            ("Records", records.len().to_string()),
+            ("Truncated", truncated),
+            ("Kinds", kind),
+            ("Malformed Lines", malformed.to_string()),
+        ];
+        Self::admin_json_answer(
+            "Trace records collected!",
+            fields,
+            &serde_json::Value::Array(records),
+        )
     }
 
     #[tool(
@@ -23953,7 +24189,7 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 349);
+        assert_eq!(router.list_all().len(), 351);
 
         // The credential-minting tools are not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
@@ -33377,6 +33613,249 @@ mod tests {
         assert_eq!(requests[6].target, "/rustfs/admin/v3/speedtest");
         assert_eq!(requests[7].method, "POST");
         assert_eq!(requests[7].target, "/rustfs/admin/v3/speedtest/drive");
+    }
+
+    /// One realtime metrics frame as the streaming route writes it: the
+    /// drive count rides at `aggregated.disk.n_disks`, and `by_disk` carries
+    /// one entry per drive when a breakdown was asked for (an empty object
+    /// otherwise).
+    fn metrics_frame(final_frame: bool) -> String {
+        format!(
+            r#"{{"hosts":["node-1","node-2"],"aggregated":{{"objects":10,"bytes":2048,"disk":{{"n_disks":2}}}},"by_disk":{{"/data/d1":{{}},"/data/d2":{{}}}},"errors":[],"final":{final_frame}}}"#
+        )
+    }
+
+    /// One trace record as the streaming route writes it.
+    fn trace_record(path: &str) -> String {
+        format!(
+            r#"{{"type":"heal","nodename":"node-1","funcname":"heal-object","time":"2026-01-01T00:00:00Z","path":"{path}","dur":"1ms"}}"#
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_realtime_metrics_and_trace_collect_bounded_lines() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let realtime_body = format!(
+            "{}\n \n{}\n{}\n",
+            metrics_frame(false),
+            metrics_frame(false),
+            metrics_frame(true)
+        );
+        let heal_body = format!(
+            "{}\n{}\nnot valid json\n \n{}\n",
+            trace_record("prod/a"),
+            trace_record("prod/b"),
+            trace_record("prod/c")
+        );
+        let mut all_body = String::new();
+        for i in 0..5 {
+            all_body.push_str(&trace_record(&format!("bucket-{i}/obj")));
+            all_body.push('\n');
+        }
+        let endpoint = FakeS3::start(move |req| match req.target.as_str() {
+            // The interval travels as a humantime duration with its unit.
+            "/rustfs/admin/v3/realtime?interval=2s&n=3&by-disk=true" => {
+                Answer::ok(realtime_body.clone())
+            }
+            "/rustfs/admin/v3/trace?kind=heal" => Answer::ok(heal_body.clone()),
+            "/rustfs/admin/v3/trace" => Answer::ok(all_body.clone()),
+            _ => Answer::ok("{}"),
+        });
+        let server = admin_server(&endpoint).await;
+
+        // Local validation refusals send nothing.
+        let too_many = server
+            .admin_realtime_metrics(Parameters(AdminRealtimeMetricsRequest {
+                hosts: None,
+                disks: None,
+                interval_secs: None,
+                samples: Some(121),
+                by_disk: None,
+                by_host: None,
+            }))
+            .await;
+        assert!(too_many.contains("1 and 120 frames"), "{too_many}");
+
+        let too_long = server
+            .admin_realtime_metrics(Parameters(AdminRealtimeMetricsRequest {
+                hosts: None,
+                disks: None,
+                interval_secs: Some(15),
+                samples: Some(20),
+                by_disk: None,
+                by_host: None,
+            }))
+            .await;
+        assert!(
+            too_long.contains("within 60 seconds") && too_long.contains("300"),
+            "{too_long}"
+        );
+
+        let bad_interval = server
+            .admin_realtime_metrics(Parameters(AdminRealtimeMetricsRequest {
+                hosts: None,
+                disks: None,
+                interval_secs: Some(0),
+                samples: None,
+                by_disk: None,
+                by_host: None,
+            }))
+            .await;
+        assert!(bad_interval.contains("1 and 30 seconds"), "{bad_interval}");
+
+        for duration_secs in [0, 31] {
+            let bad_duration = server
+                .admin_trace(Parameters(AdminTraceRequest {
+                    kind: None,
+                    filter: None,
+                    duration_secs: Some(duration_secs),
+                    max_records: None,
+                }))
+                .await;
+            assert!(bad_duration.contains("1 and 30 seconds"), "{bad_duration}");
+        }
+
+        let bad_kind = server
+            .admin_trace(Parameters(AdminTraceRequest {
+                kind: Some(" OS ".into()),
+                filter: None,
+                duration_secs: None,
+                max_records: None,
+            }))
+            .await;
+        assert!(bad_kind.contains("Invalid trace kind"), "{bad_kind}");
+
+        let too_many_records = server
+            .admin_trace(Parameters(AdminTraceRequest {
+                kind: None,
+                filter: None,
+                duration_secs: None,
+                max_records: Some(2001),
+            }))
+            .await;
+        assert!(
+            too_many_records.contains("1 and 2000"),
+            "{too_many_records}"
+        );
+        assert!(
+            endpoint.requests().is_empty(),
+            "refused calls must send nothing"
+        );
+
+        // The realtime route answers exactly n frames; the `" \n"` keepalive
+        // in the middle must not become a sample.
+        let realtime = server
+            .admin_realtime_metrics(Parameters(AdminRealtimeMetricsRequest {
+                hosts: None,
+                disks: None,
+                interval_secs: Some(2),
+                samples: Some(3),
+                by_disk: Some(true),
+                by_host: None,
+            }))
+            .await;
+        assert!(
+            realtime.contains("Realtime metrics collected!"),
+            "{realtime}"
+        );
+        assert!(realtime.contains("**Samples:** 3 of 3"), "{realtime}");
+        assert!(realtime.contains("**Interval:** 2s"), "{realtime}");
+        assert!(
+            realtime.contains("**Truncated:** no (the server ended the stream)"),
+            "{realtime}"
+        );
+        assert!(
+            realtime.contains(
+                "**Sample:** 1/3 — final: false, hosts: 2, drives: 2, per-disk entries: 2"
+            ),
+            "{realtime}"
+        );
+        assert!(
+            realtime.contains("**Sample:** 3/3 — final: true"),
+            "{realtime}"
+        );
+        assert!(!realtime.contains("4/3"), "keepalive became a sample");
+        assert!(realtime.contains("\"final\": true"), "{realtime}");
+        assert_eq!(
+            endpoint.requests()[0].target,
+            "/rustfs/admin/v3/realtime?interval=2s&n=3&by-disk=true"
+        );
+
+        // The heal trace carries a malformed line and a keepalive; the
+        // malformed line is counted instead of failing the collection.
+        let heal = server
+            .admin_trace(Parameters(AdminTraceRequest {
+                kind: Some("Heal".into()),
+                filter: None,
+                duration_secs: None,
+                max_records: None,
+            }))
+            .await;
+        assert!(heal.contains("Trace records collected!"), "{heal}");
+        assert!(heal.contains("**Records:** 3"), "{heal}");
+        assert!(heal.contains("**Truncated:** no"), "{heal}");
+        assert!(heal.contains("**Kinds:** heal"), "{heal}");
+        assert!(heal.contains("**Malformed Lines:** 1"), "{heal}");
+        assert!(heal.contains("\"funcname\": \"heal-object\""), "{heal}");
+
+        // The all trace serves five records; a cap below that stops the
+        // collection and says so.
+        let capped = server
+            .admin_trace(Parameters(AdminTraceRequest {
+                kind: None,
+                filter: None,
+                duration_secs: None,
+                max_records: Some(3),
+            }))
+            .await;
+        assert!(capped.contains("**Records:** 3"), "{capped}");
+        assert!(
+            capped.contains("**Truncated:** yes (the record cap stopped the collection)"),
+            "{capped}"
+        );
+        assert!(capped.contains("**Kinds:** all"), "{capped}");
+
+        // The host and drive lists go out verbatim: the server splits the
+        // raw query on `,` and `/` without decoding it, so encoded
+        // separators would never match a real endpoint.
+        let scoped = server
+            .admin_realtime_metrics(Parameters(AdminRealtimeMetricsRequest {
+                hosts: Some("node-1,node-2".into()),
+                disks: Some("/data/d1,/data/d2".into()),
+                interval_secs: Some(1),
+                samples: Some(1),
+                by_disk: None,
+                by_host: None,
+            }))
+            .await;
+        assert!(scoped.contains("Realtime metrics collected!"), "{scoped}");
+
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[1].target, "/rustfs/admin/v3/trace?kind=heal");
+        assert_eq!(requests[2].target, "/rustfs/admin/v3/trace");
+        assert_eq!(
+            requests[3].target,
+            "/rustfs/admin/v3/realtime?hosts=node-1,node-2&disks=/data/d1,/data/d2&interval=1s&n=1"
+        );
+
+        // A failing admin API is reported with its status.
+        let failing = FakeS3::start(|_| {
+            Answer::with_headers(503, "overloaded", [("Content-Type", "text/plain")])
+        });
+        let server = admin_server(&failing).await;
+        let failed = server
+            .admin_realtime_metrics(Parameters(AdminRealtimeMetricsRequest {
+                hosts: None,
+                disks: None,
+                interval_secs: None,
+                samples: None,
+                by_disk: None,
+                by_host: None,
+            }))
+            .await;
+        assert!(failed.contains("answered 503"), "{failed}");
     }
 
     #[test]
