@@ -33,6 +33,7 @@ mod object_lock;
 mod object_reads;
 mod object_writes;
 mod presign;
+mod replication_extensions;
 mod sts;
 mod versioning;
 
@@ -57,5 +58,6 @@ pub use object_lock::*;
 pub use object_reads::*;
 pub use object_writes::*;
 pub use presign::*;
+pub use replication_extensions::*;
 pub use sts::*;
 pub use versioning::*;

@@ -126,6 +126,10 @@ pub(super) fn is_read_only_tool(name: &str) -> bool {
         || (name.starts_with("get_") && name != "get_object_torrent")
         || name.starts_with("head_")
         || name == "select_object_content"
+        // The bucket event listener only reads the live event stream the
+        // server pushes at it; it writes nothing, and its collection is
+        // bounded by the caller's duration and event cap.
+        || name == "listen_bucket_notifications"
         // An admin tool is a read when its name carries a read verb prefix
         // or it is one of the named reads above; every other admin tool
         // changes something. The list works in this direction so a new

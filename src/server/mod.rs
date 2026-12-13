@@ -43,7 +43,7 @@ use rmcp::{
 };
 use serde::{Serialize, Serializer};
 use std::{fmt::Write as _, io, time::Duration};
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 use crate::config::Config;
 use crate::s3_client::{
@@ -219,8 +219,24 @@ impl RustfsMcpServer {
 
         let s3_client = S3Client::new(&config).await?;
 
-        let admin_client = if config.enable_admin {
-            Some(crate::admin_client::AdminClient::new(&config)?)
+        // The signed request client also carries the S3-shaped extension
+        // routes (the replication metrics, reset, and check subresources and
+        // the bucket event listener are ordinary S3 requests served beside
+        // the S3 API): build it whenever an endpoint can serve it, not only
+        // under --enable-admin. A client that cannot be built still stops a
+        // server that asked for the admin tools; one that did not starts
+        // without the client and the extension tools report it when called.
+        let admin_client = if config.enable_admin || config.endpoint_url.is_some() {
+            match crate::admin_client::AdminClient::new(&config) {
+                Ok(client) => Some(client),
+                Err(error) => {
+                    if config.enable_admin {
+                        return Err(error);
+                    }
+                    warn!("The signed request client is unavailable: {error:#}");
+                    None
+                }
+            }
         } else {
             None
         };
@@ -1888,6 +1904,496 @@ impl RustfsMcpServer {
                 )
             }
         }
+    }
+
+    #[tool(
+        description = "Read the replication metrics of an S3 bucket (replication-metrics subresource): per-target and aggregate counters for what has been replicated, failed, and queued; metrics_version \"2\" (the default) asks for the answer that adds the server's runtime fields. This is an ordinary S3 request signed with the same credentials - it needs --endpoint-url, not --enable-admin. The bucket must have a replication configuration",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn get_bucket_replication_metrics(
+        &self,
+        Parameters(req): Parameters<AdminReplicationMetricsRequest>,
+    ) -> String {
+        info!(
+            "Executing get_bucket_replication_metrics tool for bucket: {}",
+            req.bucket_name
+        );
+        let metrics_version = req
+            .metrics_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|version| !version.is_empty())
+            .unwrap_or("2");
+        if !matches!(metrics_version, "1" | "2") {
+            return format!(
+                "❌ **Invalid metrics_version '{metrics_version}'**\n\n\
+                 Supported versions are \"1\" and \"2\" (the default)."
+            );
+        }
+        let bucket = match Self::admin_bucket_segment(&req.bucket_name) {
+            Ok(bucket) => bucket,
+            Err(refusal) => return refusal,
+        };
+        let path = if metrics_version == "2" {
+            format!("/{bucket}?replication-metrics=2")
+        } else {
+            format!("/{bucket}?replication-metrics")
+        };
+        let client = match self.signed_api() {
+            Ok(client) => client,
+            Err(e) => {
+                return Self::admin_error("The signed S3 request client is not available", e);
+            }
+        };
+        let value = match client.get_json(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to read the replication metrics of bucket '{}'",
+                        req.bucket_name
+                    ),
+                    e,
+                );
+            }
+        };
+        let fields = vec![
+            ("Bucket", req.bucket_name.clone()),
+            ("Metrics Version", metrics_version.to_string()),
+            ("Targets", Self::replication_answer_targets(&value)),
+        ];
+        Self::admin_json_answer("Replication metrics retrieved!", fields, &value)
+    }
+
+    #[tool(
+        description = "Read the resync (replication reset) state of an S3 bucket's remote targets (replication-reset-status subresource): per target the reset id, when the reset started and ended, its current status, and the replicated, completed, and failed counters; narrowed to one target with arn. This is an ordinary S3 request signed with the same credentials - it needs --endpoint-url, not --enable-admin",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn get_bucket_replication_reset_status(
+        &self,
+        Parameters(req): Parameters<AdminReplicationResetStatusRequest>,
+    ) -> String {
+        info!(
+            "Executing get_bucket_replication_reset_status tool for bucket: {}",
+            req.bucket_name
+        );
+        let bucket = match Self::admin_bucket_segment(&req.bucket_name) {
+            Ok(bucket) => bucket,
+            Err(refusal) => return refusal,
+        };
+        let mut path = format!("/{bucket}?replication-reset-status");
+        if let Some(arn) = req
+            .arn
+            .as_deref()
+            .map(str::trim)
+            .filter(|arn| !arn.is_empty())
+        {
+            path.push_str(&format!("&arn={}", urlencoding::encode(arn)));
+        }
+        let client = match self.signed_api() {
+            Ok(client) => client,
+            Err(e) => {
+                return Self::admin_error("The signed S3 request client is not available", e);
+            }
+        };
+        let value = match client.get_json(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to read the replication reset status of bucket '{}'",
+                        req.bucket_name
+                    ),
+                    e,
+                );
+            }
+        };
+        let mut lines = String::new();
+        if let Some(targets) = value
+            .get("target")
+            .or_else(|| value.get("Targets"))
+            .and_then(|v| v.as_array())
+        {
+            for target in targets {
+                let arn = target.get("arn").or_else(|| target.get("Arn"));
+                let arn = arn.and_then(|v| v.as_str()).unwrap_or("?");
+                let reset_id = target
+                    .get("resetid")
+                    .or_else(|| target.get("ResetId"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                let status = target
+                    .get("resyncStatus")
+                    .or_else(|| target.get("ResyncStatus"))
+                    .map(|v| {
+                        v.as_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| v.to_string())
+                    })
+                    .unwrap_or_else(|| "?".into());
+                let replicated = target
+                    .get("replicationCount")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into());
+                let failed = target
+                    .get("failedReplicationCount")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".into());
+                lines.push_str(&format!(
+                    "• {arn}: reset {reset_id}, status {status}, replicated {replicated}, failed {failed}\n"
+                ));
+            }
+        }
+        let fields = vec![
+            ("Bucket", req.bucket_name.clone()),
+            ("Targets", Self::replication_answer_targets(&value)),
+        ];
+        let mut text =
+            Self::admin_json_answer("Replication reset status retrieved!", fields, &value);
+        if !lines.is_empty() {
+            text.push_str(&format!("\n**Per-target:**\n{lines}"));
+        }
+        text
+    }
+
+    #[tool(
+        description = "Start a replication reset (resync) for an S3 bucket (replication-reset subresource): the server re-copies the object versions a remote target is missing in a background job. Narrow it to one target with arn (the server requires it when several resettable targets exist), skip versions modified within older_than (e.g. \"24h\"), or continue a previous reset by its UUID with reset_id. The server refuses a target an active resync already runs on. This is an ordinary S3 request signed with the same credentials - it needs --endpoint-url, not --enable-admin",
+        annotations(destructive_hint = true, idempotent_hint = false)
+    )]
+    pub async fn start_bucket_replication_reset(
+        &self,
+        Parameters(req): Parameters<AdminReplicationResetRequest>,
+    ) -> String {
+        info!(
+            "Executing start_bucket_replication_reset tool for bucket: {}",
+            req.bucket_name
+        );
+        let reset_id = req
+            .reset_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        if let Some(reset_id) = reset_id
+            && !crate::admin_client::is_uuid_string(reset_id)
+        {
+            return format!(
+                "❌ **Invalid reset_id '{reset_id}'**\n\n\
+                 A reset id must be a UUID, such as the one a previous reset or \
+                 get_bucket_replication_reset_status reported."
+            );
+        }
+        let bucket = match Self::admin_bucket_segment(&req.bucket_name) {
+            Ok(bucket) => bucket,
+            Err(refusal) => return refusal,
+        };
+        let mut query = vec!["replication-reset".to_string()];
+        if let Some(arn) = req
+            .arn
+            .as_deref()
+            .map(str::trim)
+            .filter(|arn| !arn.is_empty())
+        {
+            query.push(format!("arn={}", urlencoding::encode(arn)));
+        }
+        if let Some(older_than) = req
+            .older_than
+            .as_deref()
+            .map(str::trim)
+            .filter(|older| !older.is_empty())
+        {
+            query.push(format!("older-than={}", urlencoding::encode(older_than)));
+        }
+        if let Some(reset_id) = reset_id {
+            query.push(format!("reset-id={}", urlencoding::encode(reset_id)));
+        }
+        let path = format!("/{bucket}?{}", query.join("&"));
+        let client = match self.signed_api() {
+            Ok(client) => client,
+            Err(e) => {
+                return Self::admin_error("The signed S3 request client is not available", e);
+            }
+        };
+        let value = match client.put_empty(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to start the replication reset of bucket '{}'",
+                        req.bucket_name
+                    ),
+                    e,
+                );
+            }
+        };
+        let mut lines = String::new();
+        if let Some(targets) = value
+            .get("target")
+            .or_else(|| value.get("Targets"))
+            .and_then(|v| v.as_array())
+        {
+            for target in targets {
+                let arn = target
+                    .get("arn")
+                    .or_else(|| target.get("Arn"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                let reset_id = target
+                    .get("resetid")
+                    .or_else(|| target.get("ResetId"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                lines.push_str(&format!("• {arn}: reset {reset_id}\n"));
+            }
+        }
+        let fields = vec![
+            ("Bucket", req.bucket_name.clone()),
+            ("Targets Reset", Self::replication_answer_targets(&value)),
+        ];
+        let mut text = Self::admin_json_answer("Replication reset started!", fields, &value);
+        text.push_str(
+            "\nℹ️ **Note:** The reset runs in the background. Watch it with \
+             get_bucket_replication_reset_status; the server refuses to start another \
+             resync on the same target until it finishes.",
+        );
+        if !lines.is_empty() {
+            text.push_str(&format!("\n**Per-target:**\n{lines}"));
+        }
+        text
+    }
+
+    #[tool(
+        description = "Check the replication health of an S3 bucket (replication-check subresource): the server performs real probe writes against every configured remote target and reports per target whether bucket metadata, versioning, object lock, puts, version fidelity, SSE-C passthrough, delete markers, versioned deletes, and cleanup work end to end. Requires confirm: true (probe objects are written and deleted on each destination) and versioning enabled on the bucket. This is an ordinary S3 request signed with the same credentials - it needs --endpoint-url, not --enable-admin",
+        annotations(destructive_hint = true, idempotent_hint = false)
+    )]
+    pub async fn check_bucket_replication(
+        &self,
+        Parameters(req): Parameters<AdminReplicationCheckRequest>,
+    ) -> String {
+        info!(
+            "Executing check_bucket_replication tool for bucket: {}",
+            req.bucket_name
+        );
+        if !req.confirm {
+            return "❌ **The replication check was not confirmed**\n\n\
+                    This is not a read: the check makes the server write probe objects \
+                    through every configured remote target of the bucket (each probe is \
+                    deleted again, but the writes are real and land on the destinations). \
+                    Pass `confirm: true` to run it."
+                .to_string();
+        }
+        let bucket = match Self::admin_bucket_segment(&req.bucket_name) {
+            Ok(bucket) => bucket,
+            Err(refusal) => return refusal,
+        };
+        let path = format!("/{bucket}?replication-check");
+        let client = match self.signed_api() {
+            Ok(client) => client,
+            Err(e) => {
+                return Self::admin_error("The signed S3 request client is not available", e);
+            }
+        };
+        let value = match client.get_json(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to run the replication check of bucket '{}'",
+                        req.bucket_name
+                    ),
+                    e,
+                );
+            }
+        };
+        let text_of = |value: &serde_json::Value, name: &str| -> String {
+            value
+                .get(name)
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| v.to_string())
+                })
+                .unwrap_or_else(|| "?".into())
+        };
+        let fields = vec![
+            ("Bucket", req.bucket_name.clone()),
+            ("Status", text_of(&value, "Status")),
+            ("ActiveMutation", text_of(&value, "ActiveMutation")),
+            ("ProbeNamespace", text_of(&value, "ProbeNamespace")),
+            ("Targets", Self::replication_answer_targets(&value)),
+        ];
+        let mut text = Self::admin_json_answer("Replication check finished!", fields, &value);
+        if let Some(targets) = value.get("Targets").and_then(|v| v.as_array()) {
+            let mut lines = String::new();
+            for target in targets {
+                let arn = target
+                    .get("Arn")
+                    .or_else(|| target.get("arn"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                let status = target
+                    .get("Status")
+                    .or_else(|| target.get("status"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                let mut line = format!("• {arn}: {status}");
+                if let Some(error) = target
+                    .get("Error")
+                    .or_else(|| target.get("error"))
+                    .and_then(|v| v.as_str())
+                    .filter(|error| !error.is_empty())
+                {
+                    line.push_str(&format!(" — {error}"));
+                }
+                lines.push_str(&line);
+                lines.push('\n');
+                let failed_phases: Vec<(String, String)> = target
+                    .get("Phases")
+                    .or_else(|| target.get("phases"))
+                    .and_then(|v| v.as_object())
+                    .map(|phases| {
+                        phases
+                            .iter()
+                            .filter(|(_, detail)| Self::phase_failed(detail))
+                            .map(|(phase, detail)| {
+                                let error =
+                                    detail.get("Error").and_then(|v| v.as_str()).unwrap_or("");
+                                if error.is_empty() {
+                                    (phase.clone(), "failed".to_string())
+                                } else {
+                                    (phase.clone(), format!("failed: {error}"))
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for (phase, detail) in failed_phases {
+                    lines.push_str(&format!("  - {phase}: {detail}\n"));
+                }
+            }
+            if !lines.is_empty() {
+                text.push_str(&format!("\n**Per-target:**\n{lines}"));
+            }
+        }
+        text
+    }
+
+    #[tool(
+        description = "Listen to an S3 bucket's live event stream (ListenBucketNotification) and collect a bounded sample of the events it serves: object creates, removes, and the other events named, filtered by an optional key prefix/suffix. The server never ends the stream, so the tool stops after duration_secs (1-30, default 10) or max_events (1-500, default 100) and reports whether the sample was cut short. Read-only: it writes nothing, and needs --endpoint-url, not --enable-admin",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn listen_bucket_notifications(
+        &self,
+        Parameters(req): Parameters<AdminListenBucketNotificationsRequest>,
+    ) -> String {
+        info!(
+            "Executing listen_bucket_notifications tool for bucket: {} ({} event name(s))",
+            req.bucket_name,
+            req.events.len()
+        );
+        if req.events.is_empty() {
+            return "❌ **No event names given**\n\n\
+                    Name at least one event to listen for, e.g. \"s3:ObjectCreated:*\"."
+                .to_string();
+        }
+        let mut query = Vec::new();
+        for event in &req.events {
+            if event.is_empty() || event.chars().any(char::is_whitespace) {
+                return "❌ **Invalid event name**\n\n\
+                        Event names are non-empty and contain no whitespace, \
+                        e.g. \"s3:ObjectCreated:*\" or \"s3:ObjectRemoved:*\"."
+                    .to_string();
+            }
+            // One events parameter per name: the server classifies on the
+            // repeatable parameter, so joining them would lose names.
+            query.push(format!("events={}", urlencoding::encode(event)));
+        }
+        for (label, value) in [("prefix", req.prefix), ("suffix", req.suffix)] {
+            if let Some(value) = value
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                if value.len() > 1024 {
+                    return format!(
+                        "❌ **Invalid {label}**\n\n\
+                         The {label} filter is limited to 1024 bytes."
+                    );
+                }
+                query.push(format!("{label}={}", urlencoding::encode(value)));
+            }
+        }
+        let duration_secs = req.duration_secs.unwrap_or(10);
+        if !(1..=30).contains(&duration_secs) {
+            return "❌ **Invalid duration_secs**\n\n\
+                    `duration_secs` must be between 1 and 30 seconds."
+                .to_string();
+        }
+        let max_events = req.max_events.unwrap_or(100);
+        if !(1..=500).contains(&max_events) {
+            return "❌ **Invalid max_events**\n\n\
+                    `max_events` must be between 1 and 500."
+                .to_string();
+        }
+        let bucket = match Self::admin_bucket_segment(&req.bucket_name) {
+            Ok(bucket) => bucket,
+            Err(refusal) => return refusal,
+        };
+        let path = format!("/{bucket}?{}", query.join("&"));
+        let client = match self.signed_api() {
+            Ok(client) => client,
+            Err(e) => {
+                return Self::admin_error("The signed S3 request client is not available", e);
+            }
+        };
+        // The event stream never ends by itself; the deadline (with a small
+        // margin over the requested window) and the event cap bound it. The
+        // server interleaves `" \n"` keepalive lines, which the collection
+        // skips.
+        let collected = match client
+            .get_lines_bounded(
+                &path,
+                Duration::from_secs(duration_secs + 2),
+                max_events,
+                8 * 1024 * 1024,
+            )
+            .await
+        {
+            Ok(collected) => collected,
+            Err(e) => {
+                return Self::admin_error(
+                    &format!(
+                        "Failed to read the event stream of bucket '{}'",
+                        req.bucket_name
+                    ),
+                    e,
+                );
+            }
+        };
+        let mut events = Vec::new();
+        let mut malformed = 0usize;
+        for line in &collected.lines {
+            match serde_json::from_str::<serde_json::Value>(line) {
+                Ok(event) => events.push(event),
+                Err(_) => malformed += 1,
+            }
+        }
+        let truncated = if !collected.truncated {
+            "no".to_string()
+        } else if collected.lines.len() >= max_events {
+            "yes (the event cap stopped the collection)".to_string()
+        } else {
+            "yes (the collection deadline stopped it)".to_string()
+        };
+        let fields = vec![
+            ("Events", events.len().to_string()),
+            ("Truncated", truncated),
+            ("Malformed Lines", malformed.to_string()),
+        ];
+        Self::admin_json_answer(
+            "Bucket events collected!",
+            fields,
+            &serde_json::Value::Array(events),
+        )
     }
 
     #[tool(
@@ -7140,10 +7646,23 @@ impl RustfsMcpServer {
     /// The admin client, when --enable-admin is set. Every admin tool
     /// fails with a clear error when it was not configured.
     fn admin(&self) -> anyhow::Result<&crate::admin_client::AdminClient> {
+        anyhow::ensure!(
+            self.config().enable_admin,
+            "The admin API tools are disabled on this server: start it with \
+             --enable-admin (they need admin-grade credentials) to serve them."
+        );
+        self.signed_api()
+    }
+
+    /// The signed request client behind the S3-shaped extension tools (the
+    /// replication metrics, reset, and check subresources and the bucket
+    /// event listener): ordinary S3 requests against the same listener as
+    /// the S3 API, so they need an endpoint to talk to, not --enable-admin.
+    fn signed_api(&self) -> anyhow::Result<&crate::admin_client::AdminClient> {
         self.admin_client.as_ref().ok_or_else(|| {
             anyhow::anyhow!(
-                "The admin API tools are disabled on this server: start it with \
-                 --enable-admin (they need admin-grade credentials) to serve them."
+                "These tools need --endpoint-url: they sign ordinary S3 requests \
+                 against the same listener that serves the S3 API."
             )
         })
     }
@@ -7502,6 +8021,48 @@ impl RustfsMcpServer {
             Some(true) => when_true.to_string(),
             Some(false) => when_false.to_string(),
             None => "?".to_string(),
+        }
+    }
+
+    /// The number of replication targets an S3-shaped replication answer
+    /// reports, read from whichever shape the answer carries: a `target` or
+    /// `Targets` array (the reset routes), or the per-target `Stats` map at
+    /// the top level or under `BucketStats` (the metrics answers). "?"
+    /// when the answer names none of them.
+    fn replication_answer_targets(value: &serde_json::Value) -> String {
+        let entries = |value: &serde_json::Value| -> Option<usize> {
+            match value {
+                serde_json::Value::Array(array) => Some(array.len()),
+                serde_json::Value::Object(map) => Some(map.len()),
+                _ => None,
+            }
+        };
+        value
+            .get("target")
+            .or_else(|| value.get("Targets"))
+            .and_then(entries)
+            .or_else(|| value.get("Stats").and_then(entries))
+            .or_else(|| {
+                value
+                    .get("BucketStats")
+                    .and_then(|stats| stats.get("Stats"))
+                    .and_then(entries)
+            })
+            .map(|targets| targets.to_string())
+            .unwrap_or_else(|| "?".into())
+    }
+
+    /// Whether one replication-check phase reports a failure, from either
+    /// the object shape the answer carries (`{"Status": "FAILED", ...}`) or
+    /// a bare status string.
+    fn phase_failed(detail: &serde_json::Value) -> bool {
+        match detail {
+            serde_json::Value::String(status) => status.eq_ignore_ascii_case("FAILED"),
+            serde_json::Value::Object(_) => detail
+                .get("Status")
+                .and_then(|v| v.as_str())
+                .is_some_and(|status| status.eq_ignore_ascii_case("FAILED")),
+            _ => false,
         }
     }
 
@@ -24116,6 +24677,25 @@ mod tests {
     }
 
     #[test]
+    fn test_replication_extension_tools_have_expected_annotations() {
+        // The metrics and reset-status reads and the bounded event listener
+        // write nothing.
+        for name in [
+            "get_bucket_replication_metrics",
+            "get_bucket_replication_reset_status",
+            "listen_bucket_notifications",
+        ] {
+            assert_eq!(hints(name), (Some(true), None, None), "{name}");
+        }
+        // A reset starts a background re-copy job and the check performs
+        // real probe writes against the remote targets: both change stored
+        // state and neither converges by repeating.
+        for name in ["start_bucket_replication_reset", "check_bucket_replication"] {
+            assert_eq!(hints(name), (None, Some(true), Some(false)), "{name}");
+        }
+    }
+
+    #[test]
     fn test_request_payment_getter_is_annotated_read_only() {
         assert_eq!(
             hints("get_bucket_request_payment"),
@@ -24264,7 +24844,7 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 352);
+        assert_eq!(router.list_all().len(), 357);
 
         // The credential-minting tools are not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
@@ -26871,6 +27451,429 @@ mod tests {
                 assert!(output.contains(expected), "missing {expected}: {output}");
             }
         }
+    }
+
+    /// One bucket event as the ListenBucketNotification stream serves it.
+    fn event_line(event_name: &str, key: &str) -> String {
+        format!(
+            r#"{{"Records":[{{"eventSource":"rustfs","eventName":"{event_name}","s3":{{"bucket":{{"name":"rep.bucket"}},"object":{{"key":"{key}"}}}}}}]}}"#
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_replication_extension_tools_reach_the_s3_shaped_routes() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        const RESET_ID: &str = "d5f3ab21-77e2-4a91-9fdd-2d26b7a5c001";
+        const ARN: &str = "arn:rustfs:replication::t1:t1";
+        let endpoint = FakeS3::start(|request| {
+            let target = request.target.as_str();
+            if request.method == "GET" && target == "/rep.bucket?replication-metrics=2" {
+                return Answer::ok(
+                    serde_json::json!({
+                        "version": "2",
+                        "BucketStats": {
+                            "replicationCount": 4,
+                            "queued": { "curr": { "count": 2, "bytes": 64 } },
+                            "Stats": {
+                                "arn:rustfs:replication::t1:t1": { "replicationCount": 4 }
+                            }
+                        },
+                        "queued": { "curr": { "count": 2, "bytes": 64 } }
+                    })
+                    .to_string(),
+                );
+            }
+            if request.method == "GET" && target == "/rep.bucket?replication-metrics" {
+                return Answer::ok(
+                    serde_json::json!({
+                        "version": "1",
+                        "BucketStats": { "replicationCount": 1 }
+                    })
+                    .to_string(),
+                );
+            }
+            if request.method == "GET"
+                && (target == "/rep.bucket?replication-reset-status"
+                    || target
+                        == format!(
+                            "/rep.bucket?replication-reset-status&arn={}",
+                            urlencoding::encode(ARN)
+                        ))
+            {
+                return Answer::ok(
+                    serde_json::json!({
+                        "target": [
+                            {
+                                "arn": ARN,
+                                "resetid": RESET_ID,
+                                "resyncStatus": "Completed",
+                                "replicationCount": 5,
+                                "completedReplicationSize": 512,
+                                "failedReplicationCount": 1,
+                                "failedReplicationSize": 64
+                            }
+                        ]
+                    })
+                    .to_string(),
+                );
+            }
+            if request.method == "PUT"
+                && target
+                    == "/rep.bucket?replication-reset&older-than=24h&reset-id=d5f3ab21-77e2-4a91-9fdd-2d26b7a5c001"
+            {
+                return Answer::ok(
+                    serde_json::json!({
+                        "target": [
+                            { "arn": ARN, "resetid": RESET_ID }
+                        ]
+                    })
+                    .to_string(),
+                );
+            }
+            if request.method == "GET" && target == "/rep.bucket?replication-check" {
+                return Answer::ok(
+                    serde_json::json!({
+                        "Status": "FAILED",
+                        "ActiveMutation": true,
+                        "MutationDescription": "check in progress",
+                        "ProbeNamespace": "rustfs-replication-check",
+                        "Targets": [
+                            {
+                                "Arn": "arn:rustfs:replication::t1:t1",
+                                "Bucket": "t1",
+                                "Status": "FAILED",
+                                "Error": "destination refused the probe",
+                                "Phases": {
+                                    "Versioning": { "Status": "OK" },
+                                    "Put": { "Status": "FAILED", "Error": "boom" }
+                                }
+                            }
+                        ]
+                    })
+                    .to_string(),
+                );
+            }
+            Answer::error(400, "InvalidRequest", "unexpected test operation")
+        });
+        // No --enable-admin: these are ordinary S3 requests.
+        let server = test_admin_server(endpoint.endpoint(), false).await;
+
+        // Local validation refusals send nothing.
+        let bad_version = server
+            .get_bucket_replication_metrics(Parameters(AdminReplicationMetricsRequest {
+                bucket_name: "rep.bucket".to_string(),
+                metrics_version: Some("3".to_string()),
+            }))
+            .await;
+        assert!(
+            bad_version.contains("Invalid metrics_version '3'"),
+            "{bad_version}"
+        );
+
+        let bad_reset_id = server
+            .start_bucket_replication_reset(Parameters(AdminReplicationResetRequest {
+                bucket_name: "rep.bucket".to_string(),
+                arn: None,
+                older_than: None,
+                reset_id: Some("nope".to_string()),
+            }))
+            .await;
+        assert!(bad_reset_id.contains("must be a UUID"), "{bad_reset_id}");
+
+        let unconfirmed = server
+            .check_bucket_replication(Parameters(AdminReplicationCheckRequest {
+                bucket_name: "rep.bucket".to_string(),
+                confirm: false,
+            }))
+            .await;
+        assert!(
+            unconfirmed.contains("was not confirmed") && unconfirmed.contains("probe"),
+            "{unconfirmed}"
+        );
+
+        for duration_secs in [0u64, 31] {
+            let bad_duration = server
+                .listen_bucket_notifications(Parameters(AdminListenBucketNotificationsRequest {
+                    bucket_name: "rep.bucket".to_string(),
+                    events: vec!["s3:ObjectCreated:*".to_string()],
+                    prefix: None,
+                    suffix: None,
+                    duration_secs: Some(duration_secs),
+                    max_events: None,
+                }))
+                .await;
+            assert!(bad_duration.contains("1 and 30 seconds"), "{bad_duration}");
+        }
+
+        let empty_events = server
+            .listen_bucket_notifications(Parameters(AdminListenBucketNotificationsRequest {
+                bucket_name: "rep.bucket".to_string(),
+                events: Vec::new(),
+                prefix: None,
+                suffix: None,
+                duration_secs: None,
+                max_events: None,
+            }))
+            .await;
+        assert!(
+            empty_events.contains("No event names given"),
+            "{empty_events}"
+        );
+
+        let spaced_event = server
+            .listen_bucket_notifications(Parameters(AdminListenBucketNotificationsRequest {
+                bucket_name: "rep.bucket".to_string(),
+                events: vec!["s3:Object Created:*".to_string()],
+                prefix: None,
+                suffix: None,
+                duration_secs: None,
+                max_events: None,
+            }))
+            .await;
+        assert!(
+            spaced_event.contains("Invalid event name"),
+            "{spaced_event}"
+        );
+        assert!(
+            endpoint.requests().is_empty(),
+            "refused calls must send nothing"
+        );
+
+        // Version 2 is the default and travels as `replication-metrics=2`.
+        let metrics = server
+            .get_bucket_replication_metrics(Parameters(AdminReplicationMetricsRequest {
+                bucket_name: "rep.bucket".to_string(),
+                metrics_version: None,
+            }))
+            .await;
+        assert!(
+            metrics.contains("Replication metrics retrieved!"),
+            "{metrics}"
+        );
+        assert!(metrics.contains("**Metrics Version:** 2"), "{metrics}");
+        assert!(metrics.contains("**Targets:** 1"), "{metrics}");
+        assert!(metrics.contains("\"replicationCount\": 4"), "{metrics}");
+        assert_eq!(
+            endpoint.requests()[0].target,
+            "/rep.bucket?replication-metrics=2"
+        );
+
+        // Version 1 drops the value from the subresource.
+        let metrics_v1 = server
+            .get_bucket_replication_metrics(Parameters(AdminReplicationMetricsRequest {
+                bucket_name: "rep.bucket".to_string(),
+                metrics_version: Some(" 1 ".to_string()),
+            }))
+            .await;
+        assert!(
+            metrics_v1.contains("**Metrics Version:** 1"),
+            "{metrics_v1}"
+        );
+        assert_eq!(
+            endpoint.requests()[1].target,
+            "/rep.bucket?replication-metrics"
+        );
+
+        // The reset status answers both unfiltered and filtered by ARN.
+        let status = server
+            .get_bucket_replication_reset_status(Parameters(AdminReplicationResetStatusRequest {
+                bucket_name: "rep.bucket".to_string(),
+                arn: None,
+            }))
+            .await;
+        assert!(
+            status.contains("Replication reset status retrieved!"),
+            "{status}"
+        );
+        assert!(status.contains("**Targets:** 1"), "{status}");
+        assert!(
+            status.contains(&format!(
+                "• {ARN}: reset {RESET_ID}, status Completed, replicated 5, failed 1"
+            )),
+            "{status}"
+        );
+        assert_eq!(
+            endpoint.requests()[2].target,
+            "/rep.bucket?replication-reset-status"
+        );
+
+        let arn = urlencoding::encode(ARN);
+        let filtered = server
+            .get_bucket_replication_reset_status(Parameters(AdminReplicationResetStatusRequest {
+                bucket_name: "rep.bucket".to_string(),
+                arn: Some(ARN.to_string()),
+            }))
+            .await;
+        assert!(
+            filtered.contains("Replication reset status retrieved!"),
+            "{filtered}"
+        );
+        assert_eq!(
+            endpoint.requests()[3].target,
+            format!("/rep.bucket?replication-reset-status&arn={arn}")
+        );
+
+        // The reset PUT carries its parameters percent-encoded and answers
+        // the target list the server started.
+        let reset = server
+            .start_bucket_replication_reset(Parameters(AdminReplicationResetRequest {
+                bucket_name: "rep.bucket".to_string(),
+                arn: None,
+                older_than: Some("24h".to_string()),
+                reset_id: Some(RESET_ID.to_string()),
+            }))
+            .await;
+        assert!(reset.contains("Replication reset started!"), "{reset}");
+        assert!(
+            reset.contains(&format!("• {ARN}: reset {RESET_ID}")),
+            "{reset}"
+        );
+        assert!(reset.contains("runs in the background"), "{reset}");
+        assert_eq!(
+            endpoint.requests()[4].method,
+            "PUT",
+            "{}",
+            endpoint.requests()[4].target
+        );
+        assert_eq!(
+            endpoint.requests()[4].target,
+            format!("/rep.bucket?replication-reset&older-than=24h&reset-id={RESET_ID}")
+        );
+
+        // The check reports the overall status and each failed phase.
+        let check = server
+            .check_bucket_replication(Parameters(AdminReplicationCheckRequest {
+                bucket_name: "rep.bucket".to_string(),
+                confirm: true,
+            }))
+            .await;
+        assert!(check.contains("Replication check finished!"), "{check}");
+        assert!(check.contains("**Status:** FAILED"), "{check}");
+        assert!(check.contains("**ActiveMutation:** true"), "{check}");
+        assert!(
+            check.contains(
+                "• arn:rustfs:replication::t1:t1: FAILED — destination refused the probe"
+            ),
+            "{check}"
+        );
+        assert!(check.contains("- Put: failed: boom"), "{check}");
+        assert!(!check.contains("- Versioning"), "{check}");
+        assert_eq!(
+            endpoint.requests()[5].target,
+            "/rep.bucket?replication-check"
+        );
+
+        // A failing endpoint is reported with its status.
+        let failing = FakeS3::start(|_| {
+            Answer::with_headers(503, "overloaded", [("Content-Type", "text/plain")])
+        });
+        let server = test_admin_server(failing.endpoint(), false).await;
+        let failed = server
+            .get_bucket_replication_metrics(Parameters(AdminReplicationMetricsRequest {
+                bucket_name: "rep.bucket".to_string(),
+                metrics_version: None,
+            }))
+            .await;
+        assert!(failed.contains("answered 503"), "{failed}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_listen_bucket_notifications_collects_bounded_events() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let stream_body = format!(
+            "{}\n \n{}\n{}\n",
+            event_line("s3:ObjectCreated:Put", "docs/a.txt"),
+            event_line("s3:ObjectRemoved:Delete", "docs/b.txt"),
+            event_line("s3:ObjectCreated:Put", "docs/c.txt")
+        );
+        let endpoint = FakeS3::start(move |req| {
+            assert_eq!(req.method, "GET");
+            match req.target.as_str() {
+                "/rep.bucket?events=s3%3AObjectCreated%3A%2A&events=s3%3AObjectRemoved%3A%2A" => {
+                    Answer::ok(format!(
+                        "{}\n \n{}\n",
+                        event_line("s3:ObjectCreated:Put", "docs/a.txt"),
+                        event_line("s3:ObjectRemoved:Delete", "docs/b.txt")
+                    ))
+                }
+                "/rep.bucket?events=s3%3AObjectCreated%3A%2A" => Answer::ok(stream_body.clone()),
+                _ => Answer::error(400, "InvalidRequest", "unexpected test operation"),
+            }
+        });
+        // No --enable-admin: these are ordinary S3 requests.
+        let server = test_admin_server(endpoint.endpoint(), false).await;
+
+        // Every event name travels as its own repeatable parameter, and the
+        // collection stops when the two events arrived.
+        let collected = server
+            .listen_bucket_notifications(Parameters(AdminListenBucketNotificationsRequest {
+                bucket_name: "rep.bucket".to_string(),
+                events: vec![
+                    "s3:ObjectCreated:*".to_string(),
+                    "s3:ObjectRemoved:*".to_string(),
+                ],
+                prefix: None,
+                suffix: None,
+                duration_secs: None,
+                max_events: None,
+            }))
+            .await;
+        assert!(
+            collected.contains("Bucket events collected!"),
+            "{collected}"
+        );
+        assert!(collected.contains("**Events:** 2"), "{collected}");
+        assert!(collected.contains("**Truncated:** no"), "{collected}");
+        assert!(collected.contains("**Malformed Lines:** 0"), "{collected}");
+        assert!(
+            collected.contains("\"eventName\": \"s3:ObjectCreated:Put\""),
+            "{collected}"
+        );
+        assert!(!collected.contains("docs/c.txt"), "{collected}");
+        assert_eq!(
+            endpoint.requests()[0].target,
+            "/rep.bucket?events=s3%3AObjectCreated%3A%2A&events=s3%3AObjectRemoved%3A%2A"
+        );
+
+        // A cap below the served events stops the collection and says so.
+        let capped = server
+            .listen_bucket_notifications(Parameters(AdminListenBucketNotificationsRequest {
+                bucket_name: "rep.bucket".to_string(),
+                events: vec!["s3:ObjectCreated:*".to_string()],
+                prefix: None,
+                suffix: None,
+                duration_secs: None,
+                max_events: Some(2),
+            }))
+            .await;
+        assert!(capped.contains("**Events:** 2"), "{capped}");
+        assert!(
+            capped.contains("**Truncated:** yes (the event cap stopped the collection)"),
+            "{capped}"
+        );
+        assert_eq!(
+            endpoint.requests()[1].target,
+            "/rep.bucket?events=s3%3AObjectCreated%3A%2A"
+        );
+
+        // A failing endpoint is reported with its status.
+        let failing = FakeS3::start(|_| {
+            Answer::with_headers(503, "overloaded", [("Content-Type", "text/plain")])
+        });
+        let server = test_admin_server(failing.endpoint(), false).await;
+        let failed = server
+            .listen_bucket_notifications(Parameters(AdminListenBucketNotificationsRequest {
+                bucket_name: "rep.bucket".to_string(),
+                events: vec!["s3:ObjectCreated:*".to_string()],
+                prefix: None,
+                suffix: None,
+                duration_secs: None,
+                max_events: None,
+            }))
+            .await;
+        assert!(failed.contains("answered 503"), "{failed}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
