@@ -9334,7 +9334,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: list the access keys of several users at once - IAM users, temporary STS credentials, and service accounts, selectable by type. Without arguments it lists the calling identity's keys. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: list the access keys of several users at once - IAM users, temporary STS credentials, and service accounts, selectable by type; 'provider' scopes the listing to the 'ldap' or 'openid' users. Without arguments it lists the calling identity's keys. Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
     )]
     pub async fn admin_list_access_keys_bulk(
@@ -9349,6 +9349,22 @@ impl RustfsMcpServer {
                  'svcacc-only'."
             );
         }
+        let provider = req
+            .provider
+            .as_deref()
+            .map(|value| value.trim().to_ascii_lowercase());
+        let mut path = match provider.as_deref() {
+            None => "/rustfs/admin/v3/list-access-keys-bulk".to_string(),
+            Some("ldap") => "/rustfs/admin/v3/idp/ldap/list-access-keys-bulk".to_string(),
+            Some("openid") => "/rustfs/admin/v3/idp/openid/list-access-keys-bulk".to_string(),
+            Some(other) => {
+                return format!(
+                    "❌ **Invalid provider '{other}'**\n\n\
+                     The provider of a bulk access-key listing is 'ldap' or 'openid'; \
+                     leave it out for the provider-agnostic route."
+                );
+            }
+        };
         let all = req.all == Some(true);
         let users = req.users.clone().unwrap_or_default();
         if all && !users.is_empty() {
@@ -9367,7 +9383,6 @@ impl RustfsMcpServer {
         if list_type != "all" {
             query.push(format!("listType={list_type}"));
         }
-        let mut path = "/rustfs/admin/v3/list-access-keys-bulk".to_string();
         if !query.is_empty() {
             path.push('?');
             path.push_str(&query.join("&"));
@@ -20447,6 +20462,67 @@ impl RustfsMcpServer {
     }
 
     #[tool(
+        description = "Admin: report the builtin IDP policy entity mappings - which policies and group memberships a user has, and which users and groups a policy is bound to - filtered by user, group, or policy names. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true)
+    )]
+    pub async fn admin_list_builtin_policy_entities(
+        &self,
+        Parameters(req): Parameters<AdminListBuiltinPolicyEntitiesRequest>,
+    ) -> String {
+        let mut query = Vec::new();
+        for (field, param, entries) in [
+            ("users", "user", req.users.as_deref()),
+            ("groups", "group", req.groups.as_deref()),
+            ("policies", "policy", req.policies.as_deref()),
+        ] {
+            for entry in entries.into_iter().flatten() {
+                let trimmed = entry.trim();
+                if trimmed.is_empty() {
+                    return format!(
+                        "❌ **Empty {field} filter**\n\n\
+                         Filter entries must name something after trimming: drop the \
+                         blank {field} entry."
+                    );
+                }
+                query.push(format!("{param}={}", urlencoding::encode(trimmed)));
+            }
+        }
+        if query.is_empty() {
+            return "❌ **No filters given**\n\n\
+                    Name at least one of 'users', 'groups', or 'policies': the server \
+                    answers an empty list for every dimension without a filter, so an \
+                    all-empty request would answer nothing."
+                .to_string();
+        }
+        let path = format!(
+            "/rustfs/admin/v3/idp/builtin/policy-entities?{}",
+            query.join("&")
+        );
+        let value = match self.admin_get(&path).await {
+            Ok(v) => v,
+            Err(e) => return Self::admin_error("Failed to list builtin policy entities", e),
+        };
+        let user_mappings = value
+            .get("userMappings")
+            .and_then(|v| v.as_array())
+            .map_or(0, Vec::len);
+        let group_mappings = value
+            .get("groupMappings")
+            .and_then(|v| v.as_array())
+            .map_or(0, Vec::len);
+        let policy_mappings = value
+            .get("policyMappings")
+            .and_then(|v| v.as_array())
+            .map_or(0, Vec::len);
+        let fields = vec![
+            ("Users", user_mappings.to_string()),
+            ("Groups", group_mappings.to_string()),
+            ("Policies", policy_mappings.to_string()),
+        ];
+        Self::admin_json_answer("Builtin policy entities retrieved!", fields, &value)
+    }
+
+    #[tool(
         description = "Admin: attach or detach canned policies on an LDAP user or group DN ('operation': 'attach' or 'detach'; give either 'user' or 'group', not both). Needs --enable-admin and admin-grade credentials",
         annotations(destructive_hint = true, idempotent_hint = true)
     )]
@@ -24189,7 +24265,7 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 351);
+        assert_eq!(router.list_all().len(), 352);
 
         // The credential-minting tools are not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
@@ -29582,18 +29658,22 @@ mod tests {
             )
         });
         let server = admin_server(&endpoint).await;
-        let make = |users: Option<Vec<&str>>, all: Option<bool>, list_type: Option<&str>| {
+        let make = |users: Option<Vec<&str>>,
+                    all: Option<bool>,
+                    list_type: Option<&str>,
+                    provider: Option<&str>| {
             Parameters(AdminListAccessKeysBulkRequest {
                 users: users.map(|names| names.into_iter().map(str::to_string).collect()),
                 all,
                 list_type: list_type.map(str::to_string),
+                provider: provider.map(str::to_string),
             })
         };
 
         // Local refusals: a bad list type, and users combined with all.
         for request in [
-            make(None, None, Some("keys")),
-            make(Some(["a"].into()), Some(true), None),
+            make(None, None, Some("keys"), None),
+            make(Some(["a"].into()), Some(true), None, None),
         ] {
             let output = server.admin_list_access_keys_bulk(request).await;
             assert!(output.starts_with("❌"), "{output}");
@@ -29602,7 +29682,7 @@ mod tests {
 
         // Without arguments the server decides: no query at all.
         let output = server
-            .admin_list_access_keys_bulk(make(None, None, None))
+            .admin_list_access_keys_bulk(make(None, None, None, None))
             .await;
         assert!(output.contains("Access keys listed!"), "{output}");
         assert_eq!(
@@ -29615,6 +29695,7 @@ mod tests {
                 Some(["al ice", "bob"].into()),
                 None,
                 Some("svcacc-only"),
+                None,
             ))
             .await;
         assert!(output.contains("**Access Keys:** 1"), "{output}");
@@ -29632,7 +29713,7 @@ mod tests {
         );
 
         let output = server
-            .admin_list_access_keys_bulk(make(None, Some(true), Some("sts-only")))
+            .admin_list_access_keys_bulk(make(None, Some(true), Some("sts-only"), None))
             .await;
         assert!(output.contains("**Access Keys:** 1"), "{output}");
         assert!(
@@ -29645,7 +29726,7 @@ mod tests {
         );
 
         let output = server
-            .admin_list_access_keys_bulk(make(None, Some(true), Some("users-only")))
+            .admin_list_access_keys_bulk(make(None, Some(true), Some("users-only"), None))
             .await;
         assert!(output.contains("**Access Keys:** 2"), "{output}");
         assert!(output.contains("• alice: IAM user"), "{output}");
@@ -29653,6 +29734,104 @@ mod tests {
         assert_eq!(
             endpoint.requests()[3].target,
             "/rustfs/admin/v3/list-access-keys-bulk?all=true&listType=users-only"
+        );
+
+        // The provider routes: the same query members on the provider's own path.
+        let output = server
+            .admin_list_access_keys_bulk(make(
+                Some(["u1"].into()),
+                None,
+                Some("svcacc-only"),
+                Some("openid"),
+            ))
+            .await;
+        assert!(output.contains("Access keys listed!"), "{output}");
+        assert_eq!(
+            endpoint.requests()[4].target,
+            "/rustfs/admin/v3/idp/openid/list-access-keys-bulk?users=u1&listType=svcacc-only"
+        );
+
+        // A provider outside the two routes is refused before a request is signed.
+        let output = server
+            .admin_list_access_keys_bulk(make(None, None, None, Some("saml")))
+            .await;
+        assert!(output.starts_with("❌"), "{output}");
+        assert_eq!(endpoint.requests().len(), 5);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_list_builtin_policy_entities_builds_the_query_and_validates() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            let path = request.target.split('?').next().unwrap_or(&request.target);
+            match (request.method.as_str(), path) {
+                ("GET", "/rustfs/admin/v3/idp/builtin/policy-entities") => Answer::ok(
+                    r#"{"timestamp":"2026-12-07T00:00:00Z","userMappings":[{"user":"alice","policies":["readonly"],"memberOfMappings":[{"group":"team","policies":["team-admin"]}]}],"groupMappings":[{"group":"team","policies":["team-admin"]}],"policyMappings":[{"policy":"readonly","users":["alice"],"groups":[]}]}"#,
+                ),
+                _ => Answer::error(404, "NotFound", "not found"),
+            }
+        });
+        let server = admin_server(&endpoint).await;
+
+        // Local refusals: an all-empty request, and blank entries inside the filters.
+        for request in [
+            Parameters(AdminListBuiltinPolicyEntitiesRequest {
+                users: None,
+                groups: None,
+                policies: None,
+            }),
+            Parameters(AdminListBuiltinPolicyEntitiesRequest {
+                users: Some(vec!["  ".to_string()]),
+                groups: Some(vec![]),
+                policies: None,
+            }),
+            Parameters(AdminListBuiltinPolicyEntitiesRequest {
+                users: Some(vec!["alice".to_string()]),
+                groups: Some(vec![" ".to_string()]),
+                policies: None,
+            }),
+        ] {
+            let output = server.admin_list_builtin_policy_entities(request).await;
+            assert!(output.starts_with("❌"), "{output}");
+        }
+        assert!(endpoint.requests().is_empty(), "refusals send nothing");
+
+        // Every filter entry becomes its own repeated query parameter.
+        let output = server
+            .admin_list_builtin_policy_entities(Parameters(AdminListBuiltinPolicyEntitiesRequest {
+                users: Some(vec!["alice".to_string(), "bob".to_string()]),
+                groups: Some(vec!["team".to_string()]),
+                policies: Some(vec!["p1".to_string()]),
+            }))
+            .await;
+        assert!(
+            output.contains("Builtin policy entities retrieved!"),
+            "{output}"
+        );
+        assert!(output.contains("**Users:** 1"), "{output}");
+        assert!(output.contains("**Groups:** 1"), "{output}");
+        assert!(output.contains("**Policies:** 1"), "{output}");
+        assert_eq!(
+            endpoint.requests()[0].target,
+            "/rustfs/admin/v3/idp/builtin/policy-entities?user=alice&user=bob&group=team&policy=p1"
+        );
+
+        // A name the URL cannot carry raw arrives percent-encoded.
+        let output = server
+            .admin_list_builtin_policy_entities(Parameters(AdminListBuiltinPolicyEntitiesRequest {
+                users: Some(vec!["uid=al ice".to_string()]),
+                groups: Some(vec!["cn=devs".to_string()]),
+                policies: None,
+            }))
+            .await;
+        assert!(
+            output.contains("Builtin policy entities retrieved!"),
+            "{output}"
+        );
+        assert_eq!(
+            endpoint.requests()[1].target,
+            "/rustfs/admin/v3/idp/builtin/policy-entities?user=uid%3Dal%20ice&group=cn%3Ddevs"
         );
     }
 
@@ -34541,6 +34720,7 @@ mod tests {
             "admin_get_idp_config",
             "admin_idp_ldap_list_access_keys",
             "admin_idp_ldap_list_policy_entities",
+            "admin_list_builtin_policy_entities",
         ] {
             assert_eq!(hints(name), (Some(true), None, None), "{name}");
         }

@@ -944,7 +944,7 @@ mod tests {
             );
         }
         // Reads and changes together: the admin surface of this release.
-        assert_eq!(admin_tools.len(), 267);
+        assert_eq!(admin_tools.len(), 268);
         assert_eq!(CHANGING_ADMIN_TOOLS.len(), 142);
     }
 
