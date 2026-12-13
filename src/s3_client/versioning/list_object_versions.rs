@@ -19,6 +19,9 @@ use tracing::debug;
 
 use super::super::S3Client;
 use super::super::list_objects::{decode_listed_name, requests_url_encoding};
+use super::super::metadata_listing::{
+    ListingMetadataCapture, ListingMetadataOverlay, request_metadata,
+};
 use super::super::types::ListedChecksum;
 use aws_sdk_s3::types::EncodingType;
 
@@ -101,17 +104,22 @@ impl S3Client {
         bucket_name: &str,
         options: ListObjectVersionsOptions,
     ) -> Result<ListObjectVersionsResult> {
-        let (result, _) = self
-            .list_object_versions_with_checksums(bucket_name, options)
+        let (result, _, _) = self
+            .list_object_versions_page(bucket_name, options, false)
             .await?;
         Ok(result)
     }
 
-    pub(crate) async fn list_object_versions_with_checksums(
+    pub(crate) async fn list_object_versions_page(
         &self,
         bucket_name: &str,
         options: ListObjectVersionsOptions,
-    ) -> Result<(ListObjectVersionsResult, Vec<ListedChecksum>)> {
+        include_metadata: bool,
+    ) -> Result<(
+        ListObjectVersionsResult,
+        Vec<ListedChecksum>,
+        ListingMetadataOverlay,
+    )> {
         debug!(
             "Listing object versions in bucket '{}' with options: {:?}",
             bucket_name, options
@@ -147,9 +155,19 @@ impl S3Client {
             request = request.version_id_marker(version_id_marker);
         }
 
-        let response = request.send().await.context(format!(
-            "Failed to list object versions in bucket '{bucket_name}'"
-        ))?;
+        let capture = include_metadata.then(ListingMetadataCapture::default);
+        let response = if let Some(capture) = &capture {
+            request
+                .customize()
+                .map_request(request_metadata)
+                .interceptor(capture.clone())
+                .send()
+                .await
+        } else {
+            request.send().await
+        }
+        .with_context(|| format!("Failed to list object versions in bucket '{bucket_name}'"))?;
+        let overlay = capture.map(|capture| capture.take()).unwrap_or_default();
 
         // Backends may ignore encoding-type; decode only with an explicit echo.
         let name = |value: &str| {
@@ -244,7 +262,7 @@ impl S3Client {
             bucket_name
         );
 
-        Ok((result, checksums))
+        Ok((result, checksums, overlay))
     }
 }
 
