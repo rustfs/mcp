@@ -24,6 +24,15 @@ pub struct AdminSetModuleSwitchesRequest {
     pub audit_enabled: bool,
 }
 
+/// Request payload for setting the deployment-wide storage-unit preference.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminSetStorageUnitsRequest {
+    #[schemars(
+        description = "Capacity display unit for the whole deployment: \"binary\" (1024-based, KiB/MiB/GiB) or \"decimal\" (1000-based, kB/MB/GB)"
+    )]
+    pub mode: String,
+}
+
 /// Request payload naming one server config subsystem (with an optional
 /// target) for a read.
 #[derive(Serialize, Deserialize, JsonSchema)]
