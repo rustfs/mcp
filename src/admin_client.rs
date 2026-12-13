@@ -71,6 +71,10 @@ pub(crate) const MAX_OBJECT_ZIP_ARCHIVE_BODY: u64 = 1024 * 1024 * 1024;
 pub(crate) const MAX_INSPECT_DATA_BODY: u64 = 64 * 1024 * 1024;
 /// Bound the reservation made from a response length before reading any bytes.
 const MAX_INITIAL_BODY_CAPACITY: usize = 64 * 1024;
+/// The internal ceiling of one streamed NDJSON collection (realtime metrics
+/// and trace): the per-call byte cap still applies, but it can never lift
+/// the read above this generous bound.
+const MAX_STREAM_LINES_BYTES: u64 = 8 * 1024 * 1024;
 /// How much of a failed answer's body the error quotes.
 const ERROR_EXCERPT_CHARS: usize = 400;
 
@@ -138,6 +142,16 @@ impl AdminArchiveStream {
 
 fn is_zip_magic(header: &[u8; 4]) -> bool {
     matches!(header, b"PK\x03\x04" | b"PK\x05\x06" | b"PK\x07\x08")
+}
+
+/// The whole lines one bounded NDJSON collection gathered, plus whether the
+/// read stopped early: a cap or the deadline cutting the stream off while
+/// lines had already arrived. A stream that ends by itself (the realtime
+/// route closes after its last frame) stops the loop without marking the
+/// collection truncated.
+pub(crate) struct BoundedLines {
+    pub lines: Vec<String>,
+    pub truncated: bool,
 }
 
 /// A SigV4-signed JSON client for the RustFS admin API.
@@ -458,6 +472,94 @@ impl AdminClient {
             deadline,
             max_bytes,
         })
+    }
+
+    /// GET a streaming NDJSON admin route (the realtime metrics and trace
+    /// observability endpoints) and collect whole lines under three bounds:
+    /// the wall-clock `read_for` deadline, `max_lines` lines, and `max_bytes`
+    /// bytes (internally capped at [`MAX_STREAM_LINES_BYTES`]). The trace
+    /// route is an infinite stream that only the caller can bound, and it
+    /// interleaves `" \n"` keepalive lines; blank and whitespace-only lines
+    /// are skipped, everything else is pushed as the raw text it arrived as.
+    /// `truncated` says whether a cap or the deadline stopped the collection
+    /// early with lines in hand; a body that ends by itself first stops it
+    /// without the mark, even when it served fewer lines than asked for.
+    pub(crate) async fn get_lines_bounded(
+        &self,
+        path_and_query: &str,
+        read_for: Duration,
+        max_lines: usize,
+        max_bytes: u64,
+    ) -> Result<BoundedLines> {
+        let deadline = Instant::now() + read_for;
+        let (parts, body) = self
+            .send_signed_response(
+                "GET",
+                path_and_query,
+                "application/json",
+                &[],
+                Vec::new(),
+                deadline,
+            )
+            .await?;
+        if !parts.status.is_success() {
+            let body = Self::read_body(body, deadline).await?;
+            return Err(Self::status_error(&parts, &body));
+        }
+
+        let max_bytes = max_bytes.min(MAX_STREAM_LINES_BYTES);
+        let mut stream = ByteStream::new(body);
+        let mut lines = Vec::new();
+        let mut truncated = false;
+        let mut line = Vec::new();
+        let mut consumed = 0u64;
+        loop {
+            if lines.len() >= max_lines || consumed >= max_bytes {
+                truncated = true;
+                break;
+            }
+            if Instant::now() >= deadline {
+                // A quiet stream is not a truncated one: only mark the
+                // collection when the deadline cut off lines in hand.
+                truncated = !lines.is_empty();
+                break;
+            }
+            let chunk = match timeout_at(deadline, stream.next()).await {
+                Err(_) => {
+                    truncated = !lines.is_empty();
+                    break;
+                }
+                Ok(None) => break,
+                Ok(Some(chunk)) => chunk.context("Failed to read the admin answer stream")?,
+            };
+            let mut stop = false;
+            for byte in chunk.iter() {
+                if consumed >= max_bytes {
+                    truncated = true;
+                    stop = true;
+                    break;
+                }
+                consumed += 1;
+                if *byte == b'\n' {
+                    let text = String::from_utf8_lossy(&line).trim_end().to_string();
+                    line.clear();
+                    if !text.trim().is_empty() {
+                        lines.push(text);
+                        if lines.len() >= max_lines {
+                            truncated = true;
+                            stop = true;
+                            break;
+                        }
+                    }
+                } else {
+                    line.push(*byte);
+                }
+            }
+            if stop {
+                break;
+            }
+        }
+        Ok(BoundedLines { lines, truncated })
     }
 
     /// Upload archive bytes and parse the JSON import response.

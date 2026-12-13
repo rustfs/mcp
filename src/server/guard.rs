@@ -33,7 +33,7 @@ pub(super) const BUCKET_ARGUMENT_FIELDS: [&str; 6] = [
 ];
 
 /// Admin tools that only read but whose names carry no read verb prefix.
-const NAMED_ADMIN_READ_TOOLS: [&str; 74] = [
+const NAMED_ADMIN_READ_TOOLS: [&str; 76] = [
     "admin_server_info",
     "admin_storage_info",
     "admin_cluster_usage",
@@ -82,6 +82,8 @@ const NAMED_ADMIN_READ_TOOLS: [&str; 74] = [
     "admin_version_check",
     "admin_top_locks",
     "admin_obd_info",
+    "admin_realtime_metrics",
+    "admin_trace",
     "admin_scanner_status",
     "admin_scanner_usage_recovery_intent",
     "admin_ilm_expiry_status",
@@ -274,6 +276,8 @@ impl ToolGuard {
                 | "admin_plugin_delegation_runs_history"
                 | "admin_plugin_delegation_runs_page"
                 | "admin_list_table_buckets"
+                | "admin_realtime_metrics"
+                | "admin_trace"
         ) {
             Some("the site-wide response can include metadata for buckets outside the allowlist.")
         } else if matches!(
@@ -940,7 +944,7 @@ mod tests {
             );
         }
         // Reads and changes together: the admin surface of this release.
-        assert_eq!(admin_tools.len(), 265);
+        assert_eq!(admin_tools.len(), 267);
         assert_eq!(CHANGING_ADMIN_TOOLS.len(), 142);
     }
 
@@ -2017,6 +2021,8 @@ mod tests {
             "admin_tier_deletion_check",
             "admin_get_kms_key",
             "admin_list_table_buckets",
+            "admin_realtime_metrics",
+            "admin_trace",
         ] {
             let tool = router.get(name).expect(name);
             assert!(
