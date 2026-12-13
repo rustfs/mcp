@@ -11353,13 +11353,16 @@ impl RustfsMcpServer {
             );
         }
         let mut query = Vec::new();
+        // The server splits the raw query on `,` and `/` without
+        // URL-decoding it, so the host and drive lists go out verbatim:
+        // percent-encoded separators would never match a real endpoint.
         if let Some(hosts) = req
             .hosts
             .as_deref()
             .map(str::trim)
             .filter(|h| !h.is_empty())
         {
-            query.push(format!("hosts={}", urlencoding::encode(hosts)));
+            query.push(format!("hosts={hosts}"));
         }
         if let Some(disks) = req
             .disks
@@ -11367,9 +11370,12 @@ impl RustfsMcpServer {
             .map(str::trim)
             .filter(|d| !d.is_empty())
         {
-            query.push(format!("disks={}", urlencoding::encode(disks)));
+            query.push(format!("disks={disks}"));
         }
-        query.push(format!("interval={interval_secs}"));
+        // The interval travels as a humantime duration: without the unit
+        // suffix the server's parser fails and quietly falls back to its
+        // own 3 s tick.
+        query.push(format!("interval={interval_secs}s"));
         query.push(format!("n={samples}"));
         if req.by_disk == Some(true) {
             query.push("by-disk=true".to_string());
@@ -11383,12 +11389,14 @@ impl RustfsMcpServer {
             Err(e) => return Self::admin_error("The admin API is not available", e),
         };
         // The server ends the stream by itself after n frames; the deadline
-        // is only a safety margin in case it stalls mid-stream.
+        // is only a safety margin in case it stalls mid-stream, and the
+        // line bound sits one past the sample count so a well-behaved full
+        // stream is not mistaken for a capped one.
         let collected = match admin
             .get_lines_bounded(
                 &path,
                 Duration::from_secs(window_secs + 5),
-                samples as usize,
+                samples as usize + 1,
                 4 * 1024 * 1024,
             )
             .await
@@ -11405,12 +11413,13 @@ impl RustfsMcpServer {
             }
         }
         let mut samples_field = format!("{} of {}", frames.len(), samples);
-        if frames.len() < samples as usize {
+        if collected.stop_reason.is_none() && frames.len() < samples as usize {
             samples_field.push_str(" (the server ended the stream before every requested sample)");
         }
         let mut fields = vec![
             ("Samples", samples_field),
             ("Interval", format!("{interval_secs}s")),
+            ("Truncated", collected.truncation()),
         ];
         for (index, frame) in frames.iter().enumerate() {
             fields.push((
@@ -11430,7 +11439,9 @@ impl RustfsMcpServer {
 
     /// One line of the per-sample summary: whether the frame was the final
     /// one, plus the aggregated host, drive, and error counts when the frame
-    /// reports them.
+    /// reports them. The drive count lives at `aggregated.disk.n_disks`, and
+    /// `by_disk` is an empty object when no per-drive breakdown was asked
+    /// for — neither an `aggregated.drives` array nor a non-empty `by_disk`.
     fn realtime_frame_summary(index: usize, total: usize, frame: &serde_json::Value) -> String {
         let final_frame = frame
             .get("final")
@@ -11440,19 +11451,18 @@ impl RustfsMcpServer {
         if let Some(hosts) = frame.get("hosts").and_then(|v| v.as_array()) {
             summary.push_str(&format!(", hosts: {}", hosts.len()));
         }
-        let drives = frame
-            .get("by_disk")
-            .and_then(|v| v.as_object())
-            .map(|drives| drives.len())
-            .or_else(|| {
-                frame
-                    .get("aggregated")
-                    .and_then(|aggregated| aggregated.get("drives"))
-                    .and_then(|drives| drives.as_array())
-                    .map(|drives| drives.len())
-            });
-        if let Some(drives) = drives {
-            summary.push_str(&format!(", drives: {drives}"));
+        if let Some(n_disks) = frame
+            .get("aggregated")
+            .and_then(|aggregated| aggregated.get("disk"))
+            .and_then(|disk| disk.get("n_disks"))
+            .and_then(|n| n.as_u64())
+        {
+            summary.push_str(&format!(", drives: {n_disks}"));
+        }
+        if let Some(by_disk) = frame.get("by_disk").and_then(|v| v.as_object())
+            && !by_disk.is_empty()
+        {
+            summary.push_str(&format!(", per-disk entries: {}", by_disk.len()));
         }
         if let Some(errors) = frame.get("errors").and_then(|v| v.as_array())
             && !errors.is_empty()
@@ -11535,13 +11545,7 @@ impl RustfsMcpServer {
                 Err(_) => malformed += 1,
             }
         }
-        let truncated = if !collected.truncated {
-            "no".to_string()
-        } else if collected.lines.len() >= max_records {
-            "yes (the record cap stopped the collection)".to_string()
-        } else {
-            "yes (the collection deadline stopped it)".to_string()
-        };
+        let truncated = collected.truncation();
         let fields = vec![
             ("Records", records.len().to_string()),
             ("Truncated", truncated),
@@ -33386,10 +33390,13 @@ mod tests {
         assert_eq!(requests[7].target, "/rustfs/admin/v3/speedtest/drive");
     }
 
-    /// One realtime metrics frame as the streaming route writes it.
+    /// One realtime metrics frame as the streaming route writes it: the
+    /// drive count rides at `aggregated.disk.n_disks`, and `by_disk` carries
+    /// one entry per drive when a breakdown was asked for (an empty object
+    /// otherwise).
     fn metrics_frame(final_frame: bool) -> String {
         format!(
-            r#"{{"hosts":["node-1","node-2"],"aggregated":{{"objects":10,"bytes":2048}},"by_disk":{{"/data/d1":{{}},"/data/d2":{{}}}},"errors":[],"final":{final_frame}}}"#
+            r#"{{"hosts":["node-1","node-2"],"aggregated":{{"objects":10,"bytes":2048,"disk":{{"n_disks":2}}}},"by_disk":{{"/data/d1":{{}},"/data/d2":{{}}}},"errors":[],"final":{final_frame}}}"#
         )
     }
 
@@ -33422,7 +33429,8 @@ mod tests {
             all_body.push('\n');
         }
         let endpoint = FakeS3::start(move |req| match req.target.as_str() {
-            "/rustfs/admin/v3/realtime?interval=2&n=3&by-disk=true" => {
+            // The interval travels as a humantime duration with its unit.
+            "/rustfs/admin/v3/realtime?interval=2s&n=3&by-disk=true" => {
                 Answer::ok(realtime_body.clone())
             }
             "/rustfs/admin/v3/trace?kind=heal" => Answer::ok(heal_body.clone()),
@@ -33529,7 +33537,13 @@ mod tests {
         assert!(realtime.contains("**Samples:** 3 of 3"), "{realtime}");
         assert!(realtime.contains("**Interval:** 2s"), "{realtime}");
         assert!(
-            realtime.contains("**Sample:** 1/3 — final: false, hosts: 2, drives: 2"),
+            realtime.contains("**Truncated:** no (the server ended the stream)"),
+            "{realtime}"
+        );
+        assert!(
+            realtime.contains(
+                "**Sample:** 1/3 — final: false, hosts: 2, drives: 2, per-disk entries: 2"
+            ),
             "{realtime}"
         );
         assert!(
@@ -33540,7 +33554,7 @@ mod tests {
         assert!(realtime.contains("\"final\": true"), "{realtime}");
         assert_eq!(
             endpoint.requests()[0].target,
-            "/rustfs/admin/v3/realtime?interval=2&n=3&by-disk=true"
+            "/rustfs/admin/v3/realtime?interval=2s&n=3&by-disk=true"
         );
 
         // The heal trace carries a malformed line and a keepalive; the
@@ -33577,10 +33591,29 @@ mod tests {
         );
         assert!(capped.contains("**Kinds:** all"), "{capped}");
 
+        // The host and drive lists go out verbatim: the server splits the
+        // raw query on `,` and `/` without decoding it, so encoded
+        // separators would never match a real endpoint.
+        let scoped = server
+            .admin_realtime_metrics(Parameters(AdminRealtimeMetricsRequest {
+                hosts: Some("node-1,node-2".into()),
+                disks: Some("/data/d1,/data/d2".into()),
+                interval_secs: Some(1),
+                samples: Some(1),
+                by_disk: None,
+                by_host: None,
+            }))
+            .await;
+        assert!(scoped.contains("Realtime metrics collected!"), "{scoped}");
+
         let requests = endpoint.requests();
-        assert_eq!(requests.len(), 3);
+        assert_eq!(requests.len(), 4);
         assert_eq!(requests[1].target, "/rustfs/admin/v3/trace?kind=heal");
         assert_eq!(requests[2].target, "/rustfs/admin/v3/trace");
+        assert_eq!(
+            requests[3].target,
+            "/rustfs/admin/v3/realtime?hosts=node-1,node-2&disks=/data/d1,/data/d2&interval=1s&n=1"
+        );
 
         // A failing admin API is reported with its status.
         let failing = FakeS3::start(|_| {
