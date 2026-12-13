@@ -2775,7 +2775,7 @@ All 35 tools in this chapter (34 `admin_iceberg_*` tools plus `admin_list_table_
 - **Tables & Views (11):** `admin_iceberg_list_tables` (read-only), `admin_iceberg_create_table`, `admin_iceberg_get_table` (read-only), `admin_iceberg_commit_table`, `admin_iceberg_delete_table`, `admin_iceberg_rename_table`, `admin_iceberg_register_table`, `admin_iceberg_list_views` (read-only), `admin_iceberg_create_view`, `admin_iceberg_get_view` (read-only), `admin_iceberg_delete_view`.
 - **Refs, Metadata & Maintenance/Diagnostics (7):** `admin_iceberg_list_table_refs` (read-only), `admin_iceberg_put_table_ref`, `admin_iceberg_delete_table_ref`, `admin_iceberg_get_table_metadata_location` (read-only), `admin_iceberg_get_table_maintenance_config` (read-only), `admin_iceberg_put_table_maintenance_config`, `admin_iceberg_get_table_diagnostics` (read-only).
 
-**Warehouse-level catalog backup and restore.** The operator flow is: create a backup with `admin_iceberg_create_catalog_backup`, move it off-cluster with `admin_iceberg_export_catalog_backup` (raw JSON artifact written to a local file), bring it back with `admin_iceberg_import_catalog_backup` (the local file travels as the request body), and put it live again with `admin_iceberg_restore_catalog_backup`. Large objects can instead be staged individually with `admin_iceberg_prepare_catalog_backup_object` from local files. Size caps: a backup artifact is at most 64 MiB on export and import (the request body itself is capped at 64 MiB), and one prepared object carries at most 16 MiB of decoded data inside a request body of at most 24 MiB. Create, import, and prepare are idempotent: the same backup ID with identical content answers `ALREADY_PRESENT`, different bytes under one backup ID are refused with 409. Restore is destructive — it overwrites the warehouse's live catalog entries — so it requires `confirm_table_bucket` to repeat the warehouse name exactly, and the server refuses a differing catalog unless the request carries `allow_replace: true`; retries stay idempotent when they reuse the same `restore_id` (they answer `ALREADY_RESTORED`). While a restore is in progress the server refuses backup, import, and prepare with 409. Every write route (and the index backfill) requires the warehouse to be table-enabled (`admin_iceberg_create_warehouse`): until then the server answers 400 InvalidRequest ("bucket X is not table-enabled"). The directory status read works regardless of the mode.
+**Warehouse-level catalog backup and restore.** The operator flow is: create a backup with `admin_iceberg_create_catalog_backup`, move it off-cluster with `admin_iceberg_export_catalog_backup` (raw JSON artifact written to a local file), bring it back with `admin_iceberg_import_catalog_backup` (the local file travels as the request body), and put it live again with `admin_iceberg_restore_catalog_backup`. Large objects can instead be staged individually with `admin_iceberg_prepare_catalog_backup_object` from local files. Size caps: a backup artifact is at most 64 MiB on export and import (the request body itself is capped at 64 MiB), and one prepared object carries at most 16 MiB of decoded data inside a request body of at most 24 MiB. Create, import, and prepare are idempotent: the same backup ID with identical content answers `ALREADY_PRESENT`, different bytes under one backup ID are refused with 409. Restore is destructive — it overwrites the warehouse's live catalog entries — so it requires `confirm_table_bucket` to repeat the warehouse name exactly, and the server refuses a differing catalog unless the request carries `allow_replace: true`; retries stay idempotent when they reuse the same `restore_id` (they answer `ALREADY_RESTORED`). While a restore is in progress the server refuses backup, import, and prepare with 503 (busy), and preparing another object for the same backup ID stays allowed. Every write route (and the index backfill) requires the warehouse to be table-enabled (`admin_iceberg_create_warehouse`): until then the server answers 400 InvalidRequest ("bucket X is not table-enabled") — the directory status read included.
 
 ---
 
@@ -3919,7 +3919,7 @@ Disable an Iceberg warehouse (table bucket), optionally cleaning up empty table-
 
 #### `admin_iceberg_get_table_directory_status`
 
-Read the table-catalog directory status of a warehouse (table bucket): the build phase (absent while unbuilt, `Building`, or `Ready`) and how many catalog objects were scanned or marked as removal candidates while the directory was built. Read-only, and the only catalog-backup route that works before the warehouse is table-enabled.
+Read the table-catalog directory status of a warehouse (table bucket): the build phase (absent while unbuilt, `building`, or `ready` — the wire spells the phases lowercase) and how many catalog objects were scanned or marked as removal candidates while the directory was built. Read-only, but it still needs the warehouse to be table-enabled: until then the server answers 400 InvalidRequest ("bucket X is not table-enabled").
 
 **Parameters**
 
@@ -3927,7 +3927,7 @@ Read the table-catalog directory status of a warehouse (table bucket): the build
 
 #### `admin_iceberg_create_catalog_backup`
 
-Create a warehouse-level backup of the live Iceberg table catalog (a snapshot-consistent copy of the catalog entries and their metadata objects). Idempotent: the same backup answers `ALREADY_PRESENT`. A restore in progress refuses new backups with 409, and the warehouse must be table-enabled or the server answers 400.
+Create a warehouse-level backup of the live Iceberg table catalog (a snapshot-consistent copy of the catalog entries and their metadata objects). Idempotent: the same backup answers `ALREADY_PRESENT`. A restore in progress refuses new backups with 503 (busy), and the warehouse must be table-enabled or the server answers 400.
 
 **Parameters**
 
@@ -3946,7 +3946,7 @@ Export one catalog backup as its raw JSON artifact and atomically save it to a l
 
 #### `admin_iceberg_import_catalog_backup`
 
-Import a locally saved catalog backup artifact (the JSON file admin_iceberg_export_catalog_backup saves, at most 64 MiB) into a warehouse as a backup: the file bytes travel verbatim as the request body. Idempotent: the same backup ID with identical bytes answers `ALREADY_PRESENT`; different bytes under one ID are refused with 409. A restore in progress refuses imports with 409.
+Import a locally saved catalog backup artifact (the JSON file admin_iceberg_export_catalog_backup saves, at most 64 MiB) into a warehouse as a backup: the file bytes travel verbatim as the request body. Idempotent: the same backup ID with identical bytes answers `ALREADY_PRESENT`; different bytes under one ID are refused with 409. A restore in progress refuses imports with 503 (busy).
 
 **Parameters**
 
@@ -3979,7 +3979,7 @@ Restore a warehouse's live Iceberg table catalog from a catalog backup. Destruct
 
 #### `admin_iceberg_backfill_warehouse_index`
 
-Backfill (rebuild) the table-catalog index of a warehouse. The server answers 204 No Content when the scan was accepted and runs in the background; check admin_iceberg_get_table_directory_status for progress.
+Backfill (rebuild) the warehouse index of a warehouse: the server runs the scan synchronously and answers 204 No Content once the index is populated; admin_iceberg_get_table_directory_status then reports the current state.
 
 **Parameters**
 

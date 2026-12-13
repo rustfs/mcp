@@ -23703,7 +23703,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: read the table-catalog directory status of an Iceberg warehouse (table bucket): the build phase (none while unbuilt, Building, or Ready) and how many catalog objects were scanned or marked as removal candidates. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: read the table-catalog directory status of an Iceberg warehouse (table bucket): the build phase (the wire spells it none while unbuilt, then building or ready) and how many catalog objects were scanned or marked as removal candidates. Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
     )]
     pub async fn admin_iceberg_get_table_directory_status(
@@ -23762,7 +23762,10 @@ impl RustfsMcpServer {
         let path = format!("/iceberg/v1/{warehouse}/catalog/backup");
         let mut body = serde_json::Map::new();
         if let Some(etag) = req.expected_snapshot_etag.as_deref() {
-            body.insert("expectedSnapshotEtag".to_string(), serde_json::json!(etag));
+            body.insert(
+                "expected-snapshot-etag".to_string(),
+                serde_json::json!(etag),
+            );
         }
         let value = match self
             .admin_post(&path, &serde_json::Value::Object(body))
@@ -23802,7 +23805,7 @@ impl RustfsMcpServer {
                 .to_string();
         }
         let path = format!("/iceberg/v1/{warehouse}/catalog/backup/export");
-        let body = serde_json::json!({ "backupId": backup_id });
+        let body = serde_json::json!({ "backup-id": backup_id });
         let (destination, size) = match self
             .save_admin_archive(
                 &path,
@@ -23928,9 +23931,9 @@ impl RustfsMcpServer {
             };
         let path = format!("/iceberg/v1/{warehouse}/catalog/backup/prepare");
         let body = serde_json::json!({
-            "backupId": backup_id,
+            "backup-id": backup_id,
             "object": object,
-            "dataBase64": base64::engine::general_purpose::STANDARD.encode(&data),
+            "data-base64": base64::engine::general_purpose::STANDARD.encode(&data),
         });
         let value = match self.admin_post(&path, &body).await {
             Ok(v) => v,
@@ -24013,15 +24016,21 @@ impl RustfsMcpServer {
         };
         let path = format!("/iceberg/v1/{warehouse}/catalog/restore");
         let mut body = serde_json::Map::new();
-        body.insert("backupId".to_string(), serde_json::json!(backup_id));
+        body.insert("backup-id".to_string(), serde_json::json!(backup_id));
         if let Some(id) = restore_id {
-            body.insert("restoreId".to_string(), serde_json::json!(id));
+            body.insert("restore-id".to_string(), serde_json::json!(id));
         }
         if let Some(etag) = req.expected_snapshot_etag.as_deref() {
-            body.insert("expectedSnapshotEtag".to_string(), serde_json::json!(etag));
+            body.insert(
+                "expected-snapshot-etag".to_string(),
+                serde_json::json!(etag),
+            );
         }
         if let Some(allow_replace) = req.allow_replace {
-            body.insert("allowReplace".to_string(), serde_json::json!(allow_replace));
+            body.insert(
+                "allow-replace".to_string(),
+                serde_json::json!(allow_replace),
+            );
         }
         let value = match self
             .admin_post(&path, &serde_json::Value::Object(body))
@@ -24036,11 +24045,18 @@ impl RustfsMcpServer {
                     ),
                     e,
                 );
-                text.push_str(
-                    "\nℹ️ **Note:** A conflict answer means the live catalog no longer matches \
-                     the backup. The restore only replaces a differing catalog when the request \
-                     carries `allow_replace: true`, which overwrites the live catalog entries.\n",
-                );
+                // Only a 409 conflict means the live catalog no longer
+                // matches the backup; every other failure (a restore in
+                // progress answers 503, a missing backup 404) has its own
+                // cause and gains nothing from the replace hint.
+                if text.contains("answered 409") {
+                    text.push_str(
+                        "\nℹ️ **Note:** A conflict answer means the live catalog no longer \
+                         matches the backup. The restore only replaces a differing catalog \
+                         when the request carries `allow_replace: true`, which overwrites \
+                         the live catalog entries.\n",
+                    );
+                }
                 return text;
             }
         };
@@ -24087,7 +24103,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: backfill (rebuild) the table-catalog index of an Iceberg warehouse (table bucket). A 204 answer means the scan was accepted and runs on the server; check admin_iceberg_get_table_directory_status for progress. Hidden under --read-only. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: backfill (rebuild) the warehouse index of an Iceberg warehouse (table bucket). The server runs the scan synchronously and answers 204 once the index is populated; admin_iceberg_get_table_directory_status then reports the current state. Hidden under --read-only. Needs --enable-admin and admin-grade credentials",
         annotations(destructive_hint = false, idempotent_hint = true)
     )]
     pub async fn admin_iceberg_backfill_warehouse_index(
@@ -24103,13 +24119,13 @@ impl RustfsMcpServer {
             Ok(_) => {
                 let fields = vec![("Warehouse", req.warehouse.clone())];
                 let mut text = Self::admin_json_answer(
-                    "Warehouse index backfill started!",
+                    "Warehouse index backfilled!",
                     fields,
                     &serde_json::Value::Null,
                 );
                 text.push_str(
-                    "\nℹ️ **Note:** The server answered 204 No Content: the backfill was accepted \
-                     and runs in the background.",
+                    "\nℹ️ **Note:** The server answered 204 No Content: the backfill ran \
+                     synchronously and the warehouse index is populated.",
                 );
                 text
             }
@@ -38279,7 +38295,7 @@ mod tests {
             let path = request.target.split('?').next().unwrap_or("");
             match (request.method.as_str(), path) {
                 ("GET", "/iceberg/v1/wh-a/catalog/directory") => {
-                    Answer::ok(r#"{"phase":"Ready","scanned_objects":12,"removed_candidates":3}"#)
+                    Answer::ok(r#"{"phase":"ready","scanned_objects":12,"removed_candidates":3}"#)
                 }
                 ("POST", "/iceberg/v1/wh-a/catalog/backup") => Answer::ok(
                     r#"{"table_bucket":"wh-a","backup_id":"bk-1","status":"CREATED","backup_path":"s3://wh-a/catalog-backups/bk-1","source_snapshot_etag":"etag-1","source_snapshot_version":7,"catalog_fingerprint":"fp-1","object_count":4,"verified_object_count":4,"verified_bytes":512,"maintenance_object_count":1,"created_at":"2026-12-13T00:00:00Z"}"#,
@@ -38315,7 +38331,7 @@ mod tests {
             status.contains("Iceberg table directory status retrieved!"),
             "{status}"
         );
-        assert!(status.contains("**Phase:** Ready"), "{status}");
+        assert!(status.contains("**Phase:** ready"), "{status}");
         assert!(status.contains("**Scanned Objects:** 12"), "{status}");
         assert!(status.contains("**Removed Candidates:** 3"), "{status}");
 
@@ -38430,7 +38446,7 @@ mod tests {
             ))
             .await;
         assert!(
-            backfilled.contains("Warehouse index backfill started!"),
+            backfilled.contains("Warehouse index backfilled!"),
             "{backfilled}"
         );
         assert!(backfilled.contains("**Warehouse:** wh-a"), "{backfilled}");
@@ -38449,13 +38465,13 @@ mod tests {
         );
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&reqs[2].body).unwrap(),
-            serde_json::json!({ "expectedSnapshotEtag": "etag-1" })
+            serde_json::json!({ "expected-snapshot-etag": "etag-1" })
         );
         // The export POSTs the backup ID as JSON and demands JSON bytes back.
         assert_eq!(reqs[3].target, "/iceberg/v1/wh-a/catalog/backup/export");
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&reqs[3].body).unwrap(),
-            serde_json::json!({ "backupId": "bk-1" })
+            serde_json::json!({ "backup-id": "bk-1" })
         );
         assert_eq!(
             reqs[3].header("accept"),
@@ -38474,11 +38490,11 @@ mod tests {
         assert_eq!(reqs[5].target, "/iceberg/v1/wh-a/catalog/backup/prepare");
         use base64::Engine as _;
         let prepare_body: serde_json::Value = serde_json::from_slice(&reqs[5].body).unwrap();
-        assert_eq!(prepare_body["backupId"], "bk-1");
+        assert_eq!(prepare_body["backup-id"], "bk-1");
         assert_eq!(prepare_body["object"], "metadata/v1.json");
         assert_eq!(
             base64::engine::general_purpose::STANDARD
-                .decode(prepare_body["dataBase64"].as_str().unwrap())
+                .decode(prepare_body["data-base64"].as_str().unwrap())
                 .unwrap(),
             object_bytes,
             "the Base64 payload decodes to the file bytes"
@@ -38606,10 +38622,10 @@ mod tests {
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&request.body).unwrap(),
             serde_json::json!({
-                "backupId": "bk-1",
-                "restoreId": "restore-1",
-                "expectedSnapshotEtag": "etag-old",
-                "allowReplace": false,
+                "backup-id": "bk-1",
+                "restore-id": "restore-1",
+                "expected-snapshot-etag": "etag-old",
+                "allow-replace": false,
             })
         );
     }
