@@ -15,6 +15,27 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+/// Request payload for listing table buckets through the native S3 Tables protocol.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AdminListTableBucketsRequest {
+    #[serde(default)]
+    #[schemars(description = "Only table buckets whose name starts with this prefix")]
+    pub prefix: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Page size, 1-1000 (the server defaults to 100)")]
+    pub max_buckets: Option<i32>,
+    #[serde(default)]
+    #[schemars(
+        description = "Opaque continuation token from a previous page; pass it back verbatim"
+    )]
+    pub continuation_token: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Filter: \"customer\" (user-created) or \"aws\" (system); omit for all"
+    )]
+    pub table_bucket_type: Option<String>,
+}
+
 /// Request payload for reading the Iceberg REST Catalog configuration.
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct AdminIcebergGetConfigRequest {

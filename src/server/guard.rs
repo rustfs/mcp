@@ -273,6 +273,7 @@ impl ToolGuard {
                 | "admin_query_plugin_delegation_runs"
                 | "admin_plugin_delegation_runs_history"
                 | "admin_plugin_delegation_runs_page"
+                | "admin_list_table_buckets"
         ) {
             Some("the site-wide response can include metadata for buckets outside the allowlist.")
         } else if matches!(
@@ -939,7 +940,7 @@ mod tests {
             );
         }
         // Reads and changes together: the admin surface of this release.
-        assert_eq!(admin_tools.len(), 264);
+        assert_eq!(admin_tools.len(), 265);
         assert_eq!(CHANGING_ADMIN_TOOLS.len(), 142);
     }
 
@@ -1861,13 +1862,14 @@ mod tests {
 
     #[test]
     fn test_bucket_argument_fields_cover_every_tool_schema() {
-        const NON_BUCKET_NAME_FIELDS: [&str; 6] = [
+        const NON_BUCKET_NAME_FIELDS: [&str; 7] = [
             "acknowledge_bucket_incarnation_mismatch",
             "bucket_key_enabled",
             "bucket_region",
             "expected_bucket_incarnation_id",
             "max_buckets",
             "restrict_public_buckets",
+            "table_bucket_type",
         ];
 
         let router = RustfsMcpServer::tool_router();
@@ -2015,6 +2017,7 @@ mod tests {
             "admin_heal_mrf_responsibilities",
             "admin_tier_deletion_check",
             "admin_get_kms_key",
+            "admin_list_table_buckets",
         ] {
             let tool = router.get(name).expect(name);
             assert!(

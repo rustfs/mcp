@@ -21250,6 +21250,109 @@ impl RustfsMcpServer {
     }
 
     #[tool(
+        description = "Admin: list the table buckets of this deployment through the native S3 Tables protocol (GET /buckets, signed as the s3tables service); each entry carries name, ARN, owner account, and creation time; pagination follows the server's continuation token. Needs --enable-admin and admin-grade credentials",
+        annotations(read_only_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_list_table_buckets(
+        &self,
+        Parameters(req): Parameters<AdminListTableBucketsRequest>,
+    ) -> String {
+        let mut query_parts = Vec::new();
+        if let Some(prefix) = req.prefix.as_deref() {
+            if prefix.chars().count() > 63 {
+                return "❌ **Invalid prefix**\n\nThe prefix must be at most 63 characters."
+                    .to_string();
+            }
+            query_parts.push(format!("prefix={}", urlencoding::encode(prefix)));
+        }
+        if let Some(token) = req.continuation_token.as_deref() {
+            if token.trim().is_empty() {
+                return "❌ **Invalid continuation_token**\n\nThe continuation token is the opaque \
+                       token a previous answer carried; pass it back verbatim instead of an empty \
+                       string."
+                    .to_string();
+            }
+            query_parts.push(format!("continuationToken={}", urlencoding::encode(token)));
+        }
+        if let Some(max_buckets) = req.max_buckets {
+            if !(1..=1000).contains(&max_buckets) {
+                return format!(
+                    "❌ **Invalid max_buckets '{max_buckets}'**\n\nmax_buckets must be between \
+                     1 and 1000 (the server defaults to 100)."
+                );
+            }
+            query_parts.push(format!("maxBuckets={max_buckets}"));
+        }
+        if let Some(kind) = req.table_bucket_type.as_deref() {
+            let kind = kind.trim().to_ascii_lowercase();
+            match kind.as_str() {
+                "customer" | "aws" => query_parts.push(format!("type={kind}")),
+                other => {
+                    return format!(
+                        "❌ **Invalid table_bucket_type '{other}'**\n\ntable_bucket_type must be \
+                         \"customer\" (user-created) or \"aws\" (system); omit it to list every \
+                         table bucket."
+                    );
+                }
+            }
+        }
+        let mut path = String::from("/buckets");
+        if !query_parts.is_empty() {
+            path.push('?');
+            path.push_str(&query_parts.join("&"));
+        }
+        let admin = match self.admin() {
+            Ok(admin) => admin,
+            Err(e) => return Self::admin_error("Failed to list table buckets", e),
+        };
+        let value = match admin.get_json_signed_as("s3tables", &path).await {
+            Ok(v) => v,
+            Err(e) => {
+                let rendered = e.to_string();
+                let mut answer = Self::admin_error("Failed to list table buckets", e);
+                if rendered.contains("answered 404") {
+                    answer.push_str(
+                        "\nℹ️ A 404 can mean the backend does not serve the S3 Tables protocol, \
+                         or the caller lacks permission for it.\n",
+                    );
+                }
+                return answer;
+            }
+        };
+        let buckets = value
+            .get("tableBuckets")
+            .and_then(|v| v.as_array())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let names = buckets
+            .iter()
+            .filter_map(|bucket| bucket.get("name").and_then(|v| v.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let next_page = value
+            .get("continuationToken")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| "none (last page)".to_string());
+        Self::admin_json_answer(
+            "Table buckets listed!",
+            vec![
+                ("Count", buckets.len().to_string()),
+                ("Next Page", next_page),
+                (
+                    "Names",
+                    if names.is_empty() {
+                        "-".to_string()
+                    } else {
+                        names
+                    },
+                ),
+            ],
+            &value,
+        )
+    }
+
+    #[tool(
         description = "Admin: create a new Iceberg namespace (single or multi-level) in a warehouse with optional properties. Needs --enable-admin and admin-grade credentials",
         annotations(destructive_hint = false)
     )]
@@ -23771,7 +23874,7 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 348);
+        assert_eq!(router.list_all().len(), 349);
 
         // The credential-minting tools are not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
@@ -35332,6 +35435,127 @@ mod tests {
         assert!(
             endpoint.requests().is_empty(),
             "local validation must refuse without contacting the backend"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_admin_list_table_buckets_scope_params_and_pagination() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| match request.target.as_str() {
+            "/buckets?prefix=wh&maxBuckets=5&type=customer" => Answer::ok(
+                r#"{"tableBuckets":[{"arn":"arn:aws:s3tables:us-east-1:123456789012:bucket/wh-a","name":"wh-a","ownerAccountId":"123456789012","createdAt":"2026-12-13T00:00:00Z"},{"arn":"arn:aws:s3tables:us-east-1:123456789012:bucket/wh-b","name":"wh-b","ownerAccountId":"123456789012","createdAt":"2026-12-13T01:00:00Z"}],"continuationToken":"wh-b"}"#,
+            ),
+            "/buckets?continuationToken=wh-b" => Answer::ok(r#"{"tableBuckets":[]}"#),
+            _ => Answer::with_headers(404, "unexpected route", []),
+        });
+        let server = admin_server(&endpoint).await;
+
+        let listed = server
+            .admin_list_table_buckets(Parameters(AdminListTableBucketsRequest {
+                prefix: Some("wh".into()),
+                max_buckets: Some(5),
+                continuation_token: None,
+                table_bucket_type: Some("customer".into()),
+            }))
+            .await;
+        assert!(listed.contains("Table buckets listed!"), "{listed}");
+        assert!(listed.contains("**Count:** 2"), "{listed}");
+        assert!(listed.contains("**Next Page:** wh-b"), "{listed}");
+        assert!(listed.contains("**Names:** wh-a, wh-b"), "{listed}");
+
+        let last_page = server
+            .admin_list_table_buckets(Parameters(AdminListTableBucketsRequest {
+                prefix: None,
+                max_buckets: None,
+                continuation_token: Some("wh-b".into()),
+                table_bucket_type: None,
+            }))
+            .await;
+        assert!(last_page.contains("**Count:** 0"), "{last_page}");
+        assert!(last_page.contains("**Names:** -"), "{last_page}");
+        assert!(
+            last_page.contains("**Next Page:** none (last page)"),
+            "{last_page}"
+        );
+
+        // The requests target the S3 Tables protocol routes exactly, and the
+        // signature names the s3tables service, not s3: the server dispatches
+        // the protocol by the signing scope.
+        let reqs = endpoint.requests();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].method, "GET");
+        assert_eq!(
+            reqs[0].target,
+            "/buckets?prefix=wh&maxBuckets=5&type=customer"
+        );
+        assert_eq!(reqs[0].query("prefix"), Some("wh"));
+        assert_eq!(reqs[0].query("maxBuckets"), Some("5"));
+        assert_eq!(reqs[0].query("type"), Some("customer"));
+        let authorization = reqs[0]
+            .header("authorization")
+            .expect("the request is signed");
+        assert!(
+            authorization.contains("/s3tables/aws4_request"),
+            "{authorization}"
+        );
+        assert_eq!(reqs[1].target, "/buckets?continuationToken=wh-b");
+        let continuation = reqs[1]
+            .header("authorization")
+            .expect("the continuation request is signed");
+        assert!(
+            continuation.contains("/s3tables/aws4_request"),
+            "{continuation}"
+        );
+
+        // Local validation refuses bad inputs before anything is signed.
+        let zero = server
+            .admin_list_table_buckets(Parameters(AdminListTableBucketsRequest {
+                prefix: None,
+                max_buckets: Some(0),
+                continuation_token: None,
+                table_bucket_type: None,
+            }))
+            .await;
+        assert!(zero.contains("Invalid max_buckets"), "{zero}");
+
+        let too_big = server
+            .admin_list_table_buckets(Parameters(AdminListTableBucketsRequest {
+                prefix: None,
+                max_buckets: Some(1001),
+                continuation_token: None,
+                table_bucket_type: None,
+            }))
+            .await;
+        assert!(too_big.contains("Invalid max_buckets"), "{too_big}");
+
+        let bad_type = server
+            .admin_list_table_buckets(Parameters(AdminListTableBucketsRequest {
+                prefix: None,
+                max_buckets: None,
+                continuation_token: None,
+                table_bucket_type: Some("system".into()),
+            }))
+            .await;
+        assert!(bad_type.contains("Invalid table_bucket_type"), "{bad_type}");
+
+        let empty_token = server
+            .admin_list_table_buckets(Parameters(AdminListTableBucketsRequest {
+                prefix: None,
+                max_buckets: None,
+                continuation_token: Some(String::new()),
+                table_bucket_type: None,
+            }))
+            .await;
+        assert!(
+            empty_token.contains("Invalid continuation_token"),
+            "{empty_token}"
+        );
+
+        assert_eq!(
+            endpoint.requests().len(),
+            2,
+            "local refusals must not send requests"
         );
     }
 
