@@ -26852,7 +26852,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Run a similarity search (QueryVectors) on a vector index (S3 Vectors): the query vector, top_k matches, and an optional metadata filter. Pagination tokens are server state with a 900-second lifetime that writes invalidate — pass next_token verbatim. Pass index_arn alone, or the vector bucket name together with index_name",
+        description = "Run a similarity search (QueryVectors) on a vector index (S3 Vectors): the query vector, top_k matches, and an optional metadata filter. next_token is opaque server state with a 900-second lifetime — pass it verbatim, and an expired or unrecognized token answers with a snapshot-expired error to re-run the query from. Pass index_arn alone, or the vector bucket name together with index_name",
         annotations(read_only_hint = true)
     )]
     pub async fn query_vectors(&self, Parameters(req): Parameters<QueryVectorsRequest>) -> String {
@@ -26952,7 +26952,7 @@ impl RustfsMcpServer {
                 }
                 if let Some(next_token) = output.next_token() {
                     receipt.push_str(&format!(
-                        "\n**Next token:** `{next_token}` — the result snapshot behind it lives 900 seconds and any write to the index invalidates it. Pass it as next_token verbatim for the next page.\n"
+                        "\n**Next token:** `{next_token}` — opaque server state whose result snapshot lives 900 seconds. Pass it as next_token verbatim for the next page; an expired or unrecognized token answers with a snapshot-expired error and the query starts over.\n"
                     ));
                 }
                 receipt
@@ -43782,6 +43782,51 @@ mod tests {
             receipt.contains("The result snapshot expired; re-run the query"),
             "{receipt}"
         );
+    }
+
+    /// An answer with no service code or message - a plain-text HTTP
+    /// failure, or a backend that never answers at all - still names its
+    /// safe category (the HTTP status, timeout, unreachable endpoint)
+    /// instead of a bare "failed", and never quotes headers or addresses.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_vector_errors_carry_a_category_when_the_backend_gives_none() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        // Plain-text HTTP failure: the status is the only structured fact,
+        // and the receipt names it.
+        let endpoint = FakeS3::start(|_| {
+            Answer::with_headers(502, "Bad Gateway", [("content-type", "text/plain")])
+        });
+        let server = test_admin_server(endpoint.endpoint(), false).await;
+        let query = serde_json::json!({
+            "vector_bucket_name": "vec-prod",
+            "index_name": "docs",
+            "query_vector": {"float32": [0.1, 0.2, 0.3]},
+            "top_k": 5,
+        });
+        let receipt = server
+            .query_vectors(Parameters(serde_json::from_value(query.clone()).unwrap()))
+            .await;
+        assert!(receipt.contains("HTTP 502"), "{receipt}");
+        assert!(receipt.contains("failed"), "{receipt}");
+
+        // Transport failure: nothing listens on the port at all. The
+        // receipt names the category, and leaks neither the address nor
+        // the transport detail.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead = listener.local_addr().unwrap().to_string();
+        drop(listener);
+        let server = test_admin_server(&format!("http://{dead}"), false).await;
+        let receipt = server
+            .query_vectors(Parameters(serde_json::from_value(query).unwrap()))
+            .await;
+        assert!(
+            receipt.contains("the endpoint could not be reached")
+                || receipt.contains("the call timed out"),
+            "{receipt}"
+        );
+        assert!(!receipt.contains("http://"), "{receipt}");
+        assert!(!receipt.contains("127.0.0.1"), "{receipt}");
     }
 
     /// Refusals before anything is signed: ambiguous selectors, oversized
