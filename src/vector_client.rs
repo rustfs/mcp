@@ -188,9 +188,15 @@ fn validate_name<'a>(
     Ok(name)
 }
 
-/// The tag limits of the protocol: at most 50 tags on one resource, with
-/// keys of up to 128 and values of up to 256 characters.
+/// The tag limits of the protocol: 1-50 tags on one resource, with keys of
+/// up to 128 and values of up to 256 characters. An empty map is refused:
+/// drop the tags field instead of sending an empty tag set.
 pub(crate) fn validate_tags(tags: &BTreeMap<String, String>) -> std::result::Result<(), String> {
+    if tags.is_empty() {
+        return Err(
+            "tags must carry at least one pair; drop the tags field to omit them".to_string(),
+        );
+    }
     if tags.len() > 50 {
         return Err(format!(
             "a resource carries at most 50 tags, got {}",
@@ -380,7 +386,7 @@ pub(crate) fn document_to_json(document: &Document) -> serde_json::Value {
 }
 
 /// Whether an error says the query result snapshot behind a `next_token` is
-/// gone: the tokens are server state with a TTL that writes invalidate.
+/// gone: the tokens are opaque server state whose snapshots carry a TTL.
 pub(crate) fn is_query_token_error(code: &str, message: &str) -> bool {
     code == "InvalidNextTokenException"
         || (code == "ValidationException" && message.to_ascii_lowercase().contains("token"))
@@ -641,6 +647,8 @@ mod tests {
         }
 
         let mut tags = BTreeMap::new();
+        // An empty tag set names nothing to store: drop the field instead.
+        assert!(validate_tags(&tags).is_err());
         tags.insert("team".to_string(), "storage".to_string());
         assert!(validate_tags(&tags).is_ok());
         tags.insert("k".repeat(129), "v".to_string());

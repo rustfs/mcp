@@ -1,4 +1,4 @@
-# RustFS MCP Server — Complete Tools Reference (363 Tools)
+# RustFS MCP Server — Complete Tools Reference (394 Tools)
 
 <p>
   <a href="../README.md">← Back to README (English)</a> ·
@@ -12,7 +12,7 @@
   <a href="./i18n/README.ar.md">العربية</a>
 </p>
 
-This reference documents all **363 tools** (103 S3-compatible, 260 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
+This reference documents all **394 tools** (108 S3-compatible, 286 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
 
 ## MCP Tool Safety Annotations
 
@@ -1312,7 +1312,7 @@ The session policy follows the same rules as for `assume_role` and is checked be
 
 Nineteen tools for the S3 Vectors protocol, backed by the official `aws-sdk-s3vectors` SDK. RustFS serves the protocol on the same S3 endpoint. Vector buckets are a namespace of their own next to S3 buckets; they hold vector indexes, which hold the vectors. Bucket tools are addressed by `vector_bucket_name` or `vector_bucket_arn` — exactly one of the two. Index and vector tools take `index_arn` alone, or the vector bucket name together with `index_name`; an ambiguous mix is refused locally before anything is signed.
 
-Local validation mirrors the protocol's limits: names 3-63 characters of `[a-z0-9-]` (dots allowed in index names only), at most 50 tags per resource with keys of up to 128 and values of up to 256 characters, 1-500 vectors per put/delete batch, 1-100 keys per get, page limits of 1-500 (`list_vector_buckets`, `list_vector_indexes`) and 1-1000 with a default of 500 (`list_vectors`), `top_k` 1-10000, vector data `{"float32": [...]}` with a dimension of 1-4096 and all-finite values, index data type `float32` only with `euclidean` or `cosine` distance, 1-10 non-filterable metadata keys of up to 63 characters, encryption `AES256` or `aws:kms` (with a KMS key ARN only for the latter), and a bucket policy of 1-20 KiB as sent. The `query_vectors` `next_token` is opaque: pass it back verbatim, and its result snapshot lives about 900 seconds on the server — after that the tool says "result snapshot expired; re-run the query", and an unrecognized token answers the same way. Distances are omitted by every answer unless the query carries `return_distance`; they may arrive as the protocol's `NaN`, `Infinity`, or `-Infinity` spellings and are passed through. Under `--read-only` the nine reads stay served. Under `--allowed-buckets` the whole group is hidden and refused, because vector buckets live outside the S3 bucket allowlist. Not exposed: `PutVectorBucketDefaultIndexMode` and `UpdateIndexMode` — the server accepts only `ENHANCED`, and there is no operator value to set.
+Local validation mirrors the protocol's limits: names 3-63 characters of `[a-z0-9-]` (dots allowed in index names only), 1-50 tags per resource with keys of up to 128 and values of up to 256 characters, 1-500 vectors per put/delete batch, 1-100 keys per get, page limits of 1-500 (`list_vector_buckets`, `list_vector_indexes`) and 1-1000 with a default of 500 (`list_vectors`), `top_k` 1-10000, vector data `{"float32": [...]}` with a dimension of 1-4096 and all-finite values, index data type `float32` only with `euclidean` or `cosine` distance, 1-10 distinct non-filterable metadata keys of up to 63 characters (none blank), encryption `AES256` or `aws:kms` (with a KMS key ARN only for the latter), and a bucket policy of 1-20 KiB as sent. The `query_vectors` `next_token` is opaque: pass it back verbatim, and its result snapshot lives about 900 seconds on the server — after that the tool says "result snapshot expired; re-run the query", and an unrecognized token answers the same way. Distances are omitted by every answer unless the query carries `return_distance`; they may arrive as the protocol's `NaN`, `Infinity`, or `-Infinity` spellings and are passed through. Under `--read-only` the nine reads stay served. Under `--allowed-buckets` the whole group is hidden and refused, because vector buckets live outside the S3 bucket allowlist. Not exposed: `PutVectorBucketDefaultIndexMode` and `UpdateIndexMode` — the server accepts only `ENHANCED`, and there is no operator value to set.
 
 ### `create_vector_bucket`
 
@@ -1322,7 +1322,7 @@ Create a vector bucket, optionally with server-side encryption and tags. Write, 
 
 - `vector_bucket_name` (string): Name of the vector bucket to create, 3-63 characters of lowercase letters, digits, and hyphens (no dots)
 - `encryption` (object, optional): `{"sse_type": "AES256"|"aws:kms", "kms_key_arn": ...}`; omitted uses the backend default (AES256), and `kms_key_arn` pairs with `aws:kms` only
-- `tags` (object, optional): Up to 50 tags as key/value pairs (keys ≤128, values ≤256 characters)
+- `tags` (object, optional): 1-50 tags as key/value pairs (keys ≤128, values ≤256 characters)
 
 ### `get_vector_bucket`
 
@@ -1396,9 +1396,9 @@ Create a vector index inside a vector bucket: a dimension of 1-4096, a distance 
 - `dimension` (number): Dimension of the vectors the index stores, 1-4096; every vector must match it exactly
 - `distance_metric` (string): `euclidean` or `cosine` (case-insensitive)
 - `data_type` (string, optional): Data type of the vectors; only `float32` exists (default)
-- `non_filterable_metadata_keys` (array, optional): 1-10 metadata keys queries cannot filter on, each up to 63 characters
+- `non_filterable_metadata_keys` (array, optional): 1-10 distinct metadata keys queries cannot filter on, each up to 63 characters, none blank
 - `encryption` (object, optional): Server-side encryption for the index; omitted follows the bucket's configuration
-- `tags` (object, optional): Up to 50 tags as key/value pairs
+- `tags` (object, optional): 1-50 tags as key/value pairs
 
 ### `get_vector_index`
 
@@ -1518,7 +1518,7 @@ Tag a vector bucket or vector index, addressed by ARN. Existing keys among the g
 **Parameters:**
 
 - `resource_arn` (string): ARN of the vector bucket or index
-- `tags` (object): Up to 50 tags as key/value pairs (keys ≤128, values ≤256 characters)
+- `tags` (object): 1-50 tags as key/value pairs (keys ≤128, values ≤256 characters)
 
 ### `untag_vector_resource`
 
