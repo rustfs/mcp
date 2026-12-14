@@ -43901,11 +43901,12 @@ mod tests {
                 .unwrap(),
             ))
             .await;
-        // The server gives a changed argument and an expired snapshot the
-        // same answer, so the receipt reports both and confirms neither.
+        // The server gives an unknown token and an elapsed snapshot the same
+        // answer, so the receipt says "invalid or expired" and names no
+        // cause.
         assert!(receipt.contains("invalid or expired"), "{receipt}");
         assert!(
-            !receipt.contains("The result snapshot expired"),
+            crate::vector_client::expiry_claims(&receipt).is_empty(),
             "{receipt}"
         );
     }
@@ -44005,23 +44006,77 @@ mod tests {
         // ask for.
         assert!(!receipt.contains("```json"), "{receipt}");
 
-        // A changed top_k with the same token is rejected, and the receipt
-        // does not call it an expiry: the server's answer cannot tell.
-        let mut changed = expected;
+        // A changed top_k with the real token is rejected, and a token this
+        // server never issued is rejected with the arguments untouched: the
+        // server's answer cannot tell the two apart, so the receipt says
+        // "invalid or expired" and names no cause for either.
+        let mut changed = expected.clone();
         changed["top_k"] = serde_json::json!(204);
-        let receipt = server
-            .query_vectors(Parameters(serde_json::from_value(changed).unwrap()))
-            .await;
-        assert!(receipt.contains("invalid or expired"), "{receipt}");
-        assert!(
-            receipt.contains("invalid or expired pagination token"),
-            "{receipt}"
-        );
-        assert!(
-            !receipt.contains("The result snapshot expired"),
-            "{receipt}"
-        );
-        assert!(!receipt.contains("snapshot expired"), "{receipt}");
+        let mut unknown = expected;
+        unknown["next_token"] = serde_json::json!("never-issued-by-this-server");
+        for (case, request) in [("changed top_k", changed), ("unknown token", unknown)] {
+            let receipt = server
+                .query_vectors(Parameters(serde_json::from_value(request).unwrap()))
+                .await;
+            assert!(receipt.contains("invalid or expired"), "{case}: {receipt}");
+            assert!(
+                receipt.contains("invalid or expired pagination token"),
+                "{case}: {receipt}"
+            );
+            assert!(
+                crate::vector_client::expiry_claims(&receipt).is_empty(),
+                "{case}: {receipt}"
+            );
+        }
+    }
+
+    /// The server answers a token it never issued like an expired one. With
+    /// the arguments untouched, that rejection is simply an invalid token,
+    /// so the receipt may say "invalid or expired" and nothing more about
+    /// the cause: calling it expired, or saying time ran out, would be a
+    /// diagnosis the answer does not carry.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_vector_rejected_token_receipts_name_no_cause() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+        use crate::vector_client::expiry_claims;
+
+        let endpoint = FakeS3::start(|_| {
+            Answer::with_headers(
+                400,
+                r#"{"__type":"ValidationException","message":"invalid or expired pagination token","fieldList":[{"path":"nextToken","message":"invalid or expired pagination token"}]}"#,
+                [
+                    ("content-type", "application/json"),
+                    ("x-amzn-ErrorType", "ValidationException"),
+                ],
+            )
+        });
+        let server = test_admin_server(endpoint.endpoint(), false).await;
+        let query = serde_json::json!({
+            "vector_bucket_name": "sdk-pages",
+            "index_name": "pages",
+            "query_vector": {"float32": [0.0, 0.0]},
+            "top_k": 205,
+            "filter": {"team": "storage"},
+            "return_metadata": true,
+            "return_distance": true
+        });
+
+        for (case, token) in [
+            ("a token this server never issued", "never-issued"),
+            ("a garbled token", "not-a-token"),
+            (
+                "a token signed by another deployment",
+                "eyJ2ZXJzaW9uIjoxLCJzZXNzaW9uX2lkIjoib3RoZXIifQ.b3RoZXItc2lnbmF0dXJl",
+            ),
+        ] {
+            let mut request = query.clone();
+            request["next_token"] = serde_json::json!(token);
+            let receipt = server
+                .query_vectors(Parameters(serde_json::from_value(request).unwrap()))
+                .await;
+            assert!(receipt.contains("invalid or expired"), "{case}: {receipt}");
+            assert!(expiry_claims(&receipt).is_empty(), "{case}: {receipt}");
+        }
     }
 
     /// The extra permission an option needs is named only when that option
