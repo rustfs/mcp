@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Opt-in live S3 Vectors check; starts a disposable RustFS on loopback (Python 3.9+).
+"""Opt-in live S3 Vectors check; starts a disposable RustFS on loopback (POSIX, Python 3.9+; validated on Linux).
 
 python3 tests/live_vector_pagination.py --rustfs /path/to/rustfs \
     --mcp /path/to/rustfs-mcp --rustfs-commit <full-source-sha>
@@ -131,6 +131,15 @@ def smoke(admin, reader, selector):
     live_keys = reader("get_vectors", {**selector, "keys": ["row-201", "row-250"]})
     check("- **row-250**" in live_keys and "- **row-201**" not in live_keys,
           "Fresh read did not observe the insert and delete")
+    # Reject the changed query before consuming this still-valid token.
+    rejected = reader("query_vectors", {**args2, "top_k": 204}, success=False)
+    lower = rejected.lower()
+    check(rejected.startswith("❌") and "invalid or expired" in lower,
+          "Changed top_k did not produce the neutral token rejection")
+    check(not any(term in lower.replace("invalid or expired", "")
+                  for term in ("expir", "ran out of time", "elapsed")),
+          "Changed query was incorrectly diagnosed as expiry")
+
     second = reader("query_vectors", args2)
     third = reader("query_vectors", next_page(second, original))
     pages = [rows(first), rows(second), rows(third)]
@@ -144,13 +153,6 @@ def smoke(admin, reader, selector):
     distances = [distance for _, distance, _ in snapshot]
     check(distances == sorted(distances), "Snapshot distances were not ordered")
 
-    rejected = reader("query_vectors", {**args2, "top_k": 204}, success=False)
-    lower = rejected.lower()
-    check(rejected.startswith("❌") and "invalid or expired" in lower,
-          "Changed top_k did not produce the neutral token rejection")
-    check(not any(term in lower.replace("invalid or expired", "")
-                  for term in ("expir", "ran out of time", "elapsed")),
-          "Changed query was incorrectly diagnosed as expiry")
     print("PASS: restricted reader; 205 pinned results (100/100/5) after mutations; "
           "changed top_k rejected without diagnosing expiry")
 
@@ -161,6 +163,7 @@ def main():
     ap.add_argument("--mcp", required=True, type=Path)
     ap.add_argument("--rustfs-commit", required=True)
     args = ap.parse_args()
+    check(os.name == "posix", "The smoke test requires POSIX subprocess pipes")
     rustfs, mcp = (str(x.resolve(strict=True)) for x in (args.rustfs, args.mcp))
     check(re.fullmatch(r"[0-9a-f]{40}", args.rustfs_commit), "Expected a full RustFS source SHA")
     env = {k: v for k, v in os.environ.items()
