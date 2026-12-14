@@ -3999,7 +3999,7 @@ Backfill (rebuild) the warehouse index of a warehouse: the server runs the scan 
 
 #### `admin_iceberg_export_table_catalog`
 
-Export an Iceberg table's catalog entry from the warehouse's table-catalog directory as JSON: the entry with its tombstones and its backing manifest (version, current flag, HA copies, scale validation). This answers JSON in the tool result; it writes no local file. Read-only.
+Export an Iceberg table's catalog entry from the warehouse's table-catalog directory as JSON: the entry with its tombstones and its backing manifest (version, backing kind, active-active support, and scale validation status). This answers JSON in the tool result; it writes no local file. Read-only.
 
 **Parameters**
 
