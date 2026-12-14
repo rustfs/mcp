@@ -488,8 +488,10 @@ where
 
 /// Render one failed `query_vectors` call. A rejected continuation token
 /// gets the wording the server's answer supports: the token is invalid or
-/// expired, and the two are told apart only by repeating the first page's
-/// arguments unchanged.
+/// expired. The answer names neither the cause nor whether the arguments
+/// changed, so the receipt offers the one retry that tells a changed
+/// argument apart - the original arguments again - and otherwise starts
+/// over, without saying why the token was rejected.
 pub(crate) fn query_vector_error<E>(error: &SdkError<E, HttpResponse>) -> String
 where
     E: std::fmt::Debug + ProvideErrorMetadata,
@@ -499,15 +501,27 @@ where
     let message = meta.message().unwrap_or_default().trim();
     if is_query_token_error(code, message) {
         format!(
-            "The next_token is invalid or expired; the server does not say which. Send \
-             the page again with the same index, query vector, top_k, filter and return \
-             flags as the first page: a changed argument is rejected the same way. If \
-             nothing changed, the result snapshot behind the token ran out of time and \
-             the query starts over from the first page ({code}: {message})"
+            "The next_token is invalid or expired; the server does not say which. Retry \
+             with the original arguments and the token: the same index, query vector, \
+             top_k, filter and return flags as the first page, because a changed \
+             argument is rejected the same way. If it is still rejected, start a fresh \
+             query from the first page ({code}: {message})"
         )
     } else {
         vector_error("the query", error)
     }
+}
+
+/// What a receipt says about a rejected token beyond the one neutral
+/// phrase. The server's answer names no cause, so a receipt that mentions
+/// expiry or elapsed time anywhere else is diagnosing what it cannot know.
+#[cfg(test)]
+pub(crate) fn expiry_claims(text: &str) -> Vec<&'static str> {
+    let remainder = text.to_ascii_lowercase().replace("invalid or expired", "");
+    ["expir", "ran out of time", "elapsed", "lifetime"]
+        .into_iter()
+        .filter(|claim| remainder.contains(claim))
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -795,9 +809,10 @@ mod tests {
             "InvalidNextTokenException",
             "bad token"
         ));
+        // A message that only names the member is a token rejection too.
         assert!(is_query_token_error(
             "ValidationException",
-            "The next token is no longer valid: the result snapshot expired"
+            "nextToken is not valid for this request"
         ));
         // The one envelope RustFS answers every rejected token with.
         assert!(is_query_token_error(
@@ -812,7 +827,7 @@ mod tests {
     }
 
     #[test]
-    fn test_rejected_query_token_is_not_reported_as_expired() {
+    fn test_rejected_query_token_receipt_names_no_cause() {
         use aws_sdk_s3vectors::operation::query_vectors::QueryVectorsError;
         use aws_smithy_runtime_api::client::result::{SdkError, ServiceError};
         use aws_smithy_runtime_api::http::{Response as RawResponse, StatusCode};
@@ -848,9 +863,10 @@ mod tests {
             rendered.contains("same index, query vector, top_k, filter and return flags"),
             "{rendered}"
         );
-        assert!(
-            !rendered.contains("The result snapshot expired"),
-            "{rendered}"
-        );
+        assert!(rendered.contains("start a fresh query"), "{rendered}");
+        // The server's answer does not say why, so nothing else in the
+        // receipt may: an unknown token gets the same answer as an expired
+        // one, and naming expiry would misdiagnose it.
+        assert!(expiry_claims(&rendered).is_empty(), "{rendered}");
     }
 }
