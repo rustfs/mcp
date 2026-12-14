@@ -422,7 +422,54 @@ where
     };
 
     let detail = match (code.is_empty(), message.is_empty()) {
-        (true, true) => return summary,
+        (true, true) => {
+            // No service code or message: name the safe category instead of
+            // returning a bare summary. An HTTP status is safe to name
+            // (a plain-text or non-JSON body carries nothing structured);
+            // a transport failure names only its class - timeout or
+            // unreachable endpoint - never headers, URLs, or credentials.
+            if let Some(status) = status {
+                return format!("{summary} (HTTP {status})");
+            }
+            // The transport detail lives down the source chain (the SDK's
+            // top-level display only says "dispatch failure"); walk it for
+            // the safe category markers.
+            fn walk_category(
+                mut source: Option<&(dyn std::error::Error + 'static)>,
+            ) -> &'static str {
+                while let Some(err) = source {
+                    let display = err.to_string().to_ascii_lowercase();
+                    if display.contains("timeout") || display.contains("timed out") {
+                        return "the call timed out";
+                    }
+                    if display.contains("connect")
+                        || display.contains("refused")
+                        || display.contains("channel")
+                        || display.contains("dns")
+                    {
+                        return "the endpoint could not be reached";
+                    }
+                    source = err.source();
+                }
+                "the call failed before the backend answered"
+            }
+            // Only the no-response variants can reach here: a service
+            // error always carries an HTTP status. The dispatch context
+            // names its own class; anything else falls to the connector's
+            // own error chain.
+            let category = match error {
+                SdkError::TimeoutError(_) => "the call timed out",
+                SdkError::DispatchFailure(failure) if failure.is_timeout() => "the call timed out",
+                SdkError::DispatchFailure(failure) if failure.is_io() => {
+                    "the endpoint could not be reached"
+                }
+                SdkError::DispatchFailure(failure) => {
+                    walk_category(failure.as_connector_error().map(|e| e as _))
+                }
+                _ => "the call failed before the backend answered",
+            };
+            return format!("{summary} ({category})");
+        }
         (false, true) => code,
         (true, false) => message,
         (false, false) => format!("{code}: {message}"),
@@ -430,9 +477,9 @@ where
     format!("{summary} ({detail})")
 }
 
-/// Render one failed `query_vectors` call. The pagination tokens are
-/// server state with a TTL that writes invalidate, so a token-invalid
-/// answer gets the snapshot-expired wording the caller can act on.
+/// Render one failed `query_vectors` call. The continuation token is
+/// opaque server state with a TTL, so a token-invalid answer gets the
+/// snapshot-expired wording the caller can act on.
 pub(crate) fn query_vector_error<E>(error: &SdkError<E, HttpResponse>) -> String
 where
     E: std::fmt::Debug + ProvideErrorMetadata,
@@ -710,7 +757,8 @@ mod tests {
         );
         assert!(rendered.contains("NotFoundException"), "{rendered}");
 
-        // Without service metadata only the summary remains.
+        // Without service metadata the summary names the HTTP status it
+        // got: the status is the one structured fact the answer carries.
         let unhandled = SdkError::ServiceError(
             ServiceError::<GetVectorBucketError, _>::builder()
                 .source(GetVectorBucketError::unhandled("connection reset"))
@@ -719,7 +767,7 @@ mod tests {
         );
         assert_eq!(
             vector_error("vector bucket 'x'", &unhandled),
-            "the request for vector bucket 'x' failed"
+            "the request for vector bucket 'x' failed (HTTP 500)"
         );
     }
 
