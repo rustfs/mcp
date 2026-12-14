@@ -25650,6 +25650,53 @@ impl RustfsMcpServer {
         }
     }
 
+    /// The continuation token an answer carries, or `None` when the backend
+    /// spells "no further page" as an empty `nextToken`: AWS documents the
+    /// field as empty on a last page, and the SDK's own paginators stop
+    /// there as well.
+    fn vector_next_token(token: Option<&str>) -> Option<&str> {
+        token.filter(|token| !token.trim().is_empty())
+    }
+
+    /// The permission line of a vector receipt. Some options need a second
+    /// action next to the operation's own - AWS documents the extra
+    /// permission and RustFS enforces the same rule - and a caller holding
+    /// the first alone cannot tell that AccessDenied from anything else.
+    fn vector_permission_cause(action: &str, extra: Option<(&str, &str)>) -> String {
+        match extra {
+            None => format!("• The credentials lack the {action} permission"),
+            Some((extra_action, condition)) => format!(
+                "• The credentials lack {action}, or lack {extra_action} as well: {condition} \
+                 needs both (AWS documents this; RustFS enforces the same rule)"
+            ),
+        }
+    }
+
+    /// The next-page block of a query receipt. The token is bound to the
+    /// whole first-page request, so the receipt repeats that request as the
+    /// arguments of the next call, with only the token added.
+    fn vector_next_page_block(request: &QueryVectorsRequest, next_token: &str) -> String {
+        // The request was validated before it was signed, so it has a JSON
+        // form; the default only names the fallback of that invariant.
+        let mut arguments = serde_json::to_value(request).unwrap_or_default();
+        if let Some(object) = arguments.as_object_mut() {
+            // An omitted option has no place in arguments meant to be sent
+            // back as they are.
+            object.retain(|_, value| !value.is_null());
+            object.insert(
+                "next_token".to_string(),
+                serde_json::Value::String(next_token.to_string()),
+            );
+        }
+        format!(
+            "\n**Next page:** the token is bound to exactly the request that produced it. \
+             Call `query_vectors` again with these arguments and change nothing in them:\n\
+             ```json\n{arguments}\n```\n\
+             The result snapshot behind the token lives about 900 seconds on RustFS and \
+             several minutes on AWS; writes between the pages are not reflected in it.\n"
+        )
+    }
+
     #[tool(
         description = "Create a vector bucket (S3 Vectors protocol; RustFS serves it on the same S3 endpoint), optionally with server-side encryption and tags. Vector buckets are a namespace of their own next to S3 buckets",
         annotations(destructive_hint = true)
@@ -25714,15 +25761,21 @@ impl RustfsMcpServer {
                     "Failed to create vector bucket '{}': {:?}",
                     req.vector_bucket_name, e
                 );
+                // AWS also requires TagResource for a tag set.
+                let extra = req
+                    .tags
+                    .as_ref()
+                    .map(|_| ("s3vectors:TagResource", "a tag set"));
                 format!(
                     "❌ **Failed to create vector bucket '{}'**\n\n\
                      **Error:** {}\n\n\
                      **Possible causes:**\n\
                      • The name is already taken (409 conflict) or violates the naming rules\n\
-                     • The credentials lack the s3vectors:CreateVectorBucket permission\n\
-                     • A service quota for vector buckets is exhausted",
+                     • A service quota for vector buckets is exhausted\n\
+                     {}",
                     req.vector_bucket_name,
-                    vector_error(&format!("vector bucket '{}'", req.vector_bucket_name), &e)
+                    vector_error(&format!("vector bucket '{}'", req.vector_bucket_name), &e),
+                    Self::vector_permission_cause("s3vectors:CreateVectorBucket", extra)
                 )
             }
         }
@@ -25840,7 +25893,7 @@ impl RustfsMcpServer {
                     ));
                     receipt.push('\n');
                 }
-                if let Some(next_token) = output.next_token() {
+                if let Some(next_token) = Self::vector_next_token(output.next_token()) {
                     receipt.push_str(&format!(
                         "\n**Next token:** `{next_token}` (pass it as next_token for the next page)\n"
                     ));
@@ -26254,14 +26307,21 @@ impl RustfsMcpServer {
             }
             Err(e) => {
                 error!("Failed to create vector index '{target}': {:?}", e);
+                // AWS also requires TagResource for a tag set.
+                let extra = req
+                    .tags
+                    .as_ref()
+                    .map(|_| ("s3vectors:TagResource", "a tag set"));
                 format!(
                     "❌ **Failed to create vector index '{target}'**\n\n\
                      **Error:** {}\n\n\
                      **Possible causes:**\n\
                      • An index with the same name exists (409 conflict)\n\
-                     • The vector bucket does not exist or the credentials lack permissions\n\
-                     • A service quota for indexes or vectors is exhausted",
-                    vector_error(&format!("vector index '{target}'"), &e)
+                     • The vector bucket does not exist\n\
+                     • A service quota for indexes or vectors is exhausted\n\
+                     {}",
+                    vector_error(&format!("vector index '{target}'"), &e),
+                    Self::vector_permission_cause("s3vectors:CreateIndex", extra)
                 )
             }
         }
@@ -26414,7 +26474,7 @@ impl RustfsMcpServer {
                     ));
                     receipt.push('\n');
                 }
-                if let Some(next_token) = output.next_token() {
+                if let Some(next_token) = Self::vector_next_token(output.next_token()) {
                     receipt.push_str(&format!(
                         "\n**Next token:** `{next_token}` (pass it as next_token for the next page)\n"
                     ));
@@ -26680,7 +26740,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "List the vectors of a vector index (S3 Vectors) with pagination, optionally including data and metadata. Pass index_arn alone, or the vector bucket name together with index_name",
+        description = "List the vectors of a vector index (S3 Vectors) with pagination, optionally including data and metadata. A next_token page repeats this request with the token added: the same index, segments and return flags. With return_data or return_metadata the call also needs the s3vectors:GetVectors permission (AWS). Pass index_arn alone, or the vector bucket name together with index_name",
         annotations(read_only_hint = true)
     )]
     pub async fn list_vectors(&self, Parameters(req): Parameters<ListVectorsRequest>) -> String {
@@ -26777,22 +26837,29 @@ impl RustfsMcpServer {
                     }
                     receipt.push('\n');
                 }
-                if let Some(next_token) = output.next_token() {
+                if let Some(next_token) = Self::vector_next_token(output.next_token()) {
                     receipt.push_str(&format!(
-                        "\n**Next token:** `{next_token}` (pass it as next_token for the next page)\n"
+                        "\n**Next token:** `{next_token}` — the next page repeats this request with the token added: the same index, segments and return flags. The result snapshot behind the token lives about 900 seconds on RustFS, and a rejected token is reported as invalid or expired.\n"
                     ));
                 }
                 receipt
             }
             Err(e) => {
                 error!("Failed to list vectors of index '{target}': {:?}", e);
+                // AWS also requires GetVectors for the data or the metadata.
+                let extra = (req.return_data == Some(true) || req.return_metadata == Some(true))
+                    .then_some((
+                        "s3vectors:GetVectors",
+                        "return_data: true or return_metadata: true",
+                    ));
                 format!(
                     "❌ **Failed to list the vectors of index '{target}'**\n\n\
                      **Error:** {}\n\n\
                      **Possible causes:**\n\
                      • The index does not exist or is not accessible\n\
-                     • The credentials lack the s3vectors:ListVectors permission",
-                    vector_error(&format!("index '{target}'"), &e)
+                     {}",
+                    vector_error(&format!("index '{target}'"), &e),
+                    Self::vector_permission_cause("s3vectors:ListVectors", extra)
                 )
             }
         }
@@ -26869,7 +26936,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Run a similarity search (QueryVectors) on a vector index (S3 Vectors): the query vector, top_k matches, and an optional metadata filter. next_token is opaque server state with a 900-second lifetime — pass it verbatim, and an expired or unrecognized token answers with a snapshot-expired error to re-run the query from. Pass index_arn alone, or the vector bucket name together with index_name",
+        description = "Run a similarity search (QueryVectors) on a vector index (S3 Vectors): the query vector, top_k matches, and an optional metadata filter. A next_token page repeats the first page's request with the token added: the same index, query_vector, top_k, filter and return flags — the token is bound to exactly that request, and a changed argument is rejected like an expired one (invalid or expired). With a filter or return_metadata the call also needs the s3vectors:GetVectors permission (AWS). Pass index_arn alone, or the vector bucket name together with index_name",
         annotations(read_only_hint = true)
     )]
     pub async fn query_vectors(&self, Parameters(req): Parameters<QueryVectorsRequest>) -> String {
@@ -26967,23 +27034,28 @@ impl RustfsMcpServer {
                     }
                     receipt.push('\n');
                 }
-                if let Some(next_token) = output.next_token() {
-                    receipt.push_str(&format!(
-                        "\n**Next token:** `{next_token}` — opaque server state whose result snapshot lives 900 seconds. Pass it as next_token verbatim for the next page; an expired or unrecognized token answers with a snapshot-expired error and the query starts over.\n"
-                    ));
+                if let Some(next_token) = Self::vector_next_token(output.next_token()) {
+                    receipt.push_str(&Self::vector_next_page_block(&req, next_token));
                 }
                 receipt
             }
             Err(e) => {
                 error!("Failed to query index '{target}': {:?}", e);
+                // AWS also requires GetVectors for a filter or the metadata.
+                let extra =
+                    (req.filter.is_some() || req.return_metadata == Some(true)).then_some((
+                        "s3vectors:GetVectors",
+                        "a metadata filter or return_metadata: true",
+                    ));
                 format!(
                     "❌ **Failed to query index '{target}'**\n\n\
                      **Error:** {}\n\n\
                      **Possible causes:**\n\
                      • The index does not exist or is not accessible\n\
                      • The query vector's dimension does not match the index dimension\n\
-                     • The credentials lack the s3vectors:QueryVectors permission",
-                    query_vector_error(&e)
+                     {}",
+                    query_vector_error(&e),
+                    Self::vector_permission_cause("s3vectors:QueryVectors", extra)
                 )
             }
         }
@@ -43624,7 +43696,12 @@ mod tests {
         // passes them through in that spelling.
         assert!(receipt.contains("distance: NaN"), "{receipt}");
         assert!(receipt.contains("distance: Infinity"), "{receipt}");
-        assert!(receipt.contains("`snapshot-2`"), "{receipt}");
+        // The next-page block carries the token of the truncated answer.
+        assert_eq!(
+            vector_next_page_arguments(&receipt)["next_token"],
+            serde_json::json!("snapshot-2"),
+            "{receipt}"
+        );
 
         // Without return_distance the request never asks for distances and
         // the answer carries none.
@@ -43738,7 +43815,7 @@ mod tests {
 
     /// The `{"__type": code, "message"}` envelopes of the protocol come back
     /// as receipt lines that name what the caller can do: not found, quota,
-    /// service unavailable, and the expired result snapshot of a query.
+    /// service unavailable, and a rejected query continuation token.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_vector_tool_receipts_translate_the_json_error_envelopes() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
@@ -43771,10 +43848,15 @@ mod tests {
                     "ServiceUnavailableException",
                     "The service is unavailable. Wait briefly and retry",
                 ),
-                "/QueryVectors" => error(
+                // The envelope RustFS answers every rejected continuation
+                // token with, a changed argument and an expired snapshot alike.
+                "/QueryVectors" => Answer::with_headers(
                     400,
-                    "ValidationException",
-                    "The next token is no longer valid: the result snapshot expired",
+                    r#"{"__type":"ValidationException","message":"invalid or expired pagination token","fieldList":[{"path":"nextToken","message":"invalid or expired pagination token"}]}"#,
+                    [
+                        ("content-type", "application/json"),
+                        ("x-amzn-ErrorType", "ValidationException"),
+                    ],
                 ),
                 other => panic!("unexpected target {other:?}"),
             }
@@ -43814,15 +43896,253 @@ mod tests {
                     "index_name": "docs",
                     "query_vector": {"float32": [1.0]},
                     "top_k": 5,
-                    "next_token": "expired-token"
+                    "next_token": "issued-for-top-k-205"
                 }))
                 .unwrap(),
             ))
             .await;
+        // The server gives a changed argument and an expired snapshot the
+        // same answer, so the receipt reports both and confirms neither.
+        assert!(receipt.contains("invalid or expired"), "{receipt}");
         assert!(
-            receipt.contains("The result snapshot expired; re-run the query"),
+            !receipt.contains("The result snapshot expired"),
             "{receipt}"
         );
+    }
+
+    /// The JSON argument block of a next-page receipt: the request the
+    /// caller is told to send back for the following page.
+    fn vector_next_page_arguments(receipt: &str) -> serde_json::Value {
+        let (_, block) = receipt
+            .split_once("```json\n")
+            .expect("the receipt carries an argument block");
+        let (block, _) = block
+            .split_once("\n```")
+            .expect("the argument block closes");
+        serde_json::from_str(block).expect("the argument block is JSON")
+    }
+
+    /// A query token is bound to the first page's whole request. The
+    /// next-page receipt names that request so the caller can repeat it, and
+    /// a rejection - here a changed `top_k` - is reported as "invalid or
+    /// expired", never as a confirmed expiry.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_vector_query_continuation_repeats_the_first_page_request() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|request| {
+            assert_eq!(request.target, "/QueryVectors");
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let json_answer = |body: &str| {
+                Answer::with_headers(200, body, [("content-type", "application/json")])
+            };
+            match body["nextToken"].as_str() {
+                None => json_answer(
+                    "{\"vectors\":[{\"key\":\"row-000\"}],\"distanceMetric\":\"euclidean\",\"nextToken\":\"page-2\"}",
+                ),
+                // The token was issued for topK 205.
+                Some("page-2") if body["topK"] == 205 => json_answer(
+                    "{\"vectors\":[{\"key\":\"row-100\"}],\"distanceMetric\":\"euclidean\",\"nextToken\":\"\"}",
+                ),
+                // Any other request is the server's one rejection, whatever
+                // the cause: it answers a changed argument and an expired
+                // snapshot alike.
+                Some(_) => Answer::with_headers(
+                    400,
+                    r#"{"__type":"ValidationException","message":"invalid or expired pagination token","fieldList":[{"path":"nextToken","message":"invalid or expired pagination token"}]}"#,
+                    [
+                        ("content-type", "application/json"),
+                        ("x-amzn-ErrorType", "ValidationException"),
+                    ],
+                ),
+            }
+        });
+        let server = test_admin_server(endpoint.endpoint(), false).await;
+
+        let first_page = serde_json::json!({
+            "vector_bucket_name": "sdk-pages",
+            "index_name": "pages",
+            "query_vector": {"float32": [0.0, 0.0]},
+            "top_k": 205,
+            "filter": {"team": "storage"},
+            "return_metadata": true,
+            "return_distance": true
+        });
+        let receipt = server
+            .query_vectors(Parameters(
+                serde_json::from_value(first_page.clone()).unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("Found 1 match(es)"), "{receipt}");
+
+        // The next-page arguments are the first page's request with the
+        // token added and nothing else changed.
+        let next_page = vector_next_page_arguments(&receipt);
+        let mut expected = first_page;
+        expected["next_token"] = serde_json::json!("page-2");
+        assert_eq!(next_page, expected, "{receipt}");
+
+        // Sent back as given, they fetch the following page, and that
+        // request repeats the first page's on the wire.
+        let receipt = server
+            .query_vectors(Parameters(serde_json::from_value(next_page).unwrap()))
+            .await;
+        assert!(receipt.contains("**row-100**"), "{receipt}");
+        let queries: Vec<serde_json::Value> = endpoint
+            .requests()
+            .iter()
+            .filter(|request| request.target == "/QueryVectors")
+            .map(|request| serde_json::from_slice(&request.body).unwrap())
+            .collect();
+        assert_eq!(queries.len(), 2, "{queries:?}");
+        let mut continuation = queries[1].clone();
+        continuation.as_object_mut().unwrap().remove("nextToken");
+        assert_eq!(
+            continuation, queries[0],
+            "the continuation changed the request"
+        );
+        // An empty token is the server's "no further page", not a page to
+        // ask for.
+        assert!(!receipt.contains("```json"), "{receipt}");
+
+        // A changed top_k with the same token is rejected, and the receipt
+        // does not call it an expiry: the server's answer cannot tell.
+        let mut changed = expected;
+        changed["top_k"] = serde_json::json!(204);
+        let receipt = server
+            .query_vectors(Parameters(serde_json::from_value(changed).unwrap()))
+            .await;
+        assert!(receipt.contains("invalid or expired"), "{receipt}");
+        assert!(
+            receipt.contains("invalid or expired pagination token"),
+            "{receipt}"
+        );
+        assert!(
+            !receipt.contains("The result snapshot expired"),
+            "{receipt}"
+        );
+        assert!(!receipt.contains("snapshot expired"), "{receipt}");
+    }
+
+    /// The extra permission an option needs is named only when that option
+    /// is in the request: AWS answers AccessDenied without it, and a caller
+    /// holding the primary action alone needs the hint to tell why.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_vector_permission_hints_name_the_extra_action_only_when_asked() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+
+        let endpoint = FakeS3::start(|_| {
+            Answer::with_headers(
+                403,
+                r#"{"__type":"AccessDeniedException","message":"Access denied"}"#,
+                [("content-type", "application/json")],
+            )
+        });
+        let server = test_admin_server(endpoint.endpoint(), false).await;
+
+        // query_vectors: s3vectors:GetVectors joins a metadata filter or
+        // return_metadata.
+        let query = serde_json::json!({
+            "vector_bucket_name": "vec-prod",
+            "index_name": "docs",
+            "query_vector": {"float32": [1.0]},
+            "top_k": 5
+        });
+        let receipt = server
+            .query_vectors(Parameters(serde_json::from_value(query.clone()).unwrap()))
+            .await;
+        assert!(receipt.contains("s3vectors:QueryVectors"), "{receipt}");
+        assert!(!receipt.contains("s3vectors:GetVectors"), "{receipt}");
+        for (option, value) in [
+            ("filter", serde_json::json!({"team": "storage"})),
+            ("return_metadata", serde_json::json!(true)),
+        ] {
+            let mut request = query.clone();
+            request[option] = value;
+            let receipt = server
+                .query_vectors(Parameters(serde_json::from_value(request).unwrap()))
+                .await;
+            assert!(
+                receipt.contains("s3vectors:GetVectors"),
+                "{option}: {receipt}"
+            );
+            assert!(
+                receipt.contains("s3vectors:QueryVectors"),
+                "{option}: {receipt}"
+            );
+        }
+
+        // list_vectors: the same action joins return_data or return_metadata.
+        let list = serde_json::json!({
+            "vector_bucket_name": "vec-prod",
+            "index_name": "docs"
+        });
+        let receipt = server
+            .list_vectors(Parameters(serde_json::from_value(list.clone()).unwrap()))
+            .await;
+        assert!(receipt.contains("s3vectors:ListVectors"), "{receipt}");
+        assert!(!receipt.contains("s3vectors:GetVectors"), "{receipt}");
+        for option in ["return_data", "return_metadata"] {
+            let mut request = list.clone();
+            request[option] = serde_json::json!(true);
+            let receipt = server
+                .list_vectors(Parameters(serde_json::from_value(request).unwrap()))
+                .await;
+            assert!(
+                receipt.contains("s3vectors:GetVectors"),
+                "{option}: {receipt}"
+            );
+            assert!(
+                receipt.contains("s3vectors:ListVectors"),
+                "{option}: {receipt}"
+            );
+        }
+
+        // The creates: s3vectors:TagResource joins a tag set.
+        let receipt = server
+            .create_vector_bucket(Parameters(
+                serde_json::from_value(serde_json::json!({"vector_bucket_name": "vec-prod"}))
+                    .unwrap(),
+            ))
+            .await;
+        assert!(
+            receipt.contains("s3vectors:CreateVectorBucket"),
+            "{receipt}"
+        );
+        assert!(!receipt.contains("s3vectors:TagResource"), "{receipt}");
+        let receipt = server
+            .create_vector_bucket(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "vector_bucket_name": "vec-prod",
+                    "tags": {"team": "storage"}
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("s3vectors:TagResource"), "{receipt}");
+        assert!(
+            receipt.contains("s3vectors:CreateVectorBucket"),
+            "{receipt}"
+        );
+
+        let index = serde_json::json!({
+            "vector_bucket_name": "vec-prod",
+            "index_name": "docs",
+            "dimension": 3,
+            "distance_metric": "euclidean"
+        });
+        let receipt = server
+            .create_vector_index(Parameters(serde_json::from_value(index.clone()).unwrap()))
+            .await;
+        assert!(receipt.contains("s3vectors:CreateIndex"), "{receipt}");
+        assert!(!receipt.contains("s3vectors:TagResource"), "{receipt}");
+        let mut request = index;
+        request["tags"] = serde_json::json!({"team": "storage"});
+        let receipt = server
+            .create_vector_index(Parameters(serde_json::from_value(request).unwrap()))
+            .await;
+        assert!(receipt.contains("s3vectors:TagResource"), "{receipt}");
+        assert!(receipt.contains("s3vectors:CreateIndex"), "{receipt}");
     }
 
     /// An answer with no service code or message - a plain-text HTTP

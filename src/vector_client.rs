@@ -385,8 +385,11 @@ pub(crate) fn document_to_json(document: &Document) -> serde_json::Value {
     }
 }
 
-/// Whether an error says the query result snapshot behind a `next_token` is
-/// gone: the tokens are opaque server state whose snapshots carry a TTL.
+/// Whether an error rejects the continuation token of a query. The server
+/// binds the opaque token to the whole first-page request and answers every
+/// rejection - a changed argument, an unknown token, an expired snapshot -
+/// with the same code, so the error can say the token is unusable, never
+/// why.
 pub(crate) fn is_query_token_error(code: &str, message: &str) -> bool {
     code == "InvalidNextTokenException"
         || (code == "ValidationException" && message.to_ascii_lowercase().contains("token"))
@@ -483,9 +486,10 @@ where
     format!("{summary} ({detail})")
 }
 
-/// Render one failed `query_vectors` call. The continuation token is
-/// opaque server state with a TTL, so a token-invalid answer gets the
-/// snapshot-expired wording the caller can act on.
+/// Render one failed `query_vectors` call. A rejected continuation token
+/// gets the wording the server's answer supports: the token is invalid or
+/// expired, and the two are told apart only by repeating the first page's
+/// arguments unchanged.
 pub(crate) fn query_vector_error<E>(error: &SdkError<E, HttpResponse>) -> String
 where
     E: std::fmt::Debug + ProvideErrorMetadata,
@@ -494,7 +498,13 @@ where
     let code = meta.code().unwrap_or_default().trim();
     let message = meta.message().unwrap_or_default().trim();
     if is_query_token_error(code, message) {
-        format!("The result snapshot expired; re-run the query ({code}: {message})")
+        format!(
+            "The next_token is invalid or expired; the server does not say which. Send \
+             the page again with the same index, query vector, top_k, filter and return \
+             flags as the first page: a changed argument is rejected the same way. If \
+             nothing changed, the result snapshot behind the token ran out of time and \
+             the query starts over from the first page ({code}: {message})"
+        )
     } else {
         vector_error("the query", error)
     }
@@ -789,10 +799,58 @@ mod tests {
             "ValidationException",
             "The next token is no longer valid: the result snapshot expired"
         ));
+        // The one envelope RustFS answers every rejected token with.
+        assert!(is_query_token_error(
+            "ValidationException",
+            "invalid or expired pagination token"
+        ));
         assert!(!is_query_token_error(
             "ValidationException",
             "topK must be positive"
         ));
         assert!(!is_query_token_error("NotFoundException", "index gone"));
+    }
+
+    #[test]
+    fn test_rejected_query_token_is_not_reported_as_expired() {
+        use aws_sdk_s3vectors::operation::query_vectors::QueryVectorsError;
+        use aws_smithy_runtime_api::client::result::{SdkError, ServiceError};
+        use aws_smithy_runtime_api::http::{Response as RawResponse, StatusCode};
+        use aws_smithy_types::body::SdkBody;
+
+        // The envelope RustFS answers every rejected continuation token
+        // with, a changed argument and an expired snapshot alike.
+        let rejected = QueryVectorsError::ValidationException(
+            aws_sdk_s3vectors::types::error::ValidationException::builder()
+                .message("invalid or expired pagination token")
+                .meta(
+                    aws_smithy_types::error::ErrorMetadata::builder()
+                        .code("ValidationException")
+                        .message("invalid or expired pagination token")
+                        .build(),
+                )
+                .build()
+                .expect("message is set"),
+        );
+        let error = SdkError::ServiceError(
+            ServiceError::<QueryVectorsError, _>::builder()
+                .source(rejected)
+                .raw(RawResponse::new(
+                    StatusCode::try_from(400).expect("400 is a valid status"),
+                    SdkBody::empty(),
+                ))
+                .build(),
+        );
+
+        let rendered = query_vector_error(&error);
+        assert!(rendered.contains("invalid or expired"), "{rendered}");
+        assert!(
+            rendered.contains("same index, query vector, top_k, filter and return flags"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("The result snapshot expired"),
+            "{rendered}"
+        );
     }
 }

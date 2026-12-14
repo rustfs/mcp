@@ -76,7 +76,9 @@ pub struct CreateVectorBucketRequest {
     )]
     pub encryption: Option<VectorEncryptionConfiguration>,
     #[serde(default)]
-    #[schemars(description = "1-50 tags as key/value pairs (keys ≤128, values ≤256 characters)")]
+    #[schemars(
+        description = "1-50 tags as key/value pairs (keys ≤128, values ≤256 characters); with tags the call also needs the s3vectors:TagResource permission (AWS documents this, and RustFS enforces the same rule)"
+    )]
     pub tags: Option<std::collections::BTreeMap<String, String>>,
 }
 
@@ -208,7 +210,9 @@ pub struct CreateVectorIndexRequest {
     )]
     pub encryption: Option<VectorEncryptionConfiguration>,
     #[serde(default)]
-    #[schemars(description = "1-50 tags as key/value pairs (keys ≤128, values ≤256 characters)")]
+    #[schemars(
+        description = "1-50 tags as key/value pairs (keys ≤128, values ≤256 characters); with tags the call also needs the s3vectors:TagResource permission (AWS documents this, and RustFS enforces the same rule)"
+    )]
     pub tags: Option<std::collections::BTreeMap<String, String>>,
 }
 
@@ -346,13 +350,19 @@ pub struct ListVectorsRequest {
     #[schemars(description = "Maximum vectors per page, 1-1000 (default: 500)")]
     pub max_results: Option<i32>,
     #[serde(default)]
-    #[schemars(description = "Token from a previous truncated response")]
+    #[schemars(
+        description = "Token from a previous truncated response. The next page repeats the first page's request with this token added: the same index, segments and return flags. The result snapshot behind it lives about 900 seconds on RustFS, and a rejected token is reported as invalid or expired"
+    )]
     pub next_token: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Include the vector data in the answer (default: false)")]
+    #[schemars(
+        description = "Include the vector data in the answer (default: false). Asking for the data also needs the s3vectors:GetVectors permission: AWS documents this and answers 403 without it"
+    )]
     pub return_data: Option<bool>,
     #[serde(default)]
-    #[schemars(description = "Include the metadata in the answer (default: false)")]
+    #[schemars(
+        description = "Include the metadata in the answer (default: false). Asking for the metadata also needs the s3vectors:GetVectors permission: AWS documents this and answers 403 without it"
+    )]
     pub return_metadata: Option<bool>,
     #[serde(default)]
     #[schemars(
@@ -412,11 +422,13 @@ pub struct QueryVectorsRequest {
     pub top_k: i32,
     #[serde(default)]
     #[schemars(
-        description = "Optional metadata filter as a JSON object (part of the server's metadata query language); keys listed as non-filterable cannot be filtered on"
+        description = "Optional metadata filter as a JSON object (part of the server's metadata query language); keys listed as non-filterable cannot be filtered on. A filter also needs the s3vectors:GetVectors permission: AWS documents this and answers AccessDenied without it"
     )]
     pub filter: Option<serde_json::Value>,
     #[serde(default)]
-    #[schemars(description = "Include the metadata of each match in the answer (default: false)")]
+    #[schemars(
+        description = "Include the metadata of each match in the answer (default: false). Asking for the metadata also needs the s3vectors:GetVectors permission: AWS documents this and answers AccessDenied without it"
+    )]
     pub return_metadata: Option<bool>,
     #[serde(default)]
     #[schemars(
@@ -425,7 +437,7 @@ pub struct QueryVectorsRequest {
     pub return_distance: Option<bool>,
     #[serde(default)]
     #[schemars(
-        description = "Opaque token from a previous truncated answer; pass it back verbatim. The snapshot behind it lives about 900 seconds, after which the server answers an expired-token error and the query starts over"
+        description = "Opaque token from a previous truncated answer. The next page repeats the first page's request with this token added: the same index, query_vector, top_k, filter and return flags. The token is bound to exactly that request, and a changed argument is rejected like an expired one. The result snapshot behind it lives about 900 seconds on RustFS and several minutes on AWS; writes between the pages are not reflected in it"
     )]
     pub next_token: Option<String>,
 }

@@ -1312,7 +1312,9 @@ The session policy follows the same rules as for `assume_role` and is checked be
 
 Nineteen tools for the S3 Vectors protocol, backed by the official `aws-sdk-s3vectors` SDK. RustFS serves the protocol on the same S3 endpoint. Vector buckets are a namespace of their own next to S3 buckets; they hold vector indexes, which hold the vectors. Bucket tools are addressed by `vector_bucket_name` or `vector_bucket_arn` — exactly one of the two. Index and vector tools take `index_arn` alone, or the vector bucket name together with `index_name`; an ambiguous mix is refused locally before anything is signed.
 
-Local validation mirrors the protocol's limits: names 3-63 characters of `[a-z0-9-]` (dots allowed in index names only), 1-50 tags per resource with keys of up to 128 and values of up to 256 characters, 1-500 vectors per put/delete batch, 1-100 keys per get, page limits of 1-500 (`list_vector_buckets`, `list_vector_indexes`) and 1-1000 with a default of 500 (`list_vectors`), `top_k` 1-10000, vector data `{"float32": [...]}` with a dimension of 1-4096 and all-finite values, index data type `float32` only with `euclidean` or `cosine` distance, 1-10 distinct non-filterable metadata keys of up to 63 characters (none blank), encryption `AES256` or `aws:kms` (with a KMS key ARN only for the latter), and a bucket policy of 1-20 KiB as sent. The `query_vectors` `next_token` is opaque: pass it back verbatim, and its result snapshot lives about 900 seconds on the server — after that the tool says "result snapshot expired; re-run the query", and an unrecognized token answers the same way. Distances are omitted by every answer unless the query carries `return_distance`; they may arrive as the protocol's `NaN`, `Infinity`, or `-Infinity` spellings and are passed through. Under `--read-only` the nine reads stay served. Under `--allowed-buckets` the whole group is hidden and refused, because vector buckets live outside the S3 bucket allowlist. Not exposed: `PutVectorBucketDefaultIndexMode` and `UpdateIndexMode` — the server accepts only `ENHANCED`, and there is no operator value to set.
+Local validation mirrors the protocol's limits: names 3-63 characters of `[a-z0-9-]` (dots allowed in index names only), 1-50 tags per resource with keys of up to 128 and values of up to 256 characters, 1-500 vectors per put/delete batch, 1-100 keys per get, page limits of 1-500 (`list_vector_buckets`, `list_vector_indexes`) and 1-1000 with a default of 500 (`list_vectors`), `top_k` 1-10000, vector data `{"float32": [...]}` with a dimension of 1-4096 and all-finite values, index data type `float32` only with `euclidean` or `cosine` distance, 1-10 distinct non-filterable metadata keys of up to 63 characters (none blank), encryption `AES256` or `aws:kms` (with a KMS key ARN only for the latter), and a bucket policy of 1-20 KiB as sent. A `next_token` page repeats the first page's request with the token added — the same index, query vector, `top_k`, `filter`, and return flags — because the token is bound to exactly that request. The result snapshots of `query_vectors` and `list_vectors` live about 900 seconds on RustFS (several minutes on AWS) and are not changed by writes between the pages. A rejected token — a changed argument, an unknown token, an elapsed snapshot alike — is reported as "invalid or expired": the server answers all three the same way.
+
+**Permissions:** each tool needs its own `s3vectors:*` action, and some options need a second one. AWS requires `s3vectors:GetVectors` in addition to `s3vectors:QueryVectors` for a metadata `filter` or `return_metadata: true`, and in addition to `s3vectors:ListVectors` for `return_data` or `return_metadata: true`; `s3vectors:TagResource` joins `create_vector_bucket` and `create_vector_index` when they carry `tags`. Without the second action AWS answers `AccessDeniedException` (403); RustFS enforces the same rule. The receipts name the second action only when the request used the option. Distances are omitted by every answer unless the query carries `return_distance`; they may arrive as the protocol's `NaN`, `Infinity`, or `-Infinity` spellings and are passed through. Under `--read-only` the nine reads stay served. Under `--allowed-buckets` the whole group is hidden and refused, because vector buckets live outside the S3 bucket allowlist. Not exposed: `PutVectorBucketDefaultIndexMode` and `UpdateIndexMode` — the server accepts only `ENHANCED`, and there is no operator value to set.
 
 ### `create_vector_bucket`
 
@@ -1322,7 +1324,7 @@ Create a vector bucket, optionally with server-side encryption and tags. Write, 
 
 - `vector_bucket_name` (string): Name of the vector bucket to create, 3-63 characters of lowercase letters, digits, and hyphens (no dots)
 - `encryption` (object, optional): `{"sse_type": "AES256"|"aws:kms", "kms_key_arn": ...}`; omitted uses the backend default (AES256), and `kms_key_arn` pairs with `aws:kms` only
-- `tags` (object, optional): 1-50 tags as key/value pairs (keys ≤128, values ≤256 characters)
+- `tags` (object, optional): 1-50 tags as key/value pairs (keys ≤128, values ≤256 characters); with tags the call also needs the `s3vectors:TagResource` permission (AWS documents this, and RustFS enforces the same rule)
 
 ### `get_vector_bucket`
 
@@ -1398,7 +1400,7 @@ Create a vector index inside a vector bucket: a dimension of 1-4096, a distance 
 - `data_type` (string, optional): Data type of the vectors; only `float32` exists (default)
 - `non_filterable_metadata_keys` (array, optional): 1-10 distinct metadata keys queries cannot filter on, each up to 63 characters, none blank
 - `encryption` (object, optional): Server-side encryption for the index; omitted follows the bucket's configuration
-- `tags` (object, optional): 1-50 tags as key/value pairs
+- `tags` (object, optional): 1-50 tags as key/value pairs; with tags the call also needs the `s3vectors:TagResource` permission (AWS documents this, and RustFS enforces the same rule)
 
 ### `get_vector_index`
 
@@ -1460,7 +1462,7 @@ Read 1-100 vectors of an index by key, optionally with their data and metadata.
 
 ### `list_vectors`
 
-List the vectors of an index with pagination, optionally including data and metadata.
+List the vectors of an index with pagination, optionally including data and metadata. A `next_token` page repeats the first page's request with the token added — the same index, segments, and return flags; the snapshot behind a token lives about 900 seconds on RustFS. With `return_data` or `return_metadata` the call also needs the `s3vectors:GetVectors` permission (AWS).
 
 **Parameters:**
 
@@ -1468,9 +1470,9 @@ List the vectors of an index with pagination, optionally including data and meta
 - `vector_bucket_name` (string, optional): Vector bucket name; pair with `index_name`, or pass `index_arn` instead
 - `index_name` (string, optional): Name of the index; pair with `vector_bucket_name`, or pass `index_arn` instead
 - `max_results` (number, optional): Maximum vectors per page, 1-1000 (default: 500)
-- `next_token` (string, optional): Token from a previous truncated response
-- `return_data` (boolean, optional): Include the vector data in the answer (default: false)
-- `return_metadata` (boolean, optional): Include the metadata in the answer (default: false)
+- `next_token` (string, optional): Token from a previous truncated response; the next page repeats the first page's request with it added — the same index, segments, and return flags. A rejected token is reported as invalid or expired
+- `return_data` (boolean, optional): Include the vector data in the answer (default: false); asking for the data also needs the `s3vectors:GetVectors` permission (AWS answers 403 without it)
+- `return_metadata` (boolean, optional): Include the metadata in the answer (default: false); asking for the metadata also needs the `s3vectors:GetVectors` permission (AWS answers 403 without it)
 - `segment_count` (integer, optional): Number of segments the index's vectors are split into for this listing, 1-16; pass `segment_index` with it (both together, or neither)
 - `segment_index` (integer, optional): The segment to list, 0 to `segment_count`-1; requires `segment_count`
 
@@ -1489,7 +1491,9 @@ Delete 1-500 vectors of an index by key.
 
 ### `query_vectors`
 
-Run a similarity search on a vector index: the query vector, up to `top_k` matches ranked by distance, and an optional metadata filter. `next_token` is opaque — pass it back verbatim. The result snapshot behind it lives about 900 seconds on the server; after that the tool says "result snapshot expired; re-run the query", and an unrecognized token answers the same way. Distances are omitted unless the query carries `return_distance: true`; they pass through in the protocol's spelling, including `NaN`, `Infinity`, and `-Infinity`.
+Run a similarity search on a vector index: the query vector, up to `top_k` matches ranked by distance, and an optional metadata filter. A `next_token` page repeats the first page's request with the token added — the same index, query vector, `top_k`, `filter`, and return flags — and the receipt of a truncated answer repeats those arguments as the block to send back. The result snapshot behind a token lives about 900 seconds on RustFS and several minutes on AWS; writes between the pages are not reflected in it. A rejected token is reported as "invalid or expired": the server answers a changed argument, an unknown token, and an elapsed snapshot alike. Distances are omitted unless the query carries `return_distance: true`; they pass through in the protocol's spelling, including `NaN`, `Infinity`, and `-Infinity`.
+
+**Permissions:** `s3vectors:QueryVectors` alone returns keys and distances. A metadata `filter` or `return_metadata: true` also needs `s3vectors:GetVectors` — AWS documents this and answers `AccessDeniedException` without it; RustFS enforces the same rule.
 
 **Parameters:**
 
@@ -1498,10 +1502,10 @@ Run a similarity search on a vector index: the query vector, up to `top_k` match
 - `index_name` (string, optional): Name of the index; pair with `vector_bucket_name`, or pass `index_arn` instead
 - `query_vector` (object): The query vector as `{"float32": [...]}`, matching the index dimension, all values finite
 - `top_k` (number): Maximum matches to return, 1-10000
-- `filter` (object, optional): Metadata filter as a JSON object; keys listed as non-filterable on the index cannot be filtered on
-- `return_metadata` (boolean, optional): Include the metadata of each match in the answer (default: false)
+- `filter` (object, optional): Metadata filter as a JSON object; keys listed as non-filterable on the index cannot be filtered on. A filter also needs the `s3vectors:GetVectors` permission (AWS answers AccessDenied without it)
+- `return_metadata` (boolean, optional): Include the metadata of each match in the answer (default: false); asking for the metadata also needs the `s3vectors:GetVectors` permission (AWS answers AccessDenied without it)
 - `return_distance` (boolean, optional): Include each match's similarity distance in the answer (default: false; the backend omits every distance unless this is set)
-- `next_token` (string, optional): Opaque token from a previous truncated answer; pass it verbatim
+- `next_token` (string, optional): Opaque token from a previous truncated answer; the next page repeats the first page's request with it added — the same index, query vector, `top_k`, `filter`, and return flags. The token is bound to exactly that request, and a rejected token is reported as invalid or expired
 
 ### `list_vector_resource_tags`
 
