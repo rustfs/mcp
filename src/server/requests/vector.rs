@@ -76,9 +76,7 @@ pub struct CreateVectorBucketRequest {
     )]
     pub encryption: Option<VectorEncryptionConfiguration>,
     #[serde(default)]
-    #[schemars(
-        description = "Up to 50 tags as key/value pairs (keys ≤128, values ≤256 characters)"
-    )]
+    #[schemars(description = "1-50 tags as key/value pairs (keys ≤128, values ≤256 characters)")]
     pub tags: Option<std::collections::BTreeMap<String, String>>,
 }
 
@@ -201,7 +199,7 @@ pub struct CreateVectorIndexRequest {
     pub data_type: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Metadata keys that queries cannot filter on, 1-10 keys of up to 63 characters each"
+        description = "Metadata keys that queries cannot filter on, 1-10 distinct keys of up to 63 characters each, none blank"
     )]
     pub non_filterable_metadata_keys: Option<Vec<String>>,
     #[serde(default)]
@@ -210,9 +208,7 @@ pub struct CreateVectorIndexRequest {
     )]
     pub encryption: Option<VectorEncryptionConfiguration>,
     #[serde(default)]
-    #[schemars(
-        description = "Up to 50 tags as key/value pairs (keys ≤128, values ≤256 characters)"
-    )]
+    #[schemars(description = "1-50 tags as key/value pairs (keys ≤128, values ≤256 characters)")]
     pub tags: Option<std::collections::BTreeMap<String, String>>,
 }
 
@@ -231,7 +227,7 @@ pub struct GetVectorIndexRequest {
     pub vector_bucket_name: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Name of the index; pair with vector_bucket_name or vector_bucket_arn, or pass index_arn instead"
+        description = "Name of the index; pair with vector_bucket_name, or pass index_arn instead"
     )]
     pub index_name: Option<String>,
 }
@@ -271,7 +267,7 @@ pub struct DeleteVectorIndexRequest {
     pub vector_bucket_name: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Name of the index; pair with vector_bucket_name or vector_bucket_arn, or pass index_arn instead"
+        description = "Name of the index; pair with vector_bucket_name, or pass index_arn instead"
     )]
     pub index_name: Option<String>,
 }
@@ -291,7 +287,7 @@ pub struct PutVectorsRequest {
     pub vector_bucket_name: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Name of the index; pair with vector_bucket_name or vector_bucket_arn, or pass index_arn instead"
+        description = "Name of the index; pair with vector_bucket_name, or pass index_arn instead"
     )]
     pub index_name: Option<String>,
     #[schemars(
@@ -315,7 +311,7 @@ pub struct GetVectorsRequest {
     pub vector_bucket_name: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Name of the index; pair with vector_bucket_name or vector_bucket_arn, or pass index_arn instead"
+        description = "Name of the index; pair with vector_bucket_name, or pass index_arn instead"
     )]
     pub index_name: Option<String>,
     #[schemars(description = "1-100 keys to read")]
@@ -343,7 +339,7 @@ pub struct ListVectorsRequest {
     pub vector_bucket_name: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Name of the index; pair with vector_bucket_name or vector_bucket_arn, or pass index_arn instead"
+        description = "Name of the index; pair with vector_bucket_name, or pass index_arn instead"
     )]
     pub index_name: Option<String>,
     #[serde(default)]
@@ -383,7 +379,7 @@ pub struct DeleteVectorsRequest {
     pub vector_bucket_name: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Name of the index; pair with vector_bucket_name or vector_bucket_arn, or pass index_arn instead"
+        description = "Name of the index; pair with vector_bucket_name, or pass index_arn instead"
     )]
     pub index_name: Option<String>,
     #[schemars(description = "1-500 keys to delete")]
@@ -405,7 +401,7 @@ pub struct QueryVectorsRequest {
     pub vector_bucket_name: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Name of the index; pair with vector_bucket_name or vector_bucket_arn, or pass index_arn instead"
+        description = "Name of the index; pair with vector_bucket_name, or pass index_arn instead"
     )]
     pub index_name: Option<String>,
     #[schemars(
@@ -447,7 +443,7 @@ pub struct TagVectorResourceRequest {
     #[schemars(description = "ARN of the vector bucket or index")]
     pub resource_arn: String,
     #[schemars(
-        description = "Up to 50 tags as key/value pairs (keys ≤128, values ≤256 characters); existing keys are overwritten, others keep theirs"
+        description = "1-50 tags as key/value pairs (keys ≤128, values ≤256 characters); existing keys are overwritten, others keep theirs"
     )]
     pub tags: std::collections::BTreeMap<String, String>,
 }

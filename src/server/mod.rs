@@ -26192,6 +26192,23 @@ impl RustfsMcpServer {
                      **Error:** keys are at most 63 characters, got {characters}: '{key}'"
                 );
             }
+            // A blank key names nothing the backend can store, and a
+            // repeated key would list one entry twice in the configuration.
+            let mut seen = std::collections::HashSet::with_capacity(keys.len());
+            for key in keys {
+                if key.trim().is_empty() {
+                    return format!(
+                        "❌ **Invalid non_filterable_metadata_keys for vector index '{target}'**\n\n\
+                         **Error:** keys must not be blank: '{key}'"
+                    );
+                }
+                if !seen.insert(key.as_str()) {
+                    return format!(
+                        "❌ **Invalid non_filterable_metadata_keys for vector index '{target}'**\n\n\
+                         **Error:** keys must be distinct: '{key}' repeats"
+                    );
+                }
+            }
             request = request.metadata_configuration(
                 aws_sdk_s3vectors::types::MetadataConfiguration::builder()
                     .set_non_filterable_metadata_keys(Some(keys.clone()))
@@ -43328,12 +43345,22 @@ mod tests {
                 }
                 "/ListVectors" => {
                     let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-                    assert_eq!(
-                        body["indexArn"],
-                        "arn:aws:s3vectors:us-east-1:123456789012:index/vec-prod/docs"
-                    );
-                    assert_eq!(body["maxResults"], 100);
-                    assert_eq!(body["returnMetadata"], true);
+                    if body.get("segmentCount").is_some() {
+                        // The segmented listing travels as a pair: the count
+                        // and the segment inside it, with the names selector.
+                        assert_eq!(body["segmentCount"], 2);
+                        assert_eq!(body["segmentIndex"], 1);
+                        assert_eq!(body["vectorBucketName"], "vec-prod");
+                        assert_eq!(body["indexName"], "docs");
+                        assert!(body.get("indexArn").is_none());
+                    } else {
+                        assert_eq!(
+                            body["indexArn"],
+                            "arn:aws:s3vectors:us-east-1:123456789012:index/vec-prod/docs"
+                        );
+                        assert_eq!(body["maxResults"], 100);
+                        assert_eq!(body["returnMetadata"], true);
+                    }
                     json_answer("{\"vectors\":[{\"key\":\"a\"}],\"nextToken\":\"more\"}")
                 }
                 "/DeleteVectors" => {
@@ -43548,6 +43575,20 @@ mod tests {
             .await;
         assert!(receipt.contains("Found 1 vector(s)"), "{receipt}");
         assert!(receipt.contains("`more`"), "{receipt}");
+
+        // The segmented listing carries both members on the wire.
+        let receipt = server
+            .list_vectors(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "vector_bucket_name": "vec-prod",
+                    "index_name": "docs",
+                    "segment_count": 2,
+                    "segment_index": 1
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("Found 1 vector(s)"), "{receipt}");
 
         let receipt = server
             .delete_vectors(Parameters(
@@ -43963,6 +44004,104 @@ mod tests {
             ))
             .await;
         assert!(receipt.contains("1-1000"), "{receipt}");
+
+        // A segment half names nothing: the pair must travel together.
+        let receipt = server
+            .list_vectors(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "vector_bucket_name": "vec-prod",
+                    "index_name": "docs",
+                    "segment_count": 2
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("pass both together"), "{receipt}");
+        let receipt = server
+            .list_vectors(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "vector_bucket_name": "vec-prod",
+                    "index_name": "docs",
+                    "segment_index": 1
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("pass both together"), "{receipt}");
+
+        // The segment must sit inside its segmentation, and the
+        // segmentation within the protocol's 1-16 range.
+        let receipt = server
+            .list_vectors(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "vector_bucket_name": "vec-prod",
+                    "index_name": "docs",
+                    "segment_count": 2,
+                    "segment_index": 2
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(
+            receipt.contains("segment_index must be between 0 and segment_count - 1"),
+            "{receipt}"
+        );
+        let receipt = server
+            .list_vectors(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "vector_bucket_name": "vec-prod",
+                    "index_name": "docs",
+                    "segment_count": 17,
+                    "segment_index": 0
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(
+            receipt.contains("segment_count must be between 1 and 16"),
+            "{receipt}"
+        );
+
+        // A blank non-filterable key names nothing, and a repeated key
+        // would list one entry twice in the index configuration.
+        let receipt = server
+            .create_vector_index(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "vector_bucket_name": "vec-prod",
+                    "index_name": "docs",
+                    "dimension": 3,
+                    "distance_metric": "euclidean",
+                    "non_filterable_metadata_keys": ["  "]
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("must not be blank"), "{receipt}");
+        let receipt = server
+            .create_vector_index(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "vector_bucket_name": "vec-prod",
+                    "index_name": "docs",
+                    "dimension": 3,
+                    "distance_metric": "euclidean",
+                    "non_filterable_metadata_keys": ["team", "team"]
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("must be distinct"), "{receipt}");
+
+        // An empty tag set names nothing to store: drop the field instead.
+        let receipt = server
+            .tag_vector_resource(Parameters(
+                serde_json::from_value(serde_json::json!({
+                    "resource_arn": "arn:aws:s3vectors:us-east-1:123456789012:bucket/vec-prod",
+                    "tags": {}
+                }))
+                .unwrap(),
+            ))
+            .await;
+        assert!(receipt.contains("at least one pair"), "{receipt}");
 
         // 51 tags exceed the protocol limit.
         let tags: serde_json::Map<String, serde_json::Value> = (0..51)
