@@ -24248,7 +24248,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: export an Iceberg table's catalog entry from the warehouse's table-catalog directory as JSON: the entry with its tombstones and its backing manifest (version, current flag, HA copies, scale validation). This answers JSON in the tool result; it writes no local file. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: export an Iceberg table's catalog entry from the warehouse's table-catalog directory as JSON: the entry with its tombstones and its backing manifest (version, backing kind, active-active support, scale validation). This answers JSON in the tool result; it writes no local file. Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
     )]
     pub async fn admin_iceberg_export_table_catalog(
@@ -24291,9 +24291,9 @@ impl RustfsMcpServer {
             (
                 "Table Bucket",
                 value
-                    .get("table_bucket")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&req.warehouse)
+                    .pointer("/table_bucket/table_bucket")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("?")
                     .to_string(),
             ),
             (
@@ -24304,19 +24304,27 @@ impl RustfsMcpServer {
                     .unwrap_or_else(|| "?".to_string()),
             ),
             (
-                "Backing Manifest Current",
-                Self::admin_bool_word(manifest, "current", "yes", "no"),
+                "Backing Manifest Kind",
+                manifest
+                    .pointer("/current/kind")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("?")
+                    .to_string(),
             ),
             (
-                "Backing Manifest HA",
-                Self::admin_bool_word(manifest, "ha", "yes", "no"),
+                "Active-Active Supported",
+                manifest.get("ha").map_or_else(
+                    || "?".to_string(),
+                    |ha| Self::admin_bool_word(ha, "active_active_supported", "yes", "no"),
+                ),
             ),
             (
                 "Backing Manifest Scale Validation",
                 manifest
-                    .get("scale_validation")
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "?".to_string()),
+                    .pointer("/scale_validation/status")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("?")
+                    .to_string(),
             ),
         ];
         Self::admin_json_answer("Iceberg table catalog entry exported!", fields, &value)
@@ -24363,12 +24371,12 @@ impl RustfsMcpServer {
             ("Table", req.table.clone()),
             (
                 "Finalized Commits",
-                Self::admin_count_field(&value, "finalized_commits"),
+                Self::admin_count_field(&value, "finalized_count"),
             ),
             (
-                "History Entries",
+                "Reported Recovery Entries",
                 value
-                    .get("history")
+                    .get("commits")
                     .and_then(|v| v.as_array())
                     .map(|items| items.len().to_string())
                     .unwrap_or_else(|| "?".to_string()),
@@ -24823,9 +24831,9 @@ impl RustfsMcpServer {
             (
                 "External Catalog",
                 value
-                    .get("catalog")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&catalog)
+                    .pointer("/bridge/catalog")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("?")
                     .to_string(),
             ),
             (
@@ -25275,7 +25283,7 @@ impl RustfsMcpServer {
             (
                 "Status",
                 value
-                    .get("status")
+                    .pointer("/job/status")
                     .and_then(|v| v.as_str())
                     .unwrap_or("?")
                     .to_string(),
@@ -25351,7 +25359,7 @@ impl RustfsMcpServer {
             (
                 "Status",
                 value
-                    .get("status")
+                    .pointer("/job/status")
                     .and_then(|v| v.as_str())
                     .unwrap_or("?")
                     .to_string(),
@@ -40080,7 +40088,7 @@ mod tests {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
         let idempotency_key = "0f8e5d3a-9c1b-4e2f-8a7d-6b5c4d3e2f10";
-        let export = r#"{"table_bucket":"wh-a","namespace":"analytics","table":"events","backing_manifest":{"version":7,"current":true,"ha":true,"scale_validation":"passed"}}"#;
+        let export = r#"{"table_bucket":{"table_bucket":"reported-wh"},"namespace":{"namespace":"analytics"},"table":{"table":"events"},"backing_manifest":{"version":7,"current":{"kind":"OBJECT_BACKED"},"ha":{"writer_region_model":"SINGLE_ACTIVE_WRITER_REGION","active_active_supported":false},"scale_validation":{"status":"MATRIX_PUBLISHED","benchmark_required":true}}}"#;
         let endpoint = FakeS3::start(move |request| {
             let path = request.target.split('?').next().unwrap_or("");
             match (request.method.as_str(), path) {
@@ -40091,7 +40099,7 @@ mod tests {
                     "POST",
                     "/iceberg/v1/wh-a/namespaces/analytics/tables/events/catalog/recovery",
                 ) => Answer::ok(
-                    r#"{"table_bucket":"wh-a","namespace":"analytics","table":"events","finalized_commits":2,"history":[{"commit-id":"c-1"},{"commit-id":"c-2"}]}"#,
+                    r#"{"table_bucket":"wh-a","namespace":"analytics","table":"events","finalized_count":0,"commits":[{"commit_id":"c-1"},{"commit_id":"c-2"}]}"#,
                 ),
                 (
                     "POST",
@@ -40133,21 +40141,25 @@ mod tests {
             exported.contains("Iceberg table catalog entry exported!"),
             "{exported}"
         );
-        assert!(exported.contains("**Table Bucket:** wh-a"), "{exported}");
+        let summary = exported.split_once("**Raw JSON:**").unwrap().0;
         assert!(
-            exported.contains("**Backing Manifest Version:** 7"),
+            summary.contains("**Table Bucket:** reported-wh"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("**Backing Manifest Version:** 7"),
             "{exported}"
         );
         assert!(
-            exported.contains("**Backing Manifest Current:** yes"),
+            summary.contains("**Backing Manifest Kind:** OBJECT_BACKED"),
             "{exported}"
         );
         assert!(
-            exported.contains("**Backing Manifest HA:** yes"),
+            summary.contains("**Active-Active Supported:** no"),
             "{exported}"
         );
         assert!(
-            exported.contains("**Backing Manifest Scale Validation:** \"passed\""),
+            summary.contains("**Backing Manifest Scale Validation:** MATRIX_PUBLISHED"),
             "{exported}"
         );
         assert!(!exported.contains("tombstones"), "{exported}");
@@ -40164,10 +40176,21 @@ mod tests {
             "{recovered}"
         );
         assert!(
-            recovered.contains("**Finalized Commits:** 2"),
+            recovered
+                .split_once("**Raw JSON:**")
+                .unwrap()
+                .0
+                .contains("**Finalized Commits:** 0"),
             "{recovered}"
         );
-        assert!(recovered.contains("**History Entries:** 2"), "{recovered}");
+        assert!(
+            recovered
+                .split_once("**Raw JSON:**")
+                .unwrap()
+                .0
+                .contains("**Reported Recovery Entries:** 2"),
+            "{recovered}"
+        );
 
         let rolled_back = server
             .admin_iceberg_rollback_table_catalog(Parameters(
@@ -40341,7 +40364,7 @@ mod tests {
                 }
                 ("PUT", "/iceberg/v1/wh-a/namespaces/analytics/tables/events/catalog/external") => {
                     Answer::ok(
-                        r#"{"table_bucket":"wh-a","namespace":"analytics","table":"events","catalog":"polaris","status":"bridge-configured"}"#,
+                        r#"{"table-bucket":"wh-a","namespace":"analytics","table":"events","status":"bridge-configured","supported-import":"supported","capabilities":[],"unsupported-bridges":[],"bridge":{"catalog":"glue","external-namespace":"ext.analytics","external-table":"events","policy-mode":"rustfs-authoritative","credential-mode":"rustfs-table-credentials","sync-mode":"manual","rollback-strategy":"retain-current-pointer","properties":{}}}"#,
                     )
                 }
                 (
@@ -40418,7 +40441,11 @@ mod tests {
             "{configured}"
         );
         assert!(
-            configured.contains("**External Catalog:** polaris"),
+            configured
+                .split_once("**Raw JSON:**")
+                .unwrap()
+                .0
+                .contains("**External Catalog:** glue"),
             "{configured}"
         );
 
@@ -40812,11 +40839,11 @@ mod tests {
                         serde_json::from_slice(&request.body).unwrap_or_default();
                     if body.get("delete").and_then(|v| v.as_bool()) == Some(true) {
                         Answer::ok(
-                            r#"{"status":"COMPLETED","job":{"job_id":"2b1c0d9e-8f7a-4b6c-9d0e-1f2a3b4c5d6e","operation":"metadata_cleanup","status":"COMPLETED","deleted_metadata_file_count":3,"retained_metadata_file_count":4},"current_metadata_location":"s3://wh-a/metadata/v3.json","retained_metadata_locations":[],"cleanup_candidate_locations":[],"deletable_metadata_locations":[]}"#,
+                            r#"{"job":{"job_id":"2b1c0d9e-8f7a-4b6c-9d0e-1f2a3b4c5d6e","operation":"metadata_cleanup","status":"SUCCESSFUL","deleted_metadata_file_count":3,"retained_metadata_file_count":4},"current_metadata_location":"s3://wh-a/metadata/v3.json","retained_metadata_locations":[],"cleanup_candidate_locations":[],"deletable_metadata_locations":[]}"#,
                         )
                     } else {
                         Answer::ok(
-                            r#"{"status":"PLANNED","job":{"job_id":"plan-1","operation":"metadata_cleanup","status":"PLANNED","deleted_metadata_file_count":0,"retained_metadata_file_count":3},"current_metadata_location":"s3://wh-a/metadata/v3.json","retained_metadata_locations":[],"cleanup_candidate_locations":[],"deletable_metadata_locations":[]}"#,
+                            r#"{"job":{"job_id":"plan-1","operation":"metadata_cleanup","status":"QUEUED","deleted_metadata_file_count":0,"retained_metadata_file_count":3},"current_metadata_location":"s3://wh-a/metadata/v3.json","retained_metadata_locations":[],"cleanup_candidate_locations":[],"deletable_metadata_locations":[]}"#,
                         )
                     }
                 }
@@ -40824,13 +40851,13 @@ mod tests {
                     "GET",
                     "/iceberg/v1/wh-a/namespaces/analytics/tables/events/maintenance/jobs/current",
                 ) => Answer::ok(
-                    r#"{"status":"COMPLETED","job":{"job_id":"current-job","operation":"metadata_cleanup","status":"COMPLETED","deleted_metadata_file_count":3,"retained_metadata_file_count":4},"current_metadata_location":"s3://wh-a/metadata/v3.json","retained_metadata_locations":[],"cleanup_candidate_locations":[],"deletable_metadata_locations":[]}"#,
+                    r#"{"job":{"job_id":"current-job","operation":"metadata_cleanup","status":"SUCCESSFUL","deleted_metadata_file_count":3,"retained_metadata_file_count":4},"current_metadata_location":"s3://wh-a/metadata/v3.json","retained_metadata_locations":[],"cleanup_candidate_locations":[],"deletable_metadata_locations":[]}"#,
                 ),
                 (
                     "GET",
                     "/iceberg/v1/wh-a/namespaces/analytics/tables/events/maintenance/jobs/2b1c0d9e-8f7a-4b6c-9d0e-1f2a3b4c5d6e",
                 ) => Answer::ok(
-                    r#"{"status":"COMPLETED","job":{"job_id":"2b1c0d9e-8f7a-4b6c-9d0e-1f2a3b4c5d6e","operation":"metadata_cleanup","status":"COMPLETED","deleted_metadata_file_count":5,"retained_metadata_file_count":1},"current_metadata_location":"s3://wh-a/metadata/v4.json","retained_metadata_locations":[],"cleanup_candidate_locations":[],"deletable_metadata_locations":[]}"#,
+                    r#"{"job":{"job_id":"2b1c0d9e-8f7a-4b6c-9d0e-1f2a3b4c5d6e","operation":"metadata_cleanup","status":"SUCCESSFUL","deleted_metadata_file_count":5,"retained_metadata_file_count":1},"current_metadata_location":"s3://wh-a/metadata/v4.json","retained_metadata_locations":[],"cleanup_candidate_locations":[],"deletable_metadata_locations":[]}"#,
                 ),
                 (
                     "GET",
@@ -40872,7 +40899,12 @@ mod tests {
             planned.contains("Iceberg table metadata maintenance processed!"),
             "{planned}"
         );
-        assert!(planned.contains("**Status:** PLANNED"), "{planned}");
+        let summary = planned.split_once("**Raw JSON:**").unwrap().0;
+        assert!(summary.contains("**Status:** QUEUED"), "{summary}");
+        assert!(
+            summary.contains("**Deleted Metadata Files:** 0"),
+            "{summary}"
+        );
         assert!(planned.contains("Dry run"), "{planned}");
 
         // A deleting run needs confirm: true, and nothing is sent without it.
@@ -40915,7 +40947,7 @@ mod tests {
                 },
             ))
             .await;
-        assert!(deleted.contains("**Status:** COMPLETED"), "{deleted}");
+        assert!(deleted.contains("**Status:** SUCCESSFUL"), "{deleted}");
         assert!(
             deleted.contains("**Deleted Metadata Files:** 3"),
             "{deleted}"
@@ -41009,7 +41041,7 @@ mod tests {
             "{current}"
         );
         assert!(current.contains("**Job:** current"), "{current}");
-        assert!(current.contains("**Status:** COMPLETED"), "{current}");
+        assert!(current.contains("**Status:** SUCCESSFUL"), "{current}");
 
         let by_uuid = server
             .admin_iceberg_get_table_maintenance_job(Parameters(
