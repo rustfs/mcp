@@ -1611,7 +1611,7 @@ Show one IAM user's status, attached policy, groups, and update time.
 
 This tool is unavailable with `--allowed-buckets` because it can set a user secret that works outside the MCP server.
 
-Create an IAM user, or update an existing one, with a secret key and enabled/disabled status. The secret travels in this call and is not shown again.
+Create an enabled IAM user. The secret key travels in this call and is not shown again.
 
 **WARNING: Without an attached policy the user can do nothing; with a policy it acts with that identity - share the secret carefully!**
 
@@ -1619,7 +1619,7 @@ Create an IAM user, or update an existing one, with a secret key and enabled/dis
 
 - `user_name` (string): Access key (name) of the user
 - `secret_key` (string): Secret key (at least 8 characters)
-- `status` (string, optional): `enabled` (default) or `disabled`
+- `status` (string, optional) — Only `enabled` is accepted.
 
 ### `admin_delete_user`
 
@@ -1922,13 +1922,11 @@ Under `--read-only` this tool stays served (with `--enable-admin` set). The snap
 
 ### `admin_start_batch_job`
 
-Submit a batch job definition to the MinIO-compatible start-job endpoint. The backend reads the original definition text line by line.
+Submit a V5 batch replication job.
 
 **Parameters:**
 
-- `job_definition` (string, required): The original YAML text, including its whitespace and comments. The top-level key names the job type (`replicate`, `keyrotate`, or `expire`)
-
-⚠️ **Backend note:** RustFS ships no batch-job execution backend. The endpoint parses the definition and then answers a deliberate `501 Not Implemented` for a recognized job type (and `400` for anything it cannot classify) instead of faking a start. The tool reports the server's answer verbatim and explains the situation; no job is ever accepted or persisted.
+- `job_definition` (string, required) — JSON containing `kind` set to `REPLICATE` and a `specification` object.
 
 ### `admin_list_batch_jobs`
 
@@ -1936,39 +1934,31 @@ List the batch jobs on the server, optionally filtered by job type.
 
 **Parameters:**
 
-- `job_type` (string, optional): Filter by `replicate`, `keyrotate`, or `expire` (anything else is refused by the server)
-
-ℹ️ **Note:** With no batch-job backend, the list is always empty by design.
+- `job_type` (string, optional) — Filter by job kind, such as `REPLICATE`.
 
 ### `admin_get_batch_job_status`
 
-Read the status of one batch job by id (`GET /v3/status-job`).
+Read one batch job's status with `GET /rustfs/admin/v5/batchJobs/{job}/status`.
 
 **Parameters:**
 
 - `job_id` (string, required): Id of the batch job
-
-A well-formed id is answered with a no-such-job error (RustFS cannot have started any job).
 
 ### `admin_get_batch_job_definition`
 
-Read the definition of one batch job by id (`GET /v3/describe-job`).
+Read one batch job with `GET /rustfs/admin/v5/batchJobs/{job}`.
 
 **Parameters:**
 
 - `job_id` (string, required): Id of the batch job
-
-A well-formed id is answered with a no-such-job error for the same reason.
 
 ### `admin_cancel_batch_job`
 
-Cancel one batch job by id (`DELETE /v3/cancel-job`).
+Cancel one batch job with its current etag and `POST /rustfs/admin/v5/batchJobs/{job}:cancel`.
 
 **Parameters:**
 
 - `job_id` (string, required): Id of the batch job
-
-A well-formed id is answered with a no-such-job error; nothing is fabricated as cancelled.
 
 ### `admin_get_module_switches`
 
@@ -2064,7 +2054,7 @@ Fetch the encrypted drive-metadata inspect archive for one object and save it to
 
 ### `admin_inspect_object`
 
-Fetch the raw stored bytes of one object through the RustFS admin inspect-data route (`GET /rustfs/admin/v3/inspect-data`) and write them to a local file, for diagnosing objects the S3 read path renders oddly. The backend answers `application/octet-stream` and caps the transfer at 64 MiB; it needs the `InspectData` admin permission scoped to the bucket and object and, for SSE-KMS-encrypted objects, additionally `kms:Decrypt`. Reserved system bucket names are refused server-side.
+Fetch the raw stored bytes of one object through the RustFS admin inspect-data route (`GET /rustfs/admin/media/v5/inspectData`) and write them to a local file, for diagnosing objects the S3 read path renders oddly. The backend answers `application/octet-stream` and caps the transfer at 64 MiB; it needs the `InspectData` admin permission scoped to the bucket and object and, for SSE-KMS-encrypted objects, additionally `kms:Decrypt`. Reserved system bucket names are refused server-side.
 
 **Parameters:**
 
@@ -2111,7 +2101,7 @@ Read the published TLS certificate state: target revision, certificate fingerpri
 
 ### `admin_realtime_metrics`
 
-Collect a bounded sample of live metrics from the streaming realtime route (`GET /rustfs/admin/v3/realtime`): the server emits exactly one frame per interval tick, marks the last one `"final": true`, and ends the stream by itself, so one call never runs longer than its sample window. Optional `hosts` and `disks` arguments scope the collection; `by_disk` and `by_host` add per-drive and per-host breakdowns to every frame.
+Collect a bounded sample of live metrics from the streaming realtime route (`GET /rustfs/admin/media/v5/realtime`): the server emits exactly one frame per interval tick, marks the last one `"final": true`, and ends the stream by itself, so one call never runs longer than its sample window. Optional `hosts` and `disks` arguments scope the collection; `by_disk` and `by_host` add per-drive and per-host breakdowns to every frame.
 
 **Parameters:**
 
@@ -2126,12 +2116,12 @@ Under `--read-only` this tool stays served (with `--enable-admin` set). The answ
 
 ### `admin_trace`
 
-Collect a bounded sample of the server trace stream (`GET /rustfs/admin/v3/trace`), which never ends by itself: the MCP tool reads for a limited duration (1-30 seconds, default 10) and stops early at a record cap (default 500, at most 2000), reporting whether the cap or the deadline stopped the collection. Only the heal and scanner trace classes are honored server-side (`kind`: heal, scanner, or all); an optional `filter` regular expression is passed through percent-encoded. The stream's keepalive lines are skipped, and a line that is not valid JSON is counted as malformed instead of failing the collection. Records are only ever read, never filtered by content.
+Collect a time-bounded page sample of HTTP observations from `GET /rustfs/admin/v5/traceEntries`. The client limits both the number of entries and combined response size.
 
 **Parameters:**
 
-- `kind` (optional, string or null) — Trace class to stream: heal, scanner, or all (default all; the server only carries heal and scanner events on the stream)
-- `filter` (optional, string or null) — Regular expression the streamed records must match (passed to the server as filter=)
+- `kind` (optional) — Omit or use `all` for HTTP observations. Heal and scanner events are unavailable.
+- `filter` (optional) — Admin V5 trace filter.
 - `duration_secs` (optional, integer or null) — How long to read the stream, 1-30 seconds (default 10)
 - `max_records` (optional, integer or null) — Record cap that stops the collection early, 1-2000 (default 500)
 
@@ -2159,7 +2149,7 @@ Start a heal scan that repairs damaged or missing object shards (erasure repairs
 - `pool` (integer, optional): Pool index of one erasure set to heal (cluster heal only; with `set`)
 - `set` (integer, optional): Erasure set index (cluster heal only; with `pool`)
 
-**Backend notes:** served by `POST /rustfs/admin/v3/heal/{bucket}` (with an optional `/{prefix}` wildcard segment, or the root `/v3/heal/` form). The body is the heal-options JSON (`dryRun`, `scanMode` as the integers 1/2, ...); `forceStart=true` is a query parameter. The backend rejects `readRepair` for admin heals and always heals under its own object lock, so neither is exposed.
+**Admin V5** uses `POST /rustfs/admin/v5/healJobs`.
 
 ### `admin_background_heal_status`
 
@@ -2167,7 +2157,7 @@ Show the cluster's background heal state: runtime state (`idle`, `active`, `degr
 
 **Parameters:** none
 
-**Backend notes:** `POST /rustfs/admin/v3/background-heal/status` — a POST route by wire compatibility, reading no body.
+**Admin V5** uses `GET /rustfs/admin/v5/healSummary?view=DETAIL`.
 
 ### `admin_heal_mrf`
 
@@ -2178,7 +2168,7 @@ Observe the missing-reclaim (MRF) state across the cluster: pending responsibili
 - `cursor` (string, optional): Cursor from the previous page's `next_cursor`
 - `limit` (integer, optional): Nodes per page (1–32)
 
-**Backend notes:** `GET /rustfs/admin/v4/heal/mrf/cluster`.
+**Admin V5** uses `GET /rustfs/admin/v5/healResponsibilities?view=SUMMARY`.
 
 ### `admin_heal_mrf_responsibilities`
 
@@ -2189,7 +2179,7 @@ List the legacy (unverified-generation) MRF responsibilities the answering node 
 - `cursor` (string, optional): UUID cursor from the previous page's `next_cursor`
 - `limit` (integer, optional): Entries per page (1–256)
 
-**Backend notes:** `GET /rustfs/admin/v4/heal/mrf/responsibilities`.
+**Admin V5** uses `GET /rustfs/admin/v5/healResponsibilities`.
 
 ### `admin_heal_replacement_recovery_status`
 
@@ -2199,7 +2189,7 @@ Show what the cluster knows about shards left behind after disk replacement: the
 
 **Parameters:** none
 
-**Backend notes:** `GET /rustfs/admin/v4/heal/replacement-recovery`.
+**Admin V5** uses `GET /rustfs/admin/v5/replacementRecovery`.
 
 ### `admin_rebalance_start`
 
@@ -2207,7 +2197,7 @@ Start rebalancing data across storage pools: the backend moves objects from full
 
 **Parameters:** none
 
-**Backend notes:** `POST /rustfs/admin/v3/rebalance/start` (no query parameters — the route rejects them).
+**Admin V5** uses `POST /rustfs/admin/v5/cluster:startRebalance`.
 
 ### `admin_rebalance_status`
 
@@ -2215,7 +2205,7 @@ Show the pool rebalance status: rebalance ID, per-pool progress (bytes, objects,
 
 **Parameters:** none
 
-**Backend notes:** `GET /rustfs/admin/v3/rebalance/status`.
+**Admin V5** uses `GET /rustfs/admin/v5/rebalance`.
 
 ### `admin_rebalance_stop`
 
@@ -2223,7 +2213,7 @@ Stop a running pool rebalance. In-flight object moves finish their current step;
 
 **Parameters:** none
 
-**Backend notes:** `POST /rustfs/admin/v3/rebalance/stop`.
+**Admin V5** uses `POST /rustfs/admin/v5/operations/{operation}:cancel`.
 
 ### `admin_pools_list`
 
@@ -2231,7 +2221,7 @@ List the storage pools with their status, usage fraction, and decommission or re
 
 **Parameters:** none
 
-**Backend notes:** `GET /rustfs/admin/v3/pools/list`.
+**Admin V5** uses `GET /rustfs/admin/v5/pools`.
 
 ### `admin_pools_status`
 
@@ -2242,7 +2232,7 @@ Show one storage pool’s endpoint, total/current/used size, availability, decom
 - `pool` (string, optional): Pool endpoint name (or index with `by_id`)
 - `by_id` (boolean, default `false`): Interpret `pool` as a zero-based index
 
-**Backend notes:** `GET /rustfs/admin/v3/pools/status?pool=...&by-id=true|false`.
+**Admin V5** uses `GET /rustfs/admin/v5/pools`.
 
 ### `admin_pools_maintenance_status`
 
@@ -2250,7 +2240,7 @@ Show the cluster's pool maintenance window: active or not, mode (`expand` / `dec
 
 **Parameters:** none
 
-**Backend notes:** `GET /rustfs/admin/v3/pools/maintenance/status`.
+**Admin V5** uses `GET /rustfs/admin/v5/poolMaintenance`.
 
 ### `admin_pools_maintenance_enter`
 
@@ -2262,7 +2252,7 @@ Enter the pool maintenance window that freezes pool topology changes while a con
 - `reason` (string, optional): Why maintenance is entered
 - `config_file_path` (string, optional): Server-side path of a candidate environment config
 
-**Backend notes:** `POST /rustfs/admin/v3/pools/maintenance/enter` with a required JSON body.
+**Admin V5** uses `POST /rustfs/admin/v5/pools:enterMaintenance`.
 
 ### `admin_pools_maintenance_exit`
 
@@ -2277,7 +2267,7 @@ Leave the pool maintenance window, optionally applying the candidate topology pr
 - `volumes_spec` (string, optional): Candidate endpoint/volume specification string
 - `config_file_path` (string, optional): Server-side path of a candidate environment config
 
-**Backend notes:** `POST /rustfs/admin/v3/pools/maintenance/exit` with an optional JSON body (the backend answers 400 for an unparseable one).
+**Admin V5** uses `POST /rustfs/admin/v5/pools:exitMaintenance`.
 
 ### `admin_pools_config_check`
 
@@ -2290,7 +2280,7 @@ Check a candidate pool topology configuration — inline volumes, a spec string,
 - `volumes_spec` (string, optional): Candidate endpoint/volume specification string
 - `config_file_path` (string, optional): Server-side path of a candidate environment config
 
-**Backend notes:** `POST /rustfs/admin/v3/pools/config/check` with an optional JSON body. The evaluation records its outcome in the maintenance status (`last_check_*`); it changes no topology.
+**Admin V5** uses `POST /rustfs/admin/v5/pools:checkConfig`.
 
 ### `admin_pools_preflight`
 
@@ -2298,7 +2288,7 @@ Run the full live reload preflight — config check, maintenance state, movement
 
 **Parameters:** same as `admin_pools_config_check`
 
-**Backend notes:** `POST /rustfs/admin/v3/pools/preflight` with an optional JSON body. The preflight probes disks and peers but changes nothing.
+**Admin V5** uses `POST /rustfs/admin/v5/pools:preflightReload`.
 ---
 
 ## Admin Config (RustFS, behind --enable-admin)
@@ -2921,35 +2911,35 @@ All 125 tools added in `v0.9.5` require `--enable-admin`. See the [MCP parameter
 
 ### Admin Parity Completion (19 Tools)
 
-- `admin_get_config` (`GET /rustfs/admin/v3/config`, read-only): Export full server configuration text (secrets redacted by server).
-- `admin_set_bucket_durability` (`PUT /rustfs/admin/v3/bucket-durability/{bucket}`, write, bucket-scoped): Set per-bucket durability mode (`strict`, `file-sync`, `relaxed`, `none`).
-- `admin_delete_bucket_durability` (`DELETE /rustfs/admin/v3/bucket-durability/{bucket}`, write, bucket-scoped): Clear bucket durability override back to cluster default.
-- `admin_put_hourly_lifecycle` (`PUT /rustfs/admin/v4/buckets/{bucket}/lifecycle/hourly`, write, bucket-scoped): Replace hourly lifecycle rules with SigV4-signed `If-Match` revision guard.
-- `admin_get_tier` (`GET /rustfs/admin/v3/tier/{tier}`, requires an unrestricted, read-write admin session): Inspect a remote tier and verify connectivity. RustFS writes and removes a temporary object during verification.
-- `admin_edit_tier` (`POST /rustfs/admin/v3/tier/{tiername}`, write, requires an unrestricted bucket scope): Rotate a static access/secret key pair or set base64-encoded GCS service account credentials.
-- `admin_tier_deletion_check` (`GET /rustfs/admin/v3/tier/{tier}/deletion-check`, read-only): Check whether a remote tier can be safely deleted.
-- `admin_tier_cleanup_retry` (`POST /rustfs/admin/v3/tier/{tier}/cleanup-retry`, write, requires an unrestricted bucket scope): Retry failed remote tier cleanup tasks.
-- `admin_tier_clear` (`POST /rustfs/admin/v3/tier/clear`, write, blocked under `--allowed-buckets`): Clear all remote tier configurations (requires `rand` confirmation token).
-- `admin_quota_check` (`POST /rustfs/admin/v3/quota-check/{bucket}`, read-only, bucket-scoped): Dry-run quota admission check for an operation size.
-- `admin_quota_migration` (`POST /rustfs/admin/v3/quota-migration`, write, blocked under `--allowed-buckets`): Trigger cluster quota metadata migration.
-- `admin_list_notification_subscriptions` (`GET /rustfs/admin/v3/target/{target_type}/{target_name}/subscriptions`, read-only, blocked under `--allowed-buckets`): List buckets subscribed to a notification target.
-- `admin_publish_tls_certificate` (`POST /rustfs/admin/v3/tls/certificate`, write, blocked under `--allowed-buckets`): Publish a TLS certificate/private key bundle (private key never echoed).
-- `admin_version_check` (`GET /rustfs/admin/v3/version-check`, read-only): Check running RustFS version vs latest available release.
-- `admin_list_extension_instances` (`GET /rustfs/admin/v4/extensions/instances`, read-only): List configured extension instances.
-- `admin_top_locks` (`GET /rustfs/admin/v3/top/locks`, read-only, requires an unrestricted bucket scope): Inspect oldest active cluster locks.
-- `admin_force_unlock` (`POST /rustfs/admin/v3/force-unlock`, write, blocked under `--allowed-buckets`): Force-release stuck distributed locks.
-- `admin_obd_info` (`GET /rustfs/admin/v3/obdinfo`, read-only): Collect host/cluster OBD diagnostics (CPU, memory, drives, OS, version).
-- `admin_speedtest` (`POST /rustfs/admin/v3/speedtest[/{mode}]`, non-read-only): Run server speedtest (`object`, `drive`, `net`, `site`, or default).
+- `admin_get_config` (read-only): Export full server configuration text (secrets redacted by server).
+- `admin_set_bucket_durability` (write, bucket-scoped): Set per-bucket durability mode (`strict`, `file-sync`, `relaxed`, `none`).
+- `admin_delete_bucket_durability` (write, bucket-scoped): Clear bucket durability override back to cluster default.
+- `admin_put_hourly_lifecycle` (write, bucket-scoped): Replace hourly lifecycle rules with SigV4-signed `If-Match` revision guard.
+- `admin_get_tier` (requires an unrestricted, read-write admin session): Inspect a remote tier and verify connectivity. RustFS writes and removes a temporary object during verification.
+- `admin_edit_tier` (write, requires an unrestricted bucket scope): Rotate a static access/secret key pair or set base64-encoded GCS service account credentials.
+- `admin_tier_deletion_check` (read-only): Check whether a remote tier can be safely deleted.
+- `admin_tier_cleanup_retry` (write, requires an unrestricted bucket scope): Retry failed remote tier cleanup tasks.
+- `admin_tier_clear` (write, blocked under `--allowed-buckets`): Clear all remote tier configurations (requires `rand` confirmation token).
+- `admin_quota_check` (read-only, bucket-scoped): Dry-run quota admission check for an operation size.
+- `admin_quota_migration` (write, blocked under `--allowed-buckets`): Trigger cluster quota metadata migration.
+- `admin_list_notification_subscriptions` (read-only, blocked under `--allowed-buckets`): List buckets subscribed to a notification target.
+- `admin_publish_tls_certificate` (write, blocked under `--allowed-buckets`): Publish a TLS certificate/private key bundle (private key never echoed).
+- `admin_version_check` (read-only): Check running RustFS version vs latest available release.
+- `admin_list_extension_instances` (read-only): List configured extension instances.
+- `admin_top_locks` (read-only, requires an unrestricted bucket scope): Inspect oldest active cluster locks.
+- `admin_force_unlock` (write, blocked under `--allowed-buckets`): Force-release stuck distributed locks.
+- `admin_obd_info` (read-only): Collect host/cluster OBD diagnostics (CPU, memory, drives, OS, version).
+- `admin_speedtest` (non-read-only) runs an explicit `drive` or `net` test.
 
 ### Admin KMS Operations Additions (16 Tools)
 
-- `admin_kms_get_config` (`GET /rustfs/admin/v3/kms/config`, read-only)
-- `admin_kms_service_status` (`GET /rustfs/admin/v3/kms/service-status`, read-only)
-- `admin_kms_configure` (`POST /rustfs/admin/v3/kms/configure`, write, blocked under `--allowed-buckets`)
-- `admin_kms_reconfigure` (`POST /rustfs/admin/v3/kms/reconfigure`, write, blocked under `--allowed-buckets`)
-- `admin_kms_start`, `admin_kms_stop`, `admin_kms_reload`, `admin_kms_clear_cache` (`POST /rustfs/admin/v3/kms/{start,stop,reload,clear-cache}`, writes, blocked under `--allowed-buckets`)
-- `admin_kms_rekey_start`, `admin_kms_rekey_status` (read-only, requires an unrestricted bucket scope), `admin_kms_rekey_cancel` (`/rustfs/admin/v3/kms/keys/rekey*`)
-- `admin_kms_backup_status` (read-only), `admin_kms_backup_create`, `admin_kms_restore_dry_run`, `admin_kms_restore`, `admin_kms_restore_abort` (`/rustfs/admin/v3/kms/{backup,restore*}`)
+- `admin_kms_get_config` (read-only)
+- `admin_kms_service_status` (read-only)
+- `admin_kms_configure` (write, blocked under `--allowed-buckets`)
+- `admin_kms_reconfigure` (write, blocked under `--allowed-buckets`)
+- `admin_kms_start`, `admin_kms_stop`, `admin_kms_reload`, `admin_kms_clear_cache` (writes, blocked under `--allowed-buckets`)
+- `admin_kms_rekey_start`, `admin_kms_rekey_status` (read-only, requires an unrestricted bucket scope), `admin_kms_rekey_cancel`
+- `admin_kms_backup_status` (read-only), `admin_kms_backup_create`, `admin_kms_restore_dry_run`, `admin_kms_restore`, `admin_kms_restore_abort`
 
 ### Admin Cluster Ops Additions (14 Tools)
 
@@ -2963,34 +2953,34 @@ All 125 tools added in `v0.9.5` require `--enable-admin`. See the [MCP parameter
 
 Transition job status, transaction reconciliation status, and recovery record and export reads require an unrestricted bucket scope.
 
-- **Scanner:** `admin_scanner_status` (`GET /v3/scanner/status`, read-only), `admin_scanner_reset_cycle_state` (`POST /v3/scanner/cycle-state/reset`), `admin_scanner_reset_usage_state` (`POST /v3/scanner/usage-state/reset`), `admin_scanner_usage_recovery_intent` (`GET /v3/scanner/usage-state/recovery-intents/{intent_id}`, read-only).
-- **ILM Expiry & Transition:** `admin_ilm_expiry_status` (`GET /v3/ilm/expiry/status`, read-only), `admin_ilm_transition_run` (`POST /v3/ilm/transition/run`, bucket-scoped), `admin_ilm_transition_job_status` (`GET /v3/ilm/transition/jobs/{job_id}`, read-only), `admin_ilm_transition_job_cancel` (`DELETE /v3/ilm/transition/jobs/{job_id}`), `admin_ilm_transition_reconcile_status` (`GET /v3/ilm/transition/reconcile/{transaction_id}`, read-only), `admin_ilm_transition_reconcile` (`POST /v3/ilm/transition/reconcile/{transaction_id}`), `admin_ilm_transition_state_reconcile_status` (`GET /v3/ilm/transition/state/reconcile`, read-only, bucket-scoped), `admin_ilm_transition_state_reconcile` (`POST /v3/ilm/transition/state/reconcile`, bucket-scoped), `admin_ilm_list_recovery_records` (`GET /v3/ilm/recovery/records`, read-only), `admin_ilm_get_recovery_record` (`GET /v3/ilm/recovery/records/{control_id}`, read-only), `admin_ilm_action_recovery_record` (`POST /v3/ilm/recovery/records/{control_id}`), `admin_ilm_get_recovery_export` (`GET /v3/ilm/recovery/exports/{export_id}`, read-only).
+- **Scanner:** `admin_scanner_status` (read-only), `admin_scanner_reset_cycle_state`, `admin_scanner_reset_usage_state`, `admin_scanner_usage_recovery_intent` (read-only).
+- **ILM Expiry & Transition:** `admin_ilm_expiry_status` (read-only), `admin_ilm_transition_run` (bucket-scoped), `admin_ilm_transition_job_status` (read-only), `admin_ilm_transition_job_cancel`, `admin_ilm_transition_reconcile_status` (read-only), `admin_ilm_transition_reconcile`, `admin_ilm_transition_state_reconcile_status` (read-only, bucket-scoped), `admin_ilm_transition_state_reconcile` (bucket-scoped), `admin_ilm_list_recovery_records` (read-only), `admin_ilm_get_recovery_record` (read-only), `admin_ilm_action_recovery_record`, `admin_ilm_get_recovery_export` (read-only).
 
 ---
 
 ## Admin OIDC & External IDP (RustFS, behind `--enable-admin`)
 
-- **OIDC:** `admin_list_oidc_providers` (`GET /v3/oidc/providers`, read-only), `admin_get_oidc_config` (`GET /v3/oidc/config`, read-only), `admin_put_oidc_config` (`PUT /v3/oidc/config/{provider_id}`), `admin_delete_oidc_config` (`DELETE /v3/oidc/config/{provider_id}`), `admin_validate_oidc_config` (`POST /v3/oidc/validate`, unavailable with `--read-only` or `--allowed-buckets`).
-- **External IDP & Token Revocation:** `admin_list_idp_configs` (`GET /v3/idp-config/{idp_type}`, read-only), `admin_get_idp_config` (`GET /v3/idp-config/{idp_type}/{name}`, read-only), `admin_put_idp_config` (`PUT /v3/idp-config/{idp_type}/{name}`), `admin_delete_idp_config` (`DELETE /v3/idp-config/{idp_type}/{name}`), `admin_revoke_tokens` (`POST /v3/revoke-tokens/{user_provider}`).
-- **LDAP Service Accounts & Policy Bindings:** `admin_idp_ldap_add_service_account` (`PUT /v3/idp/ldap/add-service-account`), `admin_idp_ldap_list_access_keys` (`GET /v3/idp/ldap/list-access-keys`, read-only), `admin_idp_ldap_list_policy_entities` (`GET /v3/idp/ldap/policy-entities`, read-only), `admin_idp_ldap_policy_action` (`POST /v3/idp/ldap/policy/{operation}`), `admin_attach_builtin_policy` (`POST /v3/idp/builtin/policy/attach`), `admin_detach_builtin_policy` (`POST /v3/idp/builtin/policy/detach`).
+- **OIDC:** `admin_list_oidc_providers` (read-only), `admin_get_oidc_config` (read-only), `admin_put_oidc_config`, `admin_delete_oidc_config`, `admin_validate_oidc_config` (unavailable with `--read-only` or `--allowed-buckets`).
+- **External IDP & Token Revocation:** `admin_list_idp_configs` (read-only), `admin_get_idp_config` (read-only), `admin_put_idp_config`, `admin_delete_idp_config`, `admin_revoke_tokens`.
+- **LDAP Service Accounts & Policy Bindings:** `admin_idp_ldap_add_service_account`, `admin_idp_ldap_list_access_keys` (read-only), `admin_idp_ldap_list_policy_entities` (read-only), `admin_idp_ldap_policy_action`, `admin_attach_builtin_policy`, `admin_detach_builtin_policy`.
 
 ---
 
 ## Admin Account, Permissions & MFA (RustFS, behind `--enable-admin`)
 
-- `admin_is_admin` (`GET /v3/is-admin`, read-only): Check whether the current credentials have administrator privileges.
-- `admin_evaluate_account_permissions` (`POST /v4/account/permissions`, read-only): Evaluate effective IAM permissions for 1–128 action/resource checks. The checks can address resources across buckets, so the tool requires an unrestricted bucket scope.
-- `admin_change_own_password` (`POST /v3/account/password`, write, blocked under `--allowed-buckets`): Rotate the authenticated account password (redacted in `Debug`).
-- `admin_get_account_mfa` (`GET /v3/account/mfa`, read-only): Inspect the caller MFA enrollment status.
-- `admin_get_user_mfa` (`GET /v3/user/mfa`, read-only): Inspect a user MFA status by `access_key`.
-- `admin_reset_user_mfa` (`DELETE /v3/user/mfa`, write, blocked under `--allowed-buckets`): Break-glass admin MFA reset for a user.
+- `admin_is_admin` (read-only): Check whether the current credentials have administrator privileges.
+- `admin_evaluate_account_permissions` (read-only): Evaluate effective IAM permissions for 1–128 action/resource checks. The checks can address resources across buckets, so the tool requires an unrestricted bucket scope.
+- `admin_change_own_password` (write, blocked under `--allowed-buckets`): Rotate the authenticated account password (redacted in `Debug`).
+- `admin_get_account_mfa` (read-only): Inspect the caller MFA enrollment status.
+- `admin_get_user_mfa` (read-only): Inspect a user MFA status by `access_key`.
+- `admin_reset_user_mfa` (write, blocked under `--allowed-buckets`): Break-glass admin MFA reset for a user.
 
 ---
 
 ## Admin Plugin Delegations & Object ZIP Downloads (RustFS, behind `--enable-admin`)
 
-- **Plugin Delegations** (require an unrestricted bucket scope): `admin_create_plugin_delegation` (`POST /v3/plugin-delegations`), `admin_get_plugin_delegation` (`GET /v3/plugin-delegations/{id}`, read-only), `admin_revoke_plugin_delegation` (`POST /v3/plugin-delegations/{id}/revoke`), `admin_submit_plugin_delegation_job` (`POST /v3/plugin-delegations/{id}/submit`), `admin_query_plugin_delegation_runs` (`POST /v3/plugin-delegations/{id}/runs/query`, read-only), `admin_plugin_delegation_runs_history` (`POST /v3/plugin-delegations/{id}/runs/history`, read-only), `admin_plugin_delegation_runs_page` (`POST /v3/plugin-delegations/{id}/runs/page`, read-only), `admin_cancel_plugin_delegation_run` (`POST /v3/plugin-delegations/{id}/runs/cancel`), `admin_replay_plugin_delegation_run` (`POST /v3/plugin-delegations/{id}/runs/replay`).
-- **Object ZIP Downloads:** `admin_create_object_zip_download` (`POST /v3/object-zip-downloads`, bucket-scoped), `admin_download_object_zip` (`GET /v3/object-zip-downloads/{id}.zip?token=...`, checks for an `application/zip` response and saves the ZIP atomically, unavailable with `--read-only` or `--allowed-buckets`).
+- **Plugin Delegations** (require an unrestricted bucket scope): `admin_create_plugin_delegation`, `admin_get_plugin_delegation` (read-only), `admin_revoke_plugin_delegation`, `admin_submit_plugin_delegation_job`, `admin_query_plugin_delegation_runs` (read-only), `admin_plugin_delegation_runs_history` (read-only), `admin_plugin_delegation_runs_page` (read-only), `admin_cancel_plugin_delegation_run`, `admin_replay_plugin_delegation_run`.
+- **Object ZIP Downloads:** `admin_create_object_zip_download` (bucket-scoped), `admin_download_object_zip` (checks for an `application/zip` response and saves the ZIP atomically, unavailable with `--read-only` or `--allowed-buckets`).
 
 ---
 
@@ -3111,8 +3101,8 @@ Clear ALL remote storage tier configurations from the cluster (requires the serv
 
 **Parameters**
 
-- `confirmation_token` (required, string) — Server confirmation token required by POST /rustfs/admin/v3/tier/clear (sent as the 'rand' query parameter)
-- `force` (optional, boolean or null) — Set true to force-clear tiers even when referenced by lifecycle rules
+- `confirmation_token` (required, string) — Specify `CLEAR_ALL_TIERS` to confirm clearing the current tier revisions.
+- `force` (optional, boolean) — Must be omitted or false.
 
 #### `admin_quota_check`
 
@@ -3196,7 +3186,7 @@ Force-release held namespace locks on one or more resources (each 'bucket/object
 
 #### `admin_obd_info`
 
-Read the on-board diagnostics (OBD) host and storage telemetry via the legacy /v3/obdinfo alias (CPU, memory, OS, process, and per-drive metrics).
+Read host diagnostics from `GET /rustfs/admin/v5/healthReport?scope=NODE`.
 
 **Parameters**
 
@@ -3204,11 +3194,11 @@ This tool takes no arguments.
 
 #### `admin_speedtest`
 
-Run a server speedtest (optional mode: object, drive, net, or site. Omitting mode runs /v3/speedtest). Drive reports live per-drive throughput and net probes inter-node peers.
+Run a drive or network speed test.
 
 **Parameters**
 
-- `mode` (optional, string or null) — Optional speedtest mode: object (default), drive (live per-drive throughput), net (inter-node network probe), or site
+- `mode` (required, string) — Use `drive` or `net`.
 
 ### Admin Scanner & ILM Operations
 
@@ -3298,14 +3288,14 @@ Inspect an ILM transition transaction for operator reconciliation by its UUID tr
 
 #### `admin_ilm_transition_reconcile`
 
-Apply an operator reconciliation action ('delete_candidate' with remote_version_id, or 'finalize_missing' without remote_version_id) to an ILM transition transaction. Requires confirm=true.
+Validate the expected action against a reviewed ILM transaction before applying it. A mismatched preview stops the operation.
 
 **Parameters**
 
-- `action` (required, string) — Operator reconciliation action: 'delete_candidate' (requires remote_version_id) or 'finalize_missing' (must omit remote_version_id)
+- `action` (required, string) — Use `delete_candidate` or `finalize_missing`.
 - `confirm` (required, boolean) — Must be true to confirm applying the reconciliation action. Use admin_ilm_transition_reconcile_status to inspect without changes
 - `transaction_id` (required, string) — UUID of the ILM transition transaction, e.g. 7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c
-- `remote_version_id` (optional, string or null) — Exact non-empty remote version ID to delete. Required for 'delete_candidate' and forbidden for 'finalize_missing'
+- `etag` and `observation_receipt` (required strings) — Copy `etag` and `observationReceipt` from the transaction status.
 
 #### `admin_ilm_transition_state_reconcile_status`
 
@@ -3319,17 +3309,14 @@ Inspect legacy ILM transition state metadata for one exact object version (bucke
 
 #### `admin_ilm_transition_state_reconcile`
 
-Apply generation-conditional reconciliation to legacy ILM transition state metadata for one exact object version. Requires confirm=true and the source, original_sets, target, and reconciliation_digest returned by admin_ilm_transition_state_reconcile_status.
+Apply the reviewed migration plan for one exact object version after validating the preview.
 
 **Parameters**
 
 - `bucket_name` (required, string) — Name of the S3 bucket containing the object
 - `confirm` (required, boolean) — Must be true to confirm applying the reconciliation. Use admin_ilm_transition_state_reconcile_status to inspect first
 - `object_key` (required, string) — Exact object key to reconcile
-- `original_sets` (required, array of JSON value) — The 'original_sets' JSON array returned by admin_ilm_transition_state_reconcile_status
-- `reconciliation_digest` (required, string) — The 'reconciliation_digest' string returned by admin_ilm_transition_state_reconcile_status
-- `source` (required, object) — The 'source' JSON object returned by admin_ilm_transition_state_reconcile_status
-- `target` (required, object) — The 'target' JSON object returned by admin_ilm_transition_state_reconcile_status
+- `etag` and `plan_id` (required strings) — Copy `etag` and `planId` from `admin_ilm_transition_state_reconcile_status` for this exact selection.
 - `version_id` (required, string) — Exact local version ID: a non-nil UUID or the literal 'null' for an unversioned object
 
 #### `admin_ilm_list_recovery_records`
@@ -3371,11 +3358,11 @@ Run an operator recovery action on one ILM recovery control record by its 64-cha
 
 #### `admin_ilm_get_recovery_export`
 
-Fetch an ILM recovery export JSON document by its 64-character lowercase hex SHA-256 export_id.
+Download a private recovery artifact and verify its length and SHA-256 digest before returning the original JSON.
 
 **Parameters**
 
-- `export_id` (required, string) — 64-character lowercase hexadecimal SHA-256 export ID returned when creating a recovery export
+- `export_id` (required, string) — The `artifacts/recovery-record-UUID` resource name in the export receipt.
 
 ### Admin KMS Operations
 
@@ -3397,7 +3384,7 @@ This tool takes no arguments.
 
 #### `admin_kms_configure`
 
-Configure the KMS service backend (Local, VaultKV2, VaultTransit, or AWS), persist the configuration, and broadcast a reload to cluster peers. Secrets travel in this call and are never echoed back.
+Configure the KMS service backend (Local, VaultKV2, VaultTransit, or AWS) and persist the configuration. Secrets travel in this call and are never echoed back.
 
 **Parameters**
 
@@ -3437,7 +3424,7 @@ Configure the KMS service backend (Local, VaultKV2, VaultTransit, or AWS), persi
 
 #### `admin_kms_reconfigure`
 
-Reconfigure and restart the KMS service with updated settings (Local, VaultKV2, VaultTransit, or AWS), persist the configuration, and broadcast a reload to cluster peers. Leave vault_token empty to reuse existing stored Vault credentials.
+Reconfigure and restart the KMS service with updated settings (Local, VaultKV2, VaultTransit, or AWS) and persist the configuration. Leave vault_token empty to reuse existing stored Vault credentials.
 
 **Parameters**
 
@@ -3550,23 +3537,23 @@ Create a sealed server-side KMS backup bundle under the server's RUSTFS_KMS_BACK
 
 #### `admin_kms_restore_dry_run`
 
-Run a zero-write preflight dry-run of a KMS restore for a named bundle under the server's RUSTFS_KMS_BACKUP_DIR, reporting blockers, conflicts, and config comparison.
+Validate a sealed KMS restore upload. A successful validation returns the plan and confirmation values.
 
 **Parameters**
 
-- `bundle` (required, string) — Bundle name under the server's RUSTFS_KMS_BACKUP_DIR to preflight (single name component, no path separators)
+- `bundle` (required, string) — Sealed upload identifier `kms-restore-UUID`.
 - `observed_generation` (optional, integer or null) — Optional highest snapshot generation the target has already observed. A bundle older than this is reported as a generation regression
 
 #### `admin_kms_restore`
 
-Execute a KMS restore from a sealed server-side backup bundle. Requires the KMS service to be stopped first (admin_kms_stop) and both confirmations: confirm_backup_id matching the bundle manifest and explicit confirm_conflict_policy ("fail" or "restore-into-empty-target").
+Apply the approved restore plan with KMS stopped and an empty target key directory.
 
 **Parameters**
 
-- `bundle` (required, string) — Bundle name under the server's RUSTFS_KMS_BACKUP_DIR to restore (single name component, no path separators)
+- `bundle` (required, string) — The sealed upload validated in the dry run.
 - `confirm_backup_id` (required, string) — First confirmation: the exact backup_id reported by admin_kms_restore_dry_run for this bundle
-- `confirm_conflict_policy` (required, string) — Second confirmation: explicit conflict policy, either "fail" (refuses writes) or "restore-into-empty-target" (writes only into an empty target key directory)
-- `observed_generation` (optional, integer or null) — Optional highest snapshot generation the target has already observed
+- `confirm_conflict_policy` (required, string) — Use `restore-into-empty-target`.
+- `observed_generation` and `plan_id` (required) — Use the observed generation and plan ID from the same validation.
 
 #### `admin_kms_restore_abort`
 
@@ -3703,7 +3690,7 @@ Revoke temporary STS credentials for a user under a specific identity provider (
 
 #### `admin_idp_ldap_add_service_account`
 
-Create a service account (access key) under an LDAP user DN, optionally with its own inline session policy. Credentials are shown once when created.
+Admin V5 does not support creating a service account for an LDAP DN. This tool rejects the request before sending credentials.
 
 **Parameters**
 
@@ -3733,7 +3720,7 @@ List policy entity mappings (users, groups, and policies) via the LDAP policy-en
 
 #### `admin_idp_ldap_policy_action`
 
-Attach or detach canned policies on an LDAP user or group DN ('operation': 'attach' or 'detach'. Give either 'user' or 'group', not both).
+Admin V5 cannot apply local policy updates to LDAP DNs. This tool rejects LDAP changes before sending a write.
 
 **Parameters**
 
@@ -3890,14 +3877,15 @@ Add one or more sites to site replication (configures peer topology, service acc
 
 **Parameters**
 
-- `sites` (required, array of object) — Peer sites to configure for site replication (at least one remote site with credentials. The server injects the local site if omitted)
-- `sites[].endpoint` (required, string) — Site endpoint URL, e.g. 'https://site-b.example.com:9000' (sent as 'endpoints' on the wire)
-- `sites[].access_key` (optional, string or null) — Admin access key for this peer site (required for remote sites. Omit for the local site)
+- `sites` (required, array of object) — Peer sites to configure for site replication (provide credentials for each remote site)
+- `sites[].endpoint` (required, string) — Site endpoint URL, e.g. 'https://site-b.example.com:9000'
+- `sites[].admin_endpoint` (required, string) — Verified management listener for this peer
+- `sites[].access_key` (required, string) — Admin access key for this peer site
 - `sites[].ca_cert_pem` (optional, string or null) — Custom CA certificate PEM bundle used to verify this peer's TLS certificate
 - `sites[].name` (optional, string) — Human-readable site name, e.g. 'site-a' · default `""`
-- `sites[].secret_key` (optional, string or null) — Admin secret key for this peer site (required for remote sites. Omit for the local site)
-- `sites[].skip_tls_verify` (optional, boolean) — Skip TLS certificate verification when connecting to this peer · default `false`
-- `replicate_ilm_expiry` (optional, boolean) — Enable ILM expiry rule replication across the added sites (default false) · default `false`
+- `sites[].secret_key` (required, string) — Admin secret key for this peer site
+- `sites[].skip_tls_verify` (optional, boolean) — Only `false` is accepted.
+- `replicate_ilm_expiry` (optional, boolean) — Leave false. Change the global flag separately after adding peers.
 
 #### `admin_site_replication_edit`
 
@@ -3905,28 +3893,25 @@ Edit an existing site's replication settings by deployment_id or current endpoin
 
 **Parameters**
 
-- `ca_cert_pem` (optional, string or null) — Override custom CA certificate PEM bundle for this peer (omit to preserve current setting)
 - `default_bandwidth_limit` (optional, integer or null) — Default per-bucket replication bandwidth limit in bytes/sec (0 disables throttling)
 - `deployment_id` (optional, string or null) — Deployment ID of the existing peer. Required when changing its endpoint
 - `endpoint` (optional, string or null) — Current site endpoint if deployment_id is omitted. With deployment_id, this may be the new endpoint
 - `ilm_expiry_replication` (optional, boolean or null) — Cluster-wide ILM expiry replication toggle: true enables, false disables, omit leaves unchanged
 - `name` (optional, string or null) — Updated site name (omitting preserves the stored name)
-- `object_naming_mode` (optional, string or null) — Object naming mode for this peer
-- `skip_tls_verify` (optional, boolean or null) — Override TLS verification skip for this peer (omit to preserve current setting)
 - `sync` (optional, string or null) — Sync state override for this peer: 'enable' or 'disable'
 
 #### `admin_site_replication_remove`
 
-Remove one or more sites (or all sites) from site replication. Omit mode for legacy removal (/remove), or set mode='dry-run' then mode='execute' (with operation_id and preflight_token from dry-run) for durable two-phase removal (/remove-v2). Check admin_site_replication_remove_capabilities first for remove-v2 support. Disabled when --allowed-buckets is configured.
+Run a dry run first, then execute with its operation ID and preflight token.
 
 **Parameters**
 
 - `all` (optional, boolean) — Remove all sites from site replication (default false) · default `false`
-- `decommissioned_sites` (optional, array of string) — Sites to mark as decommissioned during durable remove-v2 (only valid when mode is set) · default `[]`
-- `mode` (optional, string or null) — Removal protocol mode: omit for legacy remove (/remove), or set 'dry-run' / 'execute' for durable two-phase removal (/remove-v2)
+- `decommissioned_sites` — Omit this unsupported override.
+- `mode` (required, string) — `dry-run` or `execute`.
 - `operation_id` (optional, string or null) — Operation ID from the dry-run answer (required for mode 'execute'. Only valid for remove-v2)
 - `preflight_token` (optional, string or null) — Preflight token from the dry-run answer (required for mode 'execute'. Not accepted by 'dry-run')
-- `sites` (optional, array of string) — Site names to remove from replication · default `[]`
+- `sites` (array of strings) — Exact remote deployment IDs unless `all` is true.
 
 #### `admin_site_replication_remove_capabilities`
 
@@ -3938,20 +3923,14 @@ Check whether this site (and optionally all local cluster nodes) supports durabl
 
 #### `admin_site_replication_state_edit`
 
-Apply per-peer ILM expiry settings with a newer RFC3339 `updated_at` timestamp. For existing deployments, the server updates `replicate_ilm_expiry`. Use `admin_site_replication_edit` for other peer settings. If an existing deployment omits `endpoint`, MCP reads its current endpoint from the site replication info endpoint. Supply an endpoint for each new deployment. This operation requires an unrestricted bucket scope.
+Change the ILM expiry flag for existing peers using a reviewed topology revision.
 
 **Parameters**
 
 - `peers` (required, map of object) — Map of deployment IDs to explicit ILM expiry settings. Existing peers update only that flag. Use admin_site_replication_edit for other settings
 - `peers.{key}.replicate_ilm_expiry` (required, boolean) — Required ILM expiry replication setting for this deployment
-- `peers.{key}.ca_cert_pem` (optional, string or null) — Custom CA certificate PEM bundle for a new deployment entry
-- `peers.{key}.deployment_id` (optional, string) — Deployment ID (defaults to the map key when omitted) · default `""`
-- `peers.{key}.endpoint` (optional, string) — Site endpoint URL. Required for a new deployment. Omit to use the current endpoint for an existing deployment
-- `peers.{key}.name` (optional, string) — Human-readable site name for a new deployment entry · default `""`
-- `peers.{key}.object_naming_mode` (optional, string or null) — Object naming mode for a new deployment entry
-- `peers.{key}.skip_tls_verify` (optional, boolean) — Skip TLS verification for a new deployment entry · default `false`
-- `peers.{key}.sync` (optional, string or null) — Sync state for a new deployment entry: enable or disable
-- `updated_at` (required, string) — RFC3339 timestamp newer than the site's current updatedAt (e.g. '2026-07-22T01:00:00Z'). Older or missing timestamps are ignored by the server
+- `etag` (required, string) — The reviewed topology etag from `admin_site_replication_info`.
+- `reason` (required, string) — Explain the requested flag changes.
 
 #### `admin_site_replication_rotate_service_account`
 

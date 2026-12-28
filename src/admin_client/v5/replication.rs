@@ -217,6 +217,37 @@ impl AdminClient {
                 )
                 .await
             }
+            "site-replication/state/edit" => {
+                let mut request = b.clone();
+                request["requestId"] = uuid::Uuid::new_v4().to_string().into();
+                let result = self.post("siteReplication:editState", request).await?;
+                ensure!(
+                    result["name"] == "siteReplication" && result["etag"].is_string(),
+                    "Site update outcome is unknown. Check the topology before retrying."
+                );
+                Ok(result)
+            }
+            "site-replication/edit" if b != &json!({}) => {
+                let name = text(b, "name")?;
+                let path = format!(
+                    "replicationSites/{}",
+                    segment(child(b, "replicationSites")?)?
+                );
+                let mask = ["displayName", "s3Endpoint", "options"]
+                    .into_iter()
+                    .filter(|k| b.get(*k).is_some())
+                    .collect::<Vec<_>>();
+                ensure!(
+                    !mask.is_empty() && t.query.is_empty(),
+                    "Change the global ILM setting separately from peer settings"
+                );
+                let result = self.patch(&path, &mask.join(","), b.clone()).await?;
+                ensure!(
+                    result["name"] == name && result["etag"].is_string(),
+                    "Peer update outcome is unknown. Inspect the site before retrying."
+                );
+                Ok(result)
+            }
             "site-replication/edit" if b == &json!({}) => {
                 let enabled = match t.query {
                     "enableILMExpiryReplication=true" => true,

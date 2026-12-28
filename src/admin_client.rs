@@ -39,7 +39,7 @@ use aws_smithy_runtime_api::client::identity::Identity;
 use aws_smithy_runtime_api::client::orchestrator::HttpRequest;
 use aws_smithy_types::body::SdkBody;
 use aws_smithy_types::byte_stream::ByteStream;
-use http::header::{ACCEPT, CONTENT_TYPE, HOST, HeaderValue, LOCATION};
+use http::header::{ACCEPT, CONTENT_TYPE, HOST, HeaderValue};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -85,8 +85,6 @@ const MAX_INITIAL_BODY_CAPACITY: usize = 64 * 1024;
 /// and trace): the per-call byte cap still applies, but it can never lift
 /// the read above this generous bound.
 const MAX_STREAM_LINES_BYTES: u64 = 8 * 1024 * 1024;
-/// How much of a failed answer's body the error quotes.
-const ERROR_EXCERPT_CHARS: usize = 400;
 
 /// An opened admin archive HTTP response whose status and headers have already
 /// been validated, ready to stream into a staged local file.
@@ -324,8 +322,11 @@ impl AdminClient {
             !path_and_query.contains('#'),
             "The admin request path cannot contain a URL fragment"
         );
+        // This signer also serves the independent Iceberg catalog and S3 bucket APIs.
         anyhow::ensure!(
-            !path_and_query.starts_with("/rustfs/admin/")
+            !["/rustfs/admin/", "/minio/admin/", "/admin/"]
+                .iter()
+                .any(|prefix| path_and_query.starts_with(prefix))
                 || path_and_query.starts_with("/rustfs/admin/v5/")
                 || path_and_query.starts_with("/rustfs/admin/media/v5/"),
             "Only Admin V5 requests can be signed. No request was sent."
@@ -408,6 +409,13 @@ impl AdminClient {
         payload: Vec<u8>,
     ) -> Result<(http::response::Parts, Vec<u8>)> {
         let deadline = Instant::now() + REQUEST_TIMEOUT;
+        let failure = |error: anyhow::Error| {
+            if method != "GET" && path_and_query.starts_with("/rustfs/admin/") {
+                error.context("The write outcome is unknown. Check the resource before retrying.")
+            } else {
+                error
+            }
+        };
         let (parts, body) = self
             .send_signed_response(
                 method,
@@ -417,40 +425,37 @@ impl AdminClient {
                 payload,
                 deadline,
             )
-            .await?;
-        let body = Self::read_body(body, deadline).await?;
+            .await
+            .map_err(failure)?;
+        let body = Self::read_body(body, deadline).await.map_err(failure)?;
         if !parts.status.is_success() {
+            if path_and_query.starts_with("/iceberg/v1/") && !parts.status.is_redirection() {
+                let excerpt = String::from_utf8_lossy(&body)
+                    .chars()
+                    .take(400)
+                    .collect::<String>();
+                anyhow::bail!("The admin API answered {}: {excerpt}", parts.status);
+            }
+            if method != "GET" && parts.status.is_server_error() {
+                anyhow::bail!(
+                    "The admin API answered {}. The write outcome is unknown. Check the resource before retrying.",
+                    parts.status
+                );
+            }
             return Err(Self::status_error(&parts, &body));
         }
         Ok((parts, body))
     }
 
-    fn status_error(parts: &http::response::Parts, body: &[u8]) -> anyhow::Error {
+    fn status_error(parts: &http::response::Parts, _body: &[u8]) -> anyhow::Error {
         let status = parts.status;
-        let excerpt_limit = body.len().min(ERROR_EXCERPT_CHARS * 4);
-        let excerpt: String = String::from_utf8_lossy(&body[..excerpt_limit])
-            .chars()
-            .take(ERROR_EXCERPT_CHARS)
-            .collect();
-        let mut message = format!("The admin API answered {status}");
-        // A proxy or an ingress in front of RustFS may answer a redirect.
-        if status.is_redirection()
-            && let Some(location) = parts
-                .headers
-                .get(LOCATION)
-                .and_then(|value| value.to_str().ok())
-        {
-            message.push_str(&format!(
-                " and redirects to {location} (check --admin-endpoint-url and ingress routing)"
-            ));
-        }
-        message.push_str(": ");
-        message.push_str(&if excerpt.is_empty() {
-            "(no body)".to_string()
+        if status.is_redirection() {
+            anyhow::anyhow!(
+                "The admin API answered {status}. Redirect refused. Check --admin-endpoint-url and ingress routing."
+            )
         } else {
-            excerpt
-        });
-        anyhow::Error::msg(message)
+            anyhow::anyhow!("The admin API answered {status}")
+        }
     }
 
     /// Issue one signed admin request and parse the JSON answer.
@@ -1443,7 +1448,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_failed_answer_reports_status_and_bounded_excerpt() {
+    async fn test_failed_answer_reports_status_without_echoing_the_body() {
         let long_message = "Access Denied. ".repeat(60);
         let endpoint = FakeS3::start(move |_| {
             Answer::with_headers(
@@ -1460,17 +1465,12 @@ mod tests {
             .expect_err("a failed answer is an error")
             .to_string();
 
-        assert!(
-            error.starts_with("The admin API answered 403 Forbidden: "),
-            "{error}"
-        );
-        assert!(error.contains("Access Denied."), "{error}");
-        assert!(error.contains(r#""code":403"#), "{error}");
-        assert!(error.chars().count() < ERROR_EXCERPT_CHARS + 64, "{error}");
+        assert_eq!(error, "The admin API answered 403 Forbidden");
+        assert!(!error.contains("Access Denied."));
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_redirect_names_where_the_endpoint_points() {
+    async fn test_redirect_does_not_echo_untrusted_locations() {
         let endpoint = FakeS3::start(|_| {
             Answer::with_headers(
                 307,
@@ -1491,11 +1491,11 @@ mod tests {
 
         assert!(error.contains("307"), "{error}");
         assert!(
-            error.contains("redirects to https://rustfs.internal:9000"),
+            !error.contains("rustfs.internal") && error.contains("Redirect refused"),
             "{error}"
         );
         assert!(error.contains("--admin-endpoint-url"), "{error}");
-        assert!(error.ends_with(": (no body)"), "{error}");
+        assert_eq!(endpoint.requests().len(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]

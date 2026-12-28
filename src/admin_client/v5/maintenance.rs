@@ -86,7 +86,7 @@ impl AdminClient {
     pub(super) async fn tier_change(&self, t: &Tool<'_>) -> Result<Value> {
         let b = &t.body;
         ensure!(
-            t.param("force").as_deref() != Some("true"),
+            t.route == "tier" || t.param("force").as_deref() != Some("true"),
             "V5 cannot bypass tier checks"
         );
         if t.route == "tier" {
@@ -106,11 +106,12 @@ impl AdminClient {
             } else {
                 json!({"accessKey":text(backend,"accessKey")?,"secretKey":text(backend,"secretKey")?})
             };
+            let mut request = json!({"source":source,"credentials":credentials});
+            if let Some(force) = t.param("force") {
+                request["force"] = force.parse::<bool>()?.into();
+            }
             return self
-                .post(
-                    &query("tiers", "tierId", text(backend, "name")?),
-                    json!({"source":source,"credentials":credentials}),
-                )
+                .post(&query("tiers", "tierId", text(backend, "name")?), request)
                 .await;
         }
         let id = t.route.strip_prefix("tier/").context("Missing tier")?;
@@ -155,6 +156,50 @@ impl AdminClient {
             json!({"name":name,"etag":etag,"credentials":credentials}),
         )
         .await
+    }
+
+    pub(super) async fn reconcile(&self, t: &Tool<'_>, target: &str) -> Result<Value> {
+        let b = &t.body;
+        let etag = text(b, "etag")?;
+        let mut request =
+            json!({"etag":etag,"validateOnly":true,"requestId":uuid::Uuid::new_v4().to_string()});
+        let (preview, success) = if target == "transitionState" {
+            let current = self.read(&format!("transitionState?{}", t.query)).await?;
+            ensure!(
+                current["etag"] == etag && current["state"] == "READY_TO_MIGRATE",
+                "Object selection changed. Inspect it again before reconciliation."
+            );
+            request["planId"] = text(b, "planId")?.into();
+            ("WOULD_MIGRATE", "MIGRATED")
+        } else {
+            request["observationReceipt"] = text(b, "observationReceipt")?.into();
+            match text(b, "action")? {
+                "delete_candidate" => ("WOULD_DELETE_CANDIDATE", "CANDIDATE_DELETED"),
+                "finalize_missing" => ("WOULD_FINALIZE_JOURNAL", "JOURNAL_FINALIZED"),
+                _ => return Err(t.unsupported()),
+            }
+        };
+        let path = format!("{target}:reconcile");
+        let check = self.post(&path, request.clone()).await?;
+        ensure!(
+            check["done"] == true
+                && check["metadata"]["state"] == "SUCCEEDED"
+                && check["metadata"]["validateOnly"] == true
+                && check["response"]["state"] == preview
+                && check["response"]["planId"] == request["planId"],
+            "Reconciliation preview does not match the requested action. No changes applied."
+        );
+        request["validateOnly"] = false.into();
+        request["requestId"] = uuid::Uuid::new_v4().to_string().into();
+        let result = self.post(&path, request).await?;
+        ensure!(
+            result["done"] == true
+                && result["metadata"]["state"] == "SUCCEEDED"
+                && result["metadata"]["validateOnly"] == false
+                && result["response"]["state"] == success,
+            "Reconciliation outcome is unknown. Review the transaction before retrying."
+        );
+        Ok(result)
     }
 
     pub(super) async fn recovery(&self, t: &Tool<'_>, id: &str) -> Result<Value> {

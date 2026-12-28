@@ -135,24 +135,24 @@ pub struct AdminIlmTransitionReconcileStatusRequest {
 
 /// Request payload for applying an operator reconciliation action to an ILM transition transaction.
 #[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AdminIlmTransitionReconcileRequest {
     #[schemars(
         description = "UUID of the ILM transition transaction, e.g. 7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c"
     )]
     pub transaction_id: String,
     #[schemars(
-        description = "Operator reconciliation action: 'delete_candidate' (requires remote_version_id) or 'finalize_missing' (must omit remote_version_id)"
+        description = "Expected action from the reviewed transaction: 'delete_candidate' or 'finalize_missing'"
     )]
     pub action: String,
     #[schemars(
         description = "Must be true to confirm applying the reconciliation action; use admin_ilm_transition_reconcile_status to inspect without changes"
     )]
     pub confirm: bool,
-    #[serde(default)]
-    #[schemars(
-        description = "Exact non-empty remote version ID to delete; required for 'delete_candidate' and forbidden for 'finalize_missing'"
-    )]
-    pub remote_version_id: Option<String>,
+    #[schemars(description = "Exact etag from admin_ilm_transition_reconcile_status")]
+    pub etag: String,
+    #[schemars(description = "Short-lived observationReceipt returned for this transaction")]
+    pub observation_receipt: String,
 }
 
 /// Request payload for inspecting legacy ILM transition state for one object version.
@@ -170,6 +170,7 @@ pub struct AdminIlmTransitionStateReconcileStatusRequest {
 
 /// Request payload for applying legacy ILM transition state reconciliation for one object version.
 #[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AdminIlmTransitionStateReconcileRequest {
     #[schemars(description = "Name of the S3 bucket containing the object")]
     pub bucket_name: String,
@@ -183,22 +184,10 @@ pub struct AdminIlmTransitionStateReconcileRequest {
         description = "Must be true to confirm applying the reconciliation; use admin_ilm_transition_state_reconcile_status to inspect first"
     )]
     pub confirm: bool,
-    #[schemars(
-        description = "The 'source' JSON object returned by admin_ilm_transition_state_reconcile_status"
-    )]
-    pub source: std::collections::BTreeMap<String, serde_json::Value>,
-    #[schemars(
-        description = "The 'original_sets' JSON array returned by admin_ilm_transition_state_reconcile_status"
-    )]
-    pub original_sets: Vec<serde_json::Value>,
-    #[schemars(
-        description = "The 'target' JSON object returned by admin_ilm_transition_state_reconcile_status"
-    )]
-    pub target: std::collections::BTreeMap<String, serde_json::Value>,
-    #[schemars(
-        description = "The 'reconciliation_digest' string returned by admin_ilm_transition_state_reconcile_status"
-    )]
-    pub reconciliation_digest: String,
+    #[schemars(description = "Exact etag from admin_ilm_transition_state_reconcile_status")]
+    pub etag: String,
+    #[schemars(description = "Short-lived planId returned for this object version")]
+    pub plan_id: String,
 }
 
 /// Request payload for listing ILM recovery control records.
@@ -292,7 +281,7 @@ pub struct AdminIlmActionRecoveryRecordRequest {
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct AdminIlmRecoveryExportRequest {
     #[schemars(
-        description = "64-character lowercase hexadecimal SHA-256 export ID returned when creating a recovery export"
+        description = "Artifact resource name artifacts/recovery-record-UUID from the export operation response"
     )]
     pub export_id: String,
 }

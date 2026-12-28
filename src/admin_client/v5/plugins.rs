@@ -71,6 +71,7 @@ impl AdminClient {
                 }
                 Ok(v)
             }
+            ["extensions", "catalog"] => self.read("extensions?view=DETAIL").await,
             [collection, "catalog"] => {
                 let mut rows = self.pages(collection, collection).await?;
                 for row in &mut rows {

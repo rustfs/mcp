@@ -25,14 +25,14 @@ pub struct AdminAccessKeyRequest {
 /// Request payload for creating or updating an IAM user.
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct AdminAddUserRequest {
-    #[schemars(description = "Access key (name) of the IAM user to create or update")]
+    #[schemars(description = "Access key (name) of the IAM user to create")]
     pub user_name: String,
     #[schemars(
         description = "Secret key for the user (at least 8 characters); shown in this call only"
     )]
     pub secret_key: String,
     #[serde(default)]
-    #[schemars(description = "User status: enabled (default) or disabled")]
+    #[schemars(description = "New users must have status enabled (default)")]
     pub status: Option<String>,
 }
 

@@ -209,11 +209,7 @@ impl AdminClient {
                         }
                         return Ok(alias(
                             self.post(&format!("{path}:generateDataKey"), body).await?,
-                            &[
-                                ("keyId", "key_id"),
-                                ("plaintextKey", "plaintext"),
-                                ("ciphertextBlob", "ciphertext_blob"),
-                            ],
+                            &[("keyId", "key_id"), ("ciphertextBlob", "ciphertext_blob")],
                         ));
                     }
                     "kms/keys/update-description" => {

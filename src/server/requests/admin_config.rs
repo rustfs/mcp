@@ -201,7 +201,7 @@ pub struct AdminForceUnlockRequest {
 pub struct AdminSpeedtestRequest {
     #[serde(default)]
     #[schemars(
-        description = "Optional speedtest mode: object (default), drive (live per-drive throughput), net (inter-node network probe), or site"
+        description = "Specify drive for live per-drive throughput or net for the inter-node network probe"
     )]
     pub mode: Option<String>,
 }

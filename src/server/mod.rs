@@ -8911,7 +8911,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: create an IAM user (or update one) with a secret key and enabled/disabled status. The secret travels in the tool call - share it carefully. Needs --enable-admin and admin-grade credentials. Unavailable with --allowed-buckets",
+        description = "Admin: create an enabled IAM user with a secret key. The secret travels in the tool call - share it carefully. Needs --enable-admin and admin-grade credentials. Unavailable with --allowed-buckets",
         annotations(destructive_hint = true, idempotent_hint = true)
     )]
     pub async fn admin_add_user(&self, Parameters(req): Parameters<AdminAddUserRequest>) -> String {
@@ -8937,7 +8937,7 @@ impl RustfsMcpServer {
             }
         };
         let note = format!(
-            "The user '{}' is created (or updated) with status {}. Attach a policy with \
+            "The user '{}' is created with status {}. Attach a policy with \
              admin_set_user_policy - without one the user can do nothing. The secret key \
              was provided in this call: store it now, it is not shown again.",
             req.user_name,
@@ -10606,7 +10606,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: submit a batch job definition. RustFS currently ships no batch-job execution backend: a well-formed definition is answered with a deliberate not-implemented error, an unknown job type with invalid-request. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: submit a V5 batch replication job as JSON. Needs --enable-admin and admin-grade credentials",
         annotations(destructive_hint = true, idempotent_hint = false)
     )]
     pub async fn admin_start_batch_job(
@@ -10617,28 +10617,15 @@ impl RustfsMcpServer {
             Ok(admin) => admin,
             Err(e) => return Self::admin_error("The admin API is not available", e),
         };
-        // The endpoint reads the raw body and looks for the top-level job
-        // type, so the definition travels as its original text: wrapping it
-        // in a JSON string would turn a multi-line YAML definition into one
-        // escaped line the line-based parser cannot read.
         let value = match admin.post_text("tool:start-job", &req.job_definition).await {
             Ok(v) => v,
-            Err(e) => {
-                let mut text = Self::admin_error("Failed to start the batch job", e);
-                text.push_str(
-                    "\nℹ️ **Note:** RustFS has no batch-job execution backend yet: the server \
-                     deliberately refuses every definition (a recognized job type with \
-                     not-implemented, anything else with invalid-request). Point log shipping \
-                     or replication at the S3 API until a batch engine lands.\n",
-                );
-                return text;
-            }
+            Err(e) => return Self::admin_error("Failed to start the batch job", e),
         };
         Self::admin_json_answer("Batch job started!", Vec::new(), &value)
     }
 
     #[tool(
-        description = "Admin: list the batch jobs on the server. RustFS currently ships no batch-job execution backend, so the list is always empty. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: list the batch jobs on the server. Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
     )]
     pub async fn admin_list_batch_jobs(
@@ -10659,16 +10646,11 @@ impl RustfsMcpServer {
             .map(|a| a.len().to_string())
             .unwrap_or_else(|| "?".into());
         let fields = vec![("Jobs", count)];
-        let mut text = Self::admin_json_answer("Batch jobs listed!", fields, &value);
-        text.push_str(
-            "\nℹ️ **Note:** RustFS has no batch-job execution backend yet, so no job can be \
-             running: the list is empty by design.\n",
-        );
-        text
+        Self::admin_json_answer("Batch jobs listed!", fields, &value)
     }
 
     #[tool(
-        description = "Admin: read the status of one batch job by id. RustFS currently ships no batch-job execution backend, so a well-formed id is answered with a no-such-job error. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: read the status of one batch job by id. Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
     )]
     pub async fn admin_get_batch_job_status(
@@ -10689,7 +10671,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: read the definition of one batch job by id. RustFS currently ships no batch-job execution backend, so a well-formed id is answered with a no-such-job error. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: read the definition of one batch job by id. Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
     )]
     pub async fn admin_get_batch_job_definition(
@@ -10713,7 +10695,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: cancel one batch job by id. RustFS currently ships no batch-job execution backend, so a well-formed id is answered with a no-such-job error. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: cancel one batch job by id. Needs --enable-admin and admin-grade credentials",
         annotations(destructive_hint = true, idempotent_hint = true)
     )]
     pub async fn admin_cancel_batch_job(
@@ -10976,7 +10958,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: read the plugin catalog (the built-in target plugins with their packaging, runtime contracts, supported notify/audit domains, and secret field names). Needs --enable-admin and admin-grade credentials",
+        description = "Admin: read plugin names, versions, and capabilities. Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
     )]
     pub async fn admin_get_plugins_catalog(&self) -> String {
@@ -10987,25 +10969,9 @@ impl RustfsMcpServer {
         let mut lines = String::new();
         if let Some(plugins) = value.get("plugins").and_then(|v| v.as_array()) {
             for plugin in plugins {
-                let plugin_id = plugin
-                    .get("plugin_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("?");
-                let target_type = plugin
-                    .get("target_type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("?");
-                let provider = plugin
-                    .get("provider")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("?");
-                let version = plugin
-                    .get("version")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("?");
-                lines.push_str(&format!(
-                    "• {plugin_id} ({target_type}, {provider} v{version})\n"
-                ));
+                let id = Self::admin_number(plugin, "id", "?");
+                let version = Self::admin_number(plugin, "version", "not reported");
+                lines.push_str(&format!("• {id} (v{version})\n"));
             }
         }
         let fields = vec![(
@@ -11241,7 +11207,7 @@ impl RustfsMcpServer {
             Err(e) => return Self::admin_error("Failed to read the gateway key inventory", e),
         };
         let mut lines = String::new();
-        if let Some(findings) = value.get("findings").and_then(|v| v.as_array()) {
+        if let Some(findings) = value.get("keys").and_then(|v| v.as_array()) {
             for finding in findings {
                 let bucket = finding
                     .get("bucket")
@@ -11252,17 +11218,12 @@ impl RustfsMcpServer {
                 lines.push_str(&format!("• {bucket}/{key} ({rule})\n"));
             }
         }
-        let number = |name: &str| -> String {
-            value
-                .get(name)
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "?".into())
-        };
+        let number = |name| Self::admin_number(&value, name, "?");
         let fields = vec![
-            ("Buckets Scanned", number("buckets_scanned")),
-            ("Keys Scanned", number("keys_scanned")),
-            ("Refused Keys", number("refused_keys")),
-            ("Findings Truncated", number("findings_truncated")),
+            ("Buckets Scanned", number("bucketsScanned")),
+            ("Keys Scanned", number("keysScanned")),
+            ("Refused Keys", number("refusedKeys")),
+            ("Findings Truncated", number("keysTruncated")),
         ];
         let mut text = Self::admin_json_answer("Gateway key inventory retrieved!", fields, &value);
         if !lines.is_empty() {
@@ -11621,19 +11582,16 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminSpeedtestRequest>,
     ) -> String {
-        let path = match req.mode.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
-            None => "tool:speedtest".to_string(),
-            Some(mode) => {
-                let normalized = mode.to_ascii_lowercase();
-                if !matches!(normalized.as_str(), "object" | "drive" | "net" | "site") {
-                    return format!(
-                        "❌ **Invalid speedtest mode '{mode}'**\n\n\
-                         Supported modes are: object, drive, net, or site (or omit mode for the default endpoint)."
-                    );
-                }
-                format!("tool:speedtest/{normalized}")
-            }
-        };
+        let mode = req
+            .mode
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if !matches!(mode.as_str(), "drive" | "net") {
+            return "❌ **Invalid speedtest mode**. Specify drive or net.".into();
+        }
+        let path = format!("tool:speedtest/{mode}");
         let admin = match self.admin() {
             Ok(admin) => admin,
             Err(e) => return Self::admin_error("The admin API is not available", e),
@@ -11963,16 +11921,16 @@ impl RustfsMcpServer {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to flush the object data cache", e),
         };
-        let text_at = |name: &str| -> String {
-            value
-                .get(name)
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "?".into())
-        };
         let fields = vec![
-            ("Scope", text_at("scope")),
-            ("Outcome", text_at("outcome")),
-            ("Removed Keys", text_at("removed_keys")),
+            ("Scope", Self::admin_number(&value, "scope", "?")),
+            (
+                "Outcome",
+                Self::admin_number(&value["metadata"], "state", "?"),
+            ),
+            (
+                "Remaining entries",
+                Self::admin_number(&value["response"], "entries", "not reported"),
+            ),
         ];
         Self::admin_json_answer("Object data cache flushed!", fields, &value)
     }
@@ -12540,15 +12498,9 @@ impl RustfsMcpServer {
         let fields = vec![
             (
                 "Observed nodes",
-                value["responsibilities"]
+                value["nodes"]
                     .as_array()
-                    .map(|rows| {
-                        rows.iter()
-                            .filter_map(|r| r["node"].as_str())
-                            .collect::<std::collections::HashSet<_>>()
-                            .len()
-                            .to_string()
-                    })
+                    .map(|nodes| nodes.len().to_string())
                     .unwrap_or_else(|| "?".into()),
             ),
             (
@@ -12997,37 +12949,12 @@ impl RustfsMcpServer {
         };
         let fields = vec![
             ("Pool requested", pool.to_string()),
+            ("Id", Self::admin_number(&value["pool"], "name", "?")),
             (
-                "Id",
-                value
-                    .pointer("/pool/id")
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "?".into()),
+                "Index",
+                Self::admin_number(&value["pool"], "poolIndex", "?"),
             ),
-            (
-                "Cmdline",
-                value
-                    .pointer("/pool/cmdline")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("?")
-                    .to_string(),
-            ),
-            (
-                "Status",
-                value
-                    .pointer("/pool/status")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("?")
-                    .to_string(),
-            ),
-            (
-                "Used (%)",
-                value
-                    .pointer("/pool/used")
-                    .and_then(|v| v.as_f64())
-                    .map(|fraction| format!("{:.1}", fraction * 100.0))
-                    .unwrap_or_else(|| "?".into()),
-            ),
+            ("Status", Self::admin_number(&value["pool"], "state", "?")),
         ];
         Self::admin_json_answer("Pool status read!", fields, &value)
     }
@@ -14087,8 +14014,8 @@ impl RustfsMcpServer {
             (
                 "Job",
                 value
-                    .pointer("/job/job_id")
-                    .or_else(|| value.pointer("/job/id"))
+                    .pointer("/job/runId")
+                    .or_else(|| value.pointer("/metadata/runId"))
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "?".into()),
             ),
@@ -14202,8 +14129,8 @@ impl RustfsMcpServer {
             (
                 "Job",
                 value
-                    .pointer("/job/job_id")
-                    .or_else(|| value.pointer("/job/id"))
+                    .pointer("/job/runId")
+                    .or_else(|| value.pointer("/metadata/runId"))
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| "?".into()),
@@ -15248,7 +15175,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: apply an operator reconciliation action ('delete_candidate' with remote_version_id, or 'finalize_missing' without remote_version_id) to an ILM transition transaction. Requires confirm=true. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: apply an operator reconciliation action ('delete_candidate' or 'finalize_missing') using the original observation receipt and etag to an ILM transition transaction. Requires confirm=true. Needs --enable-admin and admin-grade credentials",
         annotations(destructive_hint = true, idempotent_hint = false)
     )]
     pub async fn admin_ilm_transition_reconcile(
@@ -15269,40 +15196,15 @@ impl RustfsMcpServer {
                 .to_string();
         }
         let action = req.action.trim();
-        let body = match action {
-            "delete_candidate" => {
-                let Some(remote_version_id) =
-                    req.remote_version_id.as_deref().filter(|v| !v.is_empty())
-                else {
-                    return "❌ **Missing remote_version_id**\n\n\
-                         Action 'delete_candidate' requires a non-empty `remote_version_id`."
-                        .to_string();
-                };
-                serde_json::json!({
-                    "action": "delete_candidate",
-                    "confirm": true,
-                    "remote_version_id": remote_version_id,
-                })
-            }
-            "finalize_missing" => {
-                if req.remote_version_id.is_some() {
-                    return "❌ **Unexpected remote_version_id**\n\n\
-                         Action 'finalize_missing' must not include `remote_version_id`."
-                        .to_string();
-                }
-                serde_json::json!({
-                    "action": "finalize_missing",
-                    "confirm": true,
-                })
-            }
-            other => {
-                return format!(
-                    "❌ **Invalid reconcile action '{}'**\n\n\
-                     Supported actions are 'delete_candidate' and 'finalize_missing'.",
-                    other
-                );
-            }
-        };
+        if !matches!(action, "delete_candidate" | "finalize_missing") {
+            return "❌ **Invalid reconcile action**. Use delete_candidate or finalize_missing."
+                .into();
+        }
+        if req.etag.is_empty() || req.observation_receipt.is_empty() {
+            return "❌ **Missing etag or observation receipt**. Inspect the transaction again."
+                .into();
+        }
+        let body = serde_json::json!({"action":action,"etag":req.etag,"observationReceipt":req.observation_receipt});
         let path = format!("tool:ilm/transition/reconcile/{}", req.transaction_id);
         let value = match self.admin_post(&path, &body).await {
             Ok(v) => v,
@@ -15322,7 +15224,8 @@ impl RustfsMcpServer {
             (
                 "Outcome",
                 value
-                    .get("outcome")
+                    .pointer("/response/state")
+                    .or_else(|| value.get("state"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("?")
                     .to_string(),
@@ -15383,7 +15286,8 @@ impl RustfsMcpServer {
             (
                 "Outcome",
                 value
-                    .get("outcome")
+                    .pointer("/response/state")
+                    .or_else(|| value.get("state"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("?")
                     .to_string(),
@@ -15393,7 +15297,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: apply generation-conditional reconciliation to legacy ILM transition state metadata for one exact object version. Requires confirm=true and the source, original_sets, target, and reconciliation_digest returned by admin_ilm_transition_state_reconcile_status. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: apply generation-conditional reconciliation to legacy ILM transition state metadata for one exact object version. Requires confirm=true and the etag and planId returned by admin_ilm_transition_state_reconcile_status. Needs --enable-admin and admin-grade credentials",
         annotations(destructive_hint = true, idempotent_hint = false)
     )]
     pub async fn admin_ilm_transition_state_reconcile(
@@ -15425,10 +15329,8 @@ impl RustfsMcpServer {
                  `admin_ilm_transition_state_reconcile_status` to inspect without making changes."
                 .to_string();
         }
-        if req.reconciliation_digest.trim().is_empty() {
-            return "❌ **Missing reconciliation_digest**\n\n\
-                 Provide the `reconciliation_digest` returned by `admin_ilm_transition_state_reconcile_status`."
-                .to_string();
+        if req.etag.is_empty() || req.plan_id.is_empty() {
+            return "❌ **Missing etag or plan ID**. Inspect the exact version again.".into();
         }
         let version_id = req.version_id.to_ascii_lowercase();
         let path = format!(
@@ -15436,18 +15338,7 @@ impl RustfsMcpServer {
             urlencoding::encode(&req.object_key),
             version_id
         );
-        let body = serde_json::json!({
-            "confirm": true,
-            "selector": {
-                "bucket": req.bucket_name,
-                "object": req.object_key,
-                "version_id": version_id,
-            },
-            "source": req.source,
-            "original_sets": req.original_sets,
-            "target": req.target,
-            "reconciliation_digest": req.reconciliation_digest,
-        });
+        let body = serde_json::json!({"etag":req.etag,"planId":req.plan_id});
         let value = match self.admin_post(&path, &body).await {
             Ok(v) => v,
             Err(e) => {
@@ -15467,7 +15358,8 @@ impl RustfsMcpServer {
             (
                 "Outcome",
                 value
-                    .get("outcome")
+                    .pointer("/response/state")
+                    .or_else(|| value.get("state"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("?")
                     .to_string(),
@@ -15799,25 +15691,22 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: fetch an ILM recovery export JSON document by its 64-character lowercase hex SHA-256 export_id. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: fetch an ILM recovery export JSON document by the artifacts/recovery-record-UUID name in the export receipt. Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
     )]
     pub async fn admin_ilm_get_recovery_export(
         &self,
         Parameters(req): Parameters<AdminIlmRecoveryExportRequest>,
     ) -> String {
-        if !crate::admin_client::is_lowercase_sha256(&req.export_id) {
-            return format!(
-                "❌ **Invalid export id '{}'**\n\n\
-                 The export id must be a 64-character lowercase hexadecimal SHA-256 digest.",
-                req.export_id
-            );
+        if !req
+            .export_id
+            .strip_prefix("artifacts/recovery-record-")
+            .is_some_and(crate::admin_client::is_uuid_string)
+        {
+            return "❌ **Invalid export id**. Supply the artifacts/recovery-record-UUID name from the export receipt.".into();
         }
-        let path = format!("tool:ilm/recovery/exports/{}", req.export_id);
         let export = async {
-            // RustFS serves the persisted export as a JSON attachment capped at 128 KiB.
-            // Keep the original JSON so the export can be saved and checked as received.
-            let export = self.admin()?.get_text(&path).await?;
+            let export = self.admin()?.recovery_export(&req.export_id).await?;
             anyhow::ensure!(
                 export.len() <= 128 * 1024,
                 "The ILM recovery export exceeds 128 KiB"
@@ -16688,7 +16577,7 @@ impl RustfsMcpServer {
             Some(prefix) if !prefix.is_empty() => prefix.to_string(),
             _ => "the whole bucket".to_string(),
         };
-        let entries = value.get("Entries").and_then(|v| v.as_array());
+        let entries = value.get("entries").and_then(|v| v.as_array());
         let fields = vec![
             ("Bucket", req.bucket_name.clone()),
             ("Scanned Prefix", prefix_label),
@@ -16700,14 +16589,11 @@ impl RustfsMcpServer {
             ),
             (
                 "Versions Scanned",
-                value
-                    .get("ScannedVersions")
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "?".into()),
+                Self::admin_number(&value, "scannedVersions", "?"),
             ),
             (
                 "Complete Scan",
-                match value.get("IsTruncated").and_then(|v| v.as_bool()) {
+                match value.get("truncated").and_then(|v| v.as_bool()) {
                     Some(false) => "yes".to_string(),
                     Some(true) => "no (scan hit the server's version cap)".to_string(),
                     None => "?".to_string(),
@@ -16723,8 +16609,11 @@ impl RustfsMcpServer {
                     .get("versionId")
                     .and_then(|v| v.as_str())
                     .unwrap_or("-");
-                let status = entry.get("rStatus").and_then(|v| v.as_str()).unwrap_or("?");
-                let size = Self::admin_number(entry, "Size", "?");
+                let status = entry
+                    .get("replicationStatus")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                let size = Self::admin_number(entry, "sizeBytes", "?");
                 let line = format!("• {object} (version {version}): {status}, {size} bytes\n");
                 if line.len() > MAX_ADMIN_RAW_JSON_BYTES - lines.len() {
                     omitted = entries.len() - index;
@@ -16743,7 +16632,7 @@ impl RustfsMcpServer {
                 "\nPreview entries omitted: {omitted}. Use a narrower prefix to see more."
             );
         }
-        if value.get("IsTruncated").and_then(|v| v.as_bool()) == Some(true) {
+        if value.get("truncated").and_then(|v| v.as_bool()) == Some(true) {
             text.push_str(
                 "\nℹ️ **Note:** The scan stopped at the server's version cap, so the diff is \
                  partial - re-run it with a narrower prefix.",
@@ -17167,45 +17056,23 @@ impl RustfsMcpServer {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the site replication status", e),
         };
+        let count = |key: &str| {
+            value[key]
+                .as_array()
+                .map(|rows| rows.len().to_string())
+                .unwrap_or_else(|| "not reported".into())
+        };
         let fields = vec![
-            (
-                "Enabled",
-                value
-                    .get("enabled")
-                    .and_then(|v| v.as_bool())
-                    .map(|enabled| enabled.to_string())
-                    .unwrap_or_else(|| "?".into()),
-            ),
-            (
-                "Sites",
-                value
-                    .get("Sites")
-                    .and_then(|v| v.as_object())
-                    .map(|sites| sites.len().to_string())
-                    .unwrap_or_else(|| "?".into()),
-            ),
-            (
-                "Peer Errors",
-                value
-                    .get("PeerErrors")
-                    .and_then(|v| v.as_object())
-                    .map(|errors| errors.len().to_string())
-                    .unwrap_or_else(|| "0".into()),
-            ),
-            (
-                "Pending Operation",
-                if value.get("PendingOperation").is_some_and(|v| !v.is_null()) {
-                    "yes".to_string()
-                } else {
-                    "none".to_string()
-                },
-            ),
+            ("State", Self::admin_number(&value, "state", "?")),
+            ("Peers", count("peers")),
+            ("Unreachable", count("unreachable")),
+            ("Drift", count("drift")),
         ];
         Self::admin_json_answer("Site replication status retrieved!", fields, &value)
     }
 
     #[tool(
-        description = "Admin: show the metadata the site replication state carries for this site (replicated buckets, IAM policies, users, groups, ILM expiry rules). Needs --enable-admin and admin-grade credentials",
+        description = "Admin: show the site replication metadata revision and sample time. Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
     )]
     pub async fn admin_site_replication_metainfo(&self) -> String {
@@ -17214,18 +17081,11 @@ impl RustfsMcpServer {
             Err(e) => return Self::admin_error("Failed to read the site replication metainfo", e),
         };
         let fields = vec![
+            ("Revision", Self::admin_number(&value, "revision", "?")),
             (
-                "Deployment ID",
-                value
-                    .get("deploymentID")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("?")
-                    .to_string(),
+                "Sample time",
+                Self::admin_number(&value, "sampleTime", "not reported"),
             ),
-            ("Buckets", policy_count(&value["buckets"])),
-            ("Policies", policy_count(&value["policies"])),
-            ("Users", policy_count(&value["userInfoMap"])),
-            ("Groups", policy_count(&value["groupDescMap"])),
         ];
         Self::admin_json_answer("Site replication metainfo retrieved!", fields, &value)
     }
@@ -17267,20 +17127,9 @@ impl RustfsMcpServer {
             ("Operation ID", operation_id.to_string()),
             (
                 "Status",
-                value
-                    .get("status")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("?")
-                    .to_string(),
+                Self::admin_number(&value["metadata"], "state", "?"),
             ),
-            (
-                "Mode",
-                value
-                    .get("mode")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("?")
-                    .to_string(),
-            ),
+            ("Done", Self::admin_number(&value, "done", "?")),
         ];
         Self::admin_json_answer("Site replication repair status retrieved!", fields, &value)
     }
@@ -17584,16 +17433,19 @@ impl RustfsMcpServer {
         {
             return format!("❌ **Unsupported sync state '{sync}'**\n\nUse 'enable' or 'disable'.");
         }
-        let object_naming_mode = req.object_naming_mode.as_deref().map(str::trim);
-        let has_peer_fields = name.is_some()
-            || sync.is_some()
-            || req.default_bandwidth_limit.is_some()
-            || object_naming_mode.is_some()
+        if req.object_naming_mode.is_some()
             || req.skip_tls_verify.is_some()
-            || req.ca_cert_pem.is_some();
-        let mut body = if deployment_id.is_some() || endpoint.is_some() {
+            || req.ca_cert_pem.is_some()
+        {
+            return "❌ Peer edits cannot change TLS registration or object naming in Admin V5."
+                .into();
+        }
+        let body = if deployment_id.is_some() || endpoint.is_some() {
+            if req.ilm_expiry_replication.is_some() {
+                return "❌ Change the global ILM setting separately from peer settings.".into();
+            }
             let info = match self.admin_get("tool:site-replication/info").await {
-                Ok(value) => value,
+                Ok(info) => info,
                 Err(e) => {
                     return Self::admin_error(
                         "Failed to read the current site replication peer",
@@ -17601,52 +17453,55 @@ impl RustfsMcpServer {
                     );
                 }
             };
-            let site = info
-                .get("sites")
-                .and_then(serde_json::Value::as_array)
-                .and_then(|sites| {
-                    sites.iter().find(|site| match deployment_id {
-                        Some(id) => {
-                            site.get("deploymentID").and_then(serde_json::Value::as_str) == Some(id)
-                        }
-                        None => {
-                            site.get("endpoint").and_then(serde_json::Value::as_str) == endpoint
-                        }
-                    })
+            let mut matches = info["sites"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|site| match deployment_id {
+                    Some(id) => site["name"] == format!("replicationSites/{id}"),
+                    None => site["s3Endpoint"].as_str() == endpoint,
                 });
-            match site {
-                Some(site) if site.get("endpoint").and_then(serde_json::Value::as_str).is_some_and(|url| !url.trim().is_empty()) => site.clone(),
-                _ => return "❌ **Site replication peer not found**. Use a deployment ID or current endpoint from admin_site_replication_info.".into(),
+            let Some(site) = matches.next() else {
+                return "❌ **Site replication peer not found**.".into();
+            };
+            if matches.next().is_some() || !site["etag"].is_string() {
+                return "❌ Ambiguous or unversioned site replication peer.".into();
             }
-        } else if req.ilm_expiry_replication.is_some() && !has_peer_fields {
+            let mut body = serde_json::json!({"name":site["name"],"etag":site["etag"]});
+            if let Some(display) = name {
+                body["displayName"] = display.into();
+            }
+            if let Some(url) = endpoint
+                && deployment_id.is_some()
+            {
+                body["s3Endpoint"] = url.into();
+            }
+            let mut options = serde_json::json!({});
+            if let Some(sync) = sync {
+                options["sync"] = if sync == "enable" {
+                    "ENABLED"
+                } else {
+                    "DISABLED"
+                }
+                .into();
+            }
+            if let Some(limit) = req.default_bandwidth_limit {
+                options["bandwidthLimitPerBucket"] = limit.to_string().into();
+                options["bandwidthSet"] = true.into();
+            }
+            if options != serde_json::json!({}) {
+                body["options"] = options;
+            }
+            body
+        } else if req.ilm_expiry_replication.is_some()
+            && name.is_none()
+            && sync.is_none()
+            && req.default_bandwidth_limit.is_none()
+        {
             serde_json::json!({})
         } else {
-            return "❌ **Missing target peer or setting**. Provide deployment_id or the current endpoint, or set ilm_expiry_replication alone.".into();
+            return "❌ **Missing target peer or setting**. Provide deployment_id or current endpoint, or set ilm_expiry_replication alone.".into();
         };
-        if let Some(name) = name {
-            body["name"] = serde_json::json!(name);
-        }
-        if let Some(endpoint) = endpoint {
-            body["endpoint"] = serde_json::json!(endpoint);
-        }
-        if let Some(sync) = sync {
-            body["sync"] = serde_json::json!(sync);
-        }
-        if let Some(limit) = req.default_bandwidth_limit {
-            body["defaultbandwidth"] = serde_json::json!({
-                "bandwidthLimitPerBucket": limit,
-                "set": true,
-            });
-        }
-        if let Some(mode) = object_naming_mode {
-            body["objectNamingMode"] = serde_json::json!(mode);
-        }
-        if let Some(skip_tls_verify) = req.skip_tls_verify {
-            body["skipTlsVerify"] = serde_json::json!(skip_tls_verify);
-        }
-        if let Some(ca_cert_pem) = req.ca_cert_pem {
-            body["caCertPem"] = serde_json::json!(ca_cert_pem);
-        }
         let path = match req.ilm_expiry_replication {
             Some(true) => "tool:site-replication/edit?enableILMExpiryReplication=true",
             Some(false) => "tool:site-replication/edit?disableILMExpiryReplication=true",
@@ -17660,27 +17515,14 @@ impl RustfsMcpServer {
             return Self::admin_error("Failed to edit site replication peer", reason);
         }
         let fields = vec![
-            (
-                "Success",
-                value
-                    .get("success")
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "?".into()),
-            ),
-            (
-                "Status",
-                value
-                    .get("status")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("?")
-                    .to_string(),
-            ),
+            ("Resource", Self::admin_number(&value, "name", "?")),
+            ("ETag", Self::admin_number(&value, "etag", "?")),
         ];
         Self::admin_json_answer("Site replication peer edited!", fields, &value)
     }
 
     #[tool(
-        description = "Admin: remove one or more sites (or all sites) from site replication. Omit mode for legacy removal (/remove), or set mode='dry-run' then mode='execute' (with operation_id and preflight_token from dry-run) for durable two-phase removal (/remove-v2). Check admin_site_replication_remove_capabilities first for remove-v2 support. Requires --enable-admin and admin-grade credentials. Disabled when --allowed-buckets is configured",
+        description = "Admin: remove one or more sites (or all sites) from site replication. Set mode='dry-run' then mode='execute' (with operation_id and preflight_token from dry-run) for durable two-phase removal (/remove-v2). Check admin_site_replication_remove_capabilities first for remove-v2 support. Requires --enable-admin and admin-grade credentials. Disabled when --allowed-buckets is configured",
         annotations(destructive_hint = true)
     )]
     pub async fn admin_site_replication_remove(
@@ -17728,31 +17570,8 @@ impl RustfsMcpServer {
                          Provide at least one site name in sites or set all=true."
                         .to_string();
                 }
-                let body = serde_json::json!({
-                    "sites": sites,
-                    "all": req.all,
-                });
-                let value = match self.admin_put("tool:site-replication/remove", &body).await {
-                    Ok(v) => v,
-                    Err(e) => {
-                        return Self::admin_error(
-                            "Failed to remove site(s) from site replication",
-                            e,
-                        );
-                    }
-                };
-                let fields = vec![
-                    ("Protocol", "legacy (v1)".to_string()),
-                    (
-                        "Status",
-                        value
-                            .get("status")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("?")
-                            .to_string(),
-                    ),
-                ];
-                Self::admin_json_answer("Site replication remove answered!", fields, &value)
+                "❌ Removal requires mode='dry-run', then mode='execute' with the reviewed plan."
+                    .into()
             }
             Some(mode @ ("dry-run" | "execute")) => {
                 if !req.all && sites.is_empty() && decommissioned_sites.is_empty() {
@@ -17823,7 +17642,7 @@ impl RustfsMcpServer {
             }
             Some(other) => format!(
                 "❌ **Unsupported removal mode '{other}'**\n\n\
-                 Omit mode for legacy removal, or use 'dry-run' or 'execute' for durable remove-v2."
+                 Use 'dry-run' before 'execute' for durable removal."
             ),
         }
     }
@@ -17880,107 +17699,38 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: apply explicit per-peer ILM expiry settings with a newer RFC3339 updated_at timestamp. For an existing deployment, the server updates only replicate_ilm_expiry. Use admin_site_replication_edit for other peer settings. Omit endpoint for an existing deployment to use its current value. Supply the peer configuration, including endpoint, for a new deployment. Requires --enable-admin and admin-grade credentials. Disabled when --allowed-buckets is configured",
+        description = "Admin: update ILM expiry flags on existing peer sites using the reviewed topology etag and an explicit reason. Use admin_site_replication_edit for other peer settings. Requires --enable-admin and admin-grade credentials. Disabled when --allowed-buckets is configured",
         annotations(destructive_hint = true, idempotent_hint = true)
     )]
     pub async fn admin_site_replication_state_edit(
         &self,
         Parameters(req): Parameters<AdminSiteReplicationStateEditRequest>,
     ) -> String {
-        let updated_at = req.updated_at.trim();
-        if updated_at.is_empty() {
-            return "❌ **Missing updated_at**\n\n\
-                 Pass an RFC3339 timestamp newer than the site's current updatedAt (e.g. '2026-07-22T01:00:00Z')."
-                .to_string();
-        }
         if req.peers.is_empty() {
-            return "❌ **Missing peers**\n\nPass at least one deployment ID -> peer entry in peers."
-                .to_string();
+            return "❌ **Missing peers**. Provide at least one existing deployment ID.".into();
         }
-        let info = if req
-            .peers
-            .values()
-            .any(|peer| peer.endpoint.trim().is_empty())
-        {
-            match self.admin_get("tool:site-replication/info").await {
-                Ok(info) => info,
-                Err(e) => {
-                    return Self::admin_error("Failed to read current site replication peers", e);
-                }
-            }
-        } else {
-            serde_json::Value::Null
-        };
-        let sites = info.get("sites").and_then(serde_json::Value::as_array);
-        let mut wire_peers = serde_json::Map::new();
-        for (dep_id, peer) in &req.peers {
-            let key = dep_id.trim();
-            if key.is_empty() {
-                return "❌ **Empty deployment ID key in peers**.".to_string();
-            }
-            if let Some(sync) = peer
-                .sync
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                && !matches!(sync, "enable" | "disable")
-            {
-                return format!(
-                    "❌ **Unsupported sync state '{sync}' for peer '{key}'**\n\nUse 'enable' or 'disable'."
-                );
-            }
-            let endpoint = peer.endpoint.trim();
-            let endpoint = if endpoint.is_empty() {
-                let Some(endpoint) = sites
-                    .and_then(|sites| {
-                        sites.iter().find(|site| {
-                            site.get("deploymentID").and_then(serde_json::Value::as_str)
-                                == Some(key)
-                        })
-                    })
-                    .and_then(|site| site.get("endpoint"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|endpoint| !endpoint.is_empty())
-                else {
-                    return format!(
-                        "❌ **Missing endpoint for deployment '{key}'**. Supply the endpoint when adding a deployment or use an existing deployment ID from admin_site_replication_info."
-                    );
-                };
-                endpoint
-            } else {
-                endpoint
-            };
-            let mut obj = serde_json::json!({
-                "endpoint": endpoint,
-                "name": peer.name.trim(),
-                "deploymentID": if peer.deployment_id.trim().is_empty() { key } else { peer.deployment_id.trim() },
-                "replicate-ilm-expiry": peer.replicate_ilm_expiry,
-                "skipTlsVerify": peer.skip_tls_verify,
-                "caCertPem": peer.ca_cert_pem.as_deref().unwrap_or_default(),
-            });
-            if let Some(sync) = peer
-                .sync
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                obj["sync"] = serde_json::Value::String(sync.to_string());
-            }
-            if let Some(mode) = peer
-                .object_naming_mode
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                obj["objectNamingMode"] = serde_json::Value::String(mode.to_string());
-            }
-            wire_peers.insert(key.to_string(), obj);
+        if req.etag.trim().is_empty() || req.reason.trim().is_empty() {
+            return "❌ Provide the topology etag and a reason.".into();
         }
-        let body = serde_json::json!({
-            "peers": wire_peers,
-            "updatedAt": updated_at,
-        });
+        let mut peers = Vec::new();
+        for (id, peer) in &req.peers {
+            if id.is_empty()
+                || id.trim() != id
+                || id.contains('/')
+                || !peer.endpoint.is_empty()
+                || !peer.name.is_empty()
+                || (!peer.deployment_id.is_empty() && &peer.deployment_id != id)
+                || peer.sync.is_some()
+                || peer.object_naming_mode.is_some()
+                || peer.skip_tls_verify
+                || peer.ca_cert_pem.is_some()
+            {
+                return "❌ Use only deployment IDs and replicate_ilm_expiry. Peer imports and transport settings are unavailable.".into();
+            }
+            peers.push(serde_json::json!({"name":format!("replicationSites/{id}"),"replicateIlmExpiry":peer.replicate_ilm_expiry}));
+        }
+        let body =
+            serde_json::json!({"etag":req.etag,"reason":req.reason,"changes":{"peers":peers}});
         let value = match self
             .admin_put("tool:site-replication/state/edit", &body)
             .await
@@ -17990,7 +17740,7 @@ impl RustfsMcpServer {
         };
         let fields = vec![
             ("Peers", req.peers.len().to_string()),
-            ("Updated At", updated_at.to_string()),
+            ("ETag", Self::admin_number(&value, "etag", "?")),
         ];
         Self::admin_json_answer("Site replication state edit submitted!", fields, &value)
     }
@@ -18901,7 +18651,7 @@ impl RustfsMcpServer {
             (
                 "Plaintext Data Key (base64)",
                 value
-                    .get("plaintext_key")
+                    .get("plaintextKey")
                     .and_then(|v| v.as_str())
                     .unwrap_or("?")
                     .to_string(),
@@ -19305,7 +19055,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: configure the KMS service backend (Local, VaultKV2, VaultTransit, or AWS), persist the configuration, and broadcast a reload to cluster peers. Secrets travel in this call and are never echoed back. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: configure the KMS service backend (Local, VaultKV2, VaultTransit, or AWS) and persist the configuration. Secrets travel in this call and are never echoed back. Needs --enable-admin and admin-grade credentials",
         annotations(destructive_hint = true, idempotent_hint = true)
     )]
     pub async fn admin_kms_configure(
@@ -19322,7 +19072,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: reconfigure and restart the KMS service with updated settings (Local, VaultKV2, VaultTransit, or AWS), persist the configuration, and broadcast a reload to cluster peers. Leave vault_token empty to reuse existing stored Vault credentials. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: reconfigure and restart the KMS service with updated settings (Local, VaultKV2, VaultTransit, or AWS) and persist the configuration. Leave vault_token empty to reuse existing stored Vault credentials. Needs --enable-admin and admin-grade credentials",
         annotations(destructive_hint = true, idempotent_hint = true)
     )]
     pub async fn admin_kms_reconfigure(
@@ -19367,7 +19117,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: reload the cluster-persisted KMS configuration on this node and broadcast a reload to cluster peers (also recovers a node whose KMS is in Error state). Needs --enable-admin and admin-grade credentials",
+        description = "Admin: reload the cluster-persisted KMS configuration on this node (also recovers a node whose KMS is in Error state). Needs --enable-admin and admin-grade credentials",
         annotations(destructive_hint = true, idempotent_hint = true)
     )]
     pub async fn admin_kms_reload(&self) -> String {
@@ -19594,7 +19344,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: run a zero-write preflight dry-run of a KMS restore for a named bundle under the server's RUSTFS_KMS_BACKUP_DIR, reporting blockers, conflicts, and config comparison. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: validate a sealed KMS restore upload and report the plan and confirmation values without applying changes. Needs --enable-admin and admin-grade credentials",
         annotations(destructive_hint = false, idempotent_hint = true)
     )]
     pub async fn admin_kms_restore_dry_run(
@@ -19617,34 +19367,35 @@ impl RustfsMcpServer {
                 );
             }
         };
-        let blockers = value
-            .pointer("/report/blockers")
-            .and_then(|v| v.as_array())
-            .map(|a| a.len().to_string())
-            .unwrap_or_else(|| "?".to_string());
-        let conflicts = value
-            .pointer("/report/conflicts")
-            .and_then(|v| v.as_array())
-            .map(|a| a.len().to_string())
-            .unwrap_or_else(|| "?".to_string());
-        let config_identical = match value.pointer("/config_comparison/identical") {
-            Some(v) if v.as_bool() == Some(true) => "identical".to_string(),
-            Some(v) if v.as_bool() == Some(false) => "differs from running config".to_string(),
-            _ => "not available".to_string(),
+        if value["valid"] != true {
+            return Self::admin_error(
+                "KMS restore validation failed",
+                anyhow::anyhow!(
+                    "Review the sealed backup and observed generation before restoring."
+                ),
+            );
+        }
+        let confirmation = |field: &str| {
+            value["changes"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|row| row["field"] == field))
+                .and_then(|row| row["message"].as_str())
+                .unwrap_or("not reported")
+                .to_owned()
         };
         let fields = vec![
             ("Bundle", req.bundle),
             (
-                "Manifest Backup ID",
-                value
-                    .pointer("/report/backup_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("?")
-                    .to_string(),
+                "Plan ID",
+                Self::admin_number(&value, "planId", "not reported"),
             ),
-            ("Blockers", blockers),
-            ("Conflicts", conflicts),
-            ("Config Comparison", config_identical),
+            (
+                "Expires",
+                Self::admin_number(&value, "expireTime", "not reported"),
+            ),
+            ("Manifest Backup ID", confirmation("confirmBackupId")),
+            ("Observed generation", confirmation("observedGeneration")),
+            ("Conflict policy", confirmation("confirmConflictPolicy")),
         ];
         Self::admin_json_answer("KMS restore dry-run completed!", fields, &value)
     }
@@ -28220,7 +27971,10 @@ mod tests {
     async fn test_admin_rebalance_and_heal_reads_hit_their_routes() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|_| {
+        let endpoint = FakeS3::start(|r| {
+            if r.target.contains("view=SUMMARY") {
+                return Answer::ok(r#"{"pending_count":7,"expectedNodes":2,"nextCursor":"next"}"#);
+            }
             Answer::ok(r#"{"id":"rb-1","pools":[],"stoppedAt":null,"state":"idle"}"#)
         });
         let server = test_admin_server(endpoint.endpoint(), true).await;
@@ -28247,10 +28001,15 @@ mod tests {
                 limit: Some(16),
             }))
             .await;
-        assert!(mrf.contains("Cluster MRF summary read!"), "{mrf}");
+        assert!(
+            mrf.contains("Cluster MRF summary read!")
+                && mrf.contains("**Pending responsibilities:** 7")
+                && mrf.contains("next"),
+            "{mrf}"
+        );
         assert_eq!(
             endpoint.requests()[2].target,
-            "/rustfs/admin/v5/healSummary"
+            "/rustfs/admin/v5/healResponsibilities?view=SUMMARY&limit=16"
         );
 
         let pools = server.admin_pools_list().await;
@@ -29484,6 +29243,27 @@ mod tests {
         assert_eq!(requests[3].body_text(), "{}");
     }
 
+    #[tokio::test]
+    async fn test_restore_invalid_validation_never_applies_a_plan() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+        let endpoint = FakeS3::start(|r| {
+            assert_eq!(r.target, "/rustfs/admin/v5/kmsRestores:validate");
+            Answer::ok(r#"{"valid":false,"issues":[{"message":"PRIVATE"}]}"#)
+        });
+        let out = admin_server(&endpoint)
+            .await
+            .admin_kms_restore_dry_run(Parameters(AdminKmsRestoreDryRunRequest {
+                bundle: "kms-restore-65bb64cd-43f4-4da4-b88a-31d57633ce3a".into(),
+                observed_generation: None,
+            }))
+            .await;
+        assert!(
+            out.contains("validation failed") && !out.contains("PRIVATE"),
+            "{out}"
+        );
+        assert_eq!(endpoint.requests().len(), 1);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn test_admin_kms_backup_and_restore_tools() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
@@ -29497,7 +29277,7 @@ mod tests {
                     r#"{"backup_id":"drill-001","snapshot_generation":1700000000,"deployment_identity":"dep-1","artifact_count":3,"manifest_digest":"deadbeef","backup_kek_id":"kek-1","backup_kek_version":1,"sanitized_config_included":true}"#,
                 ),
                 ("POST", "/rustfs/admin/v5/kmsRestores:validate") => Answer::ok(
-                    r#"{"report":{"backup_id":"drill-001","blockers":[],"conflicts":[]},"config_comparison":{"identical":true}}"#,
+                    r#"{"valid":true,"planId":"approved","issues":[],"changes":[{"field":"confirmBackupId","message":"drill-001"},{"field":"observedGeneration","message":"1699999999"},{"field":"confirmConflictPolicy","message":"RESTORE_INTO_EMPTY_TARGET"}]}"#,
                 ),
                 ("POST", "/rustfs/admin/v5/kmsRestores") => Answer::ok(
                     r#"{"backup_id":"drill-001","snapshot_generation":1700000000,"restored_keys":2}"#,
@@ -29591,7 +29371,12 @@ mod tests {
             dry_out.contains("KMS restore dry-run completed!"),
             "{dry_out}"
         );
-        assert!(dry_out.contains("**Blockers:** 0"), "{dry_out}");
+        assert!(
+            dry_out.contains("**Plan ID:** approved")
+                && dry_out.contains("**Manifest Backup ID:** drill-001")
+                && dry_out.contains("**Observed generation:** 1699999999"),
+            "{dry_out}"
+        );
 
         let restore_out = server
             .admin_kms_restore(Parameters(AdminKmsRestoreRequest {
@@ -30133,6 +29918,54 @@ mod tests {
         assert_eq!(endpoint.requests().len(), 2);
     }
 
+    fn diff_artifact(path: &str, report: serde_json::Value) -> crate::s3_client::fake_s3::Answer {
+        use crate::s3_client::fake_s3::Answer;
+        use sha2::{Digest, Sha256};
+        let data = report.to_string();
+        if path.starts_with("/rustfs/admin/v5/replicationDiffs?requestId=") {
+            let digest = Sha256::digest(data.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            return Answer::ok(serde_json::json!({"name":"operations/diff","done":true,"metadata":{"state":"SUCCEEDED"},"response":{"name":"artifacts/report","mediaType":"application/json","sizeBytes":data.len().to_string(),"sha256":digest}}).to_string());
+        }
+        assert_eq!(path, "/rustfs/admin/media/v5/artifacts/report");
+        Answer::ok(data)
+    }
+
+    #[tokio::test]
+    async fn test_replication_diff_rejects_mismatched_selection_and_tampered_artifact() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+        for tamper in [false, true] {
+            let endpoint = FakeS3::start(move |r| {
+                if tamper && r.method == "GET" {
+                    return Answer::ok("{}");
+                }
+                diff_artifact(
+                    &r.target,
+                    serde_json::json!({"bucket":"another","prefix":"","scannedVersions":"0","truncated":false,"entries":[]}),
+                )
+            });
+            let output = admin_server(&endpoint)
+                .await
+                .admin_replication_diff(Parameters(AdminReplicationDiffRequest {
+                    bucket_name: "prod-data".into(),
+                    prefix: None,
+                }))
+                .await;
+            assert!(
+                output.contains(if tamper {
+                    "digest mismatch"
+                } else {
+                    "does not match"
+                }),
+                "{output}"
+            );
+            assert_eq!(endpoint.requests().len(), 2);
+            assert_eq!(endpoint.requests()[1].method, "GET");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn test_admin_replication_reads_render_the_aggregate_answers() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
@@ -30141,13 +29974,13 @@ mod tests {
             "/rustfs/admin/v5/replicationMetrics?bucket=prod-data&view=DETAIL" => {
                 Answer::ok(r#"{"pendingBytes":"101","failedCount":"3"}"#)
             }
-            "/rustfs/admin/v5/replicationDiffs" => {
-                Answer::ok(r#"{"name":"operations/diff","done":true,"response":{"scanned":"3"}}"#)
-            }
-            "/rustfs/admin/v5/replicationFailures?bucket=prod-data" => {
-                Answer::ok(r#"{"replicationFailures":[{"name":"replicationFailures/row1"}]}"#)
-            }
-            _ => panic!("unexpected request"),
+            "/rustfs/admin/v5/replicationFailures?bucket=prod-data&view=DETAIL" => Answer::ok(
+                r#"{"RuntimeStatsAvailable":true,"TotalFailedCount":3,"TotalFailedSize":101,"DurableBacklogAvailable":true,"DurableCount":2,"DurableSize":75}"#,
+            ),
+            path => diff_artifact(
+                path,
+                serde_json::json!({"bucket":"prod-data","prefix":"reports/","scannedVersions":"3","truncated":true,"entries":[{"object":"reports/pending","sizeBytes":"12","replicationStatus":"FAILED"}]}),
+            ),
         });
         let server = admin_server(&endpoint).await;
         let bucket = || {
@@ -30168,13 +30001,13 @@ mod tests {
                     prefix: Some("reports/".into())
                 }))
                 .await
-                .contains("operations/diff")
+                .contains("reports/pending (version -): FAILED, 12 bytes")
         );
         assert!(
             server
                 .admin_replication_mrf(bucket())
                 .await
-                .contains("replicationFailures/row1")
+                .contains("**Failed:** 3 object(s), 101 bytes")
         );
         let requests = endpoint.requests();
         assert_eq!(requests[1].method, "POST");
@@ -30186,17 +30019,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_admin_replication_diff_bounds_large_previews() {
-        use crate::s3_client::fake_s3::{Answer, FakeS3};
-
-        let endpoint = FakeS3::start(|_| {
-            let object = "文".repeat(300);
-            let entries =
-                vec![serde_json::json!({"object":object,"Size":1,"rStatus":"FAILED"}); 300];
-            Answer::ok(
-                serde_json::json!({
-                    "Entries": entries, "ScannedVersions": 450, "IsTruncated": false,
-                })
-                .to_string(),
+        use crate::s3_client::fake_s3::FakeS3;
+        let endpoint = FakeS3::start(|r| {
+            let entries = vec![
+                serde_json::json!({"object":"文".repeat(300),"sizeBytes":"1","replicationStatus":"FAILED"});
+                300
+            ];
+            diff_artifact(
+                &r.target,
+                serde_json::json!({"bucket":"prod-data","prefix":"","entries":entries,"scannedVersions":"450","truncated":false}),
             )
         });
         let server = admin_server(&endpoint).await;
@@ -30220,7 +30051,9 @@ mod tests {
     async fn test_admin_replication_mrf_reports_missing_sources_as_unknown() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|_| Answer::ok(r#"{"replicationFailures":[]}"#));
+        let endpoint = FakeS3::start(|_| {
+            Answer::ok(r#"{"RuntimeStatsAvailable":false,"DurableBacklogAvailable":false}"#)
+        });
         let output = admin_server(&endpoint)
             .await
             .admin_replication_mrf(Parameters(AdminBucketRequest {
@@ -30233,7 +30066,7 @@ mod tests {
         );
         assert_eq!(
             endpoint.requests()[0].target,
-            "/rustfs/admin/v5/replicationFailures?bucket=no-ledger"
+            "/rustfs/admin/v5/replicationFailures?bucket=no-ledger&view=DETAIL"
         );
     }
 
@@ -30892,7 +30725,7 @@ mod tests {
                     r#"{"name":"siteReplication/metadata","revision":"meta-1"}"#
                 }
                 "/rustfs/admin/v5/operations/repair-site-replication-11111111-1111-1111-1111-111111111111" => {
-                    r#"{"done":true,"response":{"completed":"2"}}"#
+                    r#"{"name":"operations/repair-site-replication-11111111-1111-1111-1111-111111111111","done":true,"metadata":{"state":"SUCCEEDED"},"response":{"completed":"2"}}"#
                 }
                 _ => panic!("unexpected site read"),
             })
@@ -31218,17 +31051,24 @@ mod tests {
     async fn test_admin_pools_decommission_and_reload_routes() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|r| {
-            Answer::ok(match r.target.split('?').next().unwrap() {
-                "/rustfs/admin/v5/decommissions" => {
-                    r#"{"decommissions":[{"name":"decommissions/d1","pools":["pools/1"],"etag":"d1"}]}"#
+        let first = format!("pools/{}", "a".repeat(64));
+        let second = format!("pools/{}", "b".repeat(64));
+        let snapshot=serde_json::json!({"snapshotEtag":"s1","pools":[{"name":first,"poolIndex":1},{"name":second,"poolIndex":2}]}).to_string();
+        let jobs=serde_json::json!({"decommissions":[{"name":"decommissions/d1","pools":[first],"etag":"d1"}]}).to_string();
+        let endpoint = FakeS3::start(move |r| {
+            Answer::ok(
+                match r.target.split('?').next().unwrap() {
+                    "/rustfs/admin/v5/decommissions" => jobs.as_str(),
+                    "/rustfs/admin/v5/pools" => snapshot.as_str(),
+                    "/rustfs/admin/v5/decommissions/d1:cancel"
+                    | "/rustfs/admin/v5/decommissions/d1:clear" => r#"{"done":true}"#,
+                    "/rustfs/admin/v5/pools:reload" => {
+                        r#"{"done":true,"response":{"generation":"3"}}"#
+                    }
+                    _ => panic!("unexpected pool request"),
                 }
-                "/rustfs/admin/v5/pools" => r#"{"snapshotEtag":"s1"}"#,
-                "/rustfs/admin/v5/decommissions/d1:cancel"
-                | "/rustfs/admin/v5/decommissions/d1:clear" => r#"{"done":true}"#,
-                "/rustfs/admin/v5/pools:reload" => r#"{"done":true,"response":{"generation":"3"}}"#,
-                _ => panic!("unexpected pool request"),
-            })
+                .to_owned(),
+            )
         });
         let server = admin_server(&endpoint).await;
 
@@ -31301,7 +31141,7 @@ mod tests {
         let body = |i: usize| serde_json::from_slice::<serde_json::Value>(&writes[i].body).unwrap();
         assert_eq!(
             body(0),
-            serde_json::json!({"pools":["pools/1","pools/2"],"etag":"s1"})
+            serde_json::json!({"pools":[first,second],"etag":"s1"})
         );
         assert_eq!(body(1)["etag"], "d1");
         assert_eq!(body(2)["etag"], "d1");
@@ -31504,7 +31344,8 @@ mod tests {
                 .admin_site_replication_state_edit(Parameters(
                     AdminSiteReplicationStateEditRequest {
                         peers: std::collections::BTreeMap::new(),
-                        updated_at: "2026-07-22T01:00:00Z".into(),
+                        etag: "test-token".into(),
+                        reason: "Reviewed expiry changes".into(),
                     }
                 ))
                 .await
@@ -31525,6 +31366,43 @@ mod tests {
         assert_eq!(endpoint.requests().len(), 10);
     }
 
+    #[tokio::test]
+    async fn test_site_edits_send_only_the_selected_fields_and_reviewed_revision() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+        let endpoint = FakeS3::start(|r| match r.target.as_str() {
+            "/rustfs/admin/v5/siteReplication" => Answer::ok(
+                r#"{"name":"siteReplication","sites":[{"name":"replicationSites/peer","etag":"rev1","displayName":"Old","s3Endpoint":"https://peer"}]}"#,
+            ),
+            "/rustfs/admin/v5/replicationSites/peer?updateMask=displayName%2Coptions" => {
+                assert_eq!(r.method, "PATCH");
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&r.body).unwrap(),
+                    serde_json::json!({"name":"replicationSites/peer","etag":"rev1","displayName":"New","options":{"sync":"ENABLED","bandwidthLimitPerBucket":"1024","bandwidthSet":true}})
+                );
+                Answer::ok(r#"{"name":"replicationSites/peer","etag":"rev2"}"#)
+            }
+            "/rustfs/admin/v5/siteReplication:editState" => {
+                assert_eq!(r.method, "POST");
+                let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+                assert_eq!(body["etag"], "topology1");
+                assert_eq!(
+                    body["changes"],
+                    serde_json::json!({"peers":[{"name":"replicationSites/peer","replicateIlmExpiry":true}]})
+                );
+                assert_eq!(body["reason"], "Enable expiry");
+                assert!(body["requestId"].is_string());
+                Answer::ok(r#"{"name":"siteReplication","etag":"topology2"}"#)
+            }
+            _ => panic!("unexpected site operation"),
+        });
+        let server = admin_server(&endpoint).await;
+        let output=server.admin_site_replication_edit(Parameters(serde_json::from_value(serde_json::json!({"deployment_id":"peer","name":"New","sync":"enable","default_bandwidth_limit":1024})).unwrap())).await;
+        assert!(output.contains("rev2"), "{output}");
+        let output=server.admin_site_replication_state_edit(Parameters(serde_json::from_value(serde_json::json!({"peers":{"peer":{"replicate_ilm_expiry":true}},"etag":"topology1","reason":"Enable expiry"})).unwrap())).await;
+        assert!(output.contains("topology2"), "{output}");
+        assert_eq!(endpoint.requests().len(), 3);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn test_site_replication_state_edit_rejects_unversioned_peer_imports() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
@@ -31539,7 +31417,7 @@ mod tests {
         let params = |peers| {
             Parameters(
                 serde_json::from_value(serde_json::json!({
-                    "updated_at": "2026-07-22T01:00:00Z",
+                    "etag":"test-token","reason":"Reviewed expiry changes",
                     "peers": peers
                 }))
                 .unwrap(),
@@ -31614,7 +31492,8 @@ mod tests {
         );
         let state = AdminSiteReplicationStateEditRequest {
             peers,
-            updated_at: "2026-07-22T01:00:00Z".into(),
+            etag: "test-token".into(),
+            reason: "Reviewed expiry changes".into(),
         };
         let state_debug = format!("{state:?}");
         assert!(!state_debug.contains("STATE_SECRET_CA"), "{state_debug}");
@@ -31641,7 +31520,7 @@ mod tests {
             let mut record = serde_json::json!({"name":format!("nodes/{node}/healResponsibilities/11111111-1111-1111-1111-111111111111"),"node":format!("nodes/{node}"),"state":"LEGACY_GENERATION_UNKNOWN","revision":"rev1"});
             if path == "/rustfs/admin/v5/healResponsibilities" {
                 return Answer::ok(
-                    serde_json::json!({"healResponsibilities":[record]}).to_string(),
+                    serde_json::json!({"nodes":[{"nodeId":"node-a","reply":record}]}).to_string(),
                 );
             }
             if r.method == "POST" && node == "node-error" {
@@ -31727,7 +31606,7 @@ mod tests {
         assert!(!refresh_body.as_object().unwrap().contains_key("nodeId"));
         assert_eq!(
             requests[0].target,
-            "/rustfs/admin/v5/healResponsibilities?pageToken=abc&pageSize=50"
+            "/rustfs/admin/v5/healResponsibilities?view=DETAIL&cursor=abc&limit=50"
         );
         assert_eq!(
             requests[3].target,
@@ -32114,6 +31993,49 @@ mod tests {
         assert_eq!(requests[3].body_text(), r#"{"etag":"e1"}"#);
     }
 
+    #[tokio::test]
+    async fn test_migration_preserves_source_security_options_and_rejects_conflicting_credentials()
+    {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+        let endpoint = FakeS3::start(|r| {
+            if r.method == "GET" {
+                return Answer::ok(r#"{"name":"buckets/photos/migration","etag":"rev1"}"#);
+            }
+            assert_eq!(r.method, "PATCH");
+            let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+            assert_eq!(
+                body["source"],
+                serde_json::json!({"provider":"AZURE","bucket":"source","options":{"account":"account","skipTlsVerify":false,"caCertPem":"certificate"}})
+            );
+            assert_eq!(
+                body["credentials"],
+                serde_json::json!({"accountKey":"private-value"})
+            );
+            Answer::ok(r#"{"name":"buckets/photos/migration","etag":"rev2"}"#)
+        });
+        let server = admin_server(&endpoint).await;
+        for duplicate in [false, true] {
+            let mut config = serde_json::json!({"provider":"azure","bucket":"source","tls":{"skip_verify":false,"ca_cert_pem":"certificate"},"azure":{"account":"account"},"credentials":{"account_key":"private-value"}});
+            if duplicate {
+                config["credentials"]["accountKey"] = "another".into();
+            }
+            let result = server
+                .admin_on_demand_migrate(Parameters(AdminOnDemandMigrateRequest {
+                    bucket_name: "photos".into(),
+                    config: serde_json::from_value(config).unwrap(),
+                    dry_run: Some(true),
+                }))
+                .await;
+            assert_eq!(
+                result.contains("On-demand migration configured!"),
+                !duplicate,
+                "{result}"
+            );
+            assert!(!result.contains("private-value"));
+        }
+        assert_eq!(endpoint.requests().len(), 2);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn test_admin_on_demand_tools_cover_config_status_and_backfill() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
@@ -32129,8 +32051,15 @@ mod tests {
             "/rustfs/admin/v5/buckets/src.bucket-1/migrationStatus?view=MANAGEMENT" => {
                 Answer::ok(r#"{"inflightPulls":"3","enabled":true}"#)
             }
-            "/rustfs/admin/v5/buckets/src.bucket-1/backfill:start"
-            | "/rustfs/admin/v5/buckets/src.bucket-1/backfill" => {
+            "/rustfs/admin/v5/buckets/src.bucket-1/migrationStatus" => {
+                Answer::ok(r#"{"name":"buckets/src.bucket-1/migrationStatus","etag":"status1"}"#)
+            }
+            "/rustfs/admin/v5/buckets/src.bucket-1/backfill:start" => {
+                let b: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+                let id = b["requestId"].as_str().unwrap();
+                Answer::ok(serde_json::json!({"name":format!("operations/start-bucket-backfill-{id}"),"done":false,"metadata":{"state":"RUNNING","target":"buckets/src.bucket-1/backfill","runId":"11111111-2222-4333-8444-555555555555"}}).to_string())
+            }
+            "/rustfs/admin/v5/buckets/src.bucket-1/backfill" => {
                 Answer::ok(r#"{"job":{"runId":"run1","state":"running","failed":2,"pulled":97}}"#)
             }
             "/rustfs/admin/v5/buckets/src.bucket-1/migration:reset" => Answer::ok("{}"),
@@ -32210,10 +32139,20 @@ mod tests {
         assert!(output.contains("Backfill started!"), "{output}");
         let request = &endpoint.requests()[4];
         assert_eq!(request.method, "POST");
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&request.body).unwrap(),
-            serde_json::json!({"etag":"m1","prefix":"photos/","skipExisting":false})
+        let mut body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        assert!(
+            body.as_object_mut()
+                .unwrap()
+                .remove("requestId")
+                .unwrap()
+                .as_str()
+                .is_some_and(crate::admin_client::is_uuid_string)
         );
+        assert_eq!(
+            body,
+            serde_json::json!({"etag":"status1","prefix":"photos/","skipExisting":false,"dryRun":false})
+        );
+        assert!(output.contains("11111111-2222-4333-8444-555555555555"));
         let output = server
             .admin_delete_on_demand_migration(Parameters(AdminDeleteOnDemandMigrationRequest {
                 bucket_name: "src.bucket-1".to_string(),
@@ -32626,9 +32565,16 @@ mod tests {
 
     #[tokio::test]
     async fn test_admin_diagnostics_refuse_invalid_bucket_and_object_scopes() {
-        use crate::s3_client::fake_s3::{FakeS3, OK};
-
-        let endpoint = FakeS3::start(|_| OK);
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+        let endpoint = FakeS3::start(|r| match r.target.as_str() {
+            "/rustfs/admin/v5/gatewayKeyInventory?bucket=media&maxFindings=15" => Answer::ok(
+                r#"{"name":"gatewayKeyInventory","keys":[{"name":"buckets/media/objects/folder%2Fbad%2Bkey","rule":"invalid"}],"keysScanned":"10","bucketsScanned":"1","refusedKeys":"1","keysTruncated":false}"#,
+            ),
+            "/rustfs/admin/v5/objectDataCache:flush" => Answer::ok(
+                r#"{"name":"operations/flush","done":true,"metadata":{"state":"SUCCEEDED"},"response":{"entries":"5"}}"#,
+            ),
+            _ => panic!("unexpected admin scope"),
+        });
         let server = admin_server(&endpoint).await;
         for bucket in ["", "bad/bucket"] {
             let inventory = server
@@ -32683,15 +32629,24 @@ mod tests {
                 max_findings: Some(15),
             }))
             .await;
-        assert!(inventory.contains("cannot be represented"), "{inventory}");
+        assert!(
+            inventory.contains("media/folder/bad+key (invalid)"),
+            "{inventory}"
+        );
         let flush = server
             .admin_flush_object_data_cache(Parameters(AdminFlushObjectDataCacheRequest {
                 bucket_name: Some("media".into()),
                 object: Some("folder/photo + draft.jpg".into()),
             }))
             .await;
-        assert!(flush.contains("cannot be represented"), "{flush}");
-        assert!(endpoint.requests().is_empty());
+        assert!(flush.contains("**Remaining entries:** 5"), "{flush}");
+        assert_eq!(endpoint.requests().len(), 2);
+        let body: serde_json::Value = serde_json::from_slice(&endpoint.requests()[1].body).unwrap();
+        assert_eq!(
+            body["scope"],
+            "buckets/media/objects/folder%2Fphoto%20%2B%20draft.jpg"
+        );
+        assert!(body["requestId"].is_string());
     }
 
     #[tokio::test]
@@ -37159,7 +37114,7 @@ mod tests {
             .admin_speedtest(Parameters(AdminSpeedtestRequest { mode: None }))
             .await;
         assert!(
-            speed_default.contains("cannot be represented"),
+            speed_default.contains("Invalid speedtest mode"),
             "{speed_default}"
         );
         let speed_drive = server
@@ -37700,16 +37655,73 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_ilm_reconcile_only_polls_the_submitted_operation_and_checks_its_target() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+        for scenario in ["pending", "mismatch", "wrong-preview"] {
+            let endpoint = FakeS3::start(move |r| {
+                let target = "transitionTransactions/11111111-2222-4333-8444-555555555555";
+                if r.method == "GET" {
+                    assert_eq!(r.target, "/rustfs/admin/v5/operations/reconcile");
+                    return Answer::ok(serde_json::json!({"name":"operations/reconcile","done":true,"metadata":{"target":if scenario=="mismatch"{"changed"}else{target},"state":"SUCCEEDED","validateOnly":false},"response":{"state":"JOURNAL_FINALIZED"}}).to_string());
+                }
+                assert_eq!(r.target, format!("/rustfs/admin/v5/{target}:reconcile"));
+                let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+                if body["validateOnly"] == true {
+                    return Answer::ok(serde_json::json!({"done":true,"metadata":{"state":"SUCCEEDED","validateOnly":true},"response":{"state":if scenario=="wrong-preview"{"WOULD_DELETE_CANDIDATE"}else{"WOULD_FINALIZE_JOURNAL"}}}).to_string());
+                }
+                Answer::ok(serde_json::json!({"name":"operations/reconcile","done":false,"metadata":{"target":target,"state":"RUNNING"}}).to_string())
+            });
+            let out = admin_server(&endpoint)
+                .await
+                .admin_ilm_transition_reconcile(Parameters(AdminIlmTransitionReconcileRequest {
+                    transaction_id: "11111111-2222-4333-8444-555555555555".into(),
+                    confirm: true,
+                    action: "finalize_missing".into(),
+                    observation_receipt: "receipt".into(),
+                    etag: "etag".into(),
+                }))
+                .await;
+            assert_eq!(
+                out.contains("JOURNAL_FINALIZED"),
+                scenario == "pending",
+                "{out}"
+            );
+            assert_eq!(
+                endpoint.requests().len(),
+                if scenario == "wrong-preview" { 1 } else { 3 }
+            );
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn test_admin_ilm_transition_reconcile_and_state_reconcile_tools() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
-        use std::collections::BTreeMap;
-
         const TX_ID: &str = "11111111-2222-3333-4444-555555555555";
         let tx_path = format!("/rustfs/admin/v5/transitionTransactions/{TX_ID}");
         let tx_path_expected = tx_path.clone();
         let state_path = "/rustfs/admin/v5/transitionState?bucket=prod-data&object=logs%2F2026%20report&versionId=a1b2c3d4-e5f6-4012-8abc-1234567890ab";
         let endpoint = FakeS3::start(move |r| {
+            if r.method == "POST" {
+                let b: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+                let preview = b["validateOnly"].as_bool().unwrap();
+                assert!(b["requestId"].is_string());
+                let response = if r.target == format!("{tx_path_expected}:reconcile") {
+                    assert_eq!(b["observationReceipt"], "receipt");
+                    assert_eq!(b["etag"], "t1");
+                    serde_json::json!({"state":if preview{"WOULD_DELETE_CANDIDATE"}else{"CANDIDATE_DELETED"}})
+                } else {
+                    assert_eq!(r.target, "/rustfs/admin/v5/transitionState:reconcile");
+                    assert_eq!(b["etag"], "s1");
+                    assert_eq!(b["planId"], "p1");
+                    if preview {
+                        serde_json::json!({"state":"WOULD_MIGRATE","planId":"p1"})
+                    } else {
+                        serde_json::json!({"state":"MIGRATED"})
+                    }
+                };
+                return Answer::ok(serde_json::json!({"done":true,"metadata":{"state":"SUCCEEDED","validateOnly":preview},"response":response}).to_string());
+            }
             assert_eq!(r.method, "GET");
             if r.target == tx_path_expected {
                 Answer::ok(serde_json::json!({"name":format!("transitionTransactions/{TX_ID}"),"state":"CLEANUP_PENDING","observationReceipt":"receipt","etag":"t1"}).to_string())
@@ -37737,7 +37749,8 @@ mod tests {
                 transaction_id: TX_ID.to_string(),
                 action: "delete_candidate".to_string(),
                 confirm: false,
-                remote_version_id: Some("v1".to_string()),
+                etag: "t1".into(),
+                observation_receipt: String::new(),
             }))
             .await;
         assert!(output.contains("Confirmation required"), "{output}");
@@ -37746,10 +37759,14 @@ mod tests {
                 transaction_id: TX_ID.to_string(),
                 action: "finalize_missing".to_string(),
                 confirm: true,
-                remote_version_id: Some("v1".to_string()),
+                etag: "t1".into(),
+                observation_receipt: String::new(),
             }))
             .await;
-        assert!(output.contains("Unexpected remote_version_id"), "{output}");
+        assert!(
+            output.contains("Missing etag or observation receipt"),
+            "{output}"
+        );
         assert_eq!(endpoint.requests().len(), sent);
 
         let output = server
@@ -37770,11 +37787,12 @@ mod tests {
                 transaction_id: TX_ID.to_string(),
                 action: "delete_candidate".to_string(),
                 confirm: true,
-                remote_version_id: Some("opaque-v1".to_string()),
+                etag: "t1".into(),
+                observation_receipt: "receipt".into(),
             }))
             .await;
-        assert!(output.contains("cannot be represented"), "{output}");
-        assert_eq!(endpoint.requests().len(), sent + 1);
+        assert!(output.contains("CANDIDATE_DELETED"), "{output}");
+        assert_eq!(endpoint.requests().len(), sent + 3);
         // Legacy transition state inspect + apply.
         let sent = endpoint.requests().len();
         let output = server
@@ -37821,15 +37839,13 @@ mod tests {
                     object_key: "logs/2026 report".to_string(),
                     version_id: "A1b2C3d4-E5F6-4012-8AbC-1234567890AB".to_string(),
                     confirm: true,
-                    source: BTreeMap::from([("tier".to_string(), serde_json::json!("WARM"))]),
-                    original_sets: vec![serde_json::json!({"pool_index": 0})],
-                    target: BTreeMap::from([("tier_generation".to_string(), serde_json::json!(1))]),
-                    reconciliation_digest: "digest-1".to_string(),
+                    etag: "s1".into(),
+                    plan_id: "p1".into(),
                 },
             ))
             .await;
-        assert!(output.contains("cannot be represented"), "{output}");
-        assert_eq!(endpoint.requests().len(), sent + 1);
+        assert!(output.contains("MIGRATED"), "{output}");
+        assert_eq!(endpoint.requests().len(), sent + 4);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -37841,6 +37857,27 @@ mod tests {
         let export_sha256 = "ef".repeat(32);
         let record_path = format!("/rustfs/admin/v5/recoveryRecords/{control_id}");
         let endpoint = FakeS3::start(|r| {
+            if r.target.contains("/artifacts/") {
+                use sha2::{Digest, Sha256};
+                let data = r#"{"export_id":"original","revision":"1"}"#;
+                if r.target.contains("/media/") {
+                    return Answer::ok(data);
+                }
+                let hash = Sha256::digest(data.as_bytes())
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>();
+                return Answer::ok(serde_json::json!({"name":"artifacts/recovery-record-11111111-2222-4333-8444-555555555555","mediaType":"application/json","sha256":hash,"sizeBytes":data.len().to_string()}).to_string());
+            }
+            if r.target.contains("recoveryRecords?") {
+                assert_eq!(
+                    r.target,
+                    "/rustfs/admin/v5/recoveryRecords?protocol=tier_delete_journal&filter=state%3D%22RETAINED_AMBIGUOUS%22&pageSize=50&pageToken=m1"
+                );
+                return Answer::ok(
+                    r#"{"recoveryRecords":[{"protocol":"tier_delete_journal","state":"RETAINED_AMBIGUOUS"}],"nextPageToken":"m2"}"#,
+                );
+            }
             if r.method == "GET" {
                 Answer::ok(
                     r#"{"state":"RETAINED_AMBIGUOUS","revision":"r1","observationReceipt":"opaque-receipt"}"#,
@@ -37905,7 +37942,11 @@ mod tests {
                 marker: Some("m1".to_string()),
             }))
             .await;
-        assert!(output.contains("cannot be represented"), "{output}");
+        assert!(
+            output.contains("ILM recovery records listed!") && output.contains("m2"),
+            "{output}"
+        );
+        let sent = sent + 1;
 
         let output = server
             .admin_ilm_get_recovery_record(Parameters(AdminIlmRecoveryRecordRequest {
@@ -37946,11 +37987,14 @@ mod tests {
         assert!(body["requestId"].is_string());
         let output = server
             .admin_ilm_get_recovery_export(Parameters(AdminIlmRecoveryExportRequest {
-                export_id: export_id.clone(),
+                export_id: "artifacts/recovery-record-11111111-2222-4333-8444-555555555555".into(),
             }))
             .await;
-        assert!(output.contains("cannot be represented"), "{output}");
-        assert_eq!(endpoint.requests().len(), sent + 2);
+        assert!(
+            output.contains(r#"{"export_id":"original","revision":"1"}"#),
+            "{output}"
+        );
+        assert_eq!(endpoint.requests().len(), sent + 4);
     }
 
     #[test]

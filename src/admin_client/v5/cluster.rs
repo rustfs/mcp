@@ -18,6 +18,35 @@ fn count(row: &Value, key: &str) -> Option<u64> {
     row[key].as_str()?.parse().ok()
 }
 
+fn resolve_pool<'a>(snapshot: &'a Value, selector: &str, by_id: bool) -> Result<&'a Value> {
+    use sha2::{Digest, Sha256};
+    let hash = format!(
+        "sha256:{}",
+        super::super::digest_hex(&Sha256::digest(selector.as_bytes()))
+    );
+    let mut matches = snapshot["pools"]
+        .as_array()
+        .context("Missing pool inventory")?
+        .iter()
+        .filter(|row| {
+            if by_id {
+                row["poolIndex"]
+                    .as_u64()
+                    .is_some_and(|n| n.to_string() == selector)
+                    || row["name"] == format!("pools/{selector}")
+                        && super::super::is_lowercase_sha256(selector)
+            } else {
+                row["endpointSetHash"] == hash
+            }
+        });
+    let row = matches.next().context("Pool selector not found")?;
+    ensure!(
+        matches.next().is_none() && super::super::is_lowercase_sha256(child(row, "pools")?),
+        "Ambiguous or invalid pool selector"
+    );
+    Ok(row)
+}
+
 impl AdminClient {
     pub(super) async fn cluster(&self, t: &Tool<'_>) -> Result<Value> {
         let b = &t.body;
@@ -34,7 +63,6 @@ impl AdminClient {
             "heal/replacement-recovery" => "replacementRecovery",
             "rebalance/status" => "rebalance",
             "pools/maintenance/status" => "poolMaintenance",
-            "gateway-key-inventory" if t.query.is_empty() => "gatewayKeyInventory",
             _ => "",
         };
         if !plain.is_empty() {
@@ -162,17 +190,76 @@ impl AdminClient {
                 )
                 .await
             }
-            ["object-data-cache", "flush"] if t.query.is_empty() => {
-                self.post("objectDataCache:flush", json!({"scope":"LOCAL"}))
-                    .await
+            ["gateway-key-inventory"] => {
+                let mut path = "gatewayKeyInventory".to_owned();
+                for (arg, key) in [("bucket", "bucket"), ("max-findings", "maxFindings")] {
+                    if let Some(value) = t.param(arg) {
+                        path = query(&path, key, &value);
+                    }
+                }
+                let mut result = self.read(&path).await?;
+                for row in result["keys"]
+                    .as_array_mut()
+                    .context("Missing gateway keys")?
+                {
+                    let (bucket, key) = text(row, "name")?
+                        .strip_prefix("buckets/")
+                        .and_then(|s| s.split_once("/objects/"))
+                        .context("Invalid gateway key name")?;
+                    let (bucket, key) = (
+                        urlencoding::decode(bucket)?.into_owned(),
+                        urlencoding::decode(key)?.into_owned(),
+                    );
+                    ensure!(
+                        t.param("bucket").is_none_or(|b| b == bucket),
+                        "Inventory returned an unexpected bucket"
+                    );
+                    row["bucket"] = bucket.into();
+                    row["key"] = key.into();
+                }
+                Ok(result)
             }
-            ["heal", "mrf", "cluster"] => self.read("healSummary").await,
-            ["heal", "mrf", "responsibilities"]
-            | ["heal", "mrf", "cluster", "responsibilities"] => {
+            ["object-data-cache", "flush"] => {
+                let scope = match (t.param("bucket"), t.param("object")) {
+                    (None, None) => "ALL".to_owned(),
+                    (Some(bucket), None) => format!("buckets/{}", segment(&bucket)?),
+                    (Some(bucket), Some(key)) if !key.is_empty() => {
+                        format!("buckets/{}/objects/{}", segment(&bucket)?, encode(&key))
+                    }
+                    _ => return Err(t.unsupported()),
+                };
+                let mut op = self
+                    .post(
+                        "objectDataCache:flush",
+                        json!({"scope":scope,"requestId":uuid::Uuid::new_v4().to_string()}),
+                    )
+                    .await?;
+                ensure!(
+                    op["done"] == true && op["metadata"]["state"] == "SUCCEEDED",
+                    "Cache flush was not confirmed"
+                );
+                op["scope"] = scope.into();
+                Ok(op)
+            }
+            ["heal", "mrf", "cluster"] | ["heal", "mrf", "cluster", "responsibilities"] => {
+                let view = if t.route.ends_with("cluster") {
+                    "SUMMARY"
+                } else {
+                    "DETAIL"
+                };
+                let mut path = query("healResponsibilities", "view", view);
+                for key in ["cursor", "limit"] {
+                    if let Some(value) = t.param(key) {
+                        path = query(&path, key, &value);
+                    }
+                }
+                self.read(&path).await
+            }
+            ["heal", "mrf", "responsibilities"] => {
                 let mut path = "healResponsibilities".to_owned();
-                for (old, k) in [("cursor", "pageToken"), ("limit", "pageSize")] {
+                for (old, key) in [("cursor", "pageToken"), ("limit", "pageSize")] {
                     if let Some(value) = t.param(old) {
-                        path = query(&path, k, &value);
+                        path = query(&path, key, &value);
                     }
                 }
                 Ok(alias(
@@ -184,8 +271,10 @@ impl AdminClient {
                 ))
             }
             ["heal", "mrf", "cluster", "responsibilities", node, id] => {
-                self.read(&format!("nodes/{node}/healResponsibilities/{id}"))
-                    .await
+                self.read(&format!(
+                    "nodes/{node}/healResponsibilities/{id}?view=DETAIL"
+                ))
+                .await
             }
             ["heal", "mrf", "cluster", "responsibilities", "actions"] => {
                 let mut req = b["request"].clone();
@@ -240,23 +329,30 @@ impl AdminClient {
                 Ok(json!(pools))
             }
             ["pools", "status"] => {
-                Ok(json!({"pool":self.read(&format!("pools/{}",t.id("pool")?)).await?}))
+                let snapshot = self.collection("pools", "pools").await?;
+                let row =
+                    resolve_pool(&snapshot, &t.required("pool")?, t.param("by-id").is_some())?;
+                Ok(json!({"pool":row}))
             }
             ["decommission", "status"] => {
                 let path = if let Some(pool) = t.param("pool") {
-                    query("decommissions", "pool", &format!("pools/{pool}"))
+                    let snapshot = self.collection("pools", "pools").await?;
+                    let row = resolve_pool(&snapshot, &pool, t.param("by-id").is_some())?;
+                    query("decommissions", "pool", text(row, "name")?)
                 } else {
                     "decommissions".into()
                 };
                 Ok(json!({"decommissions":self.pages(&path,"decommissions").await?}))
             }
             ["pools", "decommission"] => {
-                let pools = t
-                    .required("pool")?
-                    .split(',')
-                    .map(|p| format!("pools/{p}"))
-                    .collect::<Vec<_>>();
-                let snapshot = self.read("pools?view=OPERATIONS").await?;
+                let snapshot = self.collection("pools?view=OPERATIONS", "pools").await?;
+                let mut pools = Vec::new();
+                for selector in t.required("pool")?.split(',') {
+                    let row = resolve_pool(&snapshot, selector, t.param("by-id").is_some())?;
+                    let name = text(row, "name")?;
+                    ensure!(!pools.contains(&name), "Duplicate pool selector");
+                    pools.push(name);
+                }
                 self.post(
                     "decommissions",
                     json!({"pools":pools,"etag":text(&snapshot,"snapshotEtag")?}),
@@ -264,9 +360,12 @@ impl AdminClient {
                 .await
             }
             ["pools", action @ ("cancel" | "clear")] => {
-                let pool = format!("pools/{}", t.required("pool")?);
+                let snapshot = self.collection("pools", "pools").await?;
+                let row =
+                    resolve_pool(&snapshot, &t.required("pool")?, t.param("by-id").is_some())?;
+                let pool = text(row, "name")?;
                 let rows = self
-                    .pages(&query("decommissions", "pool", &pool), "decommissions")
+                    .pages(&query("decommissions", "pool", pool), "decommissions")
                     .await?;
                 ensure!(
                     rows.len() == 1 && rows[0]["pools"] == json!([pool]),
@@ -313,6 +412,37 @@ impl AdminClient {
             ["ilm", "transition", "state", "reconcile"] if t.method == "GET" => {
                 self.read(&format!("transitionState?{}", t.query)).await
             }
+            ["ilm", "transition", "reconcile", id] if t.method == "POST" => {
+                self.reconcile(t, &format!("transitionTransactions/{id}"))
+                    .await
+            }
+            ["ilm", "transition", "state", "reconcile"] if t.method == "POST" => {
+                self.reconcile(t, "transitionState").await
+            }
+            ["ilm", "recovery", "records"] => {
+                let protocol = t.required("protocol")?;
+                let mut path = query("recoveryRecords", "protocol", &protocol);
+                if let Some(state) = t.param("classification") {
+                    path = query(
+                        &path,
+                        "filter",
+                        &format!("state=\"{}\"", state.to_ascii_uppercase()),
+                    );
+                }
+                for (arg, key) in [("limit", "pageSize"), ("marker", "pageToken")] {
+                    if let Some(value) = t.param(arg) {
+                        path = query(&path, key, &value);
+                    }
+                }
+                let page = self.read(&path).await?;
+                ensure!(
+                    page["recoveryRecords"]
+                        .as_array()
+                        .is_some_and(|rows| rows.iter().all(|r| r["protocol"] == protocol)),
+                    "Unexpected recovery protocol"
+                );
+                Ok(alias(page, &[("nextPageToken", "nextMarker")]))
+            }
             ["ilm", "recovery", "records", id] => self.recovery(t, id).await,
             ["replicationmetrics"] => {
                 self.read(&query(
@@ -322,15 +452,52 @@ impl AdminClient {
                 ))
                 .await
             }
-            ["replication", "mrf"] => Ok(
-                json!({"entries":self.pages(&query("replicationFailures","bucket",&t.required("bucket")?),"replicationFailures").await?}),
-            ),
-            ["replication", "diff"] => {
-                self.post(
-                    "replicationDiffs",
-                    json!({"bucket":t.required("bucket")?,"prefix":b["prefix"]}),
-                )
+            ["replication", "mrf"] => {
+                self.read(&query(
+                    &query("replicationFailures", "bucket", &t.required("bucket")?),
+                    "view",
+                    "DETAIL",
+                ))
                 .await
+            }
+            ["replication", "diff"] => {
+                let bucket = t.required("bucket")?;
+                let prefix = b["prefix"].as_str().context("Missing diff prefix")?;
+                let op = self
+                    .post(
+                        &query(
+                            "replicationDiffs",
+                            "requestId",
+                            &uuid::Uuid::new_v4().to_string(),
+                        ),
+                        json!({"bucket":bucket,"prefix":prefix}),
+                    )
+                    .await?;
+                let bytes = self.json_artifact(&op["response"], MAX_BODY).await?;
+                let report: Value = serde_json::from_slice(&bytes)?;
+                ensure!(
+                    report["bucket"] == bucket
+                        && report["prefix"] == prefix
+                        && report["truncated"].is_boolean(),
+                    "Replication report does not match the requested selection"
+                );
+                let scanned = text(&report, "scannedVersions")?.parse::<u64>()?;
+                let entries = report["entries"]
+                    .as_array()
+                    .context("Missing replication report entries")?;
+                ensure!(
+                    entries.len() as u64 <= scanned,
+                    "Invalid scanned version count"
+                );
+                for entry in entries {
+                    ensure!(
+                        text(entry, "object")?.starts_with(prefix)
+                            && text(entry, "sizeBytes")?.parse::<u64>().is_ok()
+                            && entry["replicationStatus"].is_string(),
+                        "Invalid replication diff entry"
+                    );
+                }
+                Ok(report)
             }
             _ => Err(t.unsupported()),
         }

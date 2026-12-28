@@ -315,9 +315,7 @@ impl std::fmt::Debug for AdminSiteReplicationEditRequest {
 #[serde(deny_unknown_fields)]
 pub struct AdminSiteReplicationRemoveRequest {
     #[serde(default)]
-    #[schemars(
-        description = "Removal protocol mode: omit for legacy remove (/remove), or set 'dry-run' / 'execute' for durable two-phase removal (/remove-v2)"
-    )]
+    #[schemars(description = "Use 'dry-run' before 'execute' for durable removal.")]
     pub mode: Option<String>,
     #[serde(default)]
     #[schemars(description = "Site names to remove from replication")]
@@ -402,22 +400,23 @@ impl std::fmt::Debug for AdminSiteReplicationStatePeer {
 
 /// Request payload for directly editing the site-replication state map.
 #[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AdminSiteReplicationStateEditRequest {
     #[schemars(
         description = "Map of deployment IDs to explicit ILM expiry settings. Existing peers update only that flag; use admin_site_replication_edit for other settings"
     )]
     pub peers: std::collections::BTreeMap<String, AdminSiteReplicationStatePeer>,
-    #[schemars(
-        description = "RFC3339 timestamp newer than the site's current updatedAt (e.g. '2026-07-22T01:00:00Z'); older or missing timestamps are ignored by the server"
-    )]
-    pub updated_at: String,
+    #[schemars(description = "Exact topology etag from admin_site_replication_info")]
+    pub etag: String,
+    #[schemars(description = "Human-readable reason for changing the per-peer flags")]
+    pub reason: String,
 }
 
 impl std::fmt::Debug for AdminSiteReplicationStateEditRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AdminSiteReplicationStateEditRequest")
             .field("peers", &self.peers)
-            .field("updated_at", &self.updated_at)
+            .field("etag", &self.etag)
             .finish()
     }
 }

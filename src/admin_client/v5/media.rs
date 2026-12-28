@@ -22,6 +22,47 @@ pub(in crate::admin_client) struct Download {
 }
 
 impl AdminClient {
+    pub(crate) async fn recovery_export(&self, name: &str) -> Result<String> {
+        let id = name
+            .strip_prefix("artifacts/recovery-record-")
+            .context("Invalid recovery artifact")?;
+        ensure!(
+            super::super::is_uuid_string(id),
+            "Invalid recovery artifact ID"
+        );
+        let artifact = self.read(name).await?;
+        ensure!(artifact["name"] == name, "Mismatched recovery artifact");
+        let bytes = self.json_artifact(&artifact, 128 * 1024).await?;
+        Ok(String::from_utf8(bytes)?)
+    }
+
+    pub(super) async fn json_artifact(&self, artifact: &Value, limit: usize) -> Result<Vec<u8>> {
+        let id = segment(child(artifact, "artifacts")?)?;
+        let size = text(artifact, "sizeBytes")?.parse::<usize>()?;
+        let digest = text(artifact, "sha256")?;
+        ensure!(
+            artifact["mediaType"] == "application/json"
+                && size > 0
+                && size <= limit
+                && super::super::is_lowercase_sha256(digest),
+            "Invalid JSON artifact metadata"
+        );
+        let (_, bytes) = self
+            .send_signed(
+                "GET",
+                &format!("/rustfs/admin/media/v5/artifacts/{id}"),
+                "application/octet-stream",
+                &[],
+                vec![],
+            )
+            .await?;
+        ensure!(
+            bytes.len() == size && super::super::digest_hex(&Sha256::digest(&bytes)) == digest,
+            "Artifact size or digest mismatch"
+        );
+        Ok(bytes)
+    }
+
     pub(super) async fn upload(
         &self,
         purpose: &str,

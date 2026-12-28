@@ -237,6 +237,76 @@ impl AdminClient {
                             let fields = normalized
                                 .as_object_mut()
                                 .context("Missing migration configuration")?;
+                            ensure!(
+                                !fields.contains_key("source"),
+                                "Specify either source or top-level migration settings"
+                            );
+                            let mut options = json!({});
+                            let mut credentials = fields.remove("credentials").unwrap_or(json!({}));
+                            for (group, mapping) in [
+                                (
+                                    "tls",
+                                    &[
+                                        ("skip_verify", "skipTlsVerify"),
+                                        ("ca_cert_pem", "caCertPem"),
+                                    ][..],
+                                ),
+                                (
+                                    "azure",
+                                    &[
+                                        ("account", "account"),
+                                        ("account_key", "accountKey"),
+                                        ("sas_token", "sasToken"),
+                                    ][..],
+                                ),
+                                ("gcs", &[("service_account_json", "serviceAccountJson")][..]),
+                            ] {
+                                let Some(values) = fields.remove(group) else {
+                                    continue;
+                                };
+                                for (k, v) in values
+                                    .as_object()
+                                    .context("Invalid migration source settings")?
+                                {
+                                    let (_, key) = mapping
+                                        .iter()
+                                        .find(|(name, _)| name == k)
+                                        .context("Unsupported migration source setting")?;
+                                    let dest = if matches!(
+                                        *key,
+                                        "account" | "skipTlsVerify" | "caCertPem"
+                                    ) {
+                                        &mut options
+                                    } else {
+                                        &mut credentials
+                                    };
+                                    ensure!(
+                                        dest.is_object() && dest.get(*key).is_none(),
+                                        "Conflicting migration settings"
+                                    );
+                                    dest[*key] = v.clone();
+                                }
+                            }
+                            if let Some(items) = credentials.as_object_mut() {
+                                for (old, key) in [
+                                    ("access_key", "accessKey"),
+                                    ("secret_key", "secretKey"),
+                                    ("session_token", "sessionToken"),
+                                    ("account_key", "accountKey"),
+                                    ("sas_token", "sasToken"),
+                                    ("service_account_json", "serviceAccountJson"),
+                                ] {
+                                    if let Some(v) = items.remove(old) {
+                                        ensure!(
+                                            items.insert(key.into(), v).is_none(),
+                                            "Conflicting migration credentials"
+                                        );
+                                    }
+                                }
+                            }
+                            if credentials != json!({}) || b.get("credentials").is_some() {
+                                fields.insert("credentials".into(), credentials);
+                            }
                             let mut source = json!({});
                             for (old, new) in [
                                 ("provider", "provider"),
@@ -252,6 +322,9 @@ impl AdminClient {
                                         v
                                     };
                                 }
+                            }
+                            if options != json!({}) {
+                                source["options"] = options;
                             }
                             normalized["source"] = source;
                         }
@@ -290,8 +363,14 @@ impl AdminClient {
                 match t.param("op").as_deref() {
                     None => self.read(&path).await,
                     Some("start") => {
-                        let mut request =
-                            json!({"etag":self.etag(&format!("{parent}/migration")).await?});
+                        let status_path = format!("{parent}/migrationStatus");
+                        let status = self.read(&status_path).await?;
+                        ensure!(
+                            status["name"] == status_path,
+                            "Unexpected migration status resource"
+                        );
+                        let request_id = uuid::Uuid::new_v4().to_string();
+                        let mut request = json!({"etag":text(&status,"etag")?,"requestId":request_id,"skipExisting":true,"dryRun":false});
                         for (old, new) in [
                             ("prefix", "prefix"),
                             ("skip_existing", "skipExisting"),
@@ -309,7 +388,17 @@ impl AdminClient {
                                 };
                             }
                         }
-                        self.post(&format!("{path}:start"), request).await
+                        let op = self.post(&format!("{path}:start"), request).await?;
+                        ensure!(
+                            op["name"] == format!("operations/start-bucket-backfill-{request_id}")
+                                && op["metadata"]["target"] == path
+                                && op["metadata"]["runId"]
+                                    .as_str()
+                                    .is_some_and(super::super::is_uuid_string)
+                                && op["done"].is_boolean(),
+                            "Backfill outcome is unknown. Inspect its status before retrying."
+                        );
+                        Ok(op)
                     }
                     Some("cancel") => {
                         ensure!(
@@ -319,7 +408,7 @@ impl AdminClient {
                         let job = self.read(&path).await?;
                         self.post(
                             &format!("{path}:cancel"),
-                            json!({"runId":text(&job["job"],"runId")?}),
+                            json!({"runId":text(&job["job"],"runId")?,"requestId":uuid::Uuid::new_v4().to_string()}),
                         )
                         .await
                     }

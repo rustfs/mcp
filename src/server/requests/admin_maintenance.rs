@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct AdminStartBatchJobRequest {
     #[schemars(
-        description = "Original batch job definition as raw YAML whose top-level key names the job type: replicate, keyrotate, or expire"
+        description = "V5 JSON batch job definition with kind REPLICATE and a specification object"
     )]
     pub job_definition: String,
 }
@@ -35,7 +35,7 @@ pub struct AdminBatchJobIdRequest {
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct AdminListBatchJobsRequest {
     #[serde(default)]
-    #[schemars(description = "Filter by job type: replicate, keyrotate, or expire")]
+    #[schemars(description = "Filter by job kind, such as REPLICATE")]
     pub job_type: Option<String>,
 }
 

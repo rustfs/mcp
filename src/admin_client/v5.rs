@@ -117,17 +117,27 @@ impl AdminClient {
                 bytes,
             )
             .await?;
-        let answer = Self::parse_json_answer(&parts, &raw)?;
+        let mut answer = Self::parse_json_answer(&parts, &raw).with_context(|| {
+            if method == "GET" {
+                "Invalid Admin V5 response"
+            } else {
+                "The write outcome is unknown. Inspect the resource before retrying."
+            }
+        })?;
         ensure!(!answer.is_null(), "Missing response from Admin V5");
         ensure!(
             answer["error"].is_null() && answer.get("accepted") != Some(&Value::Bool(false)),
             "Admin V5 operation was not successful"
         );
-        if answer.get("done") == Some(&Value::Bool(false)) {
-            let id = child(&answer, "operations")?;
-            bail!(
-                "Admin V5 operation operations/{id} is pending. Check its status before submitting another request."
+        if method == "GET" && path.starts_with("operations/") {
+            ensure!(
+                answer["name"] == path && answer["done"].is_boolean(),
+                "Unexpected operation receipt"
             );
+            return Ok(answer);
+        }
+        if answer["done"] == false && !path.ends_with("/backfill:start") {
+            answer = self.await_operation(answer).await?;
         }
         if answer["done"] == true {
             ensure!(
@@ -146,6 +156,50 @@ impl AdminClient {
             }
         }
         Ok(answer)
+    }
+
+    // Only poll the receipt returned by this submission. Never re-submit its write.
+    async fn await_operation(&self, mut receipt: Value) -> Result<Value> {
+        let id = segment(child(&receipt, "operations")?)?;
+        let name = text(&receipt, "name")?.to_owned();
+        let target = text(&receipt["metadata"], "target")?.to_owned();
+        let url = format!("{PREFIX}operations/{id}");
+        let deadline = super::Instant::now() + std::time::Duration::from_secs(10);
+        for _ in 0..20 {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            let Ok(result) = tokio::time::timeout_at(
+                deadline,
+                self.send_signed("GET", &url, "application/json", &[], vec![]),
+            )
+            .await
+            else {
+                break;
+            };
+            let (parts, bytes) = result.with_context(|| {
+                format!("Could not read {name}. Check its status before retrying.")
+            })?;
+            receipt = Self::parse_json_answer(&parts, &bytes)?;
+            ensure!(
+                receipt["name"] == name
+                    && receipt["metadata"]["target"] == target
+                    && receipt["done"].is_boolean(),
+                "Mismatched operation receipt for {name}. Inspect it before retrying."
+            );
+            ensure!(
+                receipt["error"].is_null(),
+                "Operation {name} failed. Inspect its status before retrying."
+            );
+            if receipt["done"] == true {
+                ensure!(
+                    receipt["metadata"]["state"] == "SUCCEEDED",
+                    "Operation {name} did not succeed"
+                );
+                return Ok(receipt);
+            }
+        }
+        bail!(
+            "Admin V5 operation {name} is pending. Check its status before submitting another request."
+        )
     }
 
     // Only a typed resource NOT_FOUND permits a create. A proxy 404, a
@@ -207,8 +261,16 @@ impl AdminClient {
         let mut target = path.to_owned();
         let mut seen = HashSet::new();
         let mut remaining = MAX_BODY;
+        let mut snapshot = None;
         loop {
             let mut page = self.read(&target).await?;
+            if path == "pools?view=OPERATIONS" {
+                let current = text(&page, "snapshotEtag")?;
+                ensure!(
+                    snapshot.get_or_insert_with(|| current.to_owned()) == current,
+                    "Pool inventory changed during pagination. No write was sent."
+                );
+            }
             remaining = remaining
                 .checked_sub(serde_json::to_vec(&page)?.len())
                 .context("Combined Admin V5 pages exceed the response limit")?;
