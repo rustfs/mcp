@@ -96,7 +96,7 @@ schemars = "1.2.3"
 
 # Parsing the backend's raw listing documents (the RustFS metadata-listing
 # extension elements the typed S3 SDK parser drops)
-quick-xml = "0.42"
+quick-xml = "0.43"
 
 # Error handling
 anyhow = { version = "1.0.105" }
