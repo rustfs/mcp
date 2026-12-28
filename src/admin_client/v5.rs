@@ -125,6 +125,9 @@ impl AdminClient {
             }
         })?;
         ensure!(!answer.is_null(), "Missing response from Admin V5");
+        if path == "kms:reload" {
+            kms::check_reload(&answer)?;
+        }
         ensure!(
             answer["error"].is_null() && answer.get("accepted") != Some(&Value::Bool(false)),
             "Admin V5 operation was not successful"
@@ -136,8 +139,15 @@ impl AdminClient {
             );
             return Ok(answer);
         }
+        if method == "GET" && path.starts_with("kmsKeys") {
+            ensure!(answer.get("done").is_none(), "Expected a KMS key resource");
+        }
+        let restore_id = path.strip_prefix("kmsRestores?requestId=");
+        if let Some(id) = restore_id {
+            kms::check_restore(id, &answer)?;
+        }
         if answer["done"] == false && !path.ends_with("/backfill:start") {
-            answer = self.await_operation(answer).await?;
+            answer = self.await_operation(answer, restore_id).await?;
         }
         if answer["done"] == true {
             ensure!(
@@ -159,7 +169,7 @@ impl AdminClient {
     }
 
     // Only poll the receipt returned by this submission. Never re-submit its write.
-    async fn await_operation(&self, mut receipt: Value) -> Result<Value> {
+    async fn await_operation(&self, mut receipt: Value, restore_id: Option<&str>) -> Result<Value> {
         let id = segment(child(&receipt, "operations")?)?;
         let name = text(&receipt, "name")?.to_owned();
         let target = text(&receipt["metadata"], "target")?.to_owned();
@@ -185,10 +195,16 @@ impl AdminClient {
                     && receipt["done"].is_boolean(),
                 "Mismatched operation receipt for {name}. Inspect it before retrying."
             );
+            if target == "kms" && name.starts_with("operations/reload-kms-") {
+                kms::check_reload(&receipt)?;
+            }
             ensure!(
                 receipt["error"].is_null(),
                 "Operation {name} failed. Inspect its status before retrying."
             );
+            if let Some(id) = restore_id {
+                kms::check_restore(id, &receipt)?;
+            }
             if receipt["done"] == true {
                 ensure!(
                     receipt["metadata"]["state"] == "SUCCEEDED",
@@ -209,7 +225,8 @@ impl AdminClient {
         let (parts, body) = self
             .send_signed_response(
                 "GET",
-                &format!("{PREFIX}{path}"),
+                self.prepare_target(&format!("{PREFIX}{path}"), deadline)
+                    .await?,
                 "application/json",
                 &[],
                 Vec::new(),

@@ -14,6 +14,86 @@
 
 use super::*;
 
+mod local;
+
+fn request_id(body: &Value) -> Result<String> {
+    let Some(raw) = body.get("request_id") else {
+        return Ok(uuid::Uuid::new_v4().to_string());
+    };
+    let raw = raw.as_str().context("Invalid KMS request ID")?;
+    validate_request_id(raw)?;
+    Ok(raw.to_owned())
+}
+
+fn validate_request_id(raw: &str) -> Result<()> {
+    let id = uuid::Uuid::parse_str(raw).map_err(|_| anyhow::anyhow!("Invalid KMS request ID"))?;
+    ensure!(
+        id.get_version_num() == 4
+            && id.get_variant() == uuid::Variant::RFC4122
+            && id.to_string() == raw,
+        "Expected a canonical UUIDv4 request ID"
+    );
+    Ok(())
+}
+
+fn revision(value: &Value) -> Result<&str> {
+    let tag = text(value, "etag")?;
+    ensure!(
+        tag.strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .is_some_and(crate::admin_client::is_lowercase_sha256),
+        "Invalid KMS revision"
+    );
+    Ok(tag)
+}
+
+// A partial restore is still a failure. Expose only the two fields needed for
+// explicit abort, bound to the submitted operation and its exact resource.
+pub(super) fn check_restore(id: &str, receipt: &Value) -> Result<()> {
+    let target = format!("kmsRestores/{id}");
+    ensure!(
+        receipt["name"] == format!("operations/create-kms-restore-{id}")
+            && receipt["metadata"]["target"] == target
+            && receipt["done"].is_boolean()
+            && receipt["success"] != false
+            && receipt["accepted"] != false
+            && receipt["error"].is_null(),
+        "Unexpected KMS restore operation"
+    );
+    let state = &receipt["metadata"]["state"];
+    if receipt["done"] == false {
+        ensure!(
+            state != "PARTIAL" && state != "SUCCEEDED",
+            "Inconsistent KMS restore operation"
+        );
+        return Ok(());
+    }
+    let response = &receipt["response"];
+    ensure!(response["name"] == target, "Unconfirmed KMS restore");
+    let etag = revision(response)?;
+    let progress = &response["progress"]["state"];
+    if state == "PARTIAL" && progress == "INCOMPLETE" {
+        bail!(
+            "KMS restore PARTIAL. Review the target directory before calling admin_kms_restore_abort with {}",
+            json!({"restore_id":id,"etag":etag})
+        );
+    }
+    ensure!(
+        state == "SUCCEEDED" && progress == "COMPLETED",
+        "Unconfirmed KMS restore"
+    );
+    Ok(())
+}
+
+pub(super) fn check_reload(receipt: &Value) -> Result<()> {
+    if receipt["metadata"]["state"] == "PARTIAL" {
+        bail!(
+            "KMS reload PARTIAL: some nodes did not confirm the configuration. Inspect each node before retrying."
+        );
+    }
+    Ok(())
+}
+
 fn usage(raw: &str) -> Result<&'static str> {
     match raw {
         "EncryptDecrypt" => Ok("ENCRYPT_DECRYPT"),
@@ -43,10 +123,89 @@ fn key_view(mut v: Value) -> Result<Value> {
     ))
 }
 
+fn is_kms_access_denied(raw: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<Value>(raw) else {
+        return false;
+    };
+    let error = &value["error"];
+    let Some(details) = error["details"].as_array() else {
+        return false;
+    };
+    error["code"] == 403
+        && error["status"] == "PERMISSION_DENIED"
+        && details.len() == 1
+        && details[0]["@type"] == "type.googleapis.com/google.rpc.ErrorInfo"
+        && details[0]["domain"] == "admin.rustfs.com"
+        && details[0]["reason"] == "ACCESS_DENIED"
+}
+
 impl AdminClient {
+    async fn kms_delete_revision(&self, id: &str, path: &str, action: &str) -> Result<String> {
+        use crate::admin_client::{Instant, REQUEST_TIMEOUT, read_capped, timeout_at};
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        let (parts, body) = self
+            .send_signed_response(
+                "GET",
+                self.prepare_target(&format!("{PREFIX}{path}"), deadline)
+                    .await?,
+                "application/json",
+                &[],
+                vec![],
+                deadline,
+            )
+            .await?;
+        let key = if parts.status == http::StatusCode::FORBIDDEN {
+            // Only RustFS's typed denial allows ListKeys + DeleteKey without DescribeKey.
+            let denied = || Self::status_error(&parts, &[]);
+            let raw = timeout_at(deadline, read_capped(body, 16 * 1024))
+                .await
+                .map_err(|_| denied())?
+                .map_err(|_| denied())?;
+            if !is_kms_access_denied(&raw) {
+                return Err(denied());
+            }
+            let mut page = self
+                .read(&query("kmsKeys", "deleteRevisionFor", id))
+                .await?;
+            ensure!(
+                page["success"] != false
+                    && page.get("nextPageToken").is_none()
+                    && page.get("unreadableKeyIds").is_none()
+                    && page["kmsKeys"]
+                        .as_array()
+                        .is_some_and(|rows| rows.len() == 1),
+                "Expected exactly one KMS deletion revision"
+            );
+            page["kmsKeys"][0].take()
+        } else {
+            if !parts.status.is_success() {
+                return Err(Self::status_error(&parts, &[]));
+            }
+            let raw = Self::read_body(body, deadline).await?;
+            serde_json::from_slice(&raw).map_err(|_| anyhow::anyhow!("Invalid KMS key response"))?
+        };
+        ensure!(
+            key["name"] == path
+                && key["success"] != false
+                && key["error"].is_null()
+                && key["accepted"] != false
+                && key.get("done").is_none(),
+            "Unexpected KMS deletion target"
+        );
+        let state = text(&key, "state")?;
+        let allowed = match action {
+            "scheduleDeletion" => matches!(state, "ENABLED" | "DISABLED"),
+            "cancelDeletion" | "destroy" => state == "PENDING_DELETION",
+            _ => false,
+        };
+        ensure!(allowed, "Unexpected KMS key state for deletion");
+        Ok(revision(&key)?.to_owned())
+    }
+
     pub(super) async fn kms(&self, t: &Tool<'_>) -> Result<Value> {
         let b = &t.body;
         match t.route {
+            path if path.starts_with("kms/local/") => self.local_kms(t).await,
             "kms/restore/dry-run" | "kms/restore" => {
                 let id = text(b, "bundle")?;
                 let uuid = id
@@ -71,19 +230,36 @@ impl AdminClient {
                 request["planId"] = text(b, "plan_id")?.into();
                 request["confirmBackupId"] = text(b, "confirm_backup_id")?.into();
                 request["confirmConflictPolicy"] = "RESTORE_INTO_EMPTY_TARGET".into();
-                self.post(
-                    &query(
-                        "kmsRestores",
-                        "requestId",
-                        &uuid::Uuid::new_v4().to_string(),
-                    ),
-                    request,
-                )
-                .await
+                self.post(&query("kmsRestores", "requestId", &request_id(b)?), request)
+                    .await
             }
             "kms/restore/abort" => {
-                let id = segment(text(b, "restore_id")?)?;
-                self.post(&format!("kmsRestores/{id}:abort"),json!({"etag":text(b,"etag")?,"confirmTargetKeyDir":text(b,"confirm_target_key_dir")?,"requestId":uuid::Uuid::new_v4().to_string()})).await
+                let id = text(b, "restore_id")?;
+                validate_request_id(id)?;
+                let target = format!("kmsRestores/{id}");
+                let previous = revision(b)?;
+                let response = self
+                    .post(
+                        &format!("{target}:abort"),
+                        json!({
+                            "etag":previous,
+                            "confirmTargetKeyDir":text(b,"confirm_target_key_dir")?,
+                            "requestId":request_id(b)?
+                        }),
+                    )
+                    .await?;
+                let canceled = revision(&response)?;
+                ensure!(
+                    response["name"] == target
+                        && response["progress"]["state"] == "CANCELED"
+                        && canceled != previous
+                        && response["success"] != false
+                        && response["aborted"] != false,
+                    "Unconfirmed KMS restore abort. Inspect its status before retrying."
+                );
+                Ok(
+                    json!({"name":target,"progress":{"state":"CANCELED"},"etag":canceled,"aborted":true}),
+                )
             }
             "kms/status" => self.read("kms/status").await,
             "kms/config" => self.read("kms/config").await,
@@ -102,7 +278,25 @@ impl AdminClient {
                 self.post(&format!("kms:{}",&t.route[4..]),json!({"configuration":b,"etag":etag,"requestId":uuid::Uuid::new_v4().to_string()})).await
             }
             "kms/stop" => self.action("kms", "stop", json!({})).await,
-            "kms/reload" => self.action("kms", "reload", json!({})).await,
+            "kms/reload" => {
+                let etag = self.etag("kms").await?;
+                let id = uuid::Uuid::new_v4().to_string();
+                let name = format!("operations/reload-kms-{id}-{}", etag.trim_matches('"'));
+                let receipt = self
+                    .post("kms:reload", json!({"etag":etag,"requestId":id}))
+                    .await?;
+                ensure!(
+                    receipt["name"] == name
+                        && receipt["done"] == true
+                        && receipt["metadata"]["target"] == "kms"
+                        && receipt["metadata"]["state"] == "SUCCEEDED"
+                        && receipt["response"]["name"] == "kms",
+                    "Unconfirmed KMS reload. Check each node before retrying."
+                );
+                Ok(
+                    json!({"name":name,"success":true,"state":text(&receipt["response"],"state")?,"message":"KMS reload confirmed"}),
+                )
+            }
             "kms/clear-cache" => self.post("kms:clearCache", json!({})).await,
             "kms/backup" if t.method == "GET" => self.read("kms/backupStatus").await,
             "kms/backup" => {
@@ -110,7 +304,8 @@ impl AdminClient {
                 if let Some(id) = b.get("backup_id") {
                     body["backupId"] = id.clone();
                 }
-                self.post("kmsBackups", body).await
+                self.post(&query("kmsBackups", "requestId", &request_id(b)?), body)
+                    .await
             }
             "kms/keys/rekey/status" => self.read("kms/rekeyStatus?view=FULL").await,
             "kms/keys/rekey/cancel" => self.cancel_operation("kms/rekeyStatus").await,
@@ -232,8 +427,16 @@ impl AdminClient {
                     "kms/keys/untag" => ("removeTags", json!({"tagKeys":b["tag_keys"]})),
                     _ => return Err(t.unsupported()),
                 };
+                let result = if matches!(action, "scheduleDeletion" | "cancelDeletion" | "destroy")
+                {
+                    let mut body = body;
+                    body["etag"] = self.kms_delete_revision(id, &path, action).await?.into();
+                    self.post(&format!("{path}:{action}"), body).await?
+                } else {
+                    self.action(&path, action, body).await?
+                };
                 Ok(alias(
-                    self.action(&path, action, body).await?,
+                    result,
                     &[("state", "status"), ("deleteTime", "deletion_date")],
                 ))
             }

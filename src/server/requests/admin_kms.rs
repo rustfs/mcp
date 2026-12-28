@@ -373,9 +373,49 @@ pub struct AdminKmsRekeyStartRequest {
     pub prefix: Option<String>,
 }
 
+/// The default preserves V5 archive clients. Never infer local access from an invalid upload ID.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum KmsBackupMode {
+    #[default]
+    Archive,
+    Local,
+}
+
+impl KmsBackupMode {
+    pub(crate) fn tool(self, action: &str) -> String {
+        match self {
+            Self::Archive => format!("tool:kms/{action}"),
+            Self::Local => format!("tool:kms/local/{action}"),
+        }
+    }
+}
+
+/// Request payload for inspecting backup readiness.
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AdminKmsBackupStatusRequest {
+    #[serde(default)]
+    #[schemars(
+        description = "archive (default) for archive readiness, local for the configured server directory and KEK status."
+    )]
+    pub mode: KmsBackupMode,
+}
+
 /// Request payload for creating a sealed server-side KMS backup bundle.
 #[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AdminKmsBackupCreateRequest {
+    #[serde(default)]
+    #[schemars(
+        description = "archive (default) for transferable archives, local for bundles in the server backup directory. No automatic fallback."
+    )]
+    pub mode: KmsBackupMode,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional lowercase UUIDv4 for this write. Reuse only for the identical request. Generated when omitted."
+    )]
+    pub request_id: Option<String>,
     #[serde(default)]
     #[schemars(
         description = "Optional bundle name under the server's RUSTFS_KMS_BACKUP_DIR (single path component of [A-Za-z0-9._-], not starting with '.'); generated automatically when omitted"
@@ -385,9 +425,15 @@ pub struct AdminKmsBackupCreateRequest {
 
 /// Request payload for running a zero-write KMS restore dry-run.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AdminKmsRestoreDryRunRequest {
+    #[serde(default)]
     #[schemars(
-        description = "V5 sealed upload ID (kms-restore-UUID), or legacy bundle name under the server's RUSTFS_KMS_BACKUP_DIR to preflight (single name component, no path separators)"
+        description = "archive (default) for transferable archives, local for bundles in the server backup directory. No automatic fallback."
+    )]
+    pub mode: KmsBackupMode,
+    #[schemars(
+        description = "Archive mode requires the sealed upload ID kms-restore-UUID. Local mode requires one bundle name under RUSTFS_KMS_BACKUP_DIR."
     )]
     pub bundle: String,
     #[serde(default)]
@@ -399,17 +445,27 @@ pub struct AdminKmsRestoreDryRunRequest {
 
 /// Request payload for executing a KMS restore from a sealed server-side bundle.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AdminKmsRestoreRequest {
     #[serde(default)]
-    #[schemars(description = "Required on V5. Pass the planId from the validated upload.")]
-    pub plan_id: Option<String>,
     #[schemars(
-        description = "V5 sealed upload ID (kms-restore-UUID), or legacy bundle name under the server's RUSTFS_KMS_BACKUP_DIR to restore (single name component, no path separators)"
+        description = "archive (default) for transferable archives, local for bundles in the server backup directory. No automatic fallback."
+    )]
+    pub mode: KmsBackupMode,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional lowercase UUIDv4 for this write. Reuse only for the identical request. Generated when omitted."
+    )]
+    pub request_id: Option<String>,
+    #[schemars(description = "Exact planId from a successful dry run in the same mode.")]
+    pub plan_id: String,
+    #[schemars(
+        description = "Use the same sealed upload ID (archive mode) or server bundle name (local mode) as in the dry run."
     )]
     pub bundle: String,
     #[serde(default)]
     #[schemars(
-        description = "Optional highest snapshot generation the target has already observed"
+        description = "Use the dry-run observed generation. Required for archives. In local mode omit only if omitted during preflight."
     )]
     pub observed_generation: Option<u64>,
     #[schemars(
@@ -417,22 +473,37 @@ pub struct AdminKmsRestoreRequest {
     )]
     pub confirm_backup_id: String,
     #[schemars(
-        description = "Second confirmation: explicit conflict policy, either \"fail\" (refuses writes) or \"restore-into-empty-target\" (writes only into an empty target key directory)"
+        description = "Second confirmation: use restore-into-empty-target explicitly. No other policy permits writes."
     )]
     pub confirm_conflict_policy: String,
 }
 
 /// Request payload for aborting an interrupted KMS restore.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AdminKmsRestoreAbortRequest {
     #[serde(default)]
-    #[schemars(description = "Required on V5. The interrupted restore ID.")]
+    #[schemars(
+        description = "archive (default) for transferable archives, local for bundles in the server backup directory. No automatic fallback."
+    )]
+    pub mode: KmsBackupMode,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional lowercase UUIDv4 for this write. Reuse only for the identical request. Generated when omitted."
+    )]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Required only in archive mode. Copy restore_id from the PARTIAL restore result. Omit for local rollback."
+    )]
     pub restore_id: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Required on V5. The exact revision of the interrupted restore.")]
+    #[schemars(
+        description = "Required only in archive mode. Copy etag from the PARTIAL restore result, including its quotes. Omit for local rollback."
+    )]
     pub etag: Option<String>,
     #[schemars(
-        description = "Confirmation: the exact target_key_dir reported by admin_kms_backup_status whose interrupted restore is being rolled back"
+        description = "Confirmation: the exact target_key_dir reported by admin_kms_backup_status in local mode for the interrupted restore"
     )]
     pub confirm_target_key_dir: String,
 }

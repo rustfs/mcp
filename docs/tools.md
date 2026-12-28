@@ -3480,7 +3480,7 @@ This tool takes no arguments.
 
 #### `admin_kms_reload`
 
-Reload the cluster-persisted KMS configuration on this node and broadcast a reload to cluster peers (also recovers a node whose KMS is in Error state).
+Reload the persisted KMS configuration. A PARTIAL receipt means that not every node confirmed the reload. Check the service on each node before retrying.
 
 **Parameters**
 
@@ -3521,47 +3521,56 @@ This tool takes no arguments.
 
 #### `admin_kms_backup_status`
 
-Show the KMS backup/restore subsystem readiness (service status, backend responsibility, export support, backup root, backup KEK identifier/version, and target key directory. Never returns KEK material).
+Read backup readiness. These five tools use V5 only. Choose the same mode throughout recovery. A failed request never switches modes.
 
 **Parameters**
 
-This tool takes no arguments.
+- `mode` (optional, string) — `archive` (default) reports transferable archive readiness. Use `local` to inspect the configured backup root, backup KEK identifier, service status and target key directory.
 
 #### `admin_kms_backup_create`
 
-Create a sealed server-side KMS backup bundle under the server's RUSTFS_KMS_BACKUP_DIR encrypted with the server's independent backup KEK (returns manifest identifiers only, never key material).
+Create a sealed backup without returning key material.
 
 **Parameters**
 
-- `backup_id` (optional, string or null) — Optional bundle name under the server's RUSTFS_KMS_BACKUP_DIR (single path component of [A-Za-z0-9._-], not starting with '.'). Generated automatically when omitted
+- `mode` (optional, string) — `archive` (default) creates a downloadable artifact. `local` creates a bundle in the server's `RUSTFS_KMS_BACKUP_DIR` using the independent backup KEK.
+- `backup_id` (optional, string) — A single name up to 128 characters from `[A-Za-z0-9._-]`, without a leading dot. Generated when omitted.
+- `request_id` (optional, string) — A canonical lowercase UUIDv4. Each write gets a fresh ID by default. To recover an uncertain result, reuse an explicit ID only with the identical operation and arguments.
 
 #### `admin_kms_restore_dry_run`
 
-Validate a sealed KMS restore upload. A successful validation returns the plan and confirmation values.
+Validate a restore without installing keys. Keep the returned plan ID and manifest backup ID for the restore. A blocked preflight does not authorize a write.
 
 **Parameters**
 
-- `bundle` (required, string) — Sealed upload identifier `kms-restore-UUID`.
-- `observed_generation` (optional, integer or null) — Optional highest snapshot generation the target has already observed. A bundle older than this is reported as a generation regression
+- `mode` (optional, string) — `archive` (default) or `local`.
+- `bundle` (required, string) — A sealed upload identifier `kms-restore-UUID` in archive mode, or the bundle name under the server's backup root in local mode. For example, use `{"mode":"local","bundle":"drill-001"}` for a local preflight.
+- `observed_generation` (optional, integer) — Highest snapshot generation previously observed by the target.
 
 #### `admin_kms_restore`
 
-Apply the approved restore plan with KMS stopped and an empty target key directory.
+Stop KMS before restoring into an empty target directory. Review the dry run first.
 
 **Parameters**
 
-- `bundle` (required, string) — The sealed upload validated in the dry run.
-- `confirm_backup_id` (required, string) — First confirmation: the exact backup_id reported by admin_kms_restore_dry_run for this bundle
-- `confirm_conflict_policy` (required, string) — Use `restore-into-empty-target`.
-- `observed_generation` and `plan_id` (required) — Use the observed generation and plan ID from the same validation.
+- `mode` (optional, string) — `archive` (default) or `local`, matching the dry run.
+- `bundle` (required, string) — Exactly the validated upload ID or local bundle name.
+- `plan_id` (required, string) — The plan ID from that dry run.
+- `confirm_backup_id` (required, string) — The manifest backup ID reported by the dry run.
+- `confirm_conflict_policy` (required, string) — Explicitly select `restore-into-empty-target`.
+- `observed_generation` (integer) — Required for archive restores. In local mode, repeat the generation supplied during the dry run or omit it if previously omitted.
+- `request_id` (optional, string) — A new lowercase UUIDv4 for this write. Generated when omitted.
 
 #### `admin_kms_restore_abort`
 
-Abort and roll back an interrupted KMS restore by confirming the server's configured target_key_dir (from admin_kms_backup_status).
+Roll back an interrupted restore only after checking the target key directory. A confirmed `PARTIAL` archive restore is a failure. Copy the returned `restore_id` and `etag` unchanged, including the quotes inside the revision string. To check the same restore again, repeat the identical restore request with its original explicit `request_id`.
 
 **Parameters**
 
-- `confirm_target_key_dir` (required, string) — Confirmation: the exact target_key_dir reported by admin_kms_backup_status whose interrupted restore is being rolled back
+- `mode` (optional, string) — `archive` (default) or `local`. Omitting an archive field never selects local rollback.
+- `restore_id` and `etag` (strings) — The interrupted restore ID and its revision. Both are required in archive mode and forbidden in local mode.
+- `confirm_target_key_dir` (required, string) — Exact directory reported by `admin_kms_backup_status` with `mode: "local"`.
+- `request_id` (optional, string) — A new lowercase UUIDv4 for this write. Generated when omitted.
 
 ### Admin OIDC & External IDP Management
 
