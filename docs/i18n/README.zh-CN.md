@@ -302,7 +302,8 @@ claude mcp add rustfs \
 | `--force-path-style` | — | 否 | `false`（自定义端点自动开启） | 强制使用 Path-Style 寻址 |
 | `--read-only` | `RUSTFS_MCP_READ_ONLY` | 否 | `false` | 隐藏并阻断所有变更类工具（包括 `get_object` 的 `download` 模式）；仅提供读取、列举与 S3 Select 调用 |
 | `--allowed-buckets` | `RUSTFS_MCP_ALLOWED_BUCKETS` | 否 | 全部存储桶 | 逗号分隔的存储桶白名单，作用于工具参数、复制目标与 `list_buckets` 输出。设置白名单后，`assume_role`、`admin_add_service_account` 和 `admin_add_user` 会从工具列表隐藏，直接调用也会被拒绝。 |
-| `--enable-admin` | `RUSTFS_MCP_ENABLE_ADMIN` | 否 | `false` | 启用 RustFS 管理 API 工具（`admin_*`），通过 `--endpoint-url` 指定的监听地址访问；需要管理员级凭证，默认隐藏 |
+| `--admin-endpoint-url` | `RUSTFS_MCP_ADMIN_ENDPOINT_URL` | `--enable-admin` | — | RustFS Admin V5 (HTTPS) |
+| `--enable-admin` | `RUSTFS_MCP_ENABLE_ADMIN` | 否 | `false` | 启用 RustFS 管理 API 工具（`admin_*`），通过 `--admin-endpoint-url` 指定的监听地址访问；需要管理员级凭证，默认隐藏 |
 | `--log-level` | `RUST_LOG` | 否 | `rustfs_mcp=info` | 日志过滤级别（日志仅输出到 `stderr`，不干扰 MCP `stdout` 通信） |
 
 ### 推荐试用 Prompt 示例

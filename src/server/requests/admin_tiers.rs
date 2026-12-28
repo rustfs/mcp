@@ -85,7 +85,7 @@ pub struct AdminRemoveTierRequest {
     pub tier_name: String,
     #[serde(default)]
     #[schemars(
-        description = "Skip the server-side reference checks, e.g. remove a tier still named by a lifecycle rule (default false)"
+        description = "Setting force to true is unsupported. Omit this field or set it to false"
     )]
     pub force: Option<bool>,
 }
@@ -131,12 +131,12 @@ pub struct AdminEditTierRequest {
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct AdminTierClearRequest {
     #[schemars(
-        description = "Server confirmation token required by POST /rustfs/admin/v3/tier/clear (sent as the 'rand' query parameter)"
+        description = "Pass CLEAR_ALL_TIERS to explicitly confirm clearing every configured tier"
     )]
     pub confirmation_token: String,
     #[serde(default)]
     #[schemars(
-        description = "Set true to force-clear tiers even when referenced by lifecycle rules"
+        description = "Setting force to true is unsupported. Omit this field or set it to false"
     )]
     pub force: Option<bool>,
 }

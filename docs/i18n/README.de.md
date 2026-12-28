@@ -300,7 +300,8 @@ CLI-Argumente haben Vorrang vor Umgebungsvariablen. Mit `rustfs-mcp --help` werd
 | `--force-path-style` | — | Nein | `false` (bei eigenem Endpunkt automatisch aktiv) | Erzwingt Path-Style-Adressierung |
 | `--read-only` | `RUSTFS_MCP_READ_ONLY` | Nein | `false` | Blendet alle schreibenden Tools aus und blockiert sie (einschließlich `get_object` im `download`-Modus); nur Lese-, Listen- und S3-Select-Aufrufe werden ausgeführt |
 | `--allowed-buckets` | `RUSTFS_MCP_ALLOWED_BUCKETS` | Nein | Alle Buckets | Kommagetrennte Bucket-Allowlist, durchgesetzt bei Tool-Argumenten, Replikationszielen und der Ausgabe von `list_buckets`. Bei gesetzter Liste werden `assume_role`, `admin_add_service_account` und `admin_add_user` ausgeblendet und ihre Aufrufe blockiert. |
-| `--enable-admin` | `RUSTFS_MCP_ENABLE_ADMIN` | Nein | `false` | Stellt die RustFS-Admin-API-Tools (`admin_*`) über den von `--endpoint-url` benannten Endpunkt bereit; sie benötigen Admin-Anmeldeinformationen und sind standardmäßig ausgeblendet |
+| `--admin-endpoint-url` | `RUSTFS_MCP_ADMIN_ENDPOINT_URL` | `--enable-admin` | — | RustFS Admin V5 (HTTPS) |
+| `--enable-admin` | `RUSTFS_MCP_ENABLE_ADMIN` | Nein | `false` | Stellt die RustFS-Admin-API-Tools (`admin_*`) über den von `--admin-endpoint-url` benannten Endpunkt bereit; sie benötigen Admin-Anmeldeinformationen und sind standardmäßig ausgeblendet |
 | `--log-level` | `RUST_LOG` | Nein | `rustfs_mcp=info` | Log-Filter (Ausgabe erfolgt auf `stderr`, damit `stdout` für MCP stdio sauber bleibt) |
 
 ### Beispiel-Prompts zum Ausprobieren

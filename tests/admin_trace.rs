@@ -40,12 +40,12 @@ async fn test_signed_admin_request_keeps_query_out_of_trace_logs() {
     let client = AdminClient::new(&Config {
         access_key_id: Some("AKIDEXAMPLE".into()),
         secret_access_key: Some("example-secret-key".into()),
-        endpoint_url: Some(endpoint.endpoint().into()),
+        admin_endpoint_url: Some(endpoint.endpoint().into()),
         force_path_style: true,
         ..Config::default()
     })
     .unwrap();
-    let path = format!("/rustfs/admin/v3/info?marker={MARKER}");
+    let path = format!("/rustfs/admin/v5/cluster?marker={MARKER}");
     client
         .get_json(&path)
         .await
@@ -56,6 +56,6 @@ async fn test_signed_admin_request_keeps_query_out_of_trace_logs() {
     assert_eq!(requests[0].target, path);
     assert!(requests[0].header("authorization").is_some());
     let logs = std::fs::read_to_string(logs.path()).unwrap();
-    assert!(logs.contains("Admin request: GET /rustfs/admin/v3/info"));
+    assert!(logs.contains("Admin request: GET /rustfs/admin/v5/cluster"));
     assert!(!logs.contains(MARKER));
 }

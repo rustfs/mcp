@@ -171,6 +171,11 @@ pub struct AdminPluginDelegationRunsPageRequest {
         description = "Optional pagination cursor returned as next_cursor by a previous page"
     )]
     pub cursor: Option<AdminPluginDelegationRunCursor>,
+    #[serde(default)]
+    #[schemars(
+        description = "Opaque nextPageToken returned on the previous V5 page. Use instead of the legacy cursor."
+    )]
+    pub page_token: Option<String>,
 }
 
 /// Request payload for replaying a plugin run under an active delegation.

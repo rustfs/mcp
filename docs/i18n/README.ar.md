@@ -348,7 +348,8 @@ claude mcp add rustfs \
 | `--force-path-style` | — | لا | `false` (يُفعَّل تلقائيًا لنقاط النهاية المخصَّصة) | فرض العنونة بأسلوب المسار Path-Style |
 | `--read-only` | `RUSTFS_MCP_READ_ONLY` | لا | `false` | إخفاء وحظر جميع أدوات التعديل (بما في ذلك وضع `download` في `get_object`)؛ لا تُقدَّم إلا طلبات القراءة والسرد وS3 Select |
 | `--allowed-buckets` | `RUSTFS_MCP_ALLOWED_BUCKETS` | لا | جميع الحاويات | قائمة سماح للحاويات مفصولة بفواصل تُطبَّق على معاملات الأدوات وجهات النسخ المتماثل ومخرجات `list_buckets`. عند ضبط القائمة، تُخفى الأدوات `assume_role` و`admin_add_service_account` و`admin_add_user` ويُمنع استدعاؤها. |
-| `--enable-admin` | `RUSTFS_MCP_ENABLE_ADMIN` | لا | `false` | يقدّم أدوات واجهة إدارة RustFS (`admin_*`) عبر العنوان الذي يحدده `--endpoint-url`؛ وتتطلب بيانات اعتماد بصفة مدير، وهي مخفية افتراضيًا |
+| `--admin-endpoint-url` | `RUSTFS_MCP_ADMIN_ENDPOINT_URL` | `--enable-admin` | — | RustFS Admin V5 (HTTPS) |
+| `--enable-admin` | `RUSTFS_MCP_ENABLE_ADMIN` | لا | `false` | يقدّم أدوات واجهة إدارة RustFS (`admin_*`) عبر العنوان الذي يحدده `--admin-endpoint-url`؛ وتتطلب بيانات اعتماد بصفة مدير، وهي مخفية افتراضيًا |
 | `--log-level` | `RUST_LOG` | لا | `rustfs_mcp=info` | مستوى السجلات (تُكتب إلى `stderr` لإبقاء `stdout` نظيفًا لبروتوكول MCP stdio) |
 
 ### أمثلة لأوامر يمكنك تجربتها مع المساعد

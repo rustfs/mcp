@@ -204,6 +204,14 @@ pub struct AdminPutIdpConfigRequest {
 /// Request payload for revoking STS / temporary credentials for a user under a provider.
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct AdminRevokeTokensRequest {
+    #[serde(default)]
+    #[schemars(
+        description = "Required on V5. Exact OpenID provider ID, without the oidc: prefix."
+    )]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Required on V5. Reason for revoking the scoped OpenID sessions.")]
+    pub reason: Option<String>,
     #[schemars(
         description = "Identity provider of the tokens to revoke: 'builtin', 'ldap', or 'openid'"
     )]

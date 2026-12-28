@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct AdminStartBatchJobRequest {
     #[schemars(
-        description = "Original batch job definition as raw YAML whose top-level key names the job type: replicate, keyrotate, or expire"
+        description = "V5 JSON batch job definition with kind REPLICATE and a specification object"
     )]
     pub job_definition: String,
 }
@@ -35,7 +35,7 @@ pub struct AdminBatchJobIdRequest {
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct AdminListBatchJobsRequest {
     #[serde(default)]
-    #[schemars(description = "Filter by job type: replicate, keyrotate, or expire")]
+    #[schemars(description = "Filter by job kind, such as REPLICATE")]
     pub job_type: Option<String>,
 }
 
@@ -306,11 +306,23 @@ pub struct AdminPoolMaintenanceExitRequest {
     pub config_file_path: Option<String>,
 }
 
+/// Explicit V5 erasure layout for an inline pool candidate.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminPoolSpec {
+    pub endpoints: Vec<String>,
+    pub stripe_width: u32,
+    pub standard_parity: u32,
+    pub rrs_parity: u32,
+}
+
 /// Request payload for the read-only pool config check and reload preflight
 /// reports: what a topology with these volumes would look like, and whether
 /// the cluster could apply it right now.
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct AdminPoolConfigCheckRequest {
+    #[serde(default)]
+    pub pools: Option<Vec<AdminPoolSpec>>,
     #[serde(default)]
     #[schemars(description = "Topology change to check against: expand or decommission")]
     pub mode: Option<AdminTopologyReloadMode>,
@@ -360,6 +372,12 @@ pub struct AdminPoolDecommissionTargetRequest {
 /// Request payload for triggering a live storage pool hot-reload.
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct AdminPoolReloadRequest {
+    #[serde(default)]
+    #[schemars(description = "V5 planId from the reviewed pool preflight")]
+    pub plan_id: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "V5 topology etag from the same preflight")]
+    pub etag: Option<String>,
     #[serde(default)]
     #[schemars(description = "Topology change mode: expand or decommission")]
     pub mode: Option<AdminTopologyReloadMode>,

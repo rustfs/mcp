@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The admin API client: SigV4-signed JSON requests to the same listener
-//! that serves S3 (`/rustfs/admin/...`, the plain-JSON prefix; the
+//! SigV4-signed JSON requests to the configured management listener
+//! (`/rustfs/admin/...`, the plain-JSON prefix; the
 //! `/minio/admin` compatibility alias encrypts payloads and is not used).
 //!
 //! The admin routes answer admin-IAM-authorized JSON after the signature
@@ -29,7 +29,8 @@
 use anyhow::{Context, Result};
 use aws_credential_types::Credentials;
 use aws_sigv4::http_request::{
-    PayloadChecksumKind, SignableBody, SignableRequest, SigningSettings, sign,
+    PayloadChecksumKind, PercentEncodingMode, SignableBody, SignableRequest, SigningSettings,
+    UriPathNormalizationMode, sign,
 };
 use aws_sigv4::sign::v4;
 use aws_smithy_http_client::Connector;
@@ -39,8 +40,9 @@ use aws_smithy_runtime_api::client::identity::Identity;
 use aws_smithy_runtime_api::client::orchestrator::HttpRequest;
 use aws_smithy_types::body::SdkBody;
 use aws_smithy_types::byte_stream::ByteStream;
-use http::header::{ACCEPT, CONTENT_TYPE, HOST, HeaderValue, LOCATION};
+use http::header::{ACCEPT, CONTENT_TYPE, HOST, HeaderValue};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncWrite, AsyncWriteExt as _};
@@ -48,6 +50,8 @@ use tokio::time::{Instant, timeout_at};
 use tracing::{debug, info};
 
 use crate::config::Config;
+
+mod v5;
 
 /// How long one admin call may take, connecting and reading included.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -82,8 +86,6 @@ const MAX_INITIAL_BODY_CAPACITY: usize = 64 * 1024;
 /// and trace): the per-call byte cap still applies, but it can never lift
 /// the read above this generous bound.
 const MAX_STREAM_LINES_BYTES: u64 = 8 * 1024 * 1024;
-/// How much of a failed answer's body the error quotes.
-const ERROR_EXCERPT_CHARS: usize = 400;
 
 /// An opened admin archive HTTP response whose status and headers have already
 /// been validated, ready to stream into a staged local file.
@@ -91,6 +93,7 @@ pub(crate) struct AdminArchiveStream {
     body: SdkBody,
     deadline: Instant,
     max_bytes: u64,
+    expected: Option<(u64, String)>,
 }
 
 impl AdminArchiveStream {
@@ -104,6 +107,7 @@ impl AdminArchiveStream {
         timeout_at(self.deadline, async {
             let mut stream = ByteStream::new(self.body);
             let mut bytes_written = 0u64;
+            let mut digest = Sha256::new();
             let mut header = [0u8; 4];
             let mut header_len = 0usize;
             while let Some(chunk) = stream.next().await {
@@ -124,6 +128,9 @@ impl AdminArchiveStream {
                         );
                     }
                 }
+                if self.expected.is_some() {
+                    digest.update(&chunk);
+                }
                 writer
                     .write_all(&chunk)
                     .await
@@ -134,6 +141,12 @@ impl AdminArchiveStream {
                 anyhow::ensure!(
                     header_len == header.len() && is_zip_magic(&header),
                     "The admin archive response is not a valid ZIP archive"
+                );
+            }
+            if let Some((size, hash)) = self.expected {
+                anyhow::ensure!(
+                    size == bytes_written && digest_hex(&digest.finalize()) == hash,
+                    "Admin archive size or digest mismatch"
                 );
             }
             writer
@@ -147,8 +160,39 @@ impl AdminArchiveStream {
     }
 }
 
+fn digest_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(&mut hex, "{byte:02x}").expect("writing to string");
+    }
+    hex
+}
+
 fn is_zip_magic(header: &[u8; 4]) -> bool {
     matches!(header, b"PK\x03\x04" | b"PK\x05\x06" | b"PK\x07\x08")
+}
+
+// Admin V5 signs the path after decoding it once and applying S3 path encoding.
+// Keep encoded separators on the wire so a key name still occupies one segment.
+fn admin_v5_signing_target(uri: &http::Uri, strict: bool) -> String {
+    let encode = |part: &str| {
+        urlencoding::encode_binary(&urlencoding::decode_binary(part.as_bytes())).into_owned()
+    };
+    let mut target = if strict {
+        uri.path()
+            .split('/')
+            .map(encode)
+            .collect::<Vec<_>>()
+            .join("/")
+    } else {
+        encode(uri.path()).replace("%2F", "/")
+    };
+    if let Some(query) = uri.query() {
+        target.push('?');
+        target.push_str(query);
+    }
+    target
 }
 
 /// The whole lines one bounded NDJSON collection gathered, plus why the read
@@ -173,6 +217,11 @@ impl BoundedLines {
             Some(reason) => format!("yes ({reason})"),
         }
     }
+}
+
+struct RequestTarget {
+    uri: http::Uri,
+    admin_signing_path: Option<String>,
 }
 
 /// A SigV4-signed JSON client for the RustFS admin API.
@@ -209,10 +258,17 @@ impl AdminClient {
     fn build(config: &Config, admin_surface: bool) -> Result<Self> {
         info!("Initializing the admin API client");
 
-        let endpoint = config.endpoint_url.as_deref().context(
-            "The admin API tools need --endpoint-url: they talk to the same listener \
-                 that serves S3",
-        )?;
+        let endpoint = if admin_surface {
+            config
+                .admin_endpoint_url
+                .as_deref()
+                .context("The admin tools require --admin-endpoint-url")?
+        } else {
+            config
+                .endpoint_url
+                .as_deref()
+                .context("Signed S3 requests require --endpoint-url")?
+        };
         let uri: http::Uri = endpoint
             .parse()
             .context("Invalid --endpoint-url for the admin API tools")?;
@@ -271,21 +327,7 @@ impl AdminClient {
         })
     }
 
-    /// Sign and send one request, leaving its response body unread.
-    /// The caller uses the same deadline when consuming the body.
-    /// Every admin route is signed with the `s3` credential-scope service
-    /// name: RustFS's gateway dispatches its routes on the path, not on the
-    /// signing scope.
-    #[allow(clippy::too_many_arguments)]
-    async fn send_signed_response(
-        &self,
-        method: &str,
-        path_and_query: &str,
-        content_type: &str,
-        extra_headers: &[(&str, &str)],
-        payload: Vec<u8>,
-        deadline: Instant,
-    ) -> Result<(http::response::Parts, SdkBody)> {
+    fn request_target(&self, path_and_query: &str) -> Result<RequestTarget> {
         anyhow::ensure!(
             path_and_query.starts_with('/'),
             "The admin request path must start with '/'"
@@ -293,6 +335,16 @@ impl AdminClient {
         anyhow::ensure!(
             !path_and_query.contains('#'),
             "The admin request path cannot contain a URL fragment"
+        );
+        // This signer also serves the independent Iceberg catalog and S3 bucket APIs.
+        let admin_v5 = path_and_query.starts_with("/rustfs/admin/v5/")
+            || path_and_query.starts_with("/rustfs/admin/media/v5/");
+        anyhow::ensure!(
+            !["/rustfs/admin/", "/minio/admin/", "/admin/"]
+                .iter()
+                .any(|prefix| path_and_query.starts_with(prefix))
+                || admin_v5,
+            "Only Admin V5 requests can be signed. No request was sent."
         );
         let uri: http::Uri = format!("{}{path_and_query}", self.base_url)
             .parse()
@@ -303,23 +355,108 @@ impl AdminClient {
                 .any(|segment| matches!(segment, "." | "..")),
             "The admin request path cannot contain dot segments ('.' or '..')"
         );
+        Ok(RequestTarget {
+            admin_signing_path: admin_v5.then(|| admin_v5_signing_target(&uri, false)),
+            uri,
+        })
+    }
+
+    // Only an escaped slash distinguishes the two Admin V5 path modes. Discover
+    // the listener's mode before dispatch, under the original request deadline.
+    async fn prepare_target(&self, path: &str, deadline: Instant) -> Result<RequestTarget> {
+        let mut target = self.request_target(path)?;
+        let route = path.split_once('?').map_or(path, |(route, _)| route);
+        if target.admin_signing_path.is_none()
+            || !route
+                .as_bytes()
+                .windows(3)
+                .any(|part| part.eq_ignore_ascii_case(b"%2F"))
+        {
+            return Ok(target);
+        }
+        let discovery = self.request_target("/rustfs/admin/v5/apiCapabilities")?;
+        let (parts, body) = self
+            .send_signed_response(
+                "GET",
+                discovery,
+                "application/json",
+                &[],
+                Vec::new(),
+                deadline,
+            )
+            .await?;
+        let body = Self::read_body(body, deadline).await?;
+        if parts.status != http::StatusCode::OK {
+            return Err(Self::status_error(&parts, &body));
+        }
+        let offer = Self::parse_json_answer(&parts, &body)?;
+        let unique_strings = |value: &Value| {
+            value.as_array().is_some_and(|items| {
+                let mut seen = std::collections::HashSet::new();
+                items.iter().all(|item| {
+                    item.as_str()
+                        .is_some_and(|s| !s.is_empty() && s.trim() == s && seen.insert(s))
+                })
+            })
+        };
+        anyhow::ensure!(
+            offer["name"] == "apiCapabilities"
+                && offer["apiVersion"] == "v5"
+                && unique_strings(&offer["methods"])
+                && offer.get("features").is_none_or(unique_strings),
+            "Invalid Admin V5 capabilities. The requested operation was not sent."
+        );
+        if offer["features"]
+            .as_array()
+            .is_some_and(|features| features.iter().any(|name| name == "STRICT_PATH_SEGMENTS"))
+        {
+            target.admin_signing_path = Some(admin_v5_signing_target(&target.uri, true));
+        }
+        Ok(target)
+    }
+
+    /// Sign and send one request, leaving its response body unread.
+    /// The caller uses the same deadline when consuming the body.
+    /// Every admin route is signed with the `s3` credential-scope service
+    /// name: RustFS's gateway dispatches its routes on the path, not on the
+    /// signing scope.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_signed_response(
+        &self,
+        method: &str,
+        target: RequestTarget,
+        content_type: &str,
+        extra_headers: &[(&str, &str)],
+        payload: Vec<u8>,
+        deadline: Instant,
+    ) -> Result<(http::response::Parts, SdkBody)> {
+        let RequestTarget {
+            uri,
+            admin_signing_path,
+        } = target;
         // Some admin requests carry short-lived credentials in their query.
         debug!("Admin request: {} {}", method, uri.path());
-        let request_target = uri
-            .path_and_query()
-            .context("The admin request has no path")?;
+        let mut settings = SigningSettings::default();
+        let request_target = if let Some(path) = admin_signing_path.as_deref() {
+            settings.percent_encoding_mode = PercentEncodingMode::Single;
+            settings.uri_path_normalization_mode = UriPathNormalizationMode::Disabled;
+            path
+        } else {
+            uri.path_and_query()
+                .context("The admin request has no path")?
+                .as_str()
+        };
 
         let host = self.host.to_str()?;
         let signable_headers = std::iter::once(("host", host)).chain(extra_headers.iter().copied());
         let signable = SignableRequest::new(
             method,
-            request_target.as_str(),
+            request_target,
             signable_headers,
             SignableBody::Bytes(&payload),
         )
         .context("Failed to prepare the admin request for signing")?;
 
-        let mut settings = SigningSettings::default();
         // SigV4 computes one digest for the canonical request and this S3 header.
         // The signer also adds and signs the session token from the identity.
         settings.payload_checksum_kind = PayloadChecksumKind::XAmzSha256;
@@ -372,49 +509,53 @@ impl AdminClient {
         payload: Vec<u8>,
     ) -> Result<(http::response::Parts, Vec<u8>)> {
         let deadline = Instant::now() + REQUEST_TIMEOUT;
+        let failure = |error: anyhow::Error| {
+            if method != "GET" && path_and_query.starts_with("/rustfs/admin/") {
+                error.context("The write outcome is unknown. Check the resource before retrying.")
+            } else {
+                error
+            }
+        };
         let (parts, body) = self
             .send_signed_response(
                 method,
-                path_and_query,
+                self.prepare_target(path_and_query, deadline).await?,
                 content_type,
                 extra_headers,
                 payload,
                 deadline,
             )
-            .await?;
-        let body = Self::read_body(body, deadline).await?;
+            .await
+            .map_err(failure)?;
+        let body = Self::read_body(body, deadline).await.map_err(failure)?;
         if !parts.status.is_success() {
+            if path_and_query.starts_with("/iceberg/v1/") && !parts.status.is_redirection() {
+                let excerpt = String::from_utf8_lossy(&body)
+                    .chars()
+                    .take(400)
+                    .collect::<String>();
+                anyhow::bail!("The admin API answered {}: {excerpt}", parts.status);
+            }
+            if method != "GET" && parts.status.is_server_error() {
+                anyhow::bail!(
+                    "The admin API answered {}. The write outcome is unknown. Check the resource before retrying.",
+                    parts.status
+                );
+            }
             return Err(Self::status_error(&parts, &body));
         }
         Ok((parts, body))
     }
 
-    fn status_error(parts: &http::response::Parts, body: &[u8]) -> anyhow::Error {
+    fn status_error(parts: &http::response::Parts, _body: &[u8]) -> anyhow::Error {
         let status = parts.status;
-        let excerpt_limit = body.len().min(ERROR_EXCERPT_CHARS * 4);
-        let excerpt: String = String::from_utf8_lossy(&body[..excerpt_limit])
-            .chars()
-            .take(ERROR_EXCERPT_CHARS)
-            .collect();
-        let mut message = format!("The admin API answered {status}");
-        // A proxy or an ingress in front of RustFS may answer a redirect.
-        if status.is_redirection()
-            && let Some(location) = parts
-                .headers
-                .get(LOCATION)
-                .and_then(|value| value.to_str().ok())
-        {
-            message.push_str(&format!(
-                " and redirects to {location} (check --endpoint-url and ingress routing)"
-            ));
-        }
-        message.push_str(": ");
-        message.push_str(&if excerpt.is_empty() {
-            "(no body)".to_string()
+        if status.is_redirection() {
+            anyhow::anyhow!(
+                "The admin API answered {status}. Redirect refused. Check --admin-endpoint-url and ingress routing."
+            )
         } else {
-            excerpt
-        });
-        anyhow::Error::msg(message)
+            anyhow::anyhow!("The admin API answered {status}")
+        }
     }
 
     /// Issue one signed admin request and parse the JSON answer.
@@ -468,6 +609,15 @@ impl AdminClient {
         expected_media_type: Option<&str>,
         max_bytes: u64,
     ) -> Result<AdminArchiveStream> {
+        let download = if v5::is_tool(path_and_query) {
+            Some(self.download(path_and_query, request).await?)
+        } else {
+            None
+        };
+        let (path_and_query, request, expected_media_type) = match &download {
+            Some(d) => (d.path.as_str(), None, Some(d.media_type)),
+            None => (path_and_query, request, expected_media_type),
+        };
         let (method, payload) = match request {
             Some(body) => (
                 "POST",
@@ -479,7 +629,7 @@ impl AdminClient {
         let (parts, body) = self
             .send_signed_response(
                 method,
-                path_and_query,
+                self.prepare_target(path_and_query, deadline).await?,
                 "application/json",
                 &[],
                 payload,
@@ -511,6 +661,7 @@ impl AdminClient {
             body,
             deadline,
             max_bytes,
+            expected: download.and_then(|d| d.expected),
         })
     }
 
@@ -534,11 +685,22 @@ impl AdminClient {
         max_lines: usize,
         max_bytes: u64,
     ) -> Result<BoundedLines> {
+        let media_path;
+        let path_and_query = if let Some(params) = path_and_query.strip_prefix("tool:realtime?") {
+            media_path = format!("/rustfs/admin/media/v5/realtime?{params}");
+            &media_path
+        } else if v5::is_tool(path_and_query) {
+            return self
+                .observations(path_and_query, read_for, max_lines, max_bytes)
+                .await;
+        } else {
+            path_and_query
+        };
         let deadline = Instant::now() + read_for;
         let (parts, body) = match self
             .send_signed_response(
                 "GET",
-                path_and_query,
+                self.prepare_target(path_and_query, deadline).await?,
                 "application/json",
                 &[],
                 Vec::new(),
@@ -647,6 +809,9 @@ impl AdminClient {
 
     /// Upload archive bytes and parse the JSON import response.
     pub(crate) async fn put_archive(&self, path: &str, archive: Vec<u8>) -> Result<Value> {
+        if v5::is_tool(path) {
+            return self.import_archive(path, archive).await;
+        }
         self.request_with_content_type("PUT", path, "application/zip", archive)
             .await
     }
@@ -755,6 +920,12 @@ impl AdminClient {
     /// GET an admin path and decode the answer as UTF-8 text: the config
     /// routes answer `text/plain` directive lines rather than JSON.
     pub async fn get_text(&self, path_and_query: &str) -> Result<String> {
+        if v5::is_tool(path_and_query) {
+            return self.get_json(path_and_query).await?["directives"]
+                .as_str()
+                .map(str::to_owned)
+                .context("Missing configuration directives");
+        }
         let (_, body) = self
             .send_signed(
                 "GET",
@@ -822,6 +993,11 @@ impl AdminClient {
         extra_headers: &[(&str, &str)],
         payload: Vec<u8>,
     ) -> Result<Value> {
+        if v5::is_tool(path_and_query) {
+            return self
+                .v5_tool(method, path_and_query, content_type, extra_headers, payload)
+                .await;
+        }
         let (parts, body) = self
             .send_signed(method, path_and_query, content_type, extra_headers, payload)
             .await?;
@@ -929,7 +1105,7 @@ mod tests {
             access_key_id: Some("AKIDEXAMPLE".to_string()),
             secret_access_key: Some("wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".to_string()),
             session_token: session_token.map(str::to_string),
-            endpoint_url: Some(endpoint.to_string()),
+            admin_endpoint_url: Some(endpoint.to_string()),
             force_path_style: true,
             ..Config::default()
         };
@@ -958,11 +1134,17 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_get_signs_the_request_and_sends_every_signed_header() {
-        let endpoint = FakeS3::start(|_| Answer::ok(r#"{"mode":"distributed"}"#));
+        let endpoint = FakeS3::start(|request| {
+            if request.target == "/rustfs/admin/v5/apiCapabilities" {
+                Answer::ok(r#"{"name":"apiCapabilities","apiVersion":"v5","methods":[]}"#)
+            } else {
+                Answer::ok(r#"{"mode":"distributed"}"#)
+            }
+        });
         let client = client(endpoint.endpoint(), None);
 
         let value = client
-            .get_json("/rustfs/admin/v3/info")
+            .get_json("/rustfs/admin/v5/cluster")
             .await
             .expect("the admin answer parses");
 
@@ -972,7 +1154,7 @@ mod tests {
         let request = &requests[0];
         assert_eq!(request.method, "GET");
         // The encoded path reaches the server untouched.
-        assert_eq!(request.target, "/rustfs/admin/v3/info");
+        assert_eq!(request.target, "/rustfs/admin/v5/cluster");
         assert_eq!(request.header("host"), Some(endpoint.address()));
         assert!(request.body.is_empty());
 
@@ -1011,19 +1193,17 @@ mod tests {
         // A path that is already encoded reaches the server as it is: the
         // transport does not encode again.
         client
-            .get_json("/rustfs/admin/v3/quota/a%2Fb?prefix=a%20b")
+            .get_json("/rustfs/admin/v5/buckets/a%2Fb?prefix=a%20b")
             .await
             .expect("the admin answer parses");
         assert_eq!(
-            endpoint.requests()[1].target,
-            "/rustfs/admin/v3/quota/a%2Fb?prefix=a%20b"
+            endpoint.requests()[2].target,
+            "/rustfs/admin/v5/buckets/a%2Fb?prefix=a%20b"
         );
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_request_sends_and_signs_the_endpoint_path_prefix() {
-        use aws_smithy_types::date_time::{DateTime, Format};
-
         let endpoint = FakeS3::start(|_| Answer::ok("null"));
         let client = client(
             &format!("{}/storage/", endpoint.endpoint()),
@@ -1031,13 +1211,213 @@ mod tests {
         );
 
         client
-            .get_json("/rustfs/admin/v3/info?prefix=a%20b")
+            .get_json("/rustfs/admin/v5/cluster?prefix=a%20b")
             .await
             .expect("the admin answer parses");
 
         let requests = endpoint.requests();
         let request = &requests[0];
-        assert_eq!(request.target, "/storage/rustfs/admin/v3/info?prefix=a%20b");
+        assert_eq!(
+            request.target,
+            "/storage/rustfs/admin/v5/cluster?prefix=a%20b"
+        );
+
+        assert_request_signed_for(
+            &client,
+            request,
+            &request.target,
+            SigningSettings::default(),
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_v5_signs_encoded_kms_names_once_without_changing_the_wire_path() {
+        let endpoint = FakeS3::start(|request| {
+            if request.target == "/storage/rustfs/admin/v5/apiCapabilities" {
+                Answer::ok(r#"{"name":"apiCapabilities","apiVersion":"v5","methods":[]}"#)
+            } else {
+                Answer::ok("null")
+            }
+        });
+        let client = client(
+            &format!("{}/storage/", endpoint.endpoint()),
+            Some("test-session-token"),
+        );
+        let suffix = "key%2Fa%252Fb%20%2B%25%20%E7%94%B2?prefix=a%2Fb%20c";
+        for path in [
+            "/rustfs/admin/v5/kmsKeys/",
+            "/rustfs/admin/media/v5/archives/",
+            "/iceberg/v1/",
+        ] {
+            let wire = format!("{path}{suffix}");
+            client.get_json(&wire).await.unwrap();
+            let requests = endpoint.requests();
+            let request = requests.last().unwrap();
+            assert_eq!(request.target, format!("/storage{wire}"));
+
+            let mut settings = SigningSettings::default();
+            if path.starts_with("/iceberg/") {
+                assert_request_signed_for(&client, request, &request.target, settings);
+            } else {
+                settings.percent_encoding_mode = PercentEncodingMode::Single;
+                settings.uri_path_normalization_mode = UriPathNormalizationMode::Disabled;
+                let expected =
+                    format!("/storage{path}key/a%252Fb%20%2B%25%20%E7%94%B2?prefix=a%2Fb%20c");
+                assert_request_signed_for(&client, request, &expected, settings);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_path_discovery_signs_strict_segments_before_the_only_write() {
+        let endpoint = FakeS3::start(|request| match request.target.as_str() {
+            "/storage/rustfs/admin/v5/apiCapabilities" => Answer::ok(
+                r#"{"name":"apiCapabilities","apiVersion":"v5","methods":["DisableKmsKey"],"features":["STRICT_PATH_SEGMENTS"]}"#,
+            ),
+            _ => Answer::ok("null"),
+        });
+        let client = client(
+            &format!("{}/storage", endpoint.endpoint()),
+            Some("test-session-token"),
+        );
+        let path = "/rustfs/admin/v5/kmsKeys/doc%2Fa%252Fb%20%2B%E7%94%B2:disable?x=a%2Fb";
+        client
+            .send_signed("POST", path, "application/json", &[], b"{}".to_vec())
+            .await
+            .unwrap();
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(
+            requests[0].target,
+            "/storage/rustfs/admin/v5/apiCapabilities"
+        );
+        assert!(requests[0].body.is_empty());
+        assert_request_signed_for(
+            &client,
+            &requests[0],
+            &requests[0].target,
+            SigningSettings::default(),
+        );
+        assert_eq!(requests[1].method, "POST");
+        assert_eq!(requests[1].target, format!("/storage{path}"));
+        let mut settings = SigningSettings::default();
+        settings.percent_encoding_mode = PercentEncodingMode::Single;
+        settings.uri_path_normalization_mode = UriPathNormalizationMode::Disabled;
+        assert_request_signed_for(
+            &client,
+            &requests[1],
+            "/storage/rustfs/admin/v5/kmsKeys/doc%2Fa%252Fb%20%2B%E7%94%B2%3Adisable?x=a%2Fb",
+            settings,
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_path_discovery_failure_stops_before_writes() {
+        const VALID: &str = r#"{"name":"apiCapabilities","apiVersion":"v5","methods":[]}"#;
+        let mut dispatched = Vec::new();
+        for (status, body) in [
+            (503, "UNEXPECTED DETAIL"),
+            (202, VALID),
+            (206, VALID),
+            (200, "null"),
+            (
+                200,
+                r#"{"name":"apiCapabilities","apiVersion":"v4","methods":[]}"#,
+            ),
+            (
+                200,
+                r#"{"name":"apiCapabilities","apiVersion":"v5","methods":[""]}"#,
+            ),
+            (
+                200,
+                r#"{"name":"apiCapabilities","apiVersion":"v5","methods":["M","M"]}"#,
+            ),
+            (
+                200,
+                r#"{"name":"apiCapabilities","apiVersion":"v5","methods":[" DisableKmsKey"]}"#,
+            ),
+            (
+                200,
+                r#"{"name":"apiCapabilities","apiVersion":"v5","methods":[],"features":null}"#,
+            ),
+            (
+                200,
+                r#"{"name":"apiCapabilities","apiVersion":"v5","methods":[],"features":[42]}"#,
+            ),
+            (
+                200,
+                r#"{"name":"apiCapabilities","apiVersion":"v5","methods":[],"features":[" "]}"#,
+            ),
+            (
+                200,
+                r#"{"name":"apiCapabilities","apiVersion":"v5","methods":[],"features":["A","A"]}"#,
+            ),
+            (
+                200,
+                r#"{"name":"apiCapabilities","apiVersion":"v5","methods":[],"features":["STRICT_PATH_SEGMENTS "]}"#,
+            ),
+        ] {
+            let endpoint = FakeS3::start(move |_| Answer::chunked(status, body));
+            let client = client(endpoint.endpoint(), None);
+            let result = client
+                .send_signed(
+                    "POST",
+                    "/rustfs/admin/v5/kmsKeys/x%2fy:disable",
+                    "application/json",
+                    &[],
+                    b"{}".to_vec(),
+                )
+                .await;
+            if endpoint.requests().len() != 1 {
+                dispatched.push((status, body));
+                continue;
+            }
+            let error = result.unwrap_err();
+            assert!(!format!("{error:#}").contains("UNEXPECTED DETAIL"));
+            assert!(!error.to_string().contains("outcome is unknown"));
+            let requests = endpoint.requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].method, "GET");
+            assert_eq!(requests[0].target, "/rustfs/admin/v5/apiCapabilities");
+        }
+        assert!(
+            dispatched.is_empty(),
+            "sent requests after invalid discovery: {dispatched:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_path_discovery_ignores_an_encoded_proxy_prefix() {
+        let endpoint = FakeS3::start(|_| Answer::ok("null"));
+        let client = client(&format!("{}/proxy%2Fprefix", endpoint.endpoint()), None);
+        client.get_json("/rustfs/admin/v5/cluster").await.unwrap();
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].target,
+            "/proxy%2Fprefix/rustfs/admin/v5/cluster"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_path_discovery_ignores_query_and_literal_escape() {
+        let endpoint = FakeS3::start(|_| Answer::ok("null"));
+        let client = client(endpoint.endpoint(), None);
+        client
+            .get_json("/rustfs/admin/v5/kmsKeys/x%252Fy?prefix=a%2Fb")
+            .await
+            .unwrap();
+        assert_eq!(endpoint.requests().len(), 1);
+    }
+
+    fn assert_request_signed_for(
+        client: &AdminClient,
+        request: &crate::s3_client::fake_s3::RecordedRequest,
+        target: &str,
+        settings: SigningSettings,
+    ) {
+        use aws_smithy_types::date_time::{DateTime, Format};
 
         let date = request.header("x-amz-date").expect("the signing timestamp");
         let timestamp = format!(
@@ -1058,14 +1438,14 @@ mod tests {
             .region(&client.region)
             .name("s3")
             .time(time)
-            .settings(SigningSettings::default())
+            .settings(settings)
             .build()
             .unwrap();
         let headers = ["host", X_AMZ_CONTENT_SHA256, X_AMZ_SECURITY_TOKEN]
             .map(|name| (name, request.header(name).expect("a signed header")));
         let received = SignableRequest::new(
             &request.method,
-            &request.target,
+            target,
             headers.into_iter(),
             SignableBody::Bytes(&request.body),
         )
@@ -1129,7 +1509,7 @@ mod tests {
             // The body is still being produced while the caller's deadline elapses.
             let _ = stream.read_line(&mut line).await;
         });
-        let request = http::Request::get(format!("{endpoint}/rustfs/admin/v3/info"))
+        let request = http::Request::get(format!("{endpoint}/rustfs/admin/v5/cluster"))
             .body(SdkBody::empty())
             .unwrap()
             .try_into()
@@ -1154,7 +1534,7 @@ mod tests {
 
         let body = serde_json::json!({ "quota": 1024, "quotatype": "hard" });
         let value = client
-            .put_json("/rustfs/admin/v3/quota/bucket-a", &body)
+            .put_json("/rustfs/admin/v5/buckets/bucket-a", &body)
             .await
             .expect("the empty answer is null");
 
@@ -1163,7 +1543,7 @@ mod tests {
         assert_eq!(requests.len(), 1);
         let request = &requests[0];
         assert_eq!(request.method, "PUT");
-        assert_eq!(request.target, "/rustfs/admin/v3/quota/bucket-a");
+        assert_eq!(request.target, "/rustfs/admin/v5/buckets/bucket-a");
         assert_eq!(request.body_text(), body.to_string());
         // The signed digest is the digest of the body that was sent.
         assert_eq!(
@@ -1181,14 +1561,14 @@ mod tests {
         let body = serde_json::json!({ "example": 1 });
 
         let value = client
-            .post_json("/rustfs/admin/v3/example", &body)
+            .post_json("/rustfs/admin/v5/example", &body)
             .await
             .expect("the POST answer parses");
 
         assert_eq!(value, serde_json::json!({ "ok": true }));
         let requests = endpoint.requests();
         assert_eq!(requests[0].method, "POST");
-        assert_eq!(requests[0].target, "/rustfs/admin/v3/example");
+        assert_eq!(requests[0].target, "/rustfs/admin/v5/example");
         assert_eq!(requests[0].body_text(), body.to_string());
     }
 
@@ -1199,7 +1579,7 @@ mod tests {
         let body = serde_json::json!({ "key_id": "key-a", "force_immediate": true, "confirm_key_id": "key-a" });
 
         let value = client
-            .delete_json_with_body("/rustfs/admin/v3/kms/keys/delete", &body)
+            .delete_json_with_body("/rustfs/admin/v5/kms/keys/delete", &body)
             .await
             .expect("the DELETE answer parses");
 
@@ -1208,7 +1588,7 @@ mod tests {
         assert_eq!(requests.len(), 1);
         let request = &requests[0];
         assert_eq!(request.method, "DELETE");
-        assert_eq!(request.target, "/rustfs/admin/v3/kms/keys/delete");
+        assert_eq!(request.target, "/rustfs/admin/v5/kms/keys/delete");
         assert_eq!(request.body_text(), body.to_string());
         // The signature covers the body that was sent.
         assert_eq!(
@@ -1224,14 +1604,14 @@ mod tests {
         let archive: Vec<u8> = [b'P', b'K', 5, 6].into_iter().collect();
 
         let value = client
-            .put_archive("/rustfs/admin/v3/import-iam", archive.clone())
+            .put_archive("/rustfs/admin/v5/import-iam", archive.clone())
             .await
             .expect("the import report parses");
 
         assert_eq!(value["added"]["policies"][0], "p1");
         let request = &endpoint.requests()[0];
         assert_eq!(request.method, "PUT");
-        assert_eq!(request.target, "/rustfs/admin/v3/import-iam");
+        assert_eq!(request.target, "/rustfs/admin/v5/import-iam");
         assert_eq!(request.body, archive);
         assert_eq!(request.header("content-type"), Some("application/zip"));
     }
@@ -1249,7 +1629,7 @@ mod tests {
         let client = client(endpoint.endpoint(), None);
 
         let text = client
-            .get_text("/rustfs/admin/v3/get-config-kv?key=notify_webhook%3Aprimary")
+            .get_text("/rustfs/admin/v5/get-config-kv?key=notify_webhook%3Aprimary")
             .await
             .expect("the text answer decodes");
 
@@ -1261,7 +1641,7 @@ mod tests {
         assert_eq!(request.method, "GET");
         assert_eq!(
             request.target,
-            "/rustfs/admin/v3/get-config-kv?key=notify_webhook%3Aprimary"
+            "/rustfs/admin/v5/get-config-kv?key=notify_webhook%3Aprimary"
         );
         assert_eq!(request.query("key"), Some("notify_webhook:primary"));
         assert!(request.body.is_empty());
@@ -1273,7 +1653,7 @@ mod tests {
         let client = client(endpoint.endpoint(), None);
 
         let error = client
-            .get_text("/rustfs/admin/v3/config")
+            .get_text("/rustfs/admin/v5/config")
             .await
             .expect_err("bytes no text decodes are an error")
             .to_string();
@@ -1288,14 +1668,14 @@ mod tests {
         let directives = "notify_webhook:primary endpoint=\"http://events.local/rustfs\" enable=on";
 
         let value = client
-            .put_text("/rustfs/admin/v3/set-config-kv", directives)
+            .put_text("/rustfs/admin/v5/set-config-kv", directives)
             .await
             .expect("the empty answer is null");
 
         assert!(value.is_null());
         let request = &endpoint.requests()[0];
         assert_eq!(request.method, "PUT");
-        assert_eq!(request.target, "/rustfs/admin/v3/set-config-kv");
+        assert_eq!(request.target, "/rustfs/admin/v5/set-config-kv");
         assert_eq!(request.body_text(), directives);
         // The signed digest is the digest of the text body that was sent.
         assert_eq!(
@@ -1314,14 +1694,14 @@ mod tests {
         let client = client(endpoint.endpoint(), None);
 
         let value = client
-            .delete_with_text_body("/rustfs/admin/v3/del-config-kv", "notify_webhook endpoint")
+            .delete_with_text_body("/rustfs/admin/v5/del-config-kv", "notify_webhook endpoint")
             .await
             .expect("the empty answer is null");
 
         assert!(value.is_null());
         let request = &endpoint.requests()[0];
         assert_eq!(request.method, "DELETE");
-        assert_eq!(request.target, "/rustfs/admin/v3/del-config-kv");
+        assert_eq!(request.target, "/rustfs/admin/v5/del-config-kv");
         assert_eq!(request.body_text(), "notify_webhook endpoint");
         assert_eq!(
             request.header("content-type"),
@@ -1360,7 +1740,7 @@ mod tests {
         let client = client(endpoint.endpoint(), None);
 
         let value = client
-            .get_json("/rustfs/admin/v3/datausageinfo")
+            .get_json("/rustfs/admin/v5/datausageinfo")
             .await
             .expect("the chunked answer parses");
 
@@ -1369,7 +1749,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_failed_answer_reports_status_and_bounded_excerpt() {
+    async fn test_failed_answer_reports_status_without_echoing_the_body() {
         let long_message = "Access Denied. ".repeat(60);
         let endpoint = FakeS3::start(move |_| {
             Answer::with_headers(
@@ -1381,47 +1761,42 @@ mod tests {
         let client = client(endpoint.endpoint(), None);
 
         let error = client
-            .get_json("/rustfs/admin/v3/info")
+            .get_json("/rustfs/admin/v5/cluster")
             .await
             .expect_err("a failed answer is an error")
             .to_string();
 
-        assert!(
-            error.starts_with("The admin API answered 403 Forbidden: "),
-            "{error}"
-        );
-        assert!(error.contains("Access Denied."), "{error}");
-        assert!(error.contains(r#""code":403"#), "{error}");
-        assert!(error.chars().count() < ERROR_EXCERPT_CHARS + 64, "{error}");
+        assert_eq!(error, "The admin API answered 403 Forbidden");
+        assert!(!error.contains("Access Denied."));
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_redirect_names_where_the_endpoint_points() {
+    async fn test_redirect_does_not_echo_untrusted_locations() {
         let endpoint = FakeS3::start(|_| {
             Answer::with_headers(
                 307,
                 "",
                 [(
                     "Location",
-                    "https://rustfs.internal:9000/rustfs/admin/v3/info",
+                    "https://rustfs.internal:9000/rustfs/admin/v5/cluster",
                 )],
             )
         });
         let client = client(endpoint.endpoint(), None);
 
         let error = client
-            .get_json("/rustfs/admin/v3/info")
+            .get_json("/rustfs/admin/v5/cluster")
             .await
             .expect_err("a redirect is not an admin answer")
             .to_string();
 
         assert!(error.contains("307"), "{error}");
         assert!(
-            error.contains("redirects to https://rustfs.internal:9000"),
+            !error.contains("rustfs.internal") && error.contains("Redirect refused"),
             "{error}"
         );
-        assert!(error.contains("--endpoint-url"), "{error}");
-        assert!(error.ends_with(": (no body)"), "{error}");
+        assert!(error.contains("--admin-endpoint-url"), "{error}");
+        assert_eq!(endpoint.requests().len(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1432,7 +1807,7 @@ mod tests {
         let client = client(endpoint.endpoint(), None);
 
         let error = client
-            .get_json("/rustfs/admin/v3/info")
+            .get_json("/rustfs/admin/v5/cluster")
             .await
             .expect_err("HTML is not an admin answer")
             .to_string();
@@ -1449,7 +1824,7 @@ mod tests {
         let client = client(endpoint.endpoint(), Some("the-session-token"));
 
         client
-            .get_json("/rustfs/admin/v3/info")
+            .get_json("/rustfs/admin/v5/cluster")
             .await
             .expect("the admin answer parses");
 
@@ -1473,7 +1848,7 @@ mod tests {
         let client = client("http://127.0.0.1:9", None);
 
         let error = client
-            .get_json("/rustfs/admin/v3/info")
+            .get_json("/rustfs/admin/v5/cluster")
             .await
             .expect_err("nothing answers on the discard port")
             .to_string();
@@ -1492,12 +1867,12 @@ mod tests {
             ..Config::default()
         };
         let error = AdminClient::new(&missing)
-            .expect_err("the admin tools need the S3 listener")
+            .expect_err("the admin tools need the management listener")
             .to_string();
-        assert!(error.contains("--endpoint-url"), "{error}");
+        assert!(error.contains("--admin-endpoint-url"), "{error}");
 
         let other_scheme = Config {
-            endpoint_url: Some("ftp://127.0.0.1:9000".to_string()),
+            admin_endpoint_url: Some("ftp://127.0.0.1:9000".to_string()),
             ..missing.clone()
         };
         let error = AdminClient::new(&other_scheme)
@@ -1511,7 +1886,7 @@ mod tests {
             "https://user@rustfs.example.com",
         ] {
             let config = Config {
-                endpoint_url: Some(endpoint.to_string()),
+                admin_endpoint_url: Some(endpoint.to_string()),
                 ..missing.clone()
             };
             let error = AdminClient::new(&config).expect_err("ambiguous endpoint must be rejected");
@@ -1524,7 +1899,7 @@ mod tests {
         }
 
         let remote_http = Config {
-            endpoint_url: Some("http://storage.example.com:9000".to_string()),
+            admin_endpoint_url: Some("http://storage.example.com:9000".to_string()),
             ..missing.clone()
         };
         let error =
@@ -1544,7 +1919,7 @@ mod tests {
             "https://[::1]:9000/",
         ] {
             let config = Config {
-                endpoint_url: Some(endpoint.to_string()),
+                admin_endpoint_url: Some(endpoint.to_string()),
                 ..missing.clone()
             };
             let client = AdminClient::new(&config)
@@ -1627,7 +2002,7 @@ mod tests {
         let revision = "\"11111111-1111-1111-1111-111111111111\"";
         let value = client
             .put_json_with_headers(
-                "/rustfs/admin/v4/buckets/cache/lifecycle/hourly",
+                "/rustfs/admin/v5/buckets/cache/lifecycle/hourly",
                 &body,
                 &[("if-match", revision)],
             )
@@ -1641,7 +2016,7 @@ mod tests {
         assert_eq!(request.method, "PUT");
         assert_eq!(
             request.target,
-            "/rustfs/admin/v4/buckets/cache/lifecycle/hourly"
+            "/rustfs/admin/v5/buckets/cache/lifecycle/hourly"
         );
         assert_eq!(request.header("if-match"), Some(revision));
         let signed = signed_header_names(request);
@@ -1682,10 +2057,10 @@ mod tests {
         let client = client(endpoint.endpoint(), None);
 
         for bad_path in [
-            "/rustfs/admin/v3/heal/prod-data/..",
-            "/rustfs/admin/v3/target/../info",
-            "/rustfs/admin/v3/kms/keys/.",
-            "/rustfs/admin/v3/info#fragment",
+            "/rustfs/admin/v5/heal/prod-data/..",
+            "/rustfs/admin/v5/target/../info",
+            "/rustfs/admin/v5/kms/keys/.",
+            "/rustfs/admin/v5/cluster#fragment",
         ] {
             let err = client
                 .get_json(bad_path)
@@ -1712,7 +2087,7 @@ mod tests {
         };
         for endpoint in ["HTTPS://rustfs.example.com", "HTTP://127.0.0.1:9000"] {
             let config = Config {
-                endpoint_url: Some(endpoint.to_string()),
+                admin_endpoint_url: Some(endpoint.to_string()),
                 ..base.clone()
             };
             assert!(AdminClient::new(&config).is_ok(), "{endpoint}");
@@ -1724,7 +2099,7 @@ mod tests {
         let html_endpoint = FakeS3::start(|_| Answer::ok("<html>not a zip</html>"));
         let client = client(html_endpoint.endpoint(), None);
         let stream = client
-            .open_archive_stream("/rustfs/admin/v3/export-iam", None, None, 1024)
+            .open_archive_stream("/rustfs/admin/v5/export-iam", None, None, 1024)
             .await
             .unwrap();
         let mut sink = Vec::new();
@@ -1742,7 +2117,7 @@ mod tests {
         });
         let client = super::tests::client(large_endpoint.endpoint(), None);
         let err = client
-            .open_archive_stream("/rustfs/admin/v3/export-iam", None, None, 16)
+            .open_archive_stream("/rustfs/admin/v5/export-iam", None, None, 16)
             .await
             .err()
             .expect("oversized archive must be refused")
