@@ -116,22 +116,33 @@ impl AdminClient {
         }
         let id = t.route.strip_prefix("tier/").context("Missing tier")?;
         let path = format!("tiers/{id}");
-        let name = format!("tiers/{}", urlencoding::decode(id)?);
-        let rows = self.pages("tiers", "tiers").await?;
-        if id == "clear" && t.method == "POST" && t.param("rand").is_some() {
+        let name = urlencoding::decode(id)?;
+        let clear = id == "clear" && t.method == "POST" && t.param("confirmation").is_some();
+        if clear {
             ensure!(
-                t.required("rand")? == "CLEAR_ALL_TIERS",
+                t.required("confirmation")? == "CLEAR_ALL_TIERS",
                 "V5 requires confirmation_token=CLEAR_ALL_TIERS"
             );
+        }
+        let list = if t.method == "GET" {
+            "tiers?view=WITH_STATS"
+        } else {
+            "tiers"
+        };
+        let rows = self.pages(list, "tiers").await?;
+        if clear {
             let refs = rows
                 .iter()
-                .map(|row| Ok(json!({"name":text(row,"name")?,"etag":text(row,"etag")?})))
+                .map(|row| {
+                    let resource = format!("tiers/{}", segment(text(row, "name")?)?);
+                    Ok(json!({"name":resource,"etag":text(row,"etag")?}))
+                })
                 .collect::<Result<Vec<_>>>()?;
             return self.post("tiers:clear",json!({"tiers":refs,"confirm":true,"requestId":uuid::Uuid::new_v4().to_string()})).await;
         }
         let row = rows
             .into_iter()
-            .find(|row| row["name"] == name)
+            .find(|row| row["name"] == name.as_ref())
             .context("Tier not found")?;
         if t.method == "GET" {
             let validation = self.v5("POST", &format!("{path}:verify"), None).await?;
@@ -153,7 +164,7 @@ impl AdminClient {
         self.patch(
             &path,
             "credentials",
-            json!({"name":name,"etag":etag,"credentials":credentials}),
+            json!({"name":path,"etag":etag,"credentials":credentials}),
         )
         .await
     }

@@ -85,7 +85,7 @@ pub struct AdminRemoveTierRequest {
     pub tier_name: String,
     #[serde(default)]
     #[schemars(
-        description = "Skip the server-side reference checks, e.g. remove a tier still named by a lifecycle rule (default false)"
+        description = "Setting force to true is unsupported. Omit this field or set it to false"
     )]
     pub force: Option<bool>,
 }
@@ -136,7 +136,7 @@ pub struct AdminTierClearRequest {
     pub confirmation_token: String,
     #[serde(default)]
     #[schemars(
-        description = "Set true to force-clear tiers even when referenced by lifecycle rules"
+        description = "Setting force to true is unsupported. Omit this field or set it to false"
     )]
     pub force: Option<bool>,
 }

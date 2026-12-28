@@ -2553,12 +2553,12 @@ Add a remote storage tier that lifecycle `Transition` rules move cold objects to
 
 ### `admin_remove_tier`
 
-Remove a remote storage tier. Objects already transitioned to it stay on the remote service. The server refuses to remove a tier still named by a lifecycle rule unless `force` is set.
+Remove a remote storage tier. Objects already transitioned to it stay on the remote service. Update any lifecycle rules that reference the tier before removing it. V5 always checks these references.
 
 **Parameters:**
 
 - `tier_name` (string): Name of the tier to remove
-- `force` (boolean, optional): Skip the server-side reference checks (default: false)
+- `force` (boolean, optional) must be omitted or false.
 
 ### `admin_tier_stats`
 
@@ -2919,7 +2919,7 @@ All 125 tools added in `v0.9.5` require `--enable-admin`. See the [MCP parameter
 - `admin_edit_tier` (write, requires an unrestricted bucket scope): Rotate a static access/secret key pair or set base64-encoded GCS service account credentials.
 - `admin_tier_deletion_check` (read-only): Check whether a remote tier can be safely deleted.
 - `admin_tier_cleanup_retry` (write, requires an unrestricted bucket scope): Retry failed remote tier cleanup tasks.
-- `admin_tier_clear` (write, blocked under `--allowed-buckets`): Clear all remote tier configurations (requires `rand` confirmation token).
+- `admin_tier_clear` (write, blocked under `--allowed-buckets`): Clear all remote tier configurations with explicit `CLEAR_ALL_TIERS` confirmation.
 - `admin_quota_check` (read-only, bucket-scoped): Dry-run quota admission check for an operation size.
 - `admin_quota_migration` (write, blocked under `--allowed-buckets`): Trigger cluster quota metadata migration.
 - `admin_list_notification_subscriptions` (read-only, blocked under `--allowed-buckets`): List buckets subscribed to a notification target.
@@ -3097,7 +3097,7 @@ Trigger a retry of deferred free-version cleanup on one remote storage tier. Thi
 
 #### `admin_tier_clear`
 
-Clear ALL remote storage tier configurations from the cluster (requires the server's confirmation_token as the 'rand' query parameter. Optionally set force=true). Destructive cluster-wide operation.
+Clear all remote storage tier configurations from the cluster. This destructive operation requires explicit confirmation and checks every selected tier revision.
 
 **Parameters**
 

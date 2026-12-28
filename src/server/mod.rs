@@ -15980,7 +15980,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: remove a remote storage tier. Objects already transitioned to it stay on the remote service; lifecycle rules still naming the tier must be updated (or force must be set). Needs --enable-admin and admin-grade credentials",
+        description = "Admin: remove a remote storage tier. Update lifecycle rules that reference the tier first. Tier checks cannot be bypassed. Needs --enable-admin and admin-grade credentials",
         annotations(destructive_hint = true, idempotent_hint = true)
     )]
     pub async fn admin_remove_tier(
@@ -16169,7 +16169,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: clear ALL remote storage tier configurations from the cluster (requires the server's confirmation_token as the 'rand' query parameter; optionally set force=true). Destructive cluster-wide operation. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: clear all remote storage tier configurations from the cluster. Pass CLEAR_ALL_TIERS as confirmation_token. This destructive operation cannot bypass tier checks. Needs --enable-admin and admin-grade credentials",
         annotations(destructive_hint = true)
     )]
     pub async fn admin_tier_clear(
@@ -16179,10 +16179,13 @@ impl RustfsMcpServer {
         let token = req.confirmation_token.trim();
         if token.is_empty() {
             return "❌ **Missing confirmation_token**\n\n\
-                    Clearing all tiers requires the server's confirmation token (sent as the `rand` query parameter)."
+                    Pass CLEAR_ALL_TIERS to confirm clearing all tiers."
                 .to_string();
         }
-        let mut path = format!("tool:tier/clear?rand={}", urlencoding::encode(token));
+        let mut path = format!(
+            "tool:tier/clear?confirmation={}",
+            urlencoding::encode(token)
+        );
         if let Some(force) = req.force {
             path.push_str(&format!("&force={force}"));
         }
@@ -29627,7 +29630,7 @@ mod tests {
 
         let endpoint = FakeS3::start(|r| {
             if r.method == "GET" {
-                Answer::ok(r#"{"tiers":[{"name":"tiers/WARM MINIO","etag":"e1"}]}"#)
+                Answer::ok(r#"{"tiers":[{"name":"WARM MINIO","provider":"minio","etag":"e1"}]}"#)
             } else {
                 Answer::ok(r#"{"done":true,"response":{}}"#)
             }
@@ -33265,6 +33268,35 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn test_admin_group_creation_sends_user_resources() {
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
+        let endpoint = FakeS3::start(|request| {
+            if request.method == "GET" {
+                Answer::chunked(404, r#"{"error":{"status":"NOT_FOUND"}}"#)
+            } else {
+                Answer::ok(r#"{"name":"groups/eng","etag":"g1"}"#)
+            }
+        });
+        let server = admin_server(&endpoint).await;
+        let output = server
+            .admin_update_group_members(Parameters(AdminUpdateGroupMembersRequest {
+                group: "eng".into(),
+                members: vec!["jane".into(), "john".into()],
+                remove: false,
+            }))
+            .await;
+        assert!(output.contains("Group members updated!"), "{output}");
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].method, "POST");
+        assert_eq!(requests[1].target, "/rustfs/admin/v5/groups?groupId=eng");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&requests[1].body_text()).unwrap(),
+            serde_json::json!({"members":["users/jane","users/john"]})
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn test_admin_group_tools_hit_their_routes() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
@@ -33322,8 +33354,7 @@ mod tests {
         );
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&request.body_text()).unwrap(),
-            serde_json::json!({
-                "etag":"g1","members":["jane","john"]})
+            serde_json::json!({"etag":"g1","members":["users/jane","users/john"]})
         );
 
         let output = server
@@ -33337,6 +33368,10 @@ mod tests {
         assert_eq!(
             endpoint.requests()[5].target,
             "/rustfs/admin/v5/groups/dev%20team:removeMembers"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&endpoint.requests()[5].body_text()).unwrap(),
+            serde_json::json!({"etag":"g1","members":["users/john"]})
         );
         // An unknown group status is refused locally.
         let output = server
@@ -36762,8 +36797,11 @@ mod tests {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
         let endpoint = FakeS3::start(|r| match r.target.as_str() {
+            "/rustfs/admin/v5/tiers?view=WITH_STATS" => Answer::ok(
+                r#"{"tiers":[{"name":"COLD-S3","provider":"s3","bucket":"archive-test","etag":"e1"}]}"#,
+            ),
             "/rustfs/admin/v5/tiers" => Answer::ok(
-                r#"{"tiers":[{"name":"tiers/COLD-S3","source":{"provider":"s3"},"etag":"e1"}]}"#,
+                r#"{"tiers":[{"name":"COLD-S3","provider":"s3","etag":"e1"},{"name":"FROZEN 2","provider":"s3","etag":"e2"}]}"#,
             ),
             "/rustfs/admin/v5/tiers/COLD-S3:verify" => Answer::ok(r#"{"valid":true,"issues":[]}"#),
             "/rustfs/admin/v5/tiers/COLD-S3?updateMask=credentials" => {
@@ -36791,6 +36829,7 @@ mod tests {
             get_out.contains("Remote tier verified and retrieved!"),
             "{get_out}"
         );
+        assert!(get_out.contains("archive-test"), "{get_out}");
 
         for (access_key, secret_key, expected) in [
             (None, None, "No tier credentials provided"),
@@ -36861,6 +36900,16 @@ mod tests {
             "{bad_clear}"
         );
 
+        let before = endpoint.requests().len();
+        let invalid = server
+            .admin_tier_clear(Parameters(AdminTierClearRequest {
+                confirmation_token: "wrong-token".into(),
+                force: None,
+            }))
+            .await;
+        assert!(invalid.contains("CLEAR_ALL_TIERS"), "{invalid}");
+        assert_eq!(endpoint.requests().len(), before);
+
         let clear_out = server
             .admin_tier_clear(Parameters(AdminTierClearRequest {
                 confirmation_token: "TOKEN123".into(),
@@ -36892,7 +36941,7 @@ mod tests {
         assert_eq!(body(6), serde_json::json!({"mutationId":"m1","etag":"m1"}));
         assert_eq!(
             body(8)["tiers"],
-            serde_json::json!([{"name":"tiers/COLD-S3","etag":"e1"}])
+            serde_json::json!([{"name":"tiers/COLD-S3","etag":"e1"},{"name":"tiers/FROZEN%202","etag":"e2"}])
         );
         assert_eq!(body(8)["confirm"], true);
     }

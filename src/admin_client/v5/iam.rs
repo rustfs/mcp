@@ -136,6 +136,42 @@ impl AdminClient {
         Ok(result)
     }
 
+    async fn update_group_members(&self, body: &Value) -> Result<Value> {
+        let group = text(body, "group")?;
+        let path = format!("groups/{}", segment(group)?);
+        let remove = body["isRemove"] == true;
+        let members = body["members"]
+            .as_array()
+            .filter(|members| !members.is_empty())
+            .context("Missing group members")?
+            .iter()
+            .map(|member| {
+                let user = member.as_str().context("Invalid group member")?;
+                segment(user)?;
+                Ok(format!("users/{user}"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let Some(row) = self.lookup(&path).await? else {
+            ensure!(!remove, "Group not found");
+            return self
+                .post(
+                    &query("groups", "groupId", group),
+                    json!({"members": members}),
+                )
+                .await;
+        };
+        let action = if remove {
+            "removeMembers"
+        } else {
+            "addMembers"
+        };
+        self.post(
+            &format!("{path}:{action}"),
+            json!({"etag": text(&row, "etag")?, "members": members}),
+        )
+        .await
+    }
+
     pub(super) async fn iam(&self, t: &Tool<'_>) -> Result<Value> {
         let b = &t.body;
         match t.route {
@@ -186,18 +222,7 @@ impl AdminClient {
             }
             "group"=>Ok(alias(self.read(&format!("groups/{}",t.id("group")?)).await?,&[("status","groupStatus"),("policies","policy")])),
             "set-group-status"=> self.action(&format!("groups/{}",t.id("group")?),status(&t.required("status")?)?,json!({})).await,
-            "update-group-members"=>{
-                let group=text(b,"group")?;
-                let path=format!("groups/{}",segment(group)?);
-                let remove=b["isRemove"]==true;
-                let body=json!({"members":b["members"]});
-                let Some(row)=self.lookup(&path).await? else{
-                    ensure!(!remove,"Group not found");
-                    return self.post(&query("groups","groupId",group),body).await
-                };
-                let action=if remove{"removeMembers"}else{"addMembers"};
-                self.post(&format!("{path}:{action}"),json!({"etag":text(&row,"etag")?,"members":b["members"]})).await
-            }
+            "update-group-members" => self.update_group_members(b).await,
             route if route.starts_with("group/")=>self.delete(&format!("groups/{}",&route[6..])).await,
             "info-canned-policy"=>self.read(&format!("policies/{}",t.id("name")?)).await,
             "remove-canned-policy"=>self.delete(&format!("policies/{}",t.id("name")?)).await,
