@@ -300,7 +300,8 @@ claude mcp add rustfs \
 | `--force-path-style` | — | いいえ | `false`（カスタムエンドポイント時は自動有効） | パススタイル S3 アドレッシングを強制 |
 | `--read-only` | `RUSTFS_MCP_READ_ONLY` | いいえ | `false` | 変更系ツールをすべて隠蔽・ブロック（`get_object` の `download` モードを含む）。読み取り・一覧・S3 Select のみを提供 |
 | `--allowed-buckets` | `RUSTFS_MCP_ALLOWED_BUCKETS` | いいえ | すべてのバケット | ツール引数・レプリケーション先・`list_buckets` 出力に適用されるカンマ区切りのバケット許可リスト。許可リストを設定すると、`assume_role`、`admin_add_service_account`、`admin_add_user` は非表示になり、呼び出しも拒否されます。 |
-| `--enable-admin` | `RUSTFS_MCP_ENABLE_ADMIN` | いいえ | `false` | RustFS 管理 API ツール（`admin_*`）を `--endpoint-url` で指定したエンドポイントで提供。管理者レベルの資格情報が必要で、既定では非表示 |
+| `--admin-endpoint-url` | `RUSTFS_MCP_ADMIN_ENDPOINT_URL` | `--enable-admin` | — | RustFS Admin V5 (HTTPS) |
+| `--enable-admin` | `RUSTFS_MCP_ENABLE_ADMIN` | いいえ | `false` | RustFS 管理 API ツール（`admin_*`）を `--admin-endpoint-url` で指定したエンドポイントで提供。管理者レベルの資格情報が必要で、既定では非表示 |
 | `--log-level` | `RUST_LOG` | いいえ | `rustfs_mcp=info` | ログレベル（MCP `stdout` を汚さないよう `stderr` に出力） |
 
 ### プロンプト活用例

@@ -131,7 +131,7 @@ pub struct AdminEditTierRequest {
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct AdminTierClearRequest {
     #[schemars(
-        description = "Server confirmation token required by POST /rustfs/admin/v3/tier/clear (sent as the 'rand' query parameter)"
+        description = "Pass CLEAR_ALL_TIERS to explicitly confirm clearing every configured tier"
     )]
     pub confirmation_token: String,
     #[serde(default)]

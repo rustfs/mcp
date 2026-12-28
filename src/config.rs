@@ -80,6 +80,10 @@ pub struct Config {
     )]
     pub endpoint_url: Option<String>,
 
+    /// RustFS management listener, independent of the S3 data endpoint.
+    #[arg(long, env = "RUSTFS_MCP_ADMIN_ENDPOINT_URL")]
+    pub admin_endpoint_url: Option<String>,
+
     /// Log level
     #[arg(
         long = "log-level",
@@ -116,7 +120,7 @@ pub struct Config {
     #[arg(
         long = "enable-admin",
         env = "RUSTFS_MCP_ENABLE_ADMIN",
-        help = "Serve the admin API tools (admin_*: server info, cluster usage, IAM, bucket quota) over the endpoint --endpoint-url names, http:// or https://; they need admin-grade credentials and are hidden by default"
+        help = "Serve the admin API tools (admin_*: server info, cluster usage, IAM, bucket quota) over --admin-endpoint-url, http:// or https://; they need admin-grade credentials and are hidden by default"
     )]
     pub enable_admin: bool,
 
@@ -320,6 +324,10 @@ impl std::fmt::Debug for Config {
                 &self.session_token.as_ref().map(|_| "[redacted]"),
             )
             .field("read_only", &self.read_only)
+            .field(
+                "admin_endpoint_url",
+                &self.admin_endpoint_url.as_deref().map(redact_endpoint_url),
+            )
             .field("enable_admin", &self.enable_admin)
             .field("allowed_buckets", &self.allowed_buckets)
             .field("denied_tools", &self.denied_tools)
@@ -334,6 +342,7 @@ impl Default for Config {
             secret_access_key: None,
             region: "us-east-1".to_string(),
             endpoint_url: None,
+            admin_endpoint_url: None,
             log_level: "rustfs_mcp=info".to_string(),
             force_path_style: false,
             session_token: None,

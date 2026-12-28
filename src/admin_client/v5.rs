@@ -1,0 +1,326 @@
+// Copyright 2024 RustFS Team
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Map MCP tool arguments to V5 resources and actions before signing.
+//! Tool names are local identifiers and cannot be signed as HTTP paths.
+use super::{AdminClient, MAX_BODY};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use urlencoding::encode;
+
+mod buckets;
+mod cluster;
+mod config;
+mod iam;
+mod kms;
+mod maintenance;
+mod media;
+mod observations;
+mod plugins;
+mod replication;
+
+const PREFIX: &str = "/rustfs/admin/v5/";
+
+pub(super) fn is_tool(path: &str) -> bool {
+    path.starts_with("tool:")
+}
+
+struct Tool<'a> {
+    method: &'a str,
+    route: &'a str,
+    query: &'a str,
+    body: Value,
+    revision: Option<&'a str>,
+}
+
+impl Tool<'_> {
+    fn param(&self, key: &str) -> Option<String> {
+        url::form_urlencoded::parse(self.query.as_bytes())
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.into_owned())
+    }
+    fn required(&self, key: &str) -> Result<String> {
+        self.param(key)
+            .filter(|s| !s.is_empty())
+            .with_context(|| format!("Missing tool parameter {key}"))
+    }
+    fn id(&self, key: &str) -> Result<String> {
+        segment(&self.required(key)?)
+    }
+    fn unsupported(&self) -> anyhow::Error {
+        anyhow::anyhow!("This tool's input cannot be represented by Admin V5. No write was sent.")
+    }
+}
+
+fn text<'a>(v: &'a Value, field: &str) -> Result<&'a str> {
+    v[field]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .with_context(|| format!("Missing Admin V5 field {field}"))
+}
+
+fn segment(raw: &str) -> Result<String> {
+    ensure!(
+        !raw.is_empty() && !matches!(raw, "." | "..") && !raw.contains(['/', '\\', '#', '?']),
+        "Invalid resource identifier"
+    );
+    Ok(encode(raw).into_owned())
+}
+
+fn child<'a>(v: &'a Value, parent: &str) -> Result<&'a str> {
+    let id = text(v, "name")?
+        .strip_prefix(parent)
+        .and_then(|n| n.strip_prefix('/'))
+        .context("Unexpected resource name")?;
+    segment(id)?;
+    Ok(id)
+}
+
+fn query(path: &str, key: &str, value: &str) -> String {
+    let sep = if path.contains('?') { '&' } else { '?' };
+    format!("{path}{sep}{key}={}", encode(value))
+}
+
+fn alias(mut v: Value, fields: &[(&str, &str)]) -> Value {
+    for &(source, target) in fields {
+        if let Some(item) = v.get(source).cloned() {
+            v[target] = item;
+        }
+    }
+    v
+}
+
+impl AdminClient {
+    async fn v5(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+        let bytes = body
+            .map(serde_json::to_vec)
+            .transpose()?
+            .unwrap_or_default();
+        let (parts, raw) = self
+            .send_signed(
+                method,
+                &format!("{PREFIX}{path}"),
+                "application/json",
+                &[],
+                bytes,
+            )
+            .await?;
+        let answer = Self::parse_json_answer(&parts, &raw)?;
+        ensure!(!answer.is_null(), "Missing response from Admin V5");
+        ensure!(
+            answer["error"].is_null() && answer.get("accepted") != Some(&Value::Bool(false)),
+            "Admin V5 operation was not successful"
+        );
+        if answer.get("done") == Some(&Value::Bool(false)) {
+            let id = child(&answer, "operations")?;
+            bail!(
+                "Admin V5 operation operations/{id} is pending. Check its status before submitting another request."
+            );
+        }
+        if answer["done"] == true {
+            ensure!(
+                answer["metadata"]["state"]
+                    .as_str()
+                    .is_none_or(|s| s == "SUCCEEDED"),
+                "Admin V5 operation did not succeed. Inspect its status before retrying."
+            );
+            for counter in ["failed", "unconfirmed"] {
+                if let Some(value) = answer["response"].get(counter) {
+                    ensure!(
+                        value == 0 || value == "0",
+                        "Admin V5 operation reported {counter} changes. Inspect the result before retrying."
+                    );
+                }
+            }
+        }
+        Ok(answer)
+    }
+
+    // Only a typed resource NOT_FOUND permits a create. A proxy 404, a
+    // missing API, or a denied lookup must never be treated as absence.
+    async fn lookup(&self, path: &str) -> Result<Option<Value>> {
+        let deadline = super::Instant::now() + super::REQUEST_TIMEOUT;
+        let (parts, body) = self
+            .send_signed_response(
+                "GET",
+                &format!("{PREFIX}{path}"),
+                "application/json",
+                &[],
+                Vec::new(),
+                deadline,
+            )
+            .await?;
+        let raw = Self::read_body(body, deadline).await?;
+        if parts.status == http::StatusCode::NOT_FOUND
+            && serde_json::from_slice::<Value>(&raw)
+                .is_ok_and(|v| v["error"]["status"] == "NOT_FOUND")
+        {
+            return Ok(None);
+        }
+        if !parts.status.is_success() {
+            return Err(Self::status_error(&parts, &raw));
+        }
+        Ok(Some(Self::parse_json_answer(&parts, &raw)?))
+    }
+    async fn read(&self, path: &str) -> Result<Value> {
+        self.v5("GET", path, None).await
+    }
+    async fn post(&self, path: &str, body: Value) -> Result<Value> {
+        self.v5("POST", path, Some(&body)).await
+    }
+    async fn patch(&self, path: &str, mask: &str, body: Value) -> Result<Value> {
+        self.v5("PATCH", &query(path, "updateMask", mask), Some(&body))
+            .await
+    }
+    async fn etag(&self, path: &str) -> Result<String> {
+        Ok(text(&self.read(path).await?, "etag")?.to_owned())
+    }
+    async fn delete(&self, path: &str) -> Result<Value> {
+        let etag = self.etag(path).await?;
+        self.v5("DELETE", &query(path, "etag", &etag), None).await
+    }
+    async fn action(&self, path: &str, action: &str, mut body: Value) -> Result<Value> {
+        body["etag"] = self.etag(path).await?.into();
+        self.post(&format!("{path}:{action}"), body).await
+    }
+    async fn pages(&self, path: &str, field: &str) -> Result<Vec<Value>> {
+        Ok(std::mem::take(
+            self.collection(path, field).await?[field]
+                .as_array_mut()
+                .context("Missing Admin V5 collection")?,
+        ))
+    }
+    async fn collection(&self, path: &str, field: &str) -> Result<Value> {
+        let mut rows = Vec::new();
+        let mut target = path.to_owned();
+        let mut seen = HashSet::new();
+        let mut remaining = MAX_BODY;
+        loop {
+            let mut page = self.read(&target).await?;
+            remaining = remaining
+                .checked_sub(serde_json::to_vec(&page)?.len())
+                .context("Combined Admin V5 pages exceed the response limit")?;
+            rows.append(
+                page[field]
+                    .as_array_mut()
+                    .context("Missing collection on the Admin V5 page")?,
+            );
+            let Some(next) = page.get("nextPageToken") else {
+                page[field] = Value::Array(rows);
+                return Ok(page);
+            };
+            let token = next
+                .as_str()
+                .context("Invalid Admin V5 continuation token")?;
+            if token.is_empty() {
+                page[field] = Value::Array(rows);
+                return Ok(page);
+            }
+            ensure!(
+                seen.len() < 1024 && seen.insert(token.to_owned()),
+                "Repeated or excessive Admin V5 pagination"
+            );
+            target = query(path, "pageToken", token);
+        }
+    }
+    pub(super) async fn v5_tool(
+        &self,
+        method: &str,
+        path: &str,
+        content_type: &str,
+        headers: &[(&str, &str)],
+        payload: Vec<u8>,
+    ) -> Result<Value> {
+        let tail = path.strip_prefix("tool:").context("Unknown admin tool")?;
+        let (route, query) = tail.split_once('?').unwrap_or((tail, ""));
+        let body = if payload.is_empty() {
+            json!({})
+        } else if content_type == "application/json" {
+            serde_json::from_slice(&payload)?
+        } else {
+            Value::String(String::from_utf8(payload).context("Expected a text request")?)
+        };
+        let revision = headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("if-match"))
+            .map(|(_, v)| *v);
+        let tool = Tool {
+            method,
+            route,
+            query,
+            body,
+            revision,
+        };
+        match route.split('/').next().unwrap_or("") {
+            "config"
+            | "get-config-kv"
+            | "del-config-kv"
+            | "help-config-kv"
+            | "list-config-history-kv"
+            | "clear-config-history-kv"
+            | "restore-config-history-kv" => self.config(&tool).await,
+            "account"
+            | "is-admin"
+            | "user"
+            | "list-users"
+            | "user-info"
+            | "add-user"
+            | "remove-user"
+            | "set-user-status"
+            | "set-user-secret-key"
+            | "groups"
+            | "group"
+            | "set-group-status"
+            | "update-group-members"
+            | "set-user-or-group-policy"
+            | "list-canned-policies"
+            | "info-canned-policy"
+            | "add-canned-policy"
+            | "remove-canned-policy"
+            | "add-service-account"
+            | "list-service-accounts"
+            | "delete-service-account"
+            | "info-service-account"
+            | "update-service-account"
+            | "info-access-key"
+            | "list-access-keys-bulk"
+            | "temporary-account-info"
+            | "idp"
+            | "idp-config"
+            | "oidc"
+            | "revoke-tokens" => self.iam(&tool).await,
+            "quota"
+            | "quota-check"
+            | "quota-stats"
+            | "quota-migration"
+            | "bucket-etag"
+            | "bucket-durability"
+            | "usage"
+            | "integrity"
+            | "buckets"
+            | "on-demand-migration"
+            | "recover-orphaned-bucket"
+            | "object-zip-downloads" => self.bucket_tool(&tool).await,
+            "site-replication" => self.sites(&tool).await,
+            "set-remote-target" | "remove-remote-target" | "list-remote-targets" => {
+                self.replication_target(&tool).await
+            }
+            "kms" => self.kms(&tool).await,
+            "plugins" | "extensions" | "plugin-delegations" | "target" | "audit"
+            | "module-switches" => self.plugins(&tool).await,
+            _ => self.cluster(&tool).await,
+        }
+    }
+}

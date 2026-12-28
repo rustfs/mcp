@@ -112,13 +112,15 @@ tempfile = "3.27.0"
 # SSE-C key MD5 and base64 encoding (already in the dependency tree via the AWS SDK)
 md-5 = "0.11"
 base64 = "0.23.1"
+sha2 = "0.11.3"
+time = { version = "0.3.55", features = ["formatting", "parsing"] }
+url = "2.5.9"
+uuid = { version = "1.29.3", features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
 # Nonblocking local opens let the archive paths reject special files.
 libc = "0.2"
 
-[dev-dependencies]
-sha2 = "0.11.3"
 
 [lib]
 doctest = false

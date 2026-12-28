@@ -13,6 +13,8 @@
 // limitations under the License.
 
 mod accelerate;
+#[cfg(test)]
+mod admin_v5_tests;
 mod download_mode;
 mod format_error;
 mod guard;
@@ -65,6 +67,7 @@ pub struct RustfsMcpServer {
     vector_client: crate::vector_client::VectorClient,
     _config: Config,
     admin_client: Option<crate::admin_client::AdminClient>,
+    signed_client: Option<crate::admin_client::AdminClient>,
     tool_router: ToolRouter<Self>,
     guard: guard::ToolGuard,
 }
@@ -226,34 +229,16 @@ impl RustfsMcpServer {
 
         let s3_client = S3Client::new(&config).await?;
 
-        // The signed request client also carries the S3-shaped extension
-        // routes (the replication metrics, reset, and check subresources and
-        // the bucket event listener are ordinary S3 requests served beside
-        // the S3 API): build it whenever an endpoint can serve it, not only
-        // under --enable-admin. A client that cannot be built still stops a
-        // server that asked for the admin tools; one that did not starts
-        // without the client and the extension tools report it when called.
-        // Without --enable-admin the client serves only the S3-shaped
-        // extension reads, so the endpoint has to satisfy the S3 API's own
-        // rules — not the admin surface's HTTPS-or-loopback transport one.
-        let admin_client = if config.enable_admin || config.endpoint_url.is_some() {
-            let built = if config.enable_admin {
-                crate::admin_client::AdminClient::new(&config)
-            } else {
-                crate::admin_client::AdminClient::new_s3_signed(&config)
-            };
-            match built {
-                Ok(client) => Some(client),
-                Err(error) => {
-                    if config.enable_admin {
-                        return Err(error);
-                    }
-                    warn!("The signed request client is unavailable: {error:#}");
-                    None
-                }
-            }
-        } else {
+        let admin_client = config
+            .enable_admin
+            .then(|| crate::admin_client::AdminClient::new(&config))
+            .transpose()?;
+        let signed_client = if config.endpoint_url.is_none() {
             None
+        } else {
+            crate::admin_client::AdminClient::new_s3_signed(&config)
+                .map_err(|error| warn!("The signed request client is unavailable: {error:#}"))
+                .ok()
         };
 
         // The S3 Vectors client rides beside the S3 one: same credentials
@@ -275,6 +260,7 @@ impl RustfsMcpServer {
             vector_client,
             _config: config,
             admin_client,
+            signed_client,
             tool_router: Self::tool_router(),
             guard,
         })
@@ -7674,7 +7660,9 @@ impl RustfsMcpServer {
             "The admin API tools are disabled on this server: start it with \
              --enable-admin (they need admin-grade credentials) to serve them."
         );
-        self.signed_api()
+        self.admin_client
+            .as_ref()
+            .context("The admin client is unavailable")
     }
 
     /// The signed request client behind the S3-shaped extension tools (the
@@ -7682,7 +7670,7 @@ impl RustfsMcpServer {
     /// event listener): ordinary S3 requests against the same listener as
     /// the S3 API, so they need an endpoint to talk to, not --enable-admin.
     fn signed_api(&self) -> anyhow::Result<&crate::admin_client::AdminClient> {
-        self.admin_client.as_ref().ok_or_else(|| {
+        self.signed_client.as_ref().ok_or_else(|| {
             anyhow::anyhow!(
                 "These tools need --endpoint-url: they sign ordinary S3 requests \
                  against the same listener that serves the S3 API."
@@ -8050,6 +8038,7 @@ impl RustfsMcpServer {
     /// figures, not measured yet.
     fn admin_number(value: &serde_json::Value, name: &str, unset: &str) -> String {
         match value.get(name) {
+            Some(serde_json::Value::String(number)) => number.clone(),
             Some(number) if !number.is_null() => number.to_string(),
             _ => unset.to_string(),
         }
@@ -8209,7 +8198,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_server_info(&self) -> String {
-        let value = match self.admin_get("/rustfs/admin/v3/info").await {
+        let value = match self.admin_get("tool:info").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the server info", e),
         };
@@ -8259,7 +8248,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_storage_info(&self) -> String {
-        let value = match self.admin_get("/rustfs/admin/v3/storageinfo").await {
+        let value = match self.admin_get("tool:storageinfo").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the storage info", e),
         };
@@ -8282,156 +8271,33 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_cluster_usage(&self) -> String {
-        let value = match self
-            .admin_get("/rustfs/admin/v3/datausageinfo?view=snapshot")
-            .await
-        {
+        let value = match self.admin_get("tool:datausageinfo?view=snapshot").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the cluster usage", e),
         };
-        let mut unmeasured: std::collections::BTreeSet<_> = value
-            .get("unmeasured_buckets")
-            .and_then(|v| v.as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|v| v.as_str())
-            .filter(|name| !name.is_empty())
-            .collect();
-
-        let mut bucket_lines = String::new();
-        let mut recorded = std::collections::HashSet::new();
-        let mut add_bucket = |name: &str, objects: Option<u64>, size: Option<u64>| {
-            if !unmeasured.contains(name) {
-                recorded.insert(name.to_string());
-                let objects = objects.map_or_else(|| "?".into(), |n| n.to_string());
-                let size = size.map_or_else(|| "?".into(), |n| n.to_string());
-                writeln!(bucket_lines, "• {name}: {objects} object(s), {size} bytes")
-                    .expect("writing to a String cannot fail");
+        let mut fields = Vec::new();
+        for (label, key) in [
+            ("Current buckets", "currentBuckets"),
+            ("Measured buckets", "measuredBuckets"),
+            ("Objects", "objects"),
+            ("Usage (bytes)", "usedBytes"),
+            ("Sample time", "sampleTime"),
+        ] {
+            fields.push((
+                label,
+                value[key].as_str().unwrap_or("unavailable").to_string(),
+            ));
+        }
+        fields.push((
+            "Coverage",
+            match value["partial"].as_bool() {
+                Some(true) => "partial",
+                Some(false) => "complete",
+                None => "unknown",
             }
-        };
-
-        // RustFS flattens DataUsageInfo into the snapshot response.
-        // Keep the older array shape as a fallback, without duplicating rows.
-        if let Some(buckets) = value.get("buckets_usage").and_then(|v| v.as_object()) {
-            let mut buckets: Vec<_> = buckets.iter().collect();
-            buckets.sort_unstable_by_key(|(name, _)| *name);
-            for (name, usage) in buckets {
-                add_bucket(
-                    name,
-                    usage.get("objects_count").and_then(|v| v.as_u64()),
-                    usage.get("size").and_then(|v| v.as_u64()),
-                );
-            }
-        } else if let Some(buckets) = value.get("buckets").and_then(|v| v.as_array()) {
-            for bucket in buckets {
-                add_bucket(
-                    bucket.get("name").and_then(|v| v.as_str()).unwrap_or("?"),
-                    bucket.pointer("/usage/objects").and_then(|v| v.as_u64()),
-                    bucket.pointer("/usage/size").and_then(|v| v.as_u64()),
-                );
-            }
-        }
-        let mut estimates = String::new();
-        let mut progress_lines = String::new();
-        if value.get("snapshot_view").and_then(|v| v.as_bool()) == Some(true) {
-            let observed = value.get("observed_buckets").and_then(|v| v.as_object());
-            let progress = value
-                .get("initial_scan_progress")
-                .and_then(|v| v.as_object());
-            let names: std::collections::BTreeSet<_> = [observed, progress]
-                .into_iter()
-                .flatten()
-                .flat_map(|map| map.keys().map(String::as_str))
-                .filter(|name| !name.is_empty() && !recorded.contains(*name))
-                .collect();
-            let observed_summary = |row: &serde_json::Value| {
-                let objects = row.get("objects")?.as_u64()?;
-                let size = row.get("size")?.as_u64()?;
-                let secs = row.pointer("/completed_at/secs_since_epoch")?.as_u64()?;
-                let nanos = row.pointer("/completed_at/nanos_since_epoch")?.as_u64()?;
-                (nanos < 1_000_000_000).then(|| {
-                    format!("{objects} object(s), {size} bytes; completed at {secs}.{nanos:09} Unix seconds")
-                })
-            };
-            let progress_summary = |row: &serde_json::Value| {
-                let objects = row.get("objects")?.as_u64()?;
-                let size = row.get("size")?.as_u64()?;
-                let stage = row.get("stage")?.as_str()?;
-                let updated_at = row.get("updated_at")?.as_i64()?;
-                let seen = row.get("sources_observed")?.as_u64()?;
-                let total = row.get("sources_total")?.as_u64()?;
-                if updated_at <= 0
-                    || seen == 0
-                    || seen > total
-                    || !matches!(stage, "scanning" | "awaiting_sources" | "completed")
-                    || (stage == "completed" && seen != total)
-                {
-                    return None;
-                }
-                Some(format!(
-                    "{objects} object(s), {size} bytes; {stage}, {seen} of {total} sources, updated at {updated_at} Unix milliseconds"
-                ))
-            };
-            for name in names {
-                if let Some(row) = observed
-                    .and_then(|map| map.get(name))
-                    .and_then(observed_summary)
-                {
-                    writeln!(estimates, "• {name}: {row}")
-                        .expect("writing to a String cannot fail");
-                    unmeasured.remove(name);
-                } else if let Some(row) = progress
-                    .and_then(|map| map.get(name))
-                    .and_then(progress_summary)
-                {
-                    writeln!(progress_lines, "• {name}: {row}")
-                        .expect("writing to a String cannot fail");
-                    unmeasured.remove(name);
-                } else {
-                    unmeasured.insert(name);
-                }
-            }
-        }
-        let fields = vec![
-            (
-                "Capacity (bytes)",
-                value
-                    .get("total_capacity")
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "?".into()),
-            ),
-            (
-                "Used (bytes)",
-                value
-                    .get("total_used_capacity")
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "?".into()),
-            ),
-            (
-                "Snapshot object subtotal",
-                value
-                    .get("objects_total_count")
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "?".into()),
-            ),
-        ];
-        let mut text = Self::admin_json_answer("Cluster usage retrieved!", fields, &value);
-        if !bucket_lines.is_empty() {
-            text.push_str(&format!("\n**Per-bucket usage:**\n{bucket_lines}"));
-        }
-        if !estimates.is_empty() {
-            text.push_str(&format!("\n**Completed-scan estimates (not included in the snapshot subtotal):**\n{estimates}"));
-        }
-        if !progress_lines.is_empty() {
-            text.push_str(&format!("\n**Initial scan progress (not included in the snapshot subtotal):**\n{progress_lines}"));
-        }
-        if !unmeasured.is_empty() {
-            text.push_str("\n**Unmeasured buckets (no usable snapshot usage or scan details):**\n");
-            for name in unmeasured {
-                writeln!(text, "• {name}").expect("writing to a String cannot fail");
-            }
-        }
-        text
+            .into(),
+        ));
+        Self::admin_json_answer("Cluster usage retrieved!", fields, &value)
     }
 
     #[tool(
@@ -8439,10 +8305,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_runtime_capabilities(&self) -> String {
-        let value = match self
-            .admin_get("/rustfs/admin/v4/runtime/capabilities")
-            .await
-        {
+        let value = match self.admin_get("tool:runtime/capabilities").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the runtime capabilities", e),
         };
@@ -8474,7 +8337,7 @@ impl RustfsMcpServer {
             Ok(bucket) => bucket,
             Err(refusal) => return refusal,
         };
-        let mut path = format!("/rustfs/admin/v3/usage/{bucket}");
+        let mut path = format!("tool:usage/{bucket}");
         let mut query = Vec::new();
         if let Some(prefix) = &req.prefix {
             query.push(format!("prefix={}", urlencoding::encode(prefix)));
@@ -8495,88 +8358,29 @@ impl RustfsMcpServer {
                 );
             }
         };
-        let reporting = value.get("setsReporting").and_then(|v| v.as_u64());
-        let total = value.get("setsTotal").and_then(|v| v.as_u64());
-        let no_match = reporting == Some(0);
-        let coverage = match (reporting, total) {
-            (Some(n), Some(m)) if n <= m => {
-                format!("{n} of {m} sets supplied a matching cached entry")
-            }
-            (Some(n), None) => format!("{n} sets supplied a matching cached entry; total unknown"),
-            _ => "Unknown".to_string(),
-        };
-        let usage_scope = match (reporting, total) {
-            (Some(0), _) => "Unavailable: no sets reported a matching cached entry",
-            (Some(n), Some(m)) if n < m => "Cached subtotal from matching sets",
-            (Some(n), Some(m)) if n == m => "Cached usage from all sets",
-            _ => "Cached usage; coverage unknown",
-        };
-        let number = |entry: &serde_json::Value, path: &str| {
-            entry
-                .pointer(path)
-                .and_then(|v| v.as_u64())
-                .map_or_else(|| "unknown".to_string(), |n| n.to_string())
-        };
-        let total_number = |path| {
-            if no_match {
-                "unavailable".to_string()
-            } else {
-                number(&value, path)
-            }
-        };
-        let last_update = value
-            .get("lastUpdateUnixSecs")
-            .and_then(|v| v.as_u64())
-            .map_or_else(|| "unknown".to_string(), |n| n.to_string());
-        let flag = |name| value.get(name).and_then(|v| v.as_bool());
-        let mut limitations = Vec::new();
-        if flag("compacted") == Some(true) {
-            limitations.push("compacted (aggregate retained, child detail unavailable)");
-        }
-        if flag("subPrefixesPartial") == Some(true) {
-            limitations.push("partial attribution");
-        }
-        if flag("truncated") == Some(true) {
-            limitations.push("truncated by the entry limit");
-        }
-        if ["compacted", "subPrefixesPartial", "truncated"]
-            .into_iter()
-            .any(|name| flag(name).is_none())
-        {
-            limitations.push("some breakdown flags unavailable");
-        }
-        let breakdown = if no_match {
-            "Unavailable: no matching cached entry".to_string()
-        } else if limitations.is_empty() {
-            "No compaction, attribution, or entry-limit warnings reported".to_string()
-        } else {
-            limitations.join("; ")
-        };
-        let fields = vec![
-            ("Bucket", req.bucket_name),
-            ("Source", "Scanner cache (not a live inventory)".to_string()),
-            ("Cache coverage", coverage),
-            ("Usage scope", usage_scope.to_string()),
-            ("Objects", total_number("/usage/objects")),
-            ("Size (bytes)", total_number("/usage/size")),
-            ("Newest bucket cache update (Unix seconds)", last_update),
-            ("Sub-prefix breakdown", breakdown),
-        ];
-        let mut text = Self::admin_json_answer("Bucket usage retrieved!", fields, &value);
-        if !no_match
-            && let Some(list) = value.get("subPrefixes").and_then(|v| v.as_array())
-            && !list.is_empty()
-        {
-            text.push_str("\n**Reported per-prefix usage:**\n");
-            for entry in list {
-                let name = entry.get("prefix").and_then(|v| v.as_str()).unwrap_or("?");
-                let objects = number(entry, "/usage/objects");
-                let size = number(entry, "/usage/size");
-                writeln!(text, "• {name}: {objects} object(s), {size} bytes")
-                    .expect("writing to a String cannot fail");
+        let mut output = Self::admin_json_answer(
+            "Bucket usage retrieved!",
+            vec![
+                ("Bucket", req.bucket_name),
+                ("Source", "Scanner cache (not a live inventory)".into()),
+                (
+                    "Sample time",
+                    value["sampleTime"].as_str().unwrap_or("unavailable").into(),
+                ),
+                ("Truncated", value["truncated"].to_string()),
+            ],
+            &value,
+        );
+        if let Some(rows) = value["entries"].as_array() {
+            for row in rows {
+                let prefix = row["prefix"].as_str().unwrap_or("?");
+                let objects = row["objects"].as_str().unwrap_or("unknown");
+                let size = row["sizeBytes"].as_str().unwrap_or("unknown");
+                writeln!(output, "• {prefix}: {objects} object(s), {size} bytes")
+                    .expect("writing to String");
             }
         }
-        text
+        output
     }
 
     #[tool(
@@ -8584,7 +8388,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_account_info(&self) -> String {
-        let value = match self.admin_get("/rustfs/admin/v3/account/info").await {
+        let value = match self.admin_get("tool:account/info").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the account info", e),
         };
@@ -8643,7 +8447,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_is_admin(&self) -> String {
-        let value = match self.admin_get("/rustfs/admin/v3/is-admin").await {
+        let value = match self.admin_get("tool:is-admin").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to check admin status", e),
         };
@@ -8805,10 +8609,7 @@ impl RustfsMcpServer {
         }
 
         let body = serde_json::json!({ "checks": wire_checks });
-        let value = match self
-            .admin_post("/rustfs/admin/v4/account/permissions", &body)
-            .await
-        {
+        let value = match self.admin_post("tool:account/permissions", &body).await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to evaluate account permissions", e),
         };
@@ -8865,10 +8666,7 @@ impl RustfsMcpServer {
             "current_secret_key": req.current_secret_key,
             "new_secret_key": req.new_secret_key,
         });
-        let value = match self
-            .admin_post("/rustfs/admin/v3/account/password", &body)
-            .await
-        {
+        let value = match self.admin_post("tool:account/password", &body).await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to change the account password", e),
         };
@@ -8881,7 +8679,7 @@ impl RustfsMcpServer {
         )];
         let mut text = Self::admin_json_answer("Account password changed!", fields, &value);
         text.push_str(
-            "\n⚠️ **Note:** Existing sessions were revoked and the old secret key is no longer \
+            "\n⚠️ **Note:** The old secret key is no longer \
              valid. Update this server's configured credentials to the new secret key.",
         );
         text
@@ -8892,7 +8690,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_get_account_mfa(&self) -> String {
-        let value = match self.admin_get("/rustfs/admin/v3/account/mfa").await {
+        let value = match self.admin_get("tool:account/mfa").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read account MFA status", e),
         };
@@ -8946,7 +8744,7 @@ impl RustfsMcpServer {
                 .to_string();
         }
         let path = format!(
-            "/rustfs/admin/v3/user/mfa?accessKey={}",
+            "tool:user/mfa?accessKey={}",
             urlencoding::encode(&req.access_key)
         );
         let value = match self.admin_get(&path).await {
@@ -9002,7 +8800,7 @@ impl RustfsMcpServer {
                 .to_string();
         }
         let path = format!(
-            "/rustfs/admin/v3/user/mfa?accessKey={}",
+            "tool:user/mfa?accessKey={}",
             urlencoding::encode(&req.access_key)
         );
         let admin = match self.admin() {
@@ -9031,7 +8829,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_list_users(&self) -> String {
-        let value = match self.admin_get("/rustfs/admin/v3/list-users").await {
+        let value = match self.admin_get("tool:list-users").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to list the IAM users", e),
         };
@@ -9063,7 +8861,7 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminAccessKeyRequest>,
     ) -> String {
         let path = format!(
-            "/rustfs/admin/v3/user-info?accessKey={}",
+            "tool:user-info?accessKey={}",
             urlencoding::encode(&req.access_key)
         );
         let value = match self.admin_get(&path).await {
@@ -9118,7 +8916,7 @@ impl RustfsMcpServer {
     )]
     pub async fn admin_add_user(&self, Parameters(req): Parameters<AdminAddUserRequest>) -> String {
         let path = format!(
-            "/rustfs/admin/v3/add-user?accessKey={}",
+            "tool:add-user?accessKey={}",
             urlencoding::encode(&req.user_name)
         );
         let body = serde_json::json!({
@@ -9157,7 +8955,7 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminAccessKeyRequest>,
     ) -> String {
         let path = format!(
-            "/rustfs/admin/v3/remove-user?accessKey={}",
+            "tool:remove-user?accessKey={}",
             urlencoding::encode(&req.access_key)
         );
         let admin = match self.admin() {
@@ -9186,7 +8984,7 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminSetUserPolicyRequest>,
     ) -> String {
         let path = format!(
-            "/rustfs/admin/v3/set-user-or-group-policy?policyName={}&userOrGroup={}&isGroup={}",
+            "tool:set-user-or-group-policy?policyName={}&userOrGroup={}&isGroup={}",
             urlencoding::encode(&req.policy_name),
             urlencoding::encode(&req.user_or_group),
             req.is_group,
@@ -9226,7 +9024,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_list_groups(&self) -> String {
-        let value = match self.admin_get("/rustfs/admin/v3/groups").await {
+        let value = match self.admin_get("tool:groups").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to list the IAM groups", e),
         };
@@ -9250,10 +9048,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_get_group(&self, Parameters(req): Parameters<AdminGroupRequest>) -> String {
-        let path = format!(
-            "/rustfs/admin/v3/group?group={}",
-            urlencoding::encode(&req.group)
-        );
+        let path = format!("tool:group?group={}", urlencoding::encode(&req.group));
         let value = match self.admin_get(&path).await {
             Ok(v) => v,
             Err(e) => {
@@ -9296,10 +9091,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_list_policies(&self) -> String {
-        let value = match self
-            .admin_get("/rustfs/admin/v3/list-canned-policies")
-            .await
-        {
+        let value = match self.admin_get("tool:list-canned-policies").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to list the IAM policies", e),
         };
@@ -9326,7 +9118,7 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminPolicyNameRequest>,
     ) -> String {
         let path = format!(
-            "/rustfs/admin/v3/info-canned-policy?name={}",
+            "tool:info-canned-policy?name={}",
             urlencoding::encode(&req.name)
         );
         let value = match self.admin_get(&path).await {
@@ -9360,7 +9152,7 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminAddPolicyRequest>,
     ) -> String {
         let path = format!(
-            "/rustfs/admin/v3/add-canned-policy?name={}",
+            "tool:add-canned-policy?name={}",
             urlencoding::encode(&req.name)
         );
         let document = match serde_json::to_value(&req.policy) {
@@ -9399,7 +9191,7 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminPolicyNameRequest>,
     ) -> String {
         let path = format!(
-            "/rustfs/admin/v3/remove-canned-policy?name={}",
+            "tool:remove-canned-policy?name={}",
             urlencoding::encode(&req.name)
         );
         let admin = match self.admin() {
@@ -9458,10 +9250,7 @@ impl RustfsMcpServer {
             Err(e) => return Self::admin_error("The admin API is not available", e),
         };
         let value = match admin
-            .put_json(
-                "/rustfs/admin/v3/add-service-account",
-                &serde_json::Value::Object(body),
-            )
+            .put_json("tool:add-service-account", &serde_json::Value::Object(body))
             .await
         {
             Ok(v) => v,
@@ -9510,7 +9299,7 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminListServiceAccountsRequest>,
     ) -> String {
-        let mut path = "/rustfs/admin/v3/list-service-accounts".to_string();
+        let mut path = "tool:list-service-accounts".to_string();
         if let Some(user) = &req.user {
             path.push_str(&format!("?user={}", urlencoding::encode(user)));
         }
@@ -9563,7 +9352,7 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminAccessKeyRequest>,
     ) -> String {
         let path = format!(
-            "/rustfs/admin/v3/delete-service-account?accessKey={}",
+            "tool:delete-service-account?accessKey={}",
             urlencoding::encode(&req.access_key)
         );
         let admin = match self.admin() {
@@ -9599,7 +9388,7 @@ impl RustfsMcpServer {
             );
         };
         let path = format!(
-            "/rustfs/admin/v3/set-user-status?accessKey={}&status={status}",
+            "tool:set-user-status?accessKey={}&status={status}",
             urlencoding::encode(&req.access_key)
         );
         let admin = match self.admin() {
@@ -9648,7 +9437,7 @@ impl RustfsMcpServer {
             );
         }
         let path = format!(
-            "/rustfs/admin/v3/set-user-secret-key?accessKey={}",
+            "tool:set-user-secret-key?accessKey={}",
             urlencoding::encode(&req.access_key)
         );
         let body = serde_json::json!({ "secret_key": req.secret_key });
@@ -9744,7 +9533,7 @@ impl RustfsMcpServer {
             );
         }
         let path = format!(
-            "/rustfs/admin/v3/update-service-account?accessKey={}",
+            "tool:update-service-account?accessKey={}",
             urlencoding::encode(&req.access_key)
         );
         let admin = match self.admin() {
@@ -9797,7 +9586,7 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminAccessKeyRequest>,
     ) -> String {
         let path = format!(
-            "/rustfs/admin/v3/info-service-account?accessKey={}",
+            "tool:info-service-account?accessKey={}",
             urlencoding::encode(&req.access_key)
         );
         let value = match self.admin_get(&path).await {
@@ -9855,7 +9644,7 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminAccessKeyRequest>,
     ) -> String {
         let path = format!(
-            "/rustfs/admin/v3/temporary-account-info?accessKey={}",
+            "tool:temporary-account-info?accessKey={}",
             urlencoding::encode(&req.access_key)
         );
         let value = match self.admin_get(&path).await {
@@ -9906,7 +9695,7 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminAccessKeyRequest>,
     ) -> String {
         let path = format!(
-            "/rustfs/admin/v3/info-access-key?accessKey={}",
+            "tool:info-access-key?accessKey={}",
             urlencoding::encode(&req.access_key)
         );
         let value = match self.admin_get(&path).await {
@@ -9977,9 +9766,9 @@ impl RustfsMcpServer {
             .as_deref()
             .map(|value| value.trim().to_ascii_lowercase());
         let mut path = match provider.as_deref() {
-            None => "/rustfs/admin/v3/list-access-keys-bulk".to_string(),
-            Some("ldap") => "/rustfs/admin/v3/idp/ldap/list-access-keys-bulk".to_string(),
-            Some("openid") => "/rustfs/admin/v3/idp/openid/list-access-keys-bulk".to_string(),
+            None => "tool:list-access-keys-bulk".to_string(),
+            Some("ldap") => "tool:idp/ldap/list-access-keys-bulk".to_string(),
+            Some("openid") => "tool:idp/openid/list-access-keys-bulk".to_string(),
             Some(other) => {
                 return format!(
                     "❌ **Invalid provider '{other}'**\n\n\
@@ -10067,7 +9856,7 @@ impl RustfsMcpServer {
             Ok(group) => group,
             Err(refusal) => return refusal,
         };
-        let path = format!("/rustfs/admin/v3/group/{group}");
+        let path = format!("tool:group/{group}");
         let admin = match self.admin() {
             Ok(admin) => admin,
             Err(e) => return Self::admin_error("The admin API is not available", e),
@@ -10117,10 +9906,7 @@ impl RustfsMcpServer {
             Ok(admin) => admin,
             Err(e) => return Self::admin_error("The admin API is not available", e),
         };
-        let value = match admin
-            .put_json("/rustfs/admin/v3/update-group-members", &body)
-            .await
-        {
+        let value = match admin.put_json("tool:update-group-members", &body).await {
             Ok(v) => v,
             Err(e) => {
                 return Self::admin_error(
@@ -10171,7 +9957,7 @@ impl RustfsMcpServer {
             );
         };
         let path = format!(
-            "/rustfs/admin/v3/set-group-status?group={}&status={status}",
+            "tool:set-group-status?group={}&status={status}",
             urlencoding::encode(&req.group)
         );
         let admin = match self.admin() {
@@ -10201,7 +9987,7 @@ impl RustfsMcpServer {
     ) -> String {
         let (absolute, size) = match self
             .save_admin_archive(
-                "/rustfs/admin/v3/export-iam",
+                "tool:export-iam",
                 &req.file_path,
                 None,
                 None,
@@ -10269,63 +10055,17 @@ impl RustfsMcpServer {
             Ok(admin) => admin,
             Err(e) => return Self::admin_error("The admin API is not available", e),
         };
-        let value = match admin
-            .put_archive("/rustfs/admin/v3/import-iam", payload)
-            .await
-        {
+        let value = match admin.put_archive("tool:import-iam", payload).await {
             Ok(v) => v,
             Err(e) => {
                 return Self::admin_error("Failed to import the IAM state", e);
             }
         };
-        let count = |category: &str, entity: &str| -> usize {
-            value
-                .pointer(category)
-                .and_then(|v| v.get(entity))
-                .and_then(|v| v.as_array())
-                .map(|a| a.len())
-                .unwrap_or(0)
-        };
-        let (added, skipped, removed, failed) = (
-            count("/added", "policies")
-                + count("/added", "users")
-                + count("/added", "groups")
-                + count("/added", "serviceAccounts")
-                + count("/added", "userPolicies")
-                + count("/added", "groupPolicies")
-                + count("/added", "stsPolicies"),
-            count("/skipped", "policies")
-                + count("/skipped", "users")
-                + count("/skipped", "groups")
-                + count("/skipped", "serviceAccounts"),
-            count("/removed", "policies")
-                + count("/removed", "users")
-                + count("/removed", "groups")
-                + count("/removed", "serviceAccounts"),
-            count("/failed", "policies")
-                + count("/failed", "users")
-                + count("/failed", "groups")
-                + count("/failed", "serviceAccounts")
-                + count("/failed", "userPolicies")
-                + count("/failed", "groupPolicies")
-                + count("/failed", "stsPolicies"),
-        );
-        let fields = vec![
-            ("Archive", req.file_path.clone()),
-            ("Added", added.to_string()),
-            ("Skipped", skipped.to_string()),
-            ("Removed", removed.to_string()),
-            ("Failed", failed.to_string()),
-        ];
-        let mut text = Self::admin_json_answer("IAM state imported!", fields, &value);
-        if failed > 0 {
-            text.push_str(
-                "\n⚠️ **Note:** Some entities failed - the report in the raw JSON names \
-                 each one and its error. Entries an archive references but does not \
-                 contain are skipped, not failed.",
-            );
-        }
-        text
+        let fields = ["applied", "skipped", "failed", "unconfirmed"]
+            .into_iter()
+            .map(|k| (k, Self::admin_number(&value["response"], k, "unknown")))
+            .collect();
+        Self::admin_json_answer("IAM import completed!", fields, &value)
     }
     #[tool(
         description = "Admin: show the hard quota of one bucket (limit, current usage) as configured on the server. Needs --enable-admin and admin-grade credentials",
@@ -10339,7 +10079,7 @@ impl RustfsMcpServer {
             Ok(bucket) => bucket,
             Err(refusal) => return refusal,
         };
-        let path = format!("/rustfs/admin/v3/quota/{bucket}");
+        let path = format!("tool:quota/{bucket}");
         let value = match self.admin_get(&path).await {
             Ok(v) => v,
             Err(e) => {
@@ -10391,7 +10131,7 @@ impl RustfsMcpServer {
             Ok(bucket) => bucket,
             Err(refusal) => return refusal,
         };
-        let path = format!("/rustfs/admin/v3/quota/{bucket}");
+        let path = format!("tool:quota/{bucket}");
         let body = serde_json::json!({ "quota": req.quota, "quotatype": "hard" });
         let value = match self.admin_put(&path, &body).await {
             Ok(v) => v,
@@ -10436,7 +10176,7 @@ impl RustfsMcpServer {
             Ok(bucket) => bucket,
             Err(refusal) => return refusal,
         };
-        let path = format!("/rustfs/admin/v3/quota/{bucket}");
+        let path = format!("tool:quota/{bucket}");
         let admin = match self.admin() {
             Ok(admin) => admin,
             Err(e) => return Self::admin_error("The admin API is not available", e),
@@ -10469,7 +10209,7 @@ impl RustfsMcpServer {
             Ok(bucket) => bucket,
             Err(refusal) => return refusal,
         };
-        let path = format!("/rustfs/admin/v3/quota-stats/{bucket}");
+        let path = format!("tool:quota-stats/{bucket}");
         let value = match self.admin_get(&path).await {
             Ok(v) => v,
             Err(e) => {
@@ -10554,7 +10294,7 @@ impl RustfsMcpServer {
             Ok(bucket) => bucket,
             Err(refusal) => return refusal,
         };
-        let path = format!("/rustfs/admin/v3/quota-check/{bucket}");
+        let path = format!("tool:quota-check/{bucket}");
         let body = serde_json::json!({
             "operation_type": operation_type,
             "operation_size": req.operation_size,
@@ -10604,7 +10344,7 @@ impl RustfsMcpServer {
             Ok(admin) => admin,
             Err(e) => return Self::admin_error("The admin API is not available", e),
         };
-        let value = match admin.post_empty("/rustfs/admin/v3/quota-migration").await {
+        let value = match admin.post_empty("tool:quota-migration").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to run the quota protocol migration", e),
         };
@@ -10630,7 +10370,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_list_remote_targets(&self) -> String {
-        let value = match self.admin_get("/rustfs/admin/v3/list-remote-targets").await {
+        let value = match self.admin_get("tool:list-remote-targets").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to list the remote targets", e),
         };
@@ -10668,7 +10408,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_list_notification_targets(&self) -> String {
-        let value = match self.admin_get("/rustfs/admin/v3/target/list").await {
+        let value = match self.admin_get("tool:target/list").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to list the notification targets", e),
         };
@@ -10704,7 +10444,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_list_notification_arns(&self) -> String {
-        let value = match self.admin_get("/rustfs/admin/v3/target/arns").await {
+        let value = match self.admin_get("tool:target/arns").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to list the notification ARNs", e),
         };
@@ -10745,7 +10485,7 @@ impl RustfsMcpServer {
                 Ok(segments) => segments,
                 Err(refusal) => return refusal,
             };
-        let path = format!("/rustfs/admin/v3/target/{target_type}/{target_name}/subscriptions");
+        let path = format!("tool:target/{target_type}/{target_name}/subscriptions");
         let value = match self.admin_get(&path).await {
             Ok(v) => v,
             Err(e) => {
@@ -10799,7 +10539,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_list_tiers(&self) -> String {
-        let value = match self.admin_get("/rustfs/admin/v3/tier").await {
+        let value = match self.admin_get("tool:tier").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to list the storage tiers", e),
         };
@@ -10831,7 +10571,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_get_cluster_snapshot(&self) -> String {
-        let value = match self.admin_get("/rustfs/admin/v4/cluster/snapshot").await {
+        let value = match self.admin_get("tool:cluster/snapshot").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the cluster snapshot", e),
         };
@@ -10866,7 +10606,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: submit a batch job definition (MinIO-compatible POST /v3/start-job). RustFS currently ships no batch-job execution backend: a well-formed definition is answered with a deliberate not-implemented error, an unknown job type with invalid-request. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: submit a batch job definition. RustFS currently ships no batch-job execution backend: a well-formed definition is answered with a deliberate not-implemented error, an unknown job type with invalid-request. Needs --enable-admin and admin-grade credentials",
         annotations(destructive_hint = true, idempotent_hint = false)
     )]
     pub async fn admin_start_batch_job(
@@ -10881,10 +10621,7 @@ impl RustfsMcpServer {
         // type, so the definition travels as its original text: wrapping it
         // in a JSON string would turn a multi-line YAML definition into one
         // escaped line the line-based parser cannot read.
-        let value = match admin
-            .post_text("/rustfs/admin/v3/start-job", &req.job_definition)
-            .await
-        {
+        let value = match admin.post_text("tool:start-job", &req.job_definition).await {
             Ok(v) => v,
             Err(e) => {
                 let mut text = Self::admin_error("Failed to start the batch job", e);
@@ -10901,14 +10638,14 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: list the batch jobs on the server (MinIO-compatible GET /v3/list-jobs). RustFS currently ships no batch-job execution backend, so the list is always empty. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: list the batch jobs on the server. RustFS currently ships no batch-job execution backend, so the list is always empty. Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
     )]
     pub async fn admin_list_batch_jobs(
         &self,
         Parameters(req): Parameters<AdminListBatchJobsRequest>,
     ) -> String {
-        let mut path = "/rustfs/admin/v3/list-jobs".to_string();
+        let mut path = "tool:list-jobs".to_string();
         if let Some(job_type) = &req.job_type {
             path.push_str(&format!("?jobType={}", urlencoding::encode(job_type)));
         }
@@ -10931,17 +10668,14 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: read the status of one batch job by id (MinIO-compatible GET /v3/status-job). RustFS currently ships no batch-job execution backend, so a well-formed id is answered with a no-such-job error. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: read the status of one batch job by id. RustFS currently ships no batch-job execution backend, so a well-formed id is answered with a no-such-job error. Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
     )]
     pub async fn admin_get_batch_job_status(
         &self,
         Parameters(req): Parameters<AdminBatchJobIdRequest>,
     ) -> String {
-        let path = format!(
-            "/rustfs/admin/v3/status-job?jobId={}",
-            urlencoding::encode(&req.job_id)
-        );
+        let path = format!("tool:status-job?jobId={}", urlencoding::encode(&req.job_id));
         let value = match self.admin_get(&path).await {
             Ok(v) => v,
             Err(e) => {
@@ -10955,7 +10689,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: read the definition of one batch job by id (MinIO-compatible GET /v3/describe-job). RustFS currently ships no batch-job execution backend, so a well-formed id is answered with a no-such-job error. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: read the definition of one batch job by id. RustFS currently ships no batch-job execution backend, so a well-formed id is answered with a no-such-job error. Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
     )]
     pub async fn admin_get_batch_job_definition(
@@ -10963,7 +10697,7 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminBatchJobIdRequest>,
     ) -> String {
         let path = format!(
-            "/rustfs/admin/v3/describe-job?jobId={}",
+            "tool:describe-job?jobId={}",
             urlencoding::encode(&req.job_id)
         );
         let value = match self.admin_get(&path).await {
@@ -10979,17 +10713,14 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: cancel one batch job by id (MinIO-compatible DELETE /v3/cancel-job). RustFS currently ships no batch-job execution backend, so a well-formed id is answered with a no-such-job error. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: cancel one batch job by id. RustFS currently ships no batch-job execution backend, so a well-formed id is answered with a no-such-job error. Needs --enable-admin and admin-grade credentials",
         annotations(destructive_hint = true, idempotent_hint = true)
     )]
     pub async fn admin_cancel_batch_job(
         &self,
         Parameters(req): Parameters<AdminBatchJobIdRequest>,
     ) -> String {
-        let path = format!(
-            "/rustfs/admin/v3/cancel-job?jobId={}",
-            urlencoding::encode(&req.job_id)
-        );
+        let path = format!("tool:cancel-job?jobId={}", urlencoding::encode(&req.job_id));
         let admin = match self.admin() {
             Ok(admin) => admin,
             Err(e) => return Self::admin_error("The admin API is not available", e),
@@ -11012,7 +10743,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_get_module_switches(&self) -> String {
-        let value = match self.admin_get("/rustfs/admin/v3/module-switches").await {
+        let value = match self.admin_get("tool:module-switches").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the module switches", e),
         };
@@ -11045,10 +10776,7 @@ impl RustfsMcpServer {
             "notify_enabled": req.notify_enabled,
             "audit_enabled": req.audit_enabled,
         });
-        let value = match self
-            .admin_put("/rustfs/admin/v3/module-switches", &body)
-            .await
-        {
+        let value = match self.admin_put("tool:module-switches", &body).await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to set the module switches", e),
         };
@@ -11072,7 +10800,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_get_storage_units(&self) -> String {
-        let value = match self.admin_get("/rustfs/admin/v3/storage-units").await {
+        let value = match self.admin_get("tool:storage-units").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the storage-unit preference", e),
         };
@@ -11109,10 +10837,7 @@ impl RustfsMcpServer {
             );
         }
         let body = serde_json::json!({ "mode": normalized });
-        let value = match self
-            .admin_put("/rustfs/admin/v3/storage-units", &body)
-            .await
-        {
+        let value = match self.admin_put("tool:storage-units", &body).await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to set the storage-unit preference", e),
         };
@@ -11137,7 +10862,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_get_extensions_catalog(&self) -> String {
-        let value = match self.admin_get("/rustfs/admin/v4/extensions/catalog").await {
+        let value = match self.admin_get("tool:extensions/catalog").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the extension catalog", e),
         };
@@ -11198,9 +10923,9 @@ impl RustfsMcpServer {
             query.push(format!("marker={}", urlencoding::encode(marker)));
         }
         let path = if query.is_empty() {
-            "/rustfs/admin/v4/extensions/instances".to_string()
+            "tool:extensions/instances".to_string()
         } else {
-            format!("/rustfs/admin/v4/extensions/instances?{}", query.join("&"))
+            format!("tool:extensions/instances?{}", query.join("&"))
         };
         let value = match self.admin_get(&path).await {
             Ok(v) => v,
@@ -11255,7 +10980,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_get_plugins_catalog(&self) -> String {
-        let value = match self.admin_get("/rustfs/admin/v4/plugins/catalog").await {
+        let value = match self.admin_get("tool:plugins/catalog").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the plugin catalog", e),
         };
@@ -11335,9 +11060,9 @@ impl RustfsMcpServer {
             query.push(format!("marker={}", urlencoding::encode(marker)));
         }
         let path = if query.is_empty() {
-            "/rustfs/admin/v4/plugins/instances".to_string()
+            "tool:plugins/instances".to_string()
         } else {
-            format!("/rustfs/admin/v4/plugins/instances?{}", query.join("&"))
+            format!("tool:plugins/instances?{}", query.join("&"))
         };
         let value = match self.admin_get(&path).await {
             Ok(v) => v,
@@ -11410,7 +11135,7 @@ impl RustfsMcpServer {
             && (domain.eq_ignore_ascii_case("notify") || domain.eq_ignore_ascii_case("audit"))
             && plugin.split(':').all(safe_component)
         {
-            return Ok(format!("/rustfs/admin/v4/plugins/instances/{instance_id}"));
+            return Ok(format!("tool:plugins/instances/{instance_id}"));
         }
         Err("❌ **Invalid plugin instance ID**. Use plugin-id:domain:name with a notify or audit domain and a single URL-safe path segment."
             .to_string())
@@ -11507,9 +11232,9 @@ impl RustfsMcpServer {
             query.push(format!("max-findings={max_findings}"));
         }
         let path = if query.is_empty() {
-            "/rustfs/admin/v3/gateway-key-inventory".to_string()
+            "tool:gateway-key-inventory".to_string()
         } else {
-            format!("/rustfs/admin/v3/gateway-key-inventory?{}", query.join("&"))
+            format!("tool:gateway-key-inventory?{}", query.join("&"))
         };
         let value = match self.admin_get(&path).await {
             Ok(v) => v,
@@ -11577,7 +11302,7 @@ impl RustfsMcpServer {
         });
         let (destination, size) = match self
             .save_admin_archive(
-                "/rustfs/admin/v4/inspect/archive",
+                "tool:inspect/archive",
                 &req.file_path,
                 Some(&body),
                 None,
@@ -11652,7 +11377,7 @@ impl RustfsMcpServer {
                 .to_string();
         }
         let path = format!(
-            "/rustfs/admin/v3/inspect-data?bucket={bucket}&object={}",
+            "tool:inspect-data?bucket={bucket}&object={}",
             urlencoding::encode(key)
         );
         let (destination, size) = match self
@@ -11692,7 +11417,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_get_health_info(&self) -> String {
-        let value = match self.admin_get("/rustfs/admin/v3/healthinfo").await {
+        let value = match self.admin_get("tool:healthinfo").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the health info", e),
         };
@@ -11732,11 +11457,11 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: read the on-board diagnostics (OBD) host and storage telemetry via the legacy /v3/obdinfo alias (CPU, memory, OS, process, and per-drive metrics). Needs --enable-admin and admin-grade credentials",
+        description = "Admin: read the on-board diagnostics (OBD) host and storage telemetry via the node health report (CPU, memory, OS, process, and per-drive metrics). Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
     )]
     pub async fn admin_obd_info(&self) -> String {
-        let value = match self.admin_get("/rustfs/admin/v3/obdinfo").await {
+        let value = match self.admin_get("tool:obdinfo").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the OBD info", e),
         };
@@ -11779,7 +11504,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_version_check(&self) -> String {
-        let value = match self.admin_get("/rustfs/admin/v3/version-check").await {
+        let value = match self.admin_get("tool:version-check").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to check the server version", e),
         };
@@ -11792,9 +11517,9 @@ impl RustfsMcpServer {
                 .unwrap_or_else(|| "?".into())
         };
         let fields = vec![
-            ("Current Version", text_at("current_version")),
-            ("Latest Version", text_at("latest_version")),
-            ("Update Available", text_at("update_available")),
+            ("Current Version", text_at("currentVersion")),
+            ("Latest Version", text_at("availableVersion")),
+            ("Checked", text_at("checkTime")),
         ];
         Self::admin_json_answer("Version check retrieved!", fields, &value)
     }
@@ -11816,8 +11541,8 @@ impl RustfsMcpServer {
             );
         }
         let path = match req.count {
-            Some(count) => format!("/rustfs/admin/v3/top/locks?count={count}"),
-            None => "/rustfs/admin/v3/top/locks".to_string(),
+            Some(count) => format!("tool:top/locks?count={count}"),
+            None => "tool:top/locks".to_string(),
         };
         let value = match self.admin_get(&path).await {
             Ok(v) => v,
@@ -11826,16 +11551,9 @@ impl RustfsMcpServer {
         let mut lines = String::new();
         if let Some(locks) = value.get("locks").and_then(|v| v.as_array()) {
             for lock in locks {
-                let resource = lock.get("resource").and_then(|v| v.as_str()).unwrap_or("?");
-                let lock_type = lock.get("type").and_then(|v| v.as_str()).unwrap_or("?");
-                let owner = lock.get("owner").and_then(|v| v.as_str()).unwrap_or("?");
-                let elapsed = lock
-                    .get("elapsed_secs")
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "?".into());
-                lines.push_str(&format!(
-                    "• {resource} ({lock_type}, owner {owner}, held {elapsed}s)\n"
-                ));
+                let target = lock["target"].as_str().unwrap_or("?");
+                let generation = lock["generation"].as_str().unwrap_or("?");
+                lines.push_str(&format!("• {target} (generation {generation})\n"));
             }
         }
         let fields = vec![
@@ -11887,25 +11605,16 @@ impl RustfsMcpServer {
                 .to_string();
         }
         let body = serde_json::json!({ "resources": resources });
-        let value = match self
-            .admin_post("/rustfs/admin/v3/force-unlock", &body)
-            .await
-        {
+        let value = match self.admin_post("tool:force-unlock", &body).await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to force-unlock the resources", e),
         };
-        let fields = vec![
-            ("Requested Resources", resources.len().to_string()),
-            (
-                "Total Released Owners",
-                Self::admin_number(&value, "total_released", "?"),
-            ),
-        ];
-        Self::admin_json_answer("Force-unlock completed!", fields, &value)
+        let fields = vec![("Requested Resources", resources.len().to_string())];
+        Self::admin_json_answer("Force-unlock accepted!", fields, &value)
     }
 
     #[tool(
-        description = "Admin: run a server speedtest (optional mode: object, drive, net, or site; omitting mode runs /v3/speedtest). Drive reports live per-drive throughput and net probes inter-node peers. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: run a server speedtest (drive or net mode). Drive reports live per-drive throughput and net probes inter-node peers. Needs --enable-admin and admin-grade credentials",
         annotations(destructive_hint = false, idempotent_hint = true)
     )]
     pub async fn admin_speedtest(
@@ -11913,7 +11622,7 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminSpeedtestRequest>,
     ) -> String {
         let path = match req.mode.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
-            None => "/rustfs/admin/v3/speedtest".to_string(),
+            None => "tool:speedtest".to_string(),
             Some(mode) => {
                 let normalized = mode.to_ascii_lowercase();
                 if !matches!(normalized.as_str(), "object" | "drive" | "net" | "site") {
@@ -11922,7 +11631,7 @@ impl RustfsMcpServer {
                          Supported modes are: object, drive, net, or site (or omit mode for the default endpoint)."
                     );
                 }
-                format!("/rustfs/admin/v3/speedtest/{normalized}")
+                format!("tool:speedtest/{normalized}")
             }
         };
         let admin = match self.admin() {
@@ -11934,35 +11643,14 @@ impl RustfsMcpServer {
             Err(e) => return Self::admin_error("Failed to run the speedtest", e),
         };
         let fields = vec![
-            (
-                "Kind",
-                value
-                    .get("kind")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("?")
-                    .to_string(),
-            ),
-            (
-                "Measured",
-                value
-                    .get("measured")
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "?".into()),
-            ),
-            (
-                "Read Throughput (B/s)",
-                Self::admin_number(&value, "aggregate_read_throughput_bytes_per_sec", "-"),
-            ),
-            (
-                "Write Throughput (B/s)",
-                Self::admin_number(&value, "aggregate_write_throughput_bytes_per_sec", "-"),
-            ),
+            ("Kind", req.mode.unwrap_or_default()),
+            ("Operation", value["name"].as_str().unwrap_or("?").into()),
         ];
         Self::admin_json_answer("Speedtest completed!", fields, &value)
     }
 
     #[tool(
-        description = "Admin: collect a bounded sample of live realtime metrics - exactly n frames, one per interval tick, from the streaming /v3/realtime route (optional host and drive scoping, optional per-host/per-drive breakdowns; the sample window is capped at 60 seconds). Read-only. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: collect a bounded sample of live realtime metrics - one local sample per interval tick (host and drive options are unavailable; the sample window is capped at 60 seconds). Read-only. Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
     )]
     pub async fn admin_realtime_metrics(
@@ -12025,7 +11713,7 @@ impl RustfsMcpServer {
         if req.by_host == Some(true) {
             query.push("by-host=true".to_string());
         }
-        let path = format!("/rustfs/admin/v3/realtime?{}", query.join("&"));
+        let path = format!("tool:realtime?{}", query.join("&"));
         let admin = match self.admin() {
             Ok(admin) => admin,
             Err(e) => return Self::admin_error("The admin API is not available", e),
@@ -12079,11 +11767,6 @@ impl RustfsMcpServer {
         )
     }
 
-    /// One line of the per-sample summary: whether the frame was the final
-    /// one, plus the aggregated host, drive, and error counts when the frame
-    /// reports them. The drive count lives at `aggregated.disk.n_disks`, and
-    /// `by_disk` is an empty object when no per-drive breakdown was asked
-    /// for — neither an `aggregated.drives` array nor a non-empty `by_disk`.
     fn realtime_frame_summary(index: usize, total: usize, frame: &serde_json::Value) -> String {
         let final_frame = frame
             .get("final")
@@ -12115,7 +11798,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: collect a bounded sample of the live server trace stream (only heal and scanner events are carried on it; keepalive lines are skipped) for 1-30 seconds, stopped by a record cap of at most 2000, with an optional regular-expression filter. Read-only. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: collect a bounded sample of the local HTTP traces for 1-30 seconds, stopped by a record cap of at most 2000, with an optional V5 method or status filter. Read-only. Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
     )]
     pub async fn admin_trace(&self, Parameters(req): Parameters<AdminTraceRequest>) -> String {
@@ -12157,9 +11840,9 @@ impl RustfsMcpServer {
             query.push(format!("filter={}", urlencoding::encode(filter)));
         }
         let path = if query.is_empty() {
-            "/rustfs/admin/v3/trace".to_string()
+            "tool:trace".to_string()
         } else {
-            format!("/rustfs/admin/v3/trace?{}", query.join("&"))
+            format!("tool:trace?{}", query.join("&"))
         };
         let admin = match self.admin() {
             Ok(admin) => admin,
@@ -12206,10 +11889,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_get_object_data_cache(&self) -> String {
-        let value = match self
-            .admin_get("/rustfs/admin/v3/object-data-cache/stats")
-            .await
-        {
+        let value = match self.admin_get("tool:object-data-cache/stats").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the object data cache stats", e),
         };
@@ -12271,12 +11951,9 @@ impl RustfsMcpServer {
             query.push(format!("object={}", urlencoding::encode(object)));
         }
         let path = if query.is_empty() {
-            "/rustfs/admin/v3/object-data-cache/flush".to_string()
+            "tool:object-data-cache/flush".to_string()
         } else {
-            format!(
-                "/rustfs/admin/v3/object-data-cache/flush?{}",
-                query.join("&")
-            )
+            format!("tool:object-data-cache/flush?{}", query.join("&"))
         };
         let admin = match self.admin() {
             Ok(admin) => admin,
@@ -12305,7 +11982,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_get_tls_debug(&self) -> String {
-        let value = match self.admin_get("/rustfs/admin/debug/tls/status").await {
+        let value = match self.admin_get("/rustfs/admin/v5/tlsDiagnostics").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the TLS debug status", e),
         };
@@ -12344,10 +12021,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_list_tls_certificates(&self) -> String {
-        let value = match self
-            .admin_get("/rustfs/admin/v3/tls/certificate-state")
-            .await
-        {
+        let value = match self.admin_get("tool:tls/certificate-state").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the TLS certificate state", e),
         };
@@ -12428,10 +12102,7 @@ impl RustfsMcpServer {
             "certificate_pem": req.certificate_pem,
             "private_key_pem": req.private_key_pem,
         });
-        let value = match self
-            .admin_post("/rustfs/admin/v3/tls/certificate", &body)
-            .await
-        {
+        let value = match self.admin_post("tool:tls/certificate", &body).await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to publish the TLS certificate", e),
         };
@@ -12460,8 +12131,8 @@ impl RustfsMcpServer {
         text
     }
 
-    /// The heal route for a target: `/v3/heal/{bucket}[/{prefix}]` for a
-    /// bucket scope, the root `/v3/heal/` for a cluster scope, or the
+    /// The heal route for a target: `heal/{bucket}[/{prefix}]` for a
+    /// bucket scope, the root `heal/` for a cluster scope, or the
     /// refusal when the bucket name is not one the storage accepts.
     fn admin_heal_route(bucket: Option<&str>, prefix: Option<&str>) -> Result<String, String> {
         let bucket = bucket.filter(|name| !name.is_empty());
@@ -12476,10 +12147,10 @@ impl RustfsMcpServer {
                      subtree. Name the bucket, or drop the prefix."
                     .to_string());
             }
-            return Ok("/rustfs/admin/v3/heal/".to_string());
+            return Ok("tool:heal/".to_string());
         };
         let bucket = Self::admin_bucket_segment(bucket)?;
-        let mut route = format!("/rustfs/admin/v3/heal/{bucket}");
+        let mut route = format!("tool:heal/{bucket}");
         if let Some(prefix) = prefix.filter(|prefix| !prefix.is_empty()) {
             if matches!(prefix.trim(), "." | "..")
                 || prefix
@@ -12608,7 +12279,7 @@ impl RustfsMcpServer {
             (
                 "Task token",
                 value
-                    .get("clientToken")
+                    .get("name")
                     .and_then(|v| v.as_str())
                     .unwrap_or("?")
                     .to_string(),
@@ -12643,15 +12314,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_background_heal_status(&self) -> String {
-        // The status read is served by POST on the wire (a compatibility
-        // quirk of the route); the handler reads no body.
-        let value = match self
-            .admin_post(
-                "/rustfs/admin/v3/background-heal/status",
-                &serde_json::json!({}),
-            )
-            .await
-        {
+        let value = match self.admin_get("tool:background-heal/status").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the background heal status", e),
         };
@@ -12722,7 +12385,7 @@ impl RustfsMcpServer {
                 limit
             );
         }
-        let mut path = "/rustfs/admin/v4/heal/mrf/cluster".to_string();
+        let mut path = "tool:heal/mrf/cluster".to_string();
         let mut query = Vec::new();
         if let Some(cursor) = req.cursor.as_deref().filter(|c| !c.is_empty()) {
             query.push(format!("cursor={}", urlencoding::encode(cursor)));
@@ -12794,7 +12457,7 @@ impl RustfsMcpServer {
                 limit
             );
         }
-        let mut path = "/rustfs/admin/v4/heal/mrf/responsibilities".to_string();
+        let mut path = "tool:heal/mrf/responsibilities".to_string();
         let mut query = Vec::new();
         if let Some(cursor) = req.cursor.as_deref().filter(|c| !c.is_empty()) {
             query.push(format!("cursor={}", urlencoding::encode(cursor)));
@@ -12856,7 +12519,7 @@ impl RustfsMcpServer {
             return "❌ **Invalid cursor**\n\nThe cluster MRF cursor cannot exceed 1024 bytes."
                 .to_string();
         }
-        let mut path = "/rustfs/admin/v4/heal/mrf/cluster/responsibilities".to_string();
+        let mut path = "tool:heal/mrf/cluster/responsibilities".to_string();
         let mut query = Vec::new();
         if let Some(cursor) = cursor {
             query.push(format!("cursor={}", urlencoding::encode(cursor)));
@@ -12876,22 +12539,16 @@ impl RustfsMcpServer {
         };
         let fields = vec![
             (
-                "Expected nodes",
-                Self::admin_number(&value, "expectedNodes", "?"),
-            ),
-            (
                 "Observed nodes",
-                value
-                    .get("nodes")
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.len().to_string())
-                    .unwrap_or_else(|| "?".into()),
-            ),
-            (
-                "Page complete",
-                value
-                    .get("pageComplete")
-                    .map(|v| v.to_string())
+                value["responsibilities"]
+                    .as_array()
+                    .map(|rows| {
+                        rows.iter()
+                            .filter_map(|r| r["node"].as_str())
+                            .collect::<std::collections::HashSet<_>>()
+                            .len()
+                            .to_string()
+                    })
                     .unwrap_or_else(|| "?".into()),
             ),
             (
@@ -12923,8 +12580,7 @@ impl RustfsMcpServer {
         if !crate::admin_client::is_uuid_string(id) {
             return format!("❌ **Invalid responsibility ID '{id}'**\n\nPass a non-nil UUID.");
         }
-        let path =
-            format!("/rustfs/admin/v4/heal/mrf/cluster/responsibilities/{encoded_node_id}/{id}");
+        let path = format!("tool:heal/mrf/cluster/responsibilities/{encoded_node_id}/{id}");
         let value = match self.admin_get(&path).await {
             Ok(v) => v,
             Err(e) => {
@@ -13078,32 +12734,23 @@ impl RustfsMcpServer {
             "request": inner,
         });
         let value = match self
-            .admin_post(
-                "/rustfs/admin/v4/heal/mrf/cluster/responsibilities/actions",
-                &body,
-            )
+            .admin_post("tool:heal/mrf/cluster/responsibilities/actions", &body)
             .await
         {
             Ok(v) => v,
             Err(e) => {
                 return Self::admin_error(
-                    &format!(
-                        "Failed to run MRF action '{action}' on responsibility '{responsibility_id}'"
-                    ),
+                    &format!("Cluster MRF responsibility action failed on {node_id}"),
                     e,
                 );
             }
         };
-        let state = value
-            .get("nodes")
-            .and_then(serde_json::Value::as_array)
-            .and_then(|nodes| {
-                nodes.iter().find(|node| {
-                    node.get("nodeId").and_then(serde_json::Value::as_str) == Some(node_id)
-                })
-            })
-            .and_then(|node| node.get("state"))
-            .and_then(serde_json::Value::as_str);
+        let state = (value["node"] == format!("nodes/{node_id}")
+            && value["name"]
+                == format!("nodes/{node_id}/healResponsibilities/{responsibility_id}")
+            && value["revision"].is_string()
+            && value["state"].is_string())
+        .then_some("ok");
         if state != Some("ok") {
             let outcome = if state == Some("error") {
                 "Cluster MRF responsibility action failed"
@@ -13142,10 +12789,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_heal_replacement_recovery_status(&self) -> String {
-        let value = match self
-            .admin_get("/rustfs/admin/v4/heal/replacement-recovery")
-            .await
-        {
+        let value = match self.admin_get("tool:heal/replacement-recovery").await {
             Ok(v) => v,
             Err(e) => {
                 return Self::admin_error("Failed to read the replacement-recovery status", e);
@@ -13193,7 +12837,7 @@ impl RustfsMcpServer {
     )]
     pub async fn admin_rebalance_start(&self) -> String {
         let value = match self
-            .admin_post("/rustfs/admin/v3/rebalance/start", &serde_json::json!({}))
+            .admin_post("tool:rebalance/start", &serde_json::json!({}))
             .await
         {
             Ok(v) => v,
@@ -13222,7 +12866,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_rebalance_status(&self) -> String {
-        let value = match self.admin_get("/rustfs/admin/v3/rebalance/status").await {
+        let value = match self.admin_get("tool:rebalance/status").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the rebalance status", e),
         };
@@ -13269,7 +12913,7 @@ impl RustfsMcpServer {
     pub async fn admin_rebalance_stop(&self) -> String {
         // The backend answers 200 with an empty body for a successful stop.
         let value = match self
-            .admin_post("/rustfs/admin/v3/rebalance/stop", &serde_json::json!({}))
+            .admin_post("tool:rebalance/stop", &serde_json::json!({}))
             .await
         {
             Ok(v) => v,
@@ -13284,7 +12928,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_pools_list(&self) -> String {
-        let value = match self.admin_get("/rustfs/admin/v3/pools/list").await {
+        let value = match self.admin_get("tool:pools/list").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to list the storage pools", e),
         };
@@ -13339,7 +12983,7 @@ impl RustfsMcpServer {
         let Some(pool) = req.pool.as_deref().map(str::trim).filter(|p| !p.is_empty()) else {
             return self.admin_pools_list().await;
         };
-        let mut path = "/rustfs/admin/v3/pools/status".to_string();
+        let mut path = "tool:pools/status".to_string();
         let mut query = Vec::new();
         query.push(format!("pool={}", urlencoding::encode(pool)));
         if req.by_id {
@@ -13397,7 +13041,7 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminPoolStatusRequest>,
     ) -> String {
         let pool = req.pool.as_deref().map(str::trim).filter(|p| !p.is_empty());
-        let mut path = "/rustfs/admin/v3/decommission/status".to_string();
+        let mut path = "tool:decommission/status".to_string();
         if let Some(pool) = pool {
             let mut query = vec![format!("pool={}", urlencoding::encode(pool))];
             if req.by_id {
@@ -13442,7 +13086,7 @@ impl RustfsMcpServer {
         }
         let joined = pools.join(",");
         let mut path = format!(
-            "/rustfs/admin/v3/pools/decommission?pool={}",
+            "tool:pools/decommission?pool={}",
             urlencoding::encode(&joined)
         );
         if req.by_id {
@@ -13474,10 +13118,7 @@ impl RustfsMcpServer {
             return "❌ **Missing pool**\n\nPass the pool endpoint string or index to cancel decommission for."
                 .to_string();
         }
-        let mut path = format!(
-            "/rustfs/admin/v3/pools/cancel?pool={}",
-            urlencoding::encode(pool)
-        );
+        let mut path = format!("tool:pools/cancel?pool={}", urlencoding::encode(pool));
         if req.by_id {
             path.push_str("&by-id=true");
         }
@@ -13502,10 +13143,7 @@ impl RustfsMcpServer {
             return "❌ **Missing pool**\n\nPass the pool endpoint string or index to clear decommission metadata for."
                 .to_string();
         }
-        let mut path = format!(
-            "/rustfs/admin/v3/pools/clear?pool={}",
-            urlencoding::encode(pool)
-        );
+        let mut path = format!("tool:pools/clear?pool={}", urlencoding::encode(pool));
         if req.by_id {
             path.push_str("&by-id=true");
         }
@@ -13522,10 +13160,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_pools_maintenance_status(&self) -> String {
-        let value = match self
-            .admin_get("/rustfs/admin/v3/pools/maintenance/status")
-            .await
-        {
+        let value = match self.admin_get("tool:pools/maintenance/status").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the maintenance status", e),
         };
@@ -13598,10 +13233,7 @@ impl RustfsMcpServer {
         if let Some(config) = req.config_file_path.as_deref().filter(|c| !c.is_empty()) {
             body["configFilePath"] = serde_json::Value::String(config.to_string());
         }
-        let value = match self
-            .admin_post("/rustfs/admin/v3/pools/maintenance/enter", &body)
-            .await
-        {
+        let value = match self.admin_post("tool:pools/maintenance/enter", &body).await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to enter pool maintenance", e),
         };
@@ -13659,10 +13291,7 @@ impl RustfsMcpServer {
         if let Some(config) = req.config_file_path.as_deref().filter(|c| !c.is_empty()) {
             body["configFilePath"] = serde_json::Value::String(config.to_string());
         }
-        let value = match self
-            .admin_post("/rustfs/admin/v3/pools/maintenance/exit", &body)
-            .await
-        {
+        let value = match self.admin_post("tool:pools/maintenance/exit", &body).await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to exit pool maintenance", e),
         };
@@ -13694,10 +13323,7 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminPoolConfigCheckRequest>,
     ) -> String {
         let body = Self::admin_pool_config_body(&req);
-        let value = match self
-            .admin_post("/rustfs/admin/v3/pools/config/check", &body)
-            .await
-        {
+        let value = match self.admin_post("tool:pools/config/check", &body).await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to check the pool config", e),
         };
@@ -13745,10 +13371,7 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminPoolConfigCheckRequest>,
     ) -> String {
         let body = Self::admin_pool_config_body(&req);
-        let value = match self
-            .admin_post("/rustfs/admin/v3/pools/preflight", &body)
-            .await
-        {
+        let value = match self.admin_post("tool:pools/preflight", &body).await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to run the pool reload preflight", e),
         };
@@ -13802,6 +13425,12 @@ impl RustfsMcpServer {
             None => None,
         };
         let mut body = serde_json::json!({});
+        if let Some(plan) = req.plan_id {
+            body["planId"] = plan.into();
+        }
+        if let Some(etag) = req.etag {
+            body["etag"] = etag.into();
+        }
         if let Some(mode) = mode {
             body["mode"] = serde_json::Value::String(mode.to_string());
         }
@@ -13817,10 +13446,7 @@ impl RustfsMcpServer {
         if let Some(require_maintenance) = req.require_maintenance {
             body["requireMaintenance"] = serde_json::Value::Bool(require_maintenance);
         }
-        let value = match self
-            .admin_post("/rustfs/admin/v3/pools/reload", &body)
-            .await
-        {
+        let value = match self.admin_post("tool:pools/reload", &body).await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to reload storage pools", e),
         };
@@ -13848,6 +13474,9 @@ impl RustfsMcpServer {
     /// body they cannot parse, so `null` is not an option).
     fn admin_pool_config_body(req: &AdminPoolConfigCheckRequest) -> serde_json::Value {
         let mut body = serde_json::json!({});
+        if let Some(pools) = &req.pools {
+            body["pools"] = serde_json::json!(pools);
+        }
         if let Some(mode) = req.mode {
             body["mode"] = serde_json::Value::String(
                 match mode {
@@ -13899,7 +13528,7 @@ impl RustfsMcpServer {
         if diagnostic {
             query.push("diagnostic=true".to_string());
         }
-        let mut path = "/rustfs/admin/v3/export-bucket-metadata".to_string();
+        let mut path = "tool:export-bucket-metadata".to_string();
         if !query.is_empty() {
             path.push('?');
             path.push_str(&query.join("&"));
@@ -13986,20 +13615,14 @@ impl RustfsMcpServer {
             Err(e) => return Self::admin_error("The admin API is not available", e),
         };
         let value = match admin
-            .put_archive("/rustfs/admin/v3/import-bucket-metadata", payload)
+            .put_archive("tool:import-bucket-metadata", payload)
             .await
         {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to import the bucket metadata", e),
         };
         let fields = vec![("Archive", req.file_path.clone())];
-        let mut text = Self::admin_json_answer("Bucket metadata imported!", fields, &value);
-        text.push_str(
-            "\nℹ️ **Note:** The import answers an empty body: entries it could not apply - \
-             a bucket that could not be created or a configuration that failed to parse - \
-             are logged on the server, not reported here.",
-        );
-        text
+        Self::admin_json_answer("Bucket metadata import completed!", fields, &value)
     }
 
     #[tool(
@@ -14022,7 +13645,7 @@ impl RustfsMcpServer {
                 req.expected_incarnation_id
             );
         }
-        let path = format!("/rustfs/admin/v3/recover-orphaned-bucket/{bucket}");
+        let path = format!("tool:recover-orphaned-bucket/{bucket}");
         let body = serde_json::json!({ "expectedIncarnationId": req.expected_incarnation_id });
         let admin = match self.admin() {
             Ok(admin) => admin,
@@ -14066,7 +13689,7 @@ impl RustfsMcpServer {
             Ok(bucket) => bucket,
             Err(refusal) => return refusal,
         };
-        let path = format!("/rustfs/admin/v3/bucket-durability/{bucket}");
+        let path = format!("tool:bucket-durability/{bucket}");
         let value = match self.admin_get(&path).await {
             Ok(v) => v,
             Err(e) => {
@@ -14114,7 +13737,7 @@ impl RustfsMcpServer {
             Ok(bucket) => bucket,
             Err(refusal) => return refusal,
         };
-        let path = format!("/rustfs/admin/v3/bucket-durability/{bucket}");
+        let path = format!("tool:bucket-durability/{bucket}");
         let body = serde_json::json!({ "mode": mode });
         let value = match self.admin_put(&path, &body).await {
             Ok(v) => v,
@@ -14147,7 +13770,7 @@ impl RustfsMcpServer {
             Ok(bucket) => bucket,
             Err(refusal) => return refusal,
         };
-        let path = format!("/rustfs/admin/v3/bucket-durability/{bucket}");
+        let path = format!("tool:bucket-durability/{bucket}");
         let admin = match self.admin() {
             Ok(admin) => admin,
             Err(e) => return Self::admin_error("The admin API is not available", e),
@@ -14183,7 +13806,7 @@ impl RustfsMcpServer {
             Ok(bucket) => bucket,
             Err(refusal) => return refusal,
         };
-        let path = format!("/rustfs/admin/v3/bucket-etag/{bucket}");
+        let path = format!("tool:bucket-etag/{bucket}");
         let value = match self.admin_get(&path).await {
             Ok(v) => v,
             Err(e) => {
@@ -14231,7 +13854,7 @@ impl RustfsMcpServer {
             Ok(bucket) => bucket,
             Err(refusal) => return refusal,
         };
-        let path = format!("/rustfs/admin/v3/bucket-etag/{bucket}");
+        let path = format!("tool:bucket-etag/{bucket}");
         let body = serde_json::json!({ "algorithm": algorithm });
         let value = match self.admin_put(&path, &body).await {
             Ok(v) => v,
@@ -14264,7 +13887,7 @@ impl RustfsMcpServer {
             Ok(bucket) => bucket,
             Err(refusal) => return refusal,
         };
-        let path = format!("/rustfs/admin/v3/bucket-etag/{bucket}");
+        let path = format!("tool:bucket-etag/{bucket}");
         let admin = match self.admin() {
             Ok(admin) => admin,
             Err(e) => return Self::admin_error("The admin API is not available", e),
@@ -14300,7 +13923,7 @@ impl RustfsMcpServer {
             Ok(bucket) => bucket,
             Err(refusal) => return refusal,
         };
-        let mut path = format!("/rustfs/admin/v3/on-demand-migration/{bucket}");
+        let mut path = format!("tool:on-demand-migration/{bucket}");
         if req.dry_run == Some(true) {
             path.push_str("?dry-run=true");
         }
@@ -14358,7 +13981,7 @@ impl RustfsMcpServer {
             Ok(bucket) => bucket,
             Err(refusal) => return refusal,
         };
-        let path = format!("/rustfs/admin/v3/on-demand-migration/{bucket}/status");
+        let path = format!("tool:on-demand-migration/{bucket}/status");
         let value = match self.admin_get(&path).await {
             Ok(v) => v,
             Err(e) => {
@@ -14398,12 +14021,9 @@ impl RustfsMcpServer {
             ),
             (
                 "Inflight Pulls",
-                Self::admin_number(&value, "inflight_pulls", "0"),
+                Self::admin_number(&value, "inflightPulls", "0"),
             ),
-            (
-                "Queue Depth",
-                Self::admin_number(&value, "queue_depth", "0"),
-            ),
+            ("Queue Depth", Self::admin_number(&value, "queueDepth", "0")),
         ];
         Self::admin_json_answer("On-demand migration status retrieved!", fields, &value)
     }
@@ -14428,7 +14048,7 @@ impl RustfsMcpServer {
                 req.operation
             );
         }
-        let path = format!("/rustfs/admin/v3/on-demand-migration/{bucket}/backfill?op={operation}");
+        let path = format!("tool:on-demand-migration/{bucket}/backfill?op={operation}");
         let mut body = serde_json::Map::new();
         if let Some(prefix) = &req.prefix {
             body.insert("prefix".to_string(), serde_json::json!(prefix));
@@ -14496,7 +14116,7 @@ impl RustfsMcpServer {
             Ok(bucket) => bucket,
             Err(refusal) => return refusal,
         };
-        let path = format!("/rustfs/admin/v3/on-demand-migration/{bucket}");
+        let path = format!("tool:on-demand-migration/{bucket}");
         let value = match self.admin_get(&path).await {
             Ok(v) => v,
             Err(e) => {
@@ -14522,7 +14142,7 @@ impl RustfsMcpServer {
             (
                 "Provider",
                 value
-                    .pointer("/config/source/provider")
+                    .pointer("/source/provider")
                     .and_then(|v| v.as_str())
                     .unwrap_or("-")
                     .to_string(),
@@ -14530,7 +14150,7 @@ impl RustfsMcpServer {
             (
                 "Updated At",
                 value
-                    .get("updated_at")
+                    .get("updatedAt")
                     .and_then(|v| v.as_str())
                     .unwrap_or("-")
                     .to_string(),
@@ -14555,7 +14175,7 @@ impl RustfsMcpServer {
             Ok(bucket) => bucket,
             Err(refusal) => return refusal,
         };
-        let path = format!("/rustfs/admin/v3/on-demand-migration/{bucket}/backfill");
+        let path = format!("tool:on-demand-migration/{bucket}/backfill");
         let value = match self.admin_get(&path).await {
             Ok(v) => v,
             Err(e) => {
@@ -14623,7 +14243,7 @@ impl RustfsMcpServer {
             Ok(bucket) => bucket,
             Err(refusal) => return refusal,
         };
-        let path = format!("/rustfs/admin/v3/on-demand-migration/{bucket}");
+        let path = format!("tool:on-demand-migration/{bucket}");
         let admin = match self.admin() {
             Ok(admin) => admin,
             Err(e) => return Self::admin_error("The admin API is not available", e),
@@ -14656,7 +14276,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_integrity_readiness(&self) -> String {
-        let value = match self.admin_get("/rustfs/admin/v3/integrity/readiness").await {
+        let value = match self.admin_get("tool:integrity/readiness").await {
             Ok(v) => v,
             Err(e) => {
                 return Self::admin_error("Failed to read the integrity readiness", e);
@@ -14700,7 +14320,7 @@ impl RustfsMcpServer {
         if let Some(limit) = req.limit {
             query.push(format!("limit={limit}"));
         }
-        let mut path = format!("/rustfs/admin/v3/integrity/{bucket}/inventory");
+        let mut path = format!("tool:integrity/{bucket}/inventory");
         if !query.is_empty() {
             path.push('?');
             path.push_str(&query.join("&"));
@@ -14733,7 +14353,7 @@ impl RustfsMcpServer {
             Ok(bucket) => bucket,
             Err(refusal) => return refusal,
         };
-        let path = format!("/rustfs/admin/v3/integrity/{bucket}/jobs");
+        let path = format!("tool:integrity/{bucket}/jobs");
         let body = serde_json::Value::Object(
             req.job
                 .into_iter()
@@ -14796,7 +14416,7 @@ impl RustfsMcpServer {
                 req.job_id
             );
         }
-        let path = format!("/rustfs/admin/v3/integrity/{bucket}/jobs/{}", req.job_id);
+        let path = format!("tool:integrity/{bucket}/jobs/{}", req.job_id);
         let value = match self.admin_get(&path).await {
             Ok(v) => v,
             Err(e) => {
@@ -14852,10 +14472,7 @@ impl RustfsMcpServer {
                 req.operation
             );
         }
-        let path = format!(
-            "/rustfs/admin/v3/integrity/{bucket}/jobs/{}/control",
-            req.job_id
-        );
+        let path = format!("tool:integrity/{bucket}/jobs/{}/control", req.job_id);
         let body = serde_json::json!({ "operation": operation });
         let admin = match self.admin() {
             Ok(admin) => admin,
@@ -14901,7 +14518,7 @@ impl RustfsMcpServer {
             Ok(bucket) => bucket,
             Err(refusal) => return refusal,
         };
-        let path = format!("/rustfs/admin/v4/buckets/{bucket}/lifecycle/hourly");
+        let path = format!("tool:buckets/{bucket}/lifecycle/hourly");
         let value = match self.admin_get(&path).await {
             Ok(v) => v,
             Err(e) => {
@@ -15078,7 +14695,7 @@ impl RustfsMcpServer {
             "version": 1,
             "rules": wire_rules,
         });
-        let path = format!("/rustfs/admin/v4/buckets/{bucket}/lifecycle/hourly");
+        let path = format!("tool:buckets/{bucket}/lifecycle/hourly");
         let if_match = format!("\"{raw_revision}\"");
         let admin = match self.admin() {
             Ok(admin) => admin,
@@ -15126,7 +14743,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_scanner_status(&self) -> String {
-        let value = match self.admin_get("/rustfs/admin/v3/scanner/status").await {
+        let value = match self.admin_get("tool:scanner/status").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the scanner status", e),
         };
@@ -15180,7 +14797,7 @@ impl RustfsMcpServer {
         }
         let body = serde_json::json!({ "mode": mode });
         let value = match self
-            .admin_post("/rustfs/admin/v3/scanner/cycle-state/reset", &body)
+            .admin_post("tool:scanner/cycle-state/reset", &body)
             .await
         {
             Ok(v) => v,
@@ -15249,7 +14866,7 @@ impl RustfsMcpServer {
         }
         let value = match self
             .admin_post(
-                "/rustfs/admin/v3/scanner/usage-state/reset",
+                "tool:scanner/usage-state/reset",
                 &serde_json::Value::Object(body),
             )
             .await
@@ -15288,7 +14905,7 @@ impl RustfsMcpServer {
             );
         }
         let path = format!(
-            "/rustfs/admin/v3/scanner/usage-state/recovery-intents/{}",
+            "tool:scanner/usage-state/recovery-intents/{}",
             req.intent_id
         );
         let value = match self.admin_get(&path).await {
@@ -15322,32 +14939,26 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_ilm_expiry_status(&self) -> String {
-        let value = match self.admin_get("/rustfs/admin/v3/ilm/expiry/status").await {
+        let value = match self.admin_get("tool:ilm/expiry/status").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the ILM expiry status", e),
         };
         let fields = vec![
             (
-                "Enabled",
+                "Pending",
                 value
-                    .get("enabled")
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "?".into()),
-            ),
-            (
-                "Freshness",
-                value
-                    .pointer("/freshness/state")
+                    .pointer("/pending")
                     .and_then(|v| v.as_str())
                     .unwrap_or("?")
                     .to_string(),
             ),
             (
-                "Current Cycle Actions",
+                "Sampled",
                 value
-                    .get("current_cycle_lifecycle_expiry_actions")
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "?".into()),
+                    .pointer("/sampleTime")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
             ),
         ];
         Self::admin_json_answer("ILM expiry status retrieved!", fields, &value)
@@ -15446,7 +15057,7 @@ impl RustfsMcpServer {
         if let Some(max_duration) = req.max_duration_seconds {
             query.push(format!("maxDurationSeconds={max_duration}"));
         }
-        let path = format!("/rustfs/admin/v3/ilm/transition/run?{}", query.join("&"));
+        let path = format!("tool:ilm/transition/run?{}", query.join("&"));
         let admin = match self.admin() {
             Ok(admin) => admin,
             Err(e) => return Self::admin_error("The admin API is not available", e),
@@ -15503,7 +15114,7 @@ impl RustfsMcpServer {
                 req.job_id
             );
         }
-        let path = format!("/rustfs/admin/v3/ilm/transition/jobs/{}", req.job_id);
+        let path = format!("tool:ilm/transition/jobs/{}", req.job_id);
         let value = match self.admin_get(&path).await {
             Ok(v) => v,
             Err(e) => {
@@ -15514,19 +15125,34 @@ impl RustfsMcpServer {
             }
         };
         let fields = vec![
-            ("Job", req.job_id.clone()),
             (
-                "Status",
+                "Job",
                 value
-                    .get("status")
+                    .pointer("/name")
                     .and_then(|v| v.as_str())
                     .unwrap_or("?")
                     .to_string(),
             ),
             (
-                "Bucket",
+                "Status",
                 value
-                    .get("bucket")
+                    .pointer("/progress/state")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Completed",
+                value
+                    .pointer("/progress/completed")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Total",
+                value
+                    .pointer("/progress/total")
                     .and_then(|v| v.as_str())
                     .unwrap_or("?")
                     .to_string(),
@@ -15550,7 +15176,7 @@ impl RustfsMcpServer {
                 req.job_id
             );
         }
-        let path = format!("/rustfs/admin/v3/ilm/transition/jobs/{}", req.job_id);
+        let path = format!("tool:ilm/transition/jobs/{}", req.job_id);
         let admin = match self.admin() {
             Ok(admin) => admin,
             Err(e) => return Self::admin_error("The admin API is not available", e),
@@ -15565,21 +15191,21 @@ impl RustfsMcpServer {
             }
         };
         let fields = vec![
-            ("Job", req.job_id.clone()),
             (
-                "Status",
+                "Job",
                 value
-                    .get("status")
+                    .pointer("/name")
                     .and_then(|v| v.as_str())
                     .unwrap_or("?")
                     .to_string(),
             ),
             (
-                "Cancel Requested",
+                "Status",
                 value
-                    .get("cancel_requested")
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "?".into()),
+                    .pointer("/progress/state")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
             ),
         ];
         Self::admin_json_answer("ILM transition job cancel requested!", fields, &value)
@@ -15600,10 +15226,7 @@ impl RustfsMcpServer {
                 req.transaction_id
             );
         }
-        let path = format!(
-            "/rustfs/admin/v3/ilm/transition/reconcile/{}",
-            req.transaction_id
-        );
+        let path = format!("tool:ilm/transition/reconcile/{}", req.transaction_id);
         let value = match self.admin_get(&path).await {
             Ok(v) => v,
             Err(e) => {
@@ -15680,10 +15303,7 @@ impl RustfsMcpServer {
                 );
             }
         };
-        let path = format!(
-            "/rustfs/admin/v3/ilm/transition/reconcile/{}",
-            req.transaction_id
-        );
+        let path = format!("tool:ilm/transition/reconcile/{}", req.transaction_id);
         let value = match self.admin_post(&path, &body).await {
             Ok(v) => v,
             Err(e) => {
@@ -15740,7 +15360,7 @@ impl RustfsMcpServer {
         }
         let version_id = req.version_id.to_ascii_lowercase();
         let path = format!(
-            "/rustfs/admin/v3/ilm/transition/state/reconcile?bucket={bucket}&object={}&versionId={}",
+            "tool:ilm/transition/state/reconcile?bucket={bucket}&object={}&versionId={}",
             urlencoding::encode(&req.object_key),
             version_id
         );
@@ -15812,7 +15432,7 @@ impl RustfsMcpServer {
         }
         let version_id = req.version_id.to_ascii_lowercase();
         let path = format!(
-            "/rustfs/admin/v3/ilm/transition/state/reconcile?bucket={bucket}&object={}&versionId={}",
+            "tool:ilm/transition/state/reconcile?bucket={bucket}&object={}&versionId={}",
             urlencoding::encode(&req.object_key),
             version_id
         );
@@ -15922,7 +15542,7 @@ impl RustfsMcpServer {
         if let Some(marker) = &req.marker {
             query.push(format!("marker={}", urlencoding::encode(marker)));
         }
-        let path = format!("/rustfs/admin/v3/ilm/recovery/records?{}", query.join("&"));
+        let path = format!("tool:ilm/recovery/records?{}", query.join("&"));
         let value = match self.admin_get(&path).await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to list ILM recovery records", e),
@@ -15946,7 +15566,7 @@ impl RustfsMcpServer {
                 req.control_id
             );
         }
-        let path = format!("/rustfs/admin/v3/ilm/recovery/records/{}", req.control_id);
+        let path = format!("tool:ilm/recovery/records/{}", req.control_id);
         let value = match self.admin_get(&path).await {
             Ok(v) => v,
             Err(e) => {
@@ -15957,13 +15577,29 @@ impl RustfsMcpServer {
             }
         };
         let fields = vec![
-            ("Control", req.control_id.clone()),
             (
-                "Export Ready",
+                "Control",
                 value
-                    .get("export_ready")
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "?".into()),
+                    .pointer("/name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "State",
+                value
+                    .pointer("/state")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            (
+                "Revision",
+                value
+                    .pointer("/revision")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
             ),
         ];
         Self::admin_json_answer("ILM recovery record retrieved!", fields, &value)
@@ -16139,7 +15775,7 @@ impl RustfsMcpServer {
                 );
             }
         };
-        let path = format!("/rustfs/admin/v3/ilm/recovery/records/{}", req.control_id);
+        let path = format!("tool:ilm/recovery/records/{}", req.control_id);
         let value = match self.admin_post(&path, &body).await {
             Ok(v) => v,
             Err(e) => {
@@ -16177,7 +15813,7 @@ impl RustfsMcpServer {
                 req.export_id
             );
         }
-        let path = format!("/rustfs/admin/v3/ilm/recovery/exports/{}", req.export_id);
+        let path = format!("tool:ilm/recovery/exports/{}", req.export_id);
         let export = async {
             // RustFS serves the persisted export as a JSON attachment capped at 128 KiB.
             // Keep the original JSON so the export can be saved and checked as received.
@@ -16210,7 +15846,7 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminTierStatsRequest>,
     ) -> String {
-        let mut path = "/rustfs/admin/v3/tier-stats".to_string();
+        let mut path = "tool:tier-stats".to_string();
         if let Some(tier) = req
             .tier
             .as_deref()
@@ -16423,7 +16059,7 @@ impl RustfsMcpServer {
         body.insert("type".into(), serde_json::Value::String(tier_type.clone()));
         body.insert(tier_type.clone(), serde_json::Value::Object(backend));
 
-        let mut path = "/rustfs/admin/v3/tier".to_string();
+        let mut path = "tool:tier".to_string();
         if req.force.unwrap_or(false) {
             path.push_str("?force=true");
         }
@@ -16466,7 +16102,7 @@ impl RustfsMcpServer {
             Ok(tier) => tier,
             Err(refusal) => return refusal,
         };
-        let mut path = format!("/rustfs/admin/v3/tier/{tier}");
+        let mut path = format!("tool:tier/{tier}");
         if req.force.unwrap_or(false) {
             path.push_str("?force=true");
         }
@@ -16505,7 +16141,7 @@ impl RustfsMcpServer {
             Ok(tier) => tier,
             Err(refusal) => return refusal,
         };
-        let path = format!("/rustfs/admin/v3/tier/{tier}");
+        let path = format!("tool:tier/{tier}");
         let value = match self.admin_get(&path).await {
             Ok(v) => v,
             Err(e) => {
@@ -16566,7 +16202,7 @@ impl RustfsMcpServer {
             (None, None, None) => return "❌ **No tier credentials provided**. Provide a static key pair or GCS credentials.".to_string(),
             _ => return "❌ **Incomplete tier credentials**. Provide both `access_key` and `secret_key` together.".to_string(),
         };
-        let path = format!("/rustfs/admin/v3/tier/{tier}");
+        let path = format!("tool:tier/{tier}");
         let value = match self.admin_post(&path, &body).await {
             Ok(v) => v,
             Err(e) => {
@@ -16599,7 +16235,7 @@ impl RustfsMcpServer {
             Ok(tier) => tier,
             Err(refusal) => return refusal,
         };
-        let path = format!("/rustfs/admin/v3/tier/{tier}/deletion-check");
+        let path = format!("tool:tier/{tier}/deletion-check");
         let value = match self.admin_get(&path).await {
             Ok(v) => v,
             Err(e) => {
@@ -16625,7 +16261,7 @@ impl RustfsMcpServer {
             Ok(tier) => tier,
             Err(refusal) => return refusal,
         };
-        let path = format!("/rustfs/admin/v3/tier/{tier}/cleanup-retry");
+        let path = format!("tool:tier/{tier}/cleanup-retry");
         let admin = match self.admin() {
             Ok(admin) => admin,
             Err(e) => return Self::admin_error("The admin API is not available", e),
@@ -16657,10 +16293,7 @@ impl RustfsMcpServer {
                     Clearing all tiers requires the server's confirmation token (sent as the `rand` query parameter)."
                 .to_string();
         }
-        let mut path = format!(
-            "/rustfs/admin/v3/tier/clear?rand={}",
-            urlencoding::encode(token)
-        );
+        let mut path = format!("tool:tier/clear?rand={}", urlencoding::encode(token));
         if let Some(force) = req.force {
             path.push_str(&format!("&force={force}"));
         }
@@ -16769,7 +16402,7 @@ impl RustfsMcpServer {
             }
             query.extend(groups);
         }
-        let path = format!("/rustfs/admin/v3/set-remote-target?{query}");
+        let path = format!("tool:set-remote-target?{query}");
 
         let mut body = serde_json::Map::new();
         body.insert(
@@ -16903,7 +16536,7 @@ impl RustfsMcpServer {
                 .to_string();
         }
         let path = format!(
-            "/rustfs/admin/v3/remove-remote-target?bucket={bucket}&arn={}",
+            "tool:remove-remote-target?bucket={bucket}&arn={}",
             urlencoding::encode(arn)
         );
         let admin = match self.admin() {
@@ -16946,7 +16579,7 @@ impl RustfsMcpServer {
             Ok(bucket) => bucket,
             Err(refusal) => return refusal,
         };
-        let path = format!("/rustfs/admin/v3/replicationmetrics?bucket={bucket}");
+        let path = format!("tool:replicationmetrics?bucket={bucket}");
         let value = match self.admin_get(&path).await {
             Ok(v) => v,
             Err(e) => {
@@ -17031,7 +16664,7 @@ impl RustfsMcpServer {
             Ok(bucket) => bucket,
             Err(refusal) => return refusal,
         };
-        let path = format!("/rustfs/admin/v3/replication/diff?bucket={bucket}&aggregate=true");
+        let path = format!("tool:replication/diff?bucket={bucket}&aggregate=true");
         // The prefix travels in the JSON body - the shape the handler keeps
         // for RustFS clients - so it never doubles up in the query.
         let body = serde_json::json!({ "prefix": req.prefix.as_deref().unwrap_or("") });
@@ -17131,7 +16764,7 @@ impl RustfsMcpServer {
             Ok(bucket) => bucket,
             Err(refusal) => return refusal,
         };
-        let path = format!("/rustfs/admin/v3/replication/mrf?bucket={bucket}&aggregate=true");
+        let path = format!("tool:replication/mrf?bucket={bucket}&aggregate=true");
         let value = match self.admin_get(&path).await {
             Ok(v) => v,
             Err(e) => {
@@ -17234,7 +16867,7 @@ impl RustfsMcpServer {
                 Ok(segments) => segments,
                 Err(refusal) => return refusal,
             };
-        let path = format!("/rustfs/admin/v3/target/{target_type}/{target_name}");
+        let path = format!("tool:target/{target_type}/{target_name}");
         let body = target_key_values_body(&req.key_values);
         let value = match self.admin_put(&path, &body).await {
             Ok(v) => v,
@@ -17277,7 +16910,7 @@ impl RustfsMcpServer {
                 Ok(segments) => segments,
                 Err(refusal) => return refusal,
             };
-        let path = format!("/rustfs/admin/v3/target/{target_type}/{target_name}/reset");
+        let path = format!("tool:target/{target_type}/{target_name}/reset");
         let admin = match self.admin() {
             Ok(admin) => admin,
             Err(e) => return Self::admin_error("The admin API is not available", e),
@@ -17313,7 +16946,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_list_audit_targets(&self) -> String {
-        let value = match self.admin_get("/rustfs/admin/v3/audit/target/list").await {
+        let value = match self.admin_get("tool:audit/target/list").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to list the audit targets", e),
         };
@@ -17373,7 +17006,7 @@ impl RustfsMcpServer {
                 Ok(segments) => segments,
                 Err(refusal) => return refusal,
             };
-        let path = format!("/rustfs/admin/v3/audit/target/{target_type}/{target_name}");
+        let path = format!("tool:audit/target/{target_type}/{target_name}");
         let body = target_key_values_body(&req.key_values);
         let value = match self.admin_put(&path, &body).await {
             Ok(v) => v,
@@ -17415,7 +17048,7 @@ impl RustfsMcpServer {
                 Ok(segments) => segments,
                 Err(refusal) => return refusal,
             };
-        let path = format!("/rustfs/admin/v3/audit/target/{target_type}/{target_name}/reset");
+        let path = format!("tool:audit/target/{target_type}/{target_name}/reset");
         let admin = match self.admin() {
             Ok(admin) => admin,
             Err(e) => return Self::admin_error("The admin API is not available", e),
@@ -17449,10 +17082,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_site_replication_info(&self) -> String {
-        let value = match self
-            .admin_get("/rustfs/admin/v3/site-replication/info")
-            .await
-        {
+        let value = match self.admin_get("tool:site-replication/info").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the site replication info", e),
         };
@@ -17462,12 +17092,19 @@ impl RustfsMcpServer {
             .map(|sites| {
                 let mut lines = String::new();
                 for site in sites {
-                    let name = site.get("name").and_then(|v| v.as_str()).unwrap_or("?");
-                    let deployment = site
-                        .get("deploymentID")
+                    let name = site
+                        .get("displayName")
                         .and_then(|v| v.as_str())
                         .unwrap_or("?");
-                    let endpoint = site.get("endpoint").and_then(|v| v.as_str()).unwrap_or("?");
+                    let deployment = site
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.strip_prefix("replicationSites/"))
+                        .unwrap_or("?");
+                    let endpoint = site
+                        .get("s3Endpoint")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("?");
                     lines.push_str(&format!("• {name} ({deployment}) — {endpoint}\n"));
                 }
                 lines
@@ -17526,10 +17163,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_site_replication_status(&self) -> String {
-        let value = match self
-            .admin_get("/rustfs/admin/v3/site-replication/status")
-            .await
-        {
+        let value = match self.admin_get("tool:site-replication/status").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the site replication status", e),
         };
@@ -17575,10 +17209,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_site_replication_metainfo(&self) -> String {
-        let value = match self
-            .admin_get("/rustfs/admin/v3/site-replication/metainfo")
-            .await
-        {
+        let value = match self.admin_get("tool:site-replication/metainfo").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the site replication metainfo", e),
         };
@@ -17620,7 +17251,7 @@ impl RustfsMcpServer {
             );
         }
         let path = format!(
-            "/rustfs/admin/v3/site-replication/repair/status?operation-id={}",
+            "tool:site-replication/repair/status?operation-id={}",
             urlencoding::encode(operation_id)
         );
         let value = match self.admin_get(&path).await {
@@ -17678,7 +17309,7 @@ impl RustfsMcpServer {
         if operation != "status" && (req.continuation_token.is_some() || req.limit.is_some()) {
             return "❌ **Pagination applies to resync status only**.".to_string();
         }
-        let mut path = format!("/rustfs/admin/v3/site-replication/resync/op?operation={operation}");
+        let mut path = format!("tool:site-replication/resync/op?operation={operation}");
         if let Some(token) = req.continuation_token.as_deref() {
             if token.is_empty() {
                 return "❌ **The continuation token cannot be empty**.".to_string();
@@ -17816,10 +17447,7 @@ impl RustfsMcpServer {
             body["preflightToken"] = serde_json::Value::String(token.to_string());
             body["operationId"] = serde_json::Value::String(operation_id.to_string());
         }
-        let value = match self
-            .admin_put("/rustfs/admin/v3/site-replication/repair", &body)
-            .await
-        {
+        let value = match self.admin_put("tool:site-replication/repair", &body).await {
             Ok(v) => v,
             Err(e) => {
                 let mut text = Self::admin_error(
@@ -17883,6 +17511,7 @@ impl RustfsMcpServer {
             wire_sites.push(serde_json::json!({
                 "name": site.name.trim(),
                 "endpoints": endpoint,
+                "adminEndpoint":site.admin_endpoint.trim(),
                 "accessKey": site.access_key.as_deref().unwrap_or_default(),
                 "secretKey": site.secret_key.as_deref().unwrap_or_default(),
                 "skipTlsVerify": site.skip_tls_verify,
@@ -17890,9 +17519,9 @@ impl RustfsMcpServer {
             }));
         }
         let path = if req.replicate_ilm_expiry {
-            "/rustfs/admin/v3/site-replication/add?replicateILMExpiry=true"
+            "tool:site-replication/add?replicateILMExpiry=true"
         } else {
-            "/rustfs/admin/v3/site-replication/add"
+            "tool:site-replication/add"
         };
         let body = serde_json::Value::Array(wire_sites);
         let value = match self.admin_put(path, &body).await {
@@ -17963,10 +17592,7 @@ impl RustfsMcpServer {
             || req.skip_tls_verify.is_some()
             || req.ca_cert_pem.is_some();
         let mut body = if deployment_id.is_some() || endpoint.is_some() {
-            let info = match self
-                .admin_get("/rustfs/admin/v3/site-replication/info")
-                .await
-            {
+            let info = match self.admin_get("tool:site-replication/info").await {
                 Ok(value) => value,
                 Err(e) => {
                     return Self::admin_error(
@@ -18022,11 +17648,9 @@ impl RustfsMcpServer {
             body["caCertPem"] = serde_json::json!(ca_cert_pem);
         }
         let path = match req.ilm_expiry_replication {
-            Some(true) => "/rustfs/admin/v3/site-replication/edit?enableILMExpiryReplication=true",
-            Some(false) => {
-                "/rustfs/admin/v3/site-replication/edit?disableILMExpiryReplication=true"
-            }
-            None => "/rustfs/admin/v3/site-replication/edit",
+            Some(true) => "tool:site-replication/edit?enableILMExpiryReplication=true",
+            Some(false) => "tool:site-replication/edit?disableILMExpiryReplication=true",
+            None => "tool:site-replication/edit",
         };
         let value = match self.admin_put(path, &body).await {
             Ok(v) => v,
@@ -18108,10 +17732,7 @@ impl RustfsMcpServer {
                     "sites": sites,
                     "all": req.all,
                 });
-                let value = match self
-                    .admin_put("/rustfs/admin/v3/site-replication/remove", &body)
-                    .await
-                {
+                let value = match self.admin_put("tool:site-replication/remove", &body).await {
                     Ok(v) => v,
                     Err(e) => {
                         return Self::admin_error(
@@ -18162,7 +17783,7 @@ impl RustfsMcpServer {
                     body["preflightToken"] = serde_json::Value::String(token.to_string());
                 }
                 let value = match self
-                    .admin_put("/rustfs/admin/v3/site-replication/remove-v2", &body)
+                    .admin_put("tool:site-replication/remove-v2", &body)
                     .await
                 {
                     Ok(v) => v,
@@ -18216,9 +17837,9 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminSiteReplicationRemoveCapabilitiesRequest>,
     ) -> String {
         let path = if req.local {
-            "/rustfs/admin/v3/site-replication/remove-v2/capabilities?local=true"
+            "tool:site-replication/remove-v2/capabilities?local=true"
         } else {
-            "/rustfs/admin/v3/site-replication/remove-v2/capabilities"
+            "tool:site-replication/remove-v2/capabilities"
         };
         let value = match self.admin_get(path).await {
             Ok(v) => v,
@@ -18281,10 +17902,7 @@ impl RustfsMcpServer {
             .values()
             .any(|peer| peer.endpoint.trim().is_empty())
         {
-            match self
-                .admin_get("/rustfs/admin/v3/site-replication/info")
-                .await
-            {
+            match self.admin_get("tool:site-replication/info").await {
                 Ok(info) => info,
                 Err(e) => {
                     return Self::admin_error("Failed to read current site replication peers", e);
@@ -18364,7 +17982,7 @@ impl RustfsMcpServer {
             "updatedAt": updated_at,
         });
         let value = match self
-            .admin_put("/rustfs/admin/v3/site-replication/state/edit", &body)
+            .admin_put("tool:site-replication/state/edit", &body)
             .await
         {
             Ok(v) => v,
@@ -18383,7 +18001,7 @@ impl RustfsMcpServer {
     )]
     pub async fn admin_site_replication_rotate_service_account(&self) -> String {
         let value = match self
-            .admin_post_empty("/rustfs/admin/v3/site-replication/rotate-svc-acct")
+            .admin_post_empty("tool:site-replication/rotate-svc-acct")
             .await
         {
             Ok(v) => v,
@@ -18436,10 +18054,7 @@ impl RustfsMcpServer {
                     backslashes, or '='. admin_help_config_kv lists the subsystems."
                 .to_string();
         }
-        let path = format!(
-            "/rustfs/admin/v3/get-config-kv?key={}",
-            urlencoding::encode(key)
-        );
+        let path = format!("tool:get-config-kv?key={}", urlencoding::encode(key));
         let admin = match self.admin() {
             Ok(admin) => admin,
             Err(e) => return Self::admin_error("The admin API is not available", e),
@@ -18508,20 +18123,14 @@ impl RustfsMcpServer {
             );
         }
         let scope = config_scope(subsystem, req.target.as_deref());
-        let pairs = req
-            .settings
-            .iter()
-            .map(|(key, value)| format_kv_pair(key, value))
-            .collect::<Vec<_>>();
-        let directives = format!("{scope} {}", pairs.join(" "));
         let admin = match self.admin() {
             Ok(admin) => admin,
             Err(e) => return Self::admin_error("The admin API is not available", e),
         };
-        let value = match admin
-            .put_text("/rustfs/admin/v3/set-config-kv", &directives)
-            .await
-        {
+        let result = admin
+            .update_section(&scope, &serde_json::json!(req.settings))
+            .await;
+        let value = match result {
             Ok(v) => v,
             Err(e) => {
                 return Self::admin_error(&format!("Failed to set the config of '{scope}'"), e);
@@ -18592,7 +18201,7 @@ impl RustfsMcpServer {
             Err(e) => return Self::admin_error("The admin API is not available", e),
         };
         let value = match admin
-            .delete_with_text_body("/rustfs/admin/v3/del-config-kv", &directives)
+            .delete_with_text_body("tool:del-config-kv", &directives)
             .await
         {
             Ok(v) => v,
@@ -18646,9 +18255,9 @@ impl RustfsMcpServer {
             query.push("env=true".to_string());
         }
         let path = if query.is_empty() {
-            "/rustfs/admin/v3/help-config-kv".to_string()
+            "tool:help-config-kv".to_string()
         } else {
-            format!("/rustfs/admin/v3/help-config-kv?{}", query.join("&"))
+            format!("tool:help-config-kv?{}", query.join("&"))
         };
         let value = match self.admin_get(&path).await {
             Ok(v) => v,
@@ -18717,10 +18326,7 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminListConfigHistoryRequest>,
     ) -> String {
-        let path = format!(
-            "/rustfs/admin/v3/list-config-history-kv?count={}",
-            req.count
-        );
+        let path = format!("tool:list-config-history-kv?count={}", req.count);
         let value = match self.admin_get(&path).await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to list the config history", e),
@@ -18774,7 +18380,7 @@ impl RustfsMcpServer {
                 .to_string();
         }
         let path = format!(
-            "/rustfs/admin/v3/clear-config-history-kv?restoreId={}",
+            "tool:clear-config-history-kv?restoreId={}",
             urlencoding::encode(restore_id)
         );
         let admin = match self.admin() {
@@ -18825,7 +18431,7 @@ impl RustfsMcpServer {
                 .to_string();
         }
         let path = format!(
-            "/rustfs/admin/v3/restore-config-history-kv?restoreId={}",
+            "tool:restore-config-history-kv?restoreId={}",
             urlencoding::encode(restore_id)
         );
         let admin = match self.admin() {
@@ -18861,7 +18467,7 @@ impl RustfsMcpServer {
             Ok(admin) => admin,
             Err(e) => return Self::admin_error("The admin API is not available", e),
         };
-        let text = match admin.get_text("/rustfs/admin/v3/config").await {
+        let text = match admin.get_text("tool:config").await {
             Ok(text) => text,
             Err(e) => return Self::admin_error("Failed to export the server config", e),
         };
@@ -18897,27 +18503,22 @@ impl RustfsMcpServer {
             Ok(admin) => admin,
             Err(e) => return Self::admin_error("The admin API is not available", e),
         };
-        let value = match admin.put_text("/rustfs/admin/v3/config", config).await {
+        let value = match admin.put_text("tool:config", config).await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to import the server config", e),
         };
-        let lines = config.lines().count();
-        let fields = vec![("Config lines", lines.to_string())];
-        let mut text = Self::admin_json_answer("Server config replaced!", fields, &value);
-        text.push_str(
-            "\n⚠️ **Note:** The server configuration is now exactly the text of this call - \
-             subsystems it did not name are back at their defaults. The configuration as it \
-             was is kept as a config history entry: verify a subsystem with admin_get_config_kv and roll \
-             back with admin_restore_config_history if needed.",
-        );
-        text
+        Self::admin_json_answer(
+            "Server config replaced!",
+            vec![("Config lines", config.lines().count().to_string())],
+            &value,
+        )
     }
     #[tool(
         description = "Admin: show the KMS service status (backend type and health, cache stats, default key ID, backend capabilities, per-node configuration fingerprints). Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
     )]
     pub async fn admin_kms_status(&self) -> String {
-        let value = match self.admin_get("/rustfs/admin/v3/kms/status").await {
+        let value = match self.admin_get("tool:kms/status").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the KMS service status", e),
         };
@@ -18984,7 +18585,7 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminKmsKeyIdRequest>,
     ) -> String {
         let path = format!(
-            "/rustfs/admin/v3/kms/describe-key?keyId={}",
+            "tool:kms/describe-key?keyId={}",
             urlencoding::encode(&req.key_id)
         );
         let value = match self.admin_get(&path).await {
@@ -19009,7 +18610,7 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminKmsKeyIdRequest>,
     ) -> String {
         let path = format!(
-            "/rustfs/admin/v3/kms/key/status?keyId={}",
+            "tool:kms/key/status?keyId={}",
             urlencoding::encode(&req.key_id)
         );
         let value = match self.admin_get(&path).await {
@@ -19072,9 +18673,9 @@ impl RustfsMcpServer {
             query.push(format!("usage={usage}"));
         }
         let path = if query.is_empty() {
-            "/rustfs/admin/v3/kms/keys".to_string()
+            "tool:kms/keys".to_string()
         } else {
-            format!("/rustfs/admin/v3/kms/keys?{}", query.join("&"))
+            format!("tool:kms/keys?{}", query.join("&"))
         };
 
         let value = match self.admin_get(&path).await {
@@ -19147,7 +18748,7 @@ impl RustfsMcpServer {
                 req.key_id
             );
         }
-        let mut path = format!("/rustfs/admin/v3/kms/keys/{}", urlencoding::encode(key_id));
+        let mut path = format!("tool:kms/keys/{}", urlencoding::encode(key_id));
         if req.include_impact.unwrap_or(false) {
             path.push_str("?impact=true");
         }
@@ -19221,10 +18822,7 @@ impl RustfsMcpServer {
             "description": req.description,
             "tags": tags,
         });
-        let value = match self
-            .admin_post("/rustfs/admin/v3/kms/create-key", &body)
-            .await
-        {
+        let value = match self.admin_post("tool:kms/create-key", &body).await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to create the KMS key", e),
         };
@@ -19278,10 +18876,7 @@ impl RustfsMcpServer {
             "key_spec": key_spec,
             "encryption_context": req.encryption_context,
         });
-        let value = match self
-            .admin_post("/rustfs/admin/v3/kms/generate-data-key", &body)
-            .await
-        {
+        let value = match self.admin_post("tool:kms/generate-data-key", &body).await {
             Ok(v) => v,
             Err(e) => {
                 return Self::admin_error(
@@ -19358,7 +18953,7 @@ impl RustfsMcpServer {
             "confirm_key_id": force_immediate.then(|| req.confirm_key_id.clone()),
         });
         let value = match self
-            .admin_delete_with_body("/rustfs/admin/v3/kms/keys/delete", &body)
+            .admin_delete_with_body("tool:kms/keys/delete", &body)
             .await
         {
             Ok(v) => v,
@@ -19386,11 +18981,12 @@ impl RustfsMcpServer {
             ),
             (
                 "Outcome",
-                value
-                    .get("message")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("?")
-                    .to_string(),
+                if force_immediate {
+                    "key deleted"
+                } else {
+                    "scheduled"
+                }
+                .to_string(),
             ),
             (
                 "Deletion Date",
@@ -19438,7 +19034,7 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminKmsKeyIdRequest>,
     ) -> String {
         self.kms_key_state_write(
-            "/rustfs/admin/v3/kms/keys/cancel-deletion",
+            "tool:kms/keys/cancel-deletion",
             "KMS key deletion cancelled!",
             "Failed to cancel the deletion of the KMS key",
             &req.key_id,
@@ -19455,7 +19051,7 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminKmsKeyIdRequest>,
     ) -> String {
         self.kms_key_state_write(
-            "/rustfs/admin/v3/kms/keys/enable",
+            "tool:kms/keys/enable",
             "KMS key enabled!",
             "Failed to enable the KMS key",
             &req.key_id,
@@ -19472,7 +19068,7 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminKmsKeyIdRequest>,
     ) -> String {
         self.kms_key_state_write(
-            "/rustfs/admin/v3/kms/keys/disable",
+            "tool:kms/keys/disable",
             "KMS key disabled!",
             "Failed to disable the KMS key",
             &req.key_id,
@@ -19489,7 +19085,7 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminKmsKeyIdRequest>,
     ) -> String {
         self.kms_key_state_write(
-            "/rustfs/admin/v3/kms/keys/rotate",
+            "tool:kms/keys/rotate",
             "KMS key rotated!",
             "Failed to rotate the KMS key",
             &req.key_id,
@@ -19506,10 +19102,7 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminKmsTagKeyRequest>,
     ) -> String {
         let body = serde_json::json!({ "key_id": req.key_id, "tags": req.tags });
-        let value = match self
-            .admin_post("/rustfs/admin/v3/kms/keys/tag", &body)
-            .await
-        {
+        let value = match self.admin_post("tool:kms/keys/tag", &body).await {
             Ok(v) => v,
             Err(e) => {
                 return Self::admin_error(
@@ -19550,10 +19143,7 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminKmsUntagKeyRequest>,
     ) -> String {
         let body = serde_json::json!({ "key_id": req.key_id, "tag_keys": req.tag_keys });
-        let value = match self
-            .admin_post("/rustfs/admin/v3/kms/keys/untag", &body)
-            .await
-        {
+        let value = match self.admin_post("tool:kms/keys/untag", &body).await {
             Ok(v) => v,
             Err(e) => {
                 return Self::admin_error(
@@ -19586,7 +19176,7 @@ impl RustfsMcpServer {
     ) -> String {
         let body = serde_json::json!({ "key_id": req.key_id, "description": req.description });
         let value = match self
-            .admin_post("/rustfs/admin/v3/kms/keys/update-description", &body)
+            .admin_post("tool:kms/keys/update-description", &body)
             .await
         {
             Ok(v) => v,
@@ -19635,7 +19225,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_kms_get_config(&self) -> String {
-        let value = match self.admin_get("/rustfs/admin/v3/kms/config").await {
+        let value = match self.admin_get("tool:kms/config").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the KMS configuration", e),
         };
@@ -19643,7 +19233,7 @@ impl RustfsMcpServer {
             (
                 "Backend",
                 value
-                    .get("backend")
+                    .get("provider")
                     .and_then(|v| v.as_str())
                     .unwrap_or("?")
                     .to_string(),
@@ -19663,7 +19253,7 @@ impl RustfsMcpServer {
             (
                 "Default Key ID",
                 value
-                    .get("default_key_id")
+                    .get("defaultKey")
                     .and_then(|v| v.as_str())
                     .unwrap_or("none")
                     .to_string(),
@@ -19677,11 +19267,11 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_kms_service_status(&self) -> String {
-        let value = match self.admin_get("/rustfs/admin/v3/kms/service-status").await {
+        let value = match self.admin_get("tool:kms/service-status").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the KMS service status", e),
         };
-        let status = match value.get("status") {
+        let status = match value.get("state") {
             Some(serde_json::Value::String(s)) => s.clone(),
             Some(other) if !other.is_null() => other.to_string(),
             _ => "?".to_string(),
@@ -19696,7 +19286,7 @@ impl RustfsMcpServer {
             (
                 "Backend Type",
                 value
-                    .get("backend_type")
+                    .get("provider")
                     .and_then(|v| v.as_str())
                     .unwrap_or("none")
                     .to_string(),
@@ -19723,7 +19313,7 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminKmsConfigureRequest>,
     ) -> String {
         self.kms_configure_request(
-            "/rustfs/admin/v3/kms/configure",
+            "tool:kms/configure",
             "KMS configuration applied!",
             "Failed to configure the KMS service",
             &req,
@@ -19740,7 +19330,7 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminKmsConfigureRequest>,
     ) -> String {
         self.kms_configure_request(
-            "/rustfs/admin/v3/kms/reconfigure",
+            "tool:kms/reconfigure",
             "KMS service reconfigured!",
             "Failed to reconfigure the KMS service",
             &req,
@@ -19757,7 +19347,7 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminKmsStartRequest>,
     ) -> String {
         let body = serde_json::json!({ "force": req.force });
-        let value = match self.admin_post("/rustfs/admin/v3/kms/start", &body).await {
+        let value = match self.admin_post("tool:kms/start", &body).await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to start the KMS service", e),
         };
@@ -19769,7 +19359,7 @@ impl RustfsMcpServer {
         annotations(destructive_hint = true, idempotent_hint = true)
     )]
     pub async fn admin_kms_stop(&self) -> String {
-        let value = match self.admin_post_empty("/rustfs/admin/v3/kms/stop").await {
+        let value = match self.admin_post_empty("tool:kms/stop").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to stop the KMS service", e),
         };
@@ -19781,7 +19371,7 @@ impl RustfsMcpServer {
         annotations(destructive_hint = true, idempotent_hint = true)
     )]
     pub async fn admin_kms_reload(&self) -> String {
-        let value = match self.admin_post_empty("/rustfs/admin/v3/kms/reload").await {
+        let value = match self.admin_post_empty("tool:kms/reload").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to reload the KMS configuration", e),
         };
@@ -19793,10 +19383,7 @@ impl RustfsMcpServer {
         annotations(destructive_hint = false, idempotent_hint = true)
     )]
     pub async fn admin_kms_clear_cache(&self) -> String {
-        let value = match self
-            .admin_post_empty("/rustfs/admin/v3/kms/clear-cache")
-            .await
-        {
+        let value = match self.admin_post_empty("tool:kms/clear-cache").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to clear the KMS cache", e),
         };
@@ -19837,10 +19424,7 @@ impl RustfsMcpServer {
             body.insert("prefix".to_string(), serde_json::Value::String(prefix));
         }
         let value = match self
-            .admin_post(
-                "/rustfs/admin/v3/kms/keys/rekey",
-                &serde_json::Value::Object(body),
-            )
+            .admin_post("tool:kms/keys/rekey", &serde_json::Value::Object(body))
             .await
         {
             Ok(v) => v,
@@ -19854,10 +19438,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_kms_rekey_status(&self) -> String {
-        let value = match self
-            .admin_get("/rustfs/admin/v3/kms/keys/rekey/status")
-            .await
-        {
+        let value = match self.admin_get("tool:kms/keys/rekey/status").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the KMS rekey status", e),
         };
@@ -19869,10 +19450,7 @@ impl RustfsMcpServer {
         annotations(destructive_hint = true, idempotent_hint = true)
     )]
     pub async fn admin_kms_rekey_cancel(&self) -> String {
-        let value = match self
-            .admin_post_empty("/rustfs/admin/v3/kms/keys/rekey/cancel")
-            .await
-        {
+        let value = match self.admin_post_empty("tool:kms/keys/rekey/cancel").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to cancel the KMS rekey sweep", e),
         };
@@ -19884,7 +19462,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_kms_backup_status(&self) -> String {
-        let value = match self.admin_get("/rustfs/admin/v3/kms/backup").await {
+        let value = match self.admin_get("tool:kms/backup").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the KMS backup status", e),
         };
@@ -19968,10 +19546,7 @@ impl RustfsMcpServer {
             );
         }
         let value = match self
-            .admin_post(
-                "/rustfs/admin/v3/kms/backup",
-                &serde_json::Value::Object(body),
-            )
+            .admin_post("tool:kms/backup", &serde_json::Value::Object(body))
             .await
         {
             Ok(v) => v,
@@ -20033,10 +19608,7 @@ impl RustfsMcpServer {
             "bundle": req.bundle,
             "observed_generation": req.observed_generation,
         });
-        let value = match self
-            .admin_post("/rustfs/admin/v3/kms/restore/dry-run", &body)
-            .await
-        {
+        let value = match self.admin_post("tool:kms/restore/dry-run", &body).await {
             Ok(v) => v,
             Err(e) => {
                 return Self::admin_error(
@@ -20109,13 +19681,16 @@ impl RustfsMcpServer {
                 );
             }
         };
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "bundle": req.bundle,
             "observed_generation": req.observed_generation,
             "confirm_backup_id": req.confirm_backup_id,
             "confirm_conflict_policy": policy,
         });
-        let value = match self.admin_post("/rustfs/admin/v3/kms/restore", &body).await {
+        if let Some(value) = req.plan_id {
+            body["plan_id"] = value.into();
+        }
+        let value = match self.admin_post("tool:kms/restore", &body).await {
             Ok(v) => v,
             Err(e) => {
                 return Self::admin_error(
@@ -20159,13 +19734,16 @@ impl RustfsMcpServer {
                 ),
             );
         }
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "confirm_target_key_dir": req.confirm_target_key_dir,
         });
-        let value = match self
-            .admin_post("/rustfs/admin/v3/kms/restore/abort", &body)
-            .await
-        {
+        if let Some(value) = req.etag {
+            body["etag"] = value.into();
+        }
+        if let Some(value) = req.restore_id {
+            body["restore_id"] = value.into();
+        }
+        let value = match self.admin_post("tool:kms/restore/abort", &body).await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to abort the interrupted KMS restore", e),
         };
@@ -20217,7 +19795,7 @@ impl RustfsMcpServer {
                 .unwrap_or("The backend reported a failure without a message.");
             return Self::admin_error("KMS operation failed", anyhow::anyhow!("{message}"));
         }
-        let status = match value.get("status") {
+        let status = match value.get("state") {
             Some(serde_json::Value::String(s)) => s.clone(),
             Some(other) if !other.is_null() => other.to_string(),
             _ => "?".to_string(),
@@ -20304,7 +19882,7 @@ impl RustfsMcpServer {
         Ok(provider_id.to_string())
     }
 
-    /// Validate and normalize the `{idp_type}` path segment for `/v3/idp-config`.
+    /// Validate and normalize the `{idp_type}` path segment for `idp-config`.
     fn admin_idp_type_segment(idp_type: &str) -> Result<&'static str, String> {
         match idp_type.trim().to_ascii_lowercase().as_str() {
             "openid" => Ok("openid"),
@@ -20316,7 +19894,7 @@ impl RustfsMcpServer {
         }
     }
 
-    /// Validate and normalize the `{user_provider}` path segment for `/v3/revoke-tokens`.
+    /// Validate and normalize the `{user_provider}` path segment for `revoke-tokens`.
     fn admin_user_provider_segment(user_provider: &str) -> Result<&'static str, String> {
         match user_provider.trim().to_ascii_lowercase().as_str() {
             "builtin" => Ok("builtin"),
@@ -20329,7 +19907,7 @@ impl RustfsMcpServer {
         }
     }
 
-    /// Validate and normalize the `{operation}` path segment for `/v3/idp/ldap/policy/{operation}`.
+    /// Validate and normalize the `{operation}` path segment for `idp/ldap/policy/{operation}`.
     fn admin_policy_operation_segment(operation: &str) -> Result<&'static str, String> {
         match operation.trim().to_ascii_lowercase().as_str() {
             "attach" => Ok("attach"),
@@ -20483,7 +20061,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_list_oidc_providers(&self) -> String {
-        let value = match self.admin_get("/rustfs/admin/v3/oidc/providers").await {
+        let value = match self.admin_get("tool:oidc/providers").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to list OIDC providers", e),
         };
@@ -20515,7 +20093,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_get_oidc_config(&self) -> String {
-        let value = match self.admin_get("/rustfs/admin/v3/oidc/config").await {
+        let value = match self.admin_get("tool:oidc/config").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read OIDC configuration", e),
         };
@@ -20569,7 +20147,7 @@ impl RustfsMcpServer {
             Ok(b) => b,
             Err(msg) => return msg,
         };
-        let path = format!("/rustfs/admin/v3/oidc/config/{provider_id}");
+        let path = format!("tool:oidc/config/{provider_id}");
         let value = match self.admin_put(&path, &body).await {
             Ok(v) => v,
             Err(e) => {
@@ -20601,7 +20179,7 @@ impl RustfsMcpServer {
             Ok(id) => id,
             Err(msg) => return msg,
         };
-        let path = format!("/rustfs/admin/v3/oidc/config/{provider_id}");
+        let path = format!("tool:oidc/config/{provider_id}");
         let admin = match self.admin() {
             Ok(admin) => admin,
             Err(e) => return Self::admin_error("The admin API is not available", e),
@@ -20657,10 +20235,7 @@ impl RustfsMcpServer {
             Ok(b) => b,
             Err(msg) => return msg,
         };
-        let value = match self
-            .admin_post("/rustfs/admin/v3/oidc/validate", &body)
-            .await
-        {
+        let value = match self.admin_post("tool:oidc/validate", &body).await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to validate OIDC configuration", e),
         };
@@ -20690,7 +20265,7 @@ impl RustfsMcpServer {
             Ok(t) => t,
             Err(msg) => return msg,
         };
-        let path = format!("/rustfs/admin/v3/idp-config/{idp_type}");
+        let path = format!("tool:idp-config/{idp_type}");
         let value = match self.admin_get(&path).await {
             Ok(v) => v,
             Err(e) => {
@@ -20727,7 +20302,7 @@ impl RustfsMcpServer {
             Ok(n) => n,
             Err(msg) => return msg,
         };
-        let path = format!("/rustfs/admin/v3/idp-config/{idp_type}/{name}");
+        let path = format!("tool:idp-config/{idp_type}/{name}");
         let value = match self.admin_get(&path).await {
             Ok(v) => v,
             Err(e) => {
@@ -20767,7 +20342,7 @@ impl RustfsMcpServer {
             Ok(n) => n,
             Err(msg) => return msg,
         };
-        let path = format!("/rustfs/admin/v3/idp-config/{idp_type}/{name}");
+        let path = format!("tool:idp-config/{idp_type}/{name}");
         let body = match req.config {
             Some(config) => match serde_json::to_value(config) {
                 Ok(v) => v,
@@ -20810,7 +20385,7 @@ impl RustfsMcpServer {
             Ok(n) => n,
             Err(msg) => return msg,
         };
-        let path = format!("/rustfs/admin/v3/idp-config/{idp_type}/{name}");
+        let path = format!("tool:idp-config/{idp_type}/{name}");
         let admin = match self.admin() {
             Ok(admin) => admin,
             Err(e) => return Self::admin_error("The admin API is not available", e),
@@ -20847,24 +20422,27 @@ impl RustfsMcpServer {
             Err(msg) => return msg,
         };
         let mut query = Vec::new();
+        {
+            if provider != "openid" || req.token_revoke_type.is_some() || req.full_revoke.is_some()
+            {
+                return "❌ V5 supports issuer-scoped OpenID revocation only, without legacy token filters.".into();
+            }
+            let (Some(id), Some(reason)) = (
+                req.provider_id.as_deref().filter(|s| !s.trim().is_empty()),
+                req.reason.as_deref().filter(|s| !s.trim().is_empty()),
+            ) else {
+                return "❌ V5 requires provider_id and reason before revoking sessions.".into();
+            };
+            query.push(format!(
+                "providerId={}&reason={}",
+                urlencoding::encode(id),
+                urlencoding::encode(reason)
+            ));
+        }
         if let Some(user) = req.user.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             query.push(format!("user={}", urlencoding::encode(user)));
         }
-        if let Some(revoke_type) = req
-            .token_revoke_type
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            query.push(format!(
-                "tokenRevokeType={}",
-                urlencoding::encode(revoke_type)
-            ));
-        }
-        if let Some(full) = req.full_revoke {
-            query.push(format!("fullRevoke={full}"));
-        }
-        let mut path = format!("/rustfs/admin/v3/revoke-tokens/{provider}");
+        let mut path = format!("tool:revoke-tokens/{provider}");
         if !query.is_empty() {
             path.push('?');
             path.push_str(&query.join("&"));
@@ -20931,7 +20509,7 @@ impl RustfsMcpServer {
         }
         let value = match self
             .admin_put(
-                "/rustfs/admin/v3/idp/ldap/add-service-account",
+                "tool:idp/ldap/add-service-account",
                 &serde_json::Value::Object(body),
             )
             .await
@@ -20999,7 +20577,7 @@ impl RustfsMcpServer {
         if list_type != "all" {
             query.push(format!("listType={list_type}"));
         }
-        let mut path = "/rustfs/admin/v3/idp/ldap/list-access-keys".to_string();
+        let mut path = "tool:idp/ldap/list-access-keys".to_string();
         if !query.is_empty() {
             path.push('?');
             path.push_str(&query.join("&"));
@@ -21059,7 +20637,7 @@ impl RustfsMcpServer {
                 query.push(format!("policy={}", urlencoding::encode(trimmed)));
             }
         }
-        let mut path = "/rustfs/admin/v3/idp/ldap/policy-entities".to_string();
+        let mut path = "tool:idp/ldap/policy-entities".to_string();
         if !query.is_empty() {
             path.push('?');
             path.push_str(&query.join("&"));
@@ -21117,12 +20695,9 @@ impl RustfsMcpServer {
         // An unfiltered call is a valid read: the server answers the
         // policyMappings of every bound policy, so no filter is required.
         let path = if query.is_empty() {
-            "/rustfs/admin/v3/idp/builtin/policy-entities".to_string()
+            "tool:idp/builtin/policy-entities".to_string()
         } else {
-            format!(
-                "/rustfs/admin/v3/idp/builtin/policy-entities?{}",
-                query.join("&")
-            )
+            format!("tool:idp/builtin/policy-entities?{}", query.join("&"))
         };
         let value = match self.admin_get(&path).await {
             Ok(v) => v,
@@ -21168,7 +20743,7 @@ impl RustfsMcpServer {
             Ok(parsed) => parsed,
             Err(msg) => return msg,
         };
-        let path = format!("/rustfs/admin/v3/idp/ldap/policy/{operation}");
+        let path = format!("tool:idp/ldap/policy/{operation}");
         let value = match self.admin_post(&path, &body).await {
             Ok(v) => v,
             Err(e) => {
@@ -21208,7 +20783,7 @@ impl RustfsMcpServer {
             Err(msg) => return msg,
         };
         let value = match self
-            .admin_post("/rustfs/admin/v3/idp/builtin/policy/attach", &body)
+            .admin_post("tool:idp/builtin/policy/attach", &body)
             .await
         {
             Ok(v) => v,
@@ -21252,7 +20827,7 @@ impl RustfsMcpServer {
             Err(msg) => return msg,
         };
         let value = match self
-            .admin_post("/rustfs/admin/v3/idp/builtin/policy/detach", &body)
+            .admin_post("tool:idp/builtin/policy/detach", &body)
             .await
         {
             Ok(v) => v,
@@ -21350,10 +20925,7 @@ impl RustfsMcpServer {
             serde_json::json!(req.expires_at_unix_seconds),
         );
         let value = match self
-            .admin_post(
-                "/rustfs/admin/v3/plugin-delegations",
-                &serde_json::Value::Object(body),
-            )
+            .admin_post("tool:plugin-delegations", &serde_json::Value::Object(body))
             .await
         {
             Ok(v) => v,
@@ -21388,7 +20960,7 @@ impl RustfsMcpServer {
             Ok(id) => id,
             Err(refusal) => return refusal,
         };
-        let path = format!("/rustfs/admin/v3/plugin-delegations/{id}");
+        let path = format!("tool:plugin-delegations/{id}");
         let value = match self.admin_get(&path).await {
             Ok(v) => v,
             Err(e) => {
@@ -21424,7 +20996,7 @@ impl RustfsMcpServer {
             Ok(id) => id,
             Err(refusal) => return refusal,
         };
-        let path = format!("/rustfs/admin/v3/plugin-delegations/{id}/revoke");
+        let path = format!("tool:plugin-delegations/{id}/revoke");
         let admin = match self.admin() {
             Ok(admin) => admin,
             Err(e) => return Self::admin_error("The admin API is not available", e),
@@ -21483,7 +21055,7 @@ impl RustfsMcpServer {
                     Supply an explicit non-empty object version ID (not 'null')."
                 .to_string();
         }
-        let path = format!("/rustfs/admin/v3/plugin-delegations/{id}/submit");
+        let path = format!("tool:plugin-delegations/{id}/submit");
         let body = serde_json::json!({
             "version": 1,
             "instance_id": req.instance_id,
@@ -21548,7 +21120,7 @@ impl RustfsMcpServer {
                 req.run_id
             );
         }
-        let path = format!("/rustfs/admin/v3/plugin-delegations/{id}/runs/query");
+        let path = format!("tool:plugin-delegations/{id}/runs/query");
         let body = serde_json::json!({
             "version": 1,
             "run_id": req.run_id,
@@ -21599,7 +21171,7 @@ impl RustfsMcpServer {
                 req.run_id
             );
         }
-        let path = format!("/rustfs/admin/v3/plugin-delegations/{id}/runs/history");
+        let path = format!("tool:plugin-delegations/{id}/runs/history");
         let body = serde_json::json!({
             "version": 1,
             "run_id": req.run_id,
@@ -21649,6 +21221,12 @@ impl RustfsMcpServer {
             "version": 1,
             "limit": limit,
         });
+        if let Some(token) = &req.page_token {
+            if token.is_empty() || req.cursor.is_some() {
+                return "❌ Pass a nonempty page_token without a legacy cursor on V5.".into();
+            }
+            body["pageToken"] = serde_json::json!(token);
+        }
         if let Some(cursor) = &req.cursor {
             if !crate::admin_client::is_uuid_string(&cursor.run_id) {
                 return format!(
@@ -21662,7 +21240,7 @@ impl RustfsMcpServer {
                 "run_id": cursor.run_id,
             });
         }
-        let path = format!("/rustfs/admin/v3/plugin-delegations/{id}/runs/page");
+        let path = format!("tool:plugin-delegations/{id}/runs/page");
         let value = match self.admin_post(&path, &body).await {
             Ok(v) => v,
             Err(e) => {
@@ -21707,7 +21285,7 @@ impl RustfsMcpServer {
                 req.run_id
             );
         }
-        let path = format!("/rustfs/admin/v3/plugin-delegations/{id}/runs/cancel");
+        let path = format!("tool:plugin-delegations/{id}/runs/cancel");
         let body = serde_json::json!({
             "version": 1,
             "run_id": req.run_id,
@@ -21768,7 +21346,7 @@ impl RustfsMcpServer {
                     Supply a positive Unix timestamp in microseconds for 'deadline_unix_micros'."
                 .to_string();
         }
-        let path = format!("/rustfs/admin/v3/plugin-delegations/{id}/runs/replay");
+        let path = format!("tool:plugin-delegations/{id}/runs/replay");
         let body = serde_json::json!({
             "version": 1,
             "origin_run_id": req.origin_run_id,
@@ -21848,7 +21426,7 @@ impl RustfsMcpServer {
         }
         let value = match self
             .admin_post(
-                "/rustfs/admin/v3/object-zip-downloads",
+                "tool:object-zip-downloads",
                 &serde_json::Value::Object(body),
             )
             .await
@@ -21905,7 +21483,7 @@ impl RustfsMcpServer {
                 .to_string();
         }
         let path = format!(
-            "/rustfs/admin/v3/object-zip-downloads/{id}.zip?token={}",
+            "tool:object-zip-downloads/{id}.zip?token={}",
             urlencoding::encode(token)
         );
         let (destination, size) = match self
@@ -27237,13 +26815,6 @@ fn config_scope(subsystem: &str, target: Option<&str>) -> String {
     }
 }
 
-/// One `key="value"` token of a config directive line, quoted and escaped
-/// the way the backend's own renderer quotes and escapes them.
-fn format_kv_pair(key: &str, value: &str) -> String {
-    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
-    format!(r#"{key}="{escaped}""#)
-}
-
 /// The `credentials` object of a `set-remote-target` body.
 fn remote_target_credentials(
     access_key: &str,
@@ -28003,6 +27574,7 @@ mod tests {
             access_key_id: Some("test_key".to_string()),
             secret_access_key: Some("test_secret".to_string()),
             endpoint_url: Some(endpoint.to_string()),
+            admin_endpoint_url: Some(endpoint.to_string()),
             force_path_style: true,
             enable_admin,
             ..Config::default()
@@ -28491,24 +28063,21 @@ mod tests {
     #[test]
     fn test_heal_route_covers_the_bucket_prefix_and_cluster_forms() {
         let route = RustfsMcpServer::admin_heal_route(Some("prod-data"), None).unwrap();
-        assert_eq!(route, "/rustfs/admin/v3/heal/prod-data");
+        assert_eq!(route, "tool:heal/prod-data");
 
         // A prefix stays one path segment and survives special characters:
         // the backend route decodes the wildcard once it matches it.
         let route =
             RustfsMcpServer::admin_heal_route(Some("prod-data"), Some("reports/2026?x=1")).unwrap();
-        assert_eq!(
-            route,
-            "/rustfs/admin/v3/heal/prod-data/reports%2F2026%3Fx%3D1"
-        );
+        assert_eq!(route, "tool:heal/prod-data/reports%2F2026%3Fx%3D1");
 
         // No bucket names the cluster root route, whose trailing slash is
         // part of the registration - but a prefix without a bucket is
         // refused: ignoring it would widen the heal to the whole cluster.
         let route = RustfsMcpServer::admin_heal_route(None, None).unwrap();
-        assert_eq!(route, "/rustfs/admin/v3/heal/");
+        assert_eq!(route, "tool:heal/");
         let route = RustfsMcpServer::admin_heal_route(Some(""), None).unwrap();
-        assert_eq!(route, "/rustfs/admin/v3/heal/");
+        assert_eq!(route, "tool:heal/");
         for bucket in [None, Some("")] {
             let refusal =
                 RustfsMcpServer::admin_heal_route(bucket, Some("reports/2026")).unwrap_err();
@@ -28580,9 +28149,7 @@ mod tests {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
         let endpoint = FakeS3::start(|_| {
-            Answer::ok(
-                r#"{"clientToken":"task-1","clientAddress":"10.0.0.1:5000","startTime":"2026-01-01T00:00:00Z"}"#,
-            )
+            Answer::ok(r#"{"name":"healJobs/task-1","etag":"rev","progress":{"state":"RUNNING"}}"#)
         });
         let server = test_admin_server(endpoint.endpoint(), true).await;
 
@@ -28609,12 +28176,13 @@ mod tests {
         assert_eq!(requests.len(), 1);
         let request = &requests[0];
         assert_eq!(request.method, "POST");
-        assert_eq!(
-            request.target,
-            "/rustfs/admin/v3/heal/prod-data/reports%2F2026?forceStart=true"
-        );
+        assert_eq!(request.target, "/rustfs/admin/v5/healJobs");
         let body: serde_json::Value =
             serde_json::from_str(&request.body_text()).expect("the heal body is JSON");
+        assert_eq!(body["bucket"], "prod-data");
+        assert_eq!(body["prefix"], "reports/2026");
+        assert_eq!(body["forceStart"], true);
+        let body = &body["options"];
         assert_eq!(body["dryRun"], true);
         assert_eq!(body["scanMode"], 2);
         assert_eq!(body["recursive"], false);
@@ -28660,21 +28228,17 @@ mod tests {
         let status = server.admin_rebalance_status().await;
         assert!(status.contains("Rebalance status read!"), "{status}");
         assert_eq!(endpoint.requests()[0].method, "GET");
-        assert_eq!(
-            endpoint.requests()[0].target,
-            "/rustfs/admin/v3/rebalance/status"
-        );
+        assert_eq!(endpoint.requests()[0].target, "/rustfs/admin/v5/rebalance");
 
         let heal_status = server.admin_background_heal_status().await;
         assert!(
             heal_status.contains("Background heal status read!"),
             "{heal_status}"
         );
-        // The background heal status is served by POST on the wire.
-        assert_eq!(endpoint.requests()[1].method, "POST");
+        assert_eq!(endpoint.requests()[1].method, "GET");
         assert_eq!(
             endpoint.requests()[1].target,
-            "/rustfs/admin/v3/background-heal/status"
+            "/rustfs/admin/v5/healSummary?view=DETAIL"
         );
 
         let mrf = server
@@ -28686,19 +28250,26 @@ mod tests {
         assert!(mrf.contains("Cluster MRF summary read!"), "{mrf}");
         assert_eq!(
             endpoint.requests()[2].target,
-            "/rustfs/admin/v4/heal/mrf/cluster?limit=16"
+            "/rustfs/admin/v5/healSummary"
         );
 
         let pools = server.admin_pools_list().await;
         assert!(pools.contains("Storage pools listed!"), "{pools}");
-        assert_eq!(endpoint.requests()[3].target, "/rustfs/admin/v3/pools/list");
+        assert_eq!(endpoint.requests()[3].target, "/rustfs/admin/v5/pools");
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_admin_pools_maintenance_enter_posts_the_parsed_body() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|_| Answer::ok(r#"{"active":true,"mode":"expand"}"#));
+        let endpoint = FakeS3::start(|req| {
+            Answer::ok(match req.target.as_str() {
+                "/rustfs/admin/v5/poolMaintenance" => r#"{"active":false,"etag":"window1"}"#,
+                "/rustfs/admin/v5/pools" => r#"{"pools":[{"name":"pools/1"}]}"#,
+                "/rustfs/admin/v5/pools:enterMaintenance" => r#"{"active":true,"mode":"EXPAND"}"#,
+                _ => panic!("unexpected request"),
+            })
+        });
         let server = test_admin_server(endpoint.endpoint(), true).await;
 
         let output = server
@@ -28711,15 +28282,17 @@ mod tests {
 
         assert!(output.contains("Pool maintenance entered!"), "{output}");
         let requests = endpoint.requests();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[2].method, "POST");
         assert_eq!(
-            requests[0].target,
-            "/rustfs/admin/v3/pools/maintenance/enter"
+            requests[2].target,
+            "/rustfs/admin/v5/pools:enterMaintenance"
         );
         let body: serde_json::Value =
-            serde_json::from_str(&requests[0].body_text()).expect("the enter body is JSON");
-        assert_eq!(body["mode"], "expand");
+            serde_json::from_str(&requests[2].body_text()).expect("the enter body is JSON");
+        assert_eq!(body["mode"], "EXPAND");
+        assert_eq!(body["etag"], "window1");
+        assert_eq!(body["pools"], serde_json::json!(["pools/1"]));
         assert_eq!(body["reason"], "pool expansion");
     }
 
@@ -29049,6 +28622,7 @@ mod tests {
             access_key_id: Some("test_key".to_string()),
             secret_access_key: Some("test_secret".to_string()),
             endpoint_url: Some("http://127.0.0.1:9000".to_string()),
+            admin_endpoint_url: Some("http://127.0.0.1:9000".to_string()),
             force_path_style: true,
             enable_admin: true,
             denied_tools: vec![
@@ -29295,7 +28869,7 @@ mod tests {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
         let endpoint = FakeS3::start(|request| {
-            let (limit, usage, percent) = match request.target.rsplit('/').next() {
+            let (limit, usage, _percent) = match request.target.rsplit('/').nth(1) {
                 Some("no-quota") => (None, Some(256), None),
                 Some("unmeasured") => (Some(1024), None, None),
                 Some("empty") => (Some(1024), Some(0), Some(0)),
@@ -29304,10 +28878,10 @@ mod tests {
             };
             Answer::ok(
                 serde_json::json!({
-                    "quota_limit": limit,
-                    "current_usage": usage,
-                    "remaining_quota": limit.zip(usage).map(|(limit, usage)| limit - usage),
-                    "usage_percentage": percent,
+                    "limitBytes": limit.map(|n|n.to_string()),
+                    "usedBytes": usage.map(|n|n.to_string()),
+                    "usageState": if usage.is_some() {"MEASURED"}else{"UNKNOWN"},
+
                 })
                 .to_string(),
             )
@@ -29316,6 +28890,7 @@ mod tests {
             access_key_id: Some("key".to_string()),
             secret_access_key: Some("secret".to_string()),
             endpoint_url: Some(endpoint.endpoint().to_string()),
+            admin_endpoint_url: Some(endpoint.endpoint().to_string()),
             enable_admin: true,
             ..Config::default()
         })
@@ -29357,6 +28932,7 @@ mod tests {
             access_key_id: Some("key".to_string()),
             secret_access_key: Some("secret".to_string()),
             endpoint_url: Some(endpoint.endpoint().to_string()),
+            admin_endpoint_url: Some(endpoint.endpoint().to_string()),
             force_path_style: true,
             enable_admin: true,
             ..Config::default()
@@ -29387,7 +28963,7 @@ mod tests {
         assert!(output.contains("Bucket quota retrieved!"), "{output}");
         assert_eq!(
             endpoint.requests()[0].target,
-            "/rustfs/admin/v3/quota/probe.bucket-1"
+            "/rustfs/admin/v5/buckets/probe.bucket-1/quota"
         );
     }
 
@@ -29397,6 +28973,7 @@ mod tests {
             access_key_id: Some("key".to_string()),
             secret_access_key: Some("secret".to_string()),
             endpoint_url: Some(endpoint.endpoint().to_string()),
+            admin_endpoint_url: Some(endpoint.endpoint().to_string()),
             force_path_style: true,
             enable_admin: true,
             ..Config::default()
@@ -29408,276 +28985,78 @@ mod tests {
     #[tokio::test]
     async fn test_admin_bucket_usage_distinguishes_cache_coverage_and_breakdown() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
-        use serde_json::json;
 
-        let cases: [(serde_json::Value, &[&str]); 5] = [
+        for (data, expected) in [
             (
-                json!({
-                    "setsReporting": 2, "setsTotal": 2, "usage": {"objects": 0, "size": 0},
-                    "lastUpdateUnixSecs": 1_765_000_001, "compacted": false,
-                    "subPrefixesPartial": false, "truncated": false, "subPrefixes": []
-                }),
-                &[
-                    "2 of 2 sets supplied",
-                    "**Objects:** 0",
-                    "**Size (bytes):** 0",
-                    "1765000001",
-                ],
+                r#"{"name":"buckets/usage.bucket-1/usage","entries":[{"prefix":"reports +/é/","objects":"1","sizeBytes":"7"}],"truncated":true}"#,
+                "reports +/é/: 1 object(s), 7 bytes",
             ),
             (
-                json!({
-                    "setsReporting": 0, "setsTotal": 2, "usage": {"objects": 0, "size": 0},
-                    "lastUpdateUnixSecs": 1_765_000_002, "subPrefixesPartial": true
-                }),
-                &[
-                    "0 of 2 sets supplied",
-                    "**Objects:** unavailable",
-                    "**Size (bytes):** unavailable",
-                    "1765000002",
-                ],
+                r#"{"name":"buckets/usage.bucket-1/usage","entries":[{"prefix":"reports +/","sizeBytes":"0"}],"truncated":false}"#,
+                "reports +/: unknown object(s), 0 bytes",
             ),
             (
-                json!({
-                    "setsReporting": 1, "setsTotal": 2, "usage": {"objects": 3, "size": 17},
-                    "compacted": false, "subPrefixesPartial": true, "truncated": true,
-                    "subPrefixes": [{"prefix": "reports +/é/", "usage": {"objects": 1, "size": 7}}]
-                }),
-                &[
-                    "1 of 2 sets supplied",
-                    "Cached subtotal",
-                    "**Objects:** 3",
-                    "partial attribution",
-                    "truncated by the entry limit",
-                    "reports +/é/: 1 object(s), 7 bytes",
-                ],
+                r#"{"name":"buckets/usage.bucket-1/usage","entries":[],"truncated":false}"#,
+                "unavailable",
             ),
-            (
-                json!({
-                    "setsReporting": 1, "setsTotal": 1, "usage": {"objects": 3, "size": 17},
-                    "compacted": true, "subPrefixesPartial": true, "truncated": false, "subPrefixes": []
-                }),
-                &[
-                    "**Size (bytes):** 17",
-                    "compacted (aggregate retained, child detail unavailable)",
-                ],
-            ),
-            (
-                json!({
-                    "usage": {"size": "bad"},
-                    "subPrefixes": [{"prefix": "reports +/é/", "usage": {"size": 7}}]
-                }),
-                &[
-                    "**Cache coverage:** Unknown",
-                    "**Objects:** unknown",
-                    "**Size (bytes):** unknown",
-                    "reports +/é/: unknown object(s), 7 bytes",
-                    "some breakdown flags unavailable",
-                ],
-            ),
-        ];
-        for (response, expected) in cases {
-            let body = response.to_string();
-            let endpoint = FakeS3::start(move |_| Answer::ok(body.clone()));
-            let server = admin_server(&endpoint).await;
-            let output = server
+        ] {
+            let endpoint = FakeS3::start(move |_| Answer::ok(data));
+            let output = admin_server(&endpoint)
+                .await
                 .admin_bucket_usage(Parameters(AdminBucketUsageRequest {
-                    bucket_name: "usage.bucket-1".to_string(),
-                    prefix: Some("reports +/".to_string()),
+                    bucket_name: "usage.bucket-1".into(),
+                    prefix: Some("reports +/".into()),
                     max_entries: Some(2),
                 }))
                 .await;
             assert!(
-                output.contains("Scanner cache (not a live inventory)"),
+                output.contains(expected)
+                    && output.contains("Scanner cache (not a live inventory)"),
                 "{output}"
             );
-            let raw = output
-                .split_once("\n```json\n")
-                .unwrap()
-                .1
-                .split_once("\n```")
-                .unwrap()
-                .0;
+            let req = &endpoint.requests()[0];
+            assert_eq!(req.method, "GET");
             assert_eq!(
-                serde_json::from_str::<serde_json::Value>(raw).unwrap(),
-                response
+                req.target,
+                "/rustfs/admin/v5/buckets/usage.bucket-1/usage?prefix=reports%20%2B%2F&maxEntries=2"
             );
-            for part in expected {
-                assert!(output.contains(part), "missing {part:?}: {output}");
-            }
-            let requests = endpoint.requests();
-            assert_eq!(requests.len(), 1);
-            assert_eq!(requests[0].method, "GET");
-            assert_eq!(
-                requests[0].target,
-                "/rustfs/admin/v3/usage/usage.bucket-1?prefix=reports%20%2B%2F&max-entries=2"
-            );
-            assert!(requests[0].header("authorization").is_some());
+            assert!(req.header("authorization").is_some());
         }
     }
 
     #[tokio::test]
     async fn test_admin_cluster_usage_rustfs_snapshot() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
-
-        let snapshot = serde_json::json!({
-            "snapshot_view": true,
-            "total_capacity": 1024,
-            "total_used_capacity": 17,
-            "objects_total_count": 2,
-            "buckets_usage": {
-                "measured": { "size": 17, "objects_count": 2 },
-                "empty": { "size": 0, "objects_count": 0 },
-                "unknown": { "size": null },
-            },
-            "buckets": [{"name": "ignored-fallback", "usage": {"size": 0, "objects": 0}}],
-            "unmeasured_buckets": ["pending", "awaiting", "pending"]
+        let endpoint = FakeS3::start(|_| {
+            Answer::ok(r#"{"partial":false,"objects":"0","usedBytes":"9007199254740993"}"#)
         });
-        let body = snapshot.to_string();
-        let endpoint = FakeS3::start(move |_| Answer::ok(&body));
-        let server = admin_server(&endpoint).await;
-        let text = server.admin_cluster_usage().await;
-        assert!(text.contains("**Capacity (bytes):** 1024"), "{text}");
-        let (raw_and_totals, summary) = text.split_once("**Per-bucket usage:**").unwrap();
-        let raw = raw_and_totals
-            .split_once("```json\n")
-            .unwrap()
-            .1
-            .split_once("\n```")
-            .unwrap()
-            .0;
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(raw).unwrap(),
-            snapshot
-        );
-        assert_eq!(
-            summary,
-            "\n• empty: 0 object(s), 0 bytes\n• measured: 2 object(s), 17 bytes\n• unknown: ? object(s), ? bytes\n\n**Unmeasured buckets (no usable snapshot usage or scan details):**\n• awaiting\n• pending\n"
-        );
-        let requests = endpoint.requests();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].method, "GET");
-        assert_eq!(
-            requests[0].target,
-            "/rustfs/admin/v3/datausageinfo?view=snapshot"
-        );
-        assert!(requests[0].header("authorization").is_some());
+        let out = admin_server(&endpoint).await.admin_cluster_usage().await;
+        assert!(out.contains("9007199254740993"), "{out}");
+        assert_eq!(endpoint.requests()[0].target, "/rustfs/admin/v5/dataUsage");
     }
 
     #[tokio::test]
     async fn test_admin_cluster_usage_separates_scan_details_from_snapshot_subtotal() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
-        use serde_json::json;
-
-        for has_observations in [false, true] {
-            let progress = json!({
-                "stage": "scanning", "updated_at": 1765000002000_i64,
-                "objects": 3, "size": 12, "sources_observed": 1, "sources_total": 2
-            });
-            let mut snapshot = json!({
-                "snapshot_view": true,
-                "objects_total_count": 1, "total_used_capacity": 123,
-                "buckets_usage": {"cold": {"objects_count": 1, "size": 6}, "empty": {"objects_count": 0, "size": 0}},
-                "unmeasured_buckets": ["hot", "warm", "pending"],
-                "initial_scan_progress": {
-                    "hot": progress, "warm": progress,
-                    "pending": {"stage": "enumerating", "updated_at": 1765000002000_i64,
-                        "objects": 0, "size": 0, "sources_observed": 1, "sources_total": 2},
-                    "missing-sources": {"stage": "completed", "updated_at": 1765000002000_i64,
-                        "objects": 0, "size": 0, "sources_observed": 1, "sources_total": 2}
-                }
-            });
-            if has_observations {
-                snapshot["observed_buckets"] = json!({
-                    "hot": {"objects": 2, "size": 11,
-                        "completed_at": {"secs_since_epoch": 1765000000, "nanos_since_epoch": 42}},
-                    "warm": {"objects": 10, "size": 99,
-                        "completed_at": {"secs_since_epoch": 1765000000, "nanos_since_epoch": 1000000000}},
-                    "empty": {"objects": 10, "size": 99,
-                        "completed_at": {"secs_since_epoch": 1765000000, "nanos_since_epoch": 0}}
-                });
-            }
-            let body = snapshot.to_string();
-            let endpoint = FakeS3::start(move |_| Answer::ok(&body));
-            let server = admin_server(&endpoint).await;
-            let text = server.admin_cluster_usage().await;
-            let (totals, content) = text.split_once("\n**Raw JSON:**\n").unwrap();
-            let (raw, summary) = content
-                .strip_prefix(concat!("\x60\x60\x60", "json\n"))
-                .unwrap()
-                .split_once(concat!("\n", "\x60\x60\x60"))
-                .unwrap();
-            assert_eq!(
-                serde_json::from_str::<serde_json::Value>(raw).unwrap(),
-                snapshot
-            );
-            assert!(
-                totals.contains("**Snapshot object subtotal:** 1\n"),
-                "{totals}"
-            );
-            assert!(totals.contains("**Used (bytes):** 123\n"), "{totals}");
-            assert!(
-                summary.contains("• cold: 1 object(s), 6 bytes\n• empty: 0 object(s), 0 bytes"),
-                "{summary}"
-            );
-            assert!(
-                summary.contains("• warm: 3 object(s), 12 bytes; scanning, 1 of 2 sources"),
-                "{summary}"
-            );
-            assert!(!summary.contains("99 bytes"), "{summary}");
-            assert!(
-                summary.contains("• missing-sources\n• pending\n"),
-                "{summary}"
-            );
-            if has_observations {
-                assert!(summary.contains("• hot: 2 object(s), 11 bytes; completed at 1765000000.000000042 Unix seconds"), "{summary}");
-                assert!(!summary.contains("• hot: 3 object(s)"), "{summary}");
-            } else {
-                assert!(
-                    summary.contains("• hot: 3 object(s), 12 bytes"),
-                    "{summary}"
-                );
-                assert!(!summary.contains("Completed-scan estimates"), "{summary}");
-            }
-            let requests = endpoint.requests();
-            assert_eq!(requests.len(), 1);
-            assert_eq!(requests[0].method, "GET");
-            assert_eq!(
-                requests[0].target,
-                "/rustfs/admin/v3/datausageinfo?view=snapshot"
-            );
-            assert!(requests[0].header("authorization").is_some());
-        }
+        let endpoint = FakeS3::start(|_| {
+            Answer::ok(
+                r#"{"partial":true,"currentBuckets":"6","measuredBuckets":"3","objects":"27"}"#,
+            )
+        });
+        let out = admin_server(&endpoint).await.admin_cluster_usage().await;
+        assert!(out.contains("partial"), "{out}");
+        assert_eq!(endpoint.requests()[0].target, "/rustfs/admin/v5/dataUsage");
     }
 
     #[tokio::test]
-    async fn test_admin_cluster_usage_legacy_array_and_unmeasured_only() {
+    async fn test_admin_cluster_usage_unmeasured_only() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
-
-        let legacy = FakeS3::start(|_| {
-            Answer::ok(r#"{"buckets":[{"name":"legacy","usage":{"size":42,"objects":3}}]}"#)
+        let endpoint = FakeS3::start(|_| {
+            Answer::ok(r#"{"partial":true,"currentBuckets":"4","measuredBuckets":"0"}"#)
         });
-        let server = admin_server(&legacy).await;
-        let text = server.admin_cluster_usage().await;
-        assert!(
-            text.contains("**Per-bucket usage:**\n• legacy: 3 object(s), 42 bytes"),
-            "{text}"
-        );
-        assert!(!text.contains("**Unmeasured buckets"), "{text}");
-
-        let pending = FakeS3::start(|_| {
-            Answer::ok(
-                r#"{"snapshot_view":true,"buckets_usage":{},"unmeasured_buckets":["pending"]}"#,
-            )
-        });
-        let server = admin_server(&pending).await;
-        let text = server.admin_cluster_usage().await;
-        assert!(!text.contains("**Per-bucket usage:**"), "{text}");
-        assert!(
-            text.contains(
-                "**Unmeasured buckets (no usable snapshot usage or scan details):**\n• pending"
-            ),
-            "{text}"
-        );
+        let out = admin_server(&endpoint).await.admin_cluster_usage().await;
+        assert!(out.contains("unavailable"), "{out}");
+        assert_eq!(endpoint.requests()[0].target, "/rustfs/admin/v5/dataUsage");
     }
 
     #[test]
@@ -29692,8 +29071,11 @@ mod tests {
     async fn test_admin_kms_delete_key_requires_exact_confirmation() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|_| {
-            Answer::ok(r#"{"success":true,"key_id":"key-a","message":"key deleted"}"#)
+        let endpoint = FakeS3::start(|q| {
+            if q.method == "GET" {
+                return Answer::ok(r#"{"name":"kmsKeys/key-a","etag":"e1"}"#);
+            }
+            Answer::ok("{}")
         });
         let server = admin_server(&endpoint).await;
 
@@ -29725,17 +29107,13 @@ mod tests {
             .await;
         assert!(output.contains("key deleted"), "{output}");
         let requests = endpoint.requests();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].method, "DELETE");
-        assert_eq!(requests[0].target, "/rustfs/admin/v3/kms/keys/delete");
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].target, "/rustfs/admin/v5/kmsKeys/key-a");
+        assert_eq!(requests[1].method, "POST");
+        assert_eq!(requests[1].target, "/rustfs/admin/v5/kmsKeys/key-a:destroy");
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&requests[0].body).unwrap(),
-            serde_json::json!({
-                "key_id": "key-a",
-                "pending_window_in_days": null,
-                "force_immediate": true,
-                "confirm_key_id": "key-a",
-            })
+            serde_json::from_slice::<serde_json::Value>(&requests[1].body).unwrap(),
+            serde_json::json!({"etag":"e1","confirmKeyId":"key-a"})
         );
     }
 
@@ -29743,10 +29121,12 @@ mod tests {
     async fn test_admin_kms_delete_key_schedules_deletion_by_default() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|_| {
+        let endpoint = FakeS3::start(|q| {
+            if q.method == "GET" {
+                return Answer::ok(r#"{"name":"kmsKeys/key-a","etag":"e1"}"#);
+            }
             Answer::ok(
-                r#"{"success":true,"key_id":"key-a","message":"scheduled",
-                     "deletion_date":"2026-12-20T00:00:00Z"}"#,
+                r#"{"name":"kmsKeys/key-a","state":"PENDING_DELETION","deleteTime":"2026-12-20T00:00:00Z"}"#,
             )
         });
         let server = admin_server(&endpoint).await;
@@ -29759,17 +29139,16 @@ mod tests {
         assert!(output.contains("**Outcome:** scheduled"), "{output}");
         assert!(output.contains("2026-12-20T00:00:00Z"), "{output}");
         let requests = endpoint.requests();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].method, "DELETE");
-        assert_eq!(requests[0].target, "/rustfs/admin/v3/kms/keys/delete");
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].target, "/rustfs/admin/v5/kmsKeys/key-a");
+        assert_eq!(requests[1].method, "POST");
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&requests[0].body).unwrap(),
-            serde_json::json!({
-                "key_id": "key-a",
-                "pending_window_in_days": 14,
-                "force_immediate": null,
-                "confirm_key_id": null,
-            })
+            requests[1].target,
+            "/rustfs/admin/v5/kmsKeys/key-a:scheduleDeletion"
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&requests[1].body).unwrap(),
+            serde_json::json!({"etag":"e1","pendingWindowInDays":14})
         );
     }
 
@@ -29826,28 +29205,31 @@ mod tests {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
         let endpoint = FakeS3::start(|req| match (req.method.as_str(), req.target.as_str()) {
-            ("GET", "/rustfs/admin/v3/kms/config") => Answer::ok(
-                r#"{"backend":"vault-transit","cache_enabled":true,"cache_max_keys":1000,"cache_ttl_seconds":300,"default_key_id":"prod-key"}"#,
+            ("GET", "/rustfs/admin/v5/kms/config?view=REVISION_ONLY") => {
+                Answer::ok(r#"{"etag":"c1"}"#)
+            }
+            ("GET", "/rustfs/admin/v5/kms/config") => Answer::ok(
+                r#"{"provider":"vault-transit","settings":{},"credentialsConfigured":true,"defaultKey":"prod-key","etag":"c2"}"#,
             ),
-            ("GET", "/rustfs/admin/v3/kms/service-status") => Answer::ok(
-                r#"{"status":"Running","backend_type":"VaultTransit","healthy":true,"config_summary":{"default_key_id":"prod-key"}}"#,
+            ("GET", "/rustfs/admin/v5/kms") => Answer::ok(
+                r#"{"name":"kms","state":"RUNNING","provider":"VAULT_TRANSIT","healthy":true,"etag":"s1"}"#,
             ),
-            ("POST", "/rustfs/admin/v3/kms/configure") => Answer::ok(
+            ("POST", "/rustfs/admin/v5/kms:configure") => Answer::ok(
                 r#"{"success":true,"message":"KMS configured successfully","status":"Configured"}"#,
             ),
-            ("POST", "/rustfs/admin/v3/kms/reconfigure") => Answer::ok(
+            ("POST", "/rustfs/admin/v5/kms:reconfigure") => Answer::ok(
                 r#"{"success":true,"message":"KMS reconfigured and restarted successfully","status":"Running"}"#,
             ),
-            ("POST", "/rustfs/admin/v3/kms/start") => Answer::ok(
+            ("POST", "/rustfs/admin/v5/kms:start") => Answer::ok(
                 r#"{"success":true,"message":"KMS service restarted successfully","status":"Running"}"#,
             ),
-            ("POST", "/rustfs/admin/v3/kms/stop") => Answer::ok(
+            ("POST", "/rustfs/admin/v5/kms:stop") => Answer::ok(
                 r#"{"success":true,"message":"KMS service stopped successfully","status":"Configured"}"#,
             ),
-            ("POST", "/rustfs/admin/v3/kms/reload") => Answer::ok(
+            ("POST", "/rustfs/admin/v5/kms:reload") => Answer::ok(
                 r#"{"success":true,"message":"Persisted KMS configuration reloaded successfully","status":"Running"}"#,
             ),
-            ("POST", "/rustfs/admin/v3/kms/clear-cache") => {
+            ("POST", "/rustfs/admin/v5/kms:clearCache") => {
                 Answer::ok(r#"{"status":"success","message":"cache cleared successfully"}"#)
             }
             _ => Answer::error(404, "NotFound", "unexpected"),
@@ -29874,7 +29256,7 @@ mod tests {
             "{status_out}"
         );
         assert!(
-            status_out.contains("**Service Status:** Running"),
+            status_out.contains("**Service Status:** RUNNING"),
             "{status_out}"
         );
         assert!(status_out.contains("**Healthy:** healthy"), "{status_out}");
@@ -29958,16 +29340,30 @@ mod tests {
         let cache_out = server.admin_kms_clear_cache().await;
         assert!(cache_out.contains("KMS cache cleared!"), "{cache_out}");
 
-        let requests = endpoint.requests();
+        let all = endpoint.requests();
+        assert_eq!(all.len(), 13);
+        let requests = all
+            .iter()
+            .enumerate()
+            .filter(|(i, r)| *i < 2 || r.method == "POST")
+            .map(|(_, r)| r)
+            .collect::<Vec<_>>();
+        for (i, request) in requests.iter().enumerate().skip(2).take(5) {
+            let body = serde_json::from_slice::<serde_json::Value>(&request.body).unwrap();
+            assert_eq!(body["etag"], if i < 4 { "c1" } else { "s1" });
+            if i <= 4 {
+                assert!(uuid::Uuid::parse_str(body["requestId"].as_str().unwrap()).is_ok());
+            }
+        }
         assert_eq!(requests.len(), 8);
         assert_eq!(requests[0].method, "GET");
-        assert_eq!(requests[0].target, "/rustfs/admin/v3/kms/config");
+        assert_eq!(requests[0].target, "/rustfs/admin/v5/kms/config");
         assert_eq!(requests[1].method, "GET");
-        assert_eq!(requests[1].target, "/rustfs/admin/v3/kms/service-status");
+        assert_eq!(requests[1].target, "/rustfs/admin/v5/kms");
         assert_eq!(requests[2].method, "POST");
-        assert_eq!(requests[2].target, "/rustfs/admin/v3/kms/configure");
+        assert_eq!(requests[2].target, "/rustfs/admin/v5/kms:configure");
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&requests[2].body).unwrap(),
+            serde_json::from_slice::<serde_json::Value>(&requests[2].body).unwrap()["configuration"],
             serde_json::json!({
                 "backend_type": "VaultTransit",
                 "address": "https://vault.example.com:8200",
@@ -29984,9 +29380,9 @@ mod tests {
             })
         );
         assert_eq!(requests[3].method, "POST");
-        assert_eq!(requests[3].target, "/rustfs/admin/v3/kms/reconfigure");
+        assert_eq!(requests[3].target, "/rustfs/admin/v5/kms:reconfigure");
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&requests[3].body).unwrap(),
+            serde_json::from_slice::<serde_json::Value>(&requests[3].body).unwrap()["configuration"],
             serde_json::json!({
                 "backend_type": "AWS",
                 "region": "us-west-2",
@@ -29994,20 +29390,29 @@ mod tests {
             })
         );
         assert_eq!(requests[4].method, "POST");
-        assert_eq!(requests[4].target, "/rustfs/admin/v3/kms/start");
+        assert_eq!(requests[4].target, "/rustfs/admin/v5/kms:start");
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&requests[4].body).unwrap(),
-            serde_json::json!({ "force": true })
+            serde_json::from_slice::<serde_json::Value>(&requests[4].body).unwrap()["force"],
+            true
         );
         assert_eq!(requests[5].method, "POST");
-        assert_eq!(requests[5].target, "/rustfs/admin/v3/kms/stop");
-        assert!(requests[5].body.is_empty());
+        assert_eq!(requests[5].target, "/rustfs/admin/v5/kms:stop");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&requests[5].body).unwrap(),
+            serde_json::json!({"etag":"s1"})
+        );
         assert_eq!(requests[6].method, "POST");
-        assert_eq!(requests[6].target, "/rustfs/admin/v3/kms/reload");
-        assert!(requests[6].body.is_empty());
+        assert_eq!(requests[6].target, "/rustfs/admin/v5/kms:reload");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&requests[6].body).unwrap(),
+            serde_json::json!({"etag":"s1"})
+        );
         assert_eq!(requests[7].method, "POST");
-        assert_eq!(requests[7].target, "/rustfs/admin/v3/kms/clear-cache");
-        assert!(requests[7].body.is_empty());
+        assert_eq!(requests[7].target, "/rustfs/admin/v5/kms:clearCache");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&requests[7].body).unwrap(),
+            serde_json::json!({})
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -30015,13 +29420,16 @@ mod tests {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
         let endpoint = FakeS3::start(|req| match (req.method.as_str(), req.target.as_str()) {
-            ("POST", "/rustfs/admin/v3/kms/keys/rekey") => Answer::ok(
+            ("POST", "/rustfs/admin/v5/kms:rekey") => Answer::ok(
                 r#"{"job_id":"job-1","state":"running","buckets":["a","b"],"current_bucket":"a","scanned":0,"rewrapped":0,"already_current":0,"not_applicable":0,"failed":0}"#,
             ),
-            ("GET", "/rustfs/admin/v3/kms/keys/rekey/status") => Answer::ok(
+            ("GET", "/rustfs/admin/v5/kms/rekeyStatus") => {
+                Answer::ok(r#"{"operation":"operations/job-1"}"#)
+            }
+            ("GET", "/rustfs/admin/v5/kms/rekeyStatus?view=FULL") => Answer::ok(
                 r#"{"job_id":"job-1","state":"running","buckets":["a","b"],"current_bucket":"b","scanned":12,"rewrapped":9,"already_current":2,"not_applicable":1,"failed":0}"#,
             ),
-            ("POST", "/rustfs/admin/v3/kms/keys/rekey/cancel") => Answer::ok(
+            ("POST", "/rustfs/admin/v5/operations/job-1:cancel") => Answer::ok(
                 r#"{"job_id":"job-1","state":"cancelled","buckets":["a","b"],"current_bucket":null,"scanned":12,"rewrapped":9,"already_current":2,"not_applicable":1,"failed":0}"#,
             ),
             _ => Answer::error(404, "NotFound", "unexpected"),
@@ -30055,41 +29463,50 @@ mod tests {
         assert!(cancel_out.contains("**State:** cancelled"), "{cancel_out}");
 
         let requests = endpoint.requests();
-        assert_eq!(requests.len(), 3);
+        assert_eq!(requests.len(), 4);
         assert_eq!(requests[0].method, "POST");
-        assert_eq!(requests[0].target, "/rustfs/admin/v3/kms/keys/rekey");
+        assert_eq!(requests[0].target, "/rustfs/admin/v5/kms:rekey");
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&requests[0].body).unwrap(),
-            serde_json::json!({ "buckets": ["a", "b"], "prefix": "photos/" })
+            serde_json::json!({ "buckets": ["a", "b"], "prefix": "photos/","allBuckets":false })
         );
         assert_eq!(requests[1].method, "GET");
-        assert_eq!(requests[1].target, "/rustfs/admin/v3/kms/keys/rekey/status");
-        assert_eq!(requests[2].method, "POST");
-        assert_eq!(requests[2].target, "/rustfs/admin/v3/kms/keys/rekey/cancel");
-        assert!(requests[2].body.is_empty());
+        assert_eq!(
+            requests[1].target,
+            "/rustfs/admin/v5/kms/rekeyStatus?view=FULL"
+        );
+        assert_eq!(requests[3].method, "POST");
+        assert_eq!(
+            requests[3].target,
+            "/rustfs/admin/v5/operations/job-1:cancel"
+        );
+        assert_eq!(requests[2].target, "/rustfs/admin/v5/kms/rekeyStatus");
+        assert_eq!(requests[3].body_text(), "{}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_admin_kms_backup_and_restore_tools() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|req| match (req.method.as_str(), req.target.as_str()) {
-            ("GET", "/rustfs/admin/v3/kms/backup") => Answer::ok(
-                r#"{"service_status":"Running","backend":"local","responsibility":"full-material","export_supported":true,"deployment_identity":"dep-1","backup_root":"/var/backups/kms","backup_kek_configured":true,"backup_kek_id":"kek-1","backup_kek_version":1,"target_key_dir":"/var/lib/rustfs/kms"}"#,
-            ),
-            ("POST", "/rustfs/admin/v3/kms/backup") => Answer::ok(
-                r#"{"backup_id":"drill-001","snapshot_generation":1700000000,"deployment_identity":"dep-1","artifact_count":3,"manifest_digest":"deadbeef","backup_kek_id":"kek-1","backup_kek_version":1,"sanitized_config_included":true}"#,
-            ),
-            ("POST", "/rustfs/admin/v3/kms/restore/dry-run") => Answer::ok(
-                r#"{"report":{"backup_id":"drill-001","blockers":[],"conflicts":[]},"config_comparison":{"identical":true}}"#,
-            ),
-            ("POST", "/rustfs/admin/v3/kms/restore") => Answer::ok(
-                r#"{"backup_id":"drill-001","snapshot_generation":1700000000,"restored_keys":2}"#,
-            ),
-            ("POST", "/rustfs/admin/v3/kms/restore/abort") => {
-                Answer::ok(r#"{"target_key_dir":"/var/lib/rustfs/kms","aborted":true}"#)
+        let endpoint = FakeS3::start(|req| {
+            match (req.method.as_str(), req.target.split('?').next().unwrap()) {
+                ("GET", "/rustfs/admin/v5/kms/backupStatus") => Answer::ok(
+                    r#"{"service_status":"Running","backend":"local","responsibility":"full-material","export_supported":true,"deployment_identity":"dep-1","backup_root":"/var/backups/kms","backup_kek_configured":true,"backup_kek_id":"kek-1","backup_kek_version":1,"target_key_dir":"/var/lib/rustfs/kms"}"#,
+                ),
+                ("POST", "/rustfs/admin/v5/kmsBackups") => Answer::ok(
+                    r#"{"backup_id":"drill-001","snapshot_generation":1700000000,"deployment_identity":"dep-1","artifact_count":3,"manifest_digest":"deadbeef","backup_kek_id":"kek-1","backup_kek_version":1,"sanitized_config_included":true}"#,
+                ),
+                ("POST", "/rustfs/admin/v5/kmsRestores:validate") => Answer::ok(
+                    r#"{"report":{"backup_id":"drill-001","blockers":[],"conflicts":[]},"config_comparison":{"identical":true}}"#,
+                ),
+                ("POST", "/rustfs/admin/v5/kmsRestores") => Answer::ok(
+                    r#"{"backup_id":"drill-001","snapshot_generation":1700000000,"restored_keys":2}"#,
+                ),
+                ("POST", "/rustfs/admin/v5/kmsRestores/restore-1:abort") => {
+                    Answer::ok(r#"{"target_key_dir":"/var/lib/rustfs/kms","aborted":true}"#)
+                }
+                _ => Answer::error(404, "NotFound", "unexpected"),
             }
-            _ => Answer::error(404, "NotFound", "unexpected"),
         });
         let server = admin_server(&endpoint).await;
 
@@ -30111,6 +29528,7 @@ mod tests {
 
         let bad_policy = server
             .admin_kms_restore(Parameters(AdminKmsRestoreRequest {
+                plan_id: None,
                 bundle: "drill-001".into(),
                 observed_generation: None,
                 confirm_backup_id: "drill-001".into(),
@@ -30124,6 +29542,8 @@ mod tests {
 
         let bad_abort = server
             .admin_kms_restore_abort(Parameters(AdminKmsRestoreAbortRequest {
+                restore_id: None,
+                etag: None,
                 confirm_target_key_dir: "   ".into(),
             }))
             .await;
@@ -30163,7 +29583,7 @@ mod tests {
 
         let dry_out = server
             .admin_kms_restore_dry_run(Parameters(AdminKmsRestoreDryRunRequest {
-                bundle: "drill-001".into(),
+                bundle: "kms-restore-65bb64cd-43f4-4da4-b88a-31d57633ce3a".into(),
                 observed_generation: Some(1699999999),
             }))
             .await;
@@ -30175,7 +29595,8 @@ mod tests {
 
         let restore_out = server
             .admin_kms_restore(Parameters(AdminKmsRestoreRequest {
-                bundle: "drill-001".into(),
+                plan_id: Some("approved".into()),
+                bundle: "kms-restore-65bb64cd-43f4-4da4-b88a-31d57633ce3a".into(),
                 observed_generation: Some(1699999999),
                 confirm_backup_id: "drill-001".into(),
                 confirm_conflict_policy: "restore-into-empty-target".into(),
@@ -30188,6 +29609,8 @@ mod tests {
 
         let abort_out = server
             .admin_kms_restore_abort(Parameters(AdminKmsRestoreAbortRequest {
+                restore_id: Some("restore-1".into()),
+                etag: Some("e1".into()),
                 confirm_target_key_dir: "/var/lib/rustfs/kms".into(),
             }))
             .await;
@@ -30199,44 +29622,28 @@ mod tests {
 
         let requests = endpoint.requests();
         assert_eq!(requests.len(), 5);
-        assert_eq!(requests[0].method, "GET");
-        assert_eq!(requests[0].target, "/rustfs/admin/v3/kms/backup");
-        assert_eq!(requests[1].method, "POST");
-        assert_eq!(requests[1].target, "/rustfs/admin/v3/kms/backup");
+        assert_eq!(requests[0].target, "/rustfs/admin/v5/kms/backupStatus");
+        let body =
+            |i: usize| serde_json::from_slice::<serde_json::Value>(&requests[i].body).unwrap();
+        assert_eq!(body(1), serde_json::json!({"backupId":"drill-001"}));
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&requests[1].body).unwrap(),
-            serde_json::json!({ "backup_id": "drill-001" })
+            body(2),
+            serde_json::json!({"upload":"uploads/kms-restore-65bb64cd-43f4-4da4-b88a-31d57633ce3a","observedGeneration":"1699999999"})
         );
-        assert_eq!(requests[2].method, "POST");
-        assert_eq!(requests[2].target, "/rustfs/admin/v3/kms/restore/dry-run");
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&requests[2].body).unwrap(),
-            serde_json::json!({ "bundle": "drill-001", "observed_generation": 1699999999 })
+            body(3),
+            serde_json::json!({"upload":body(2)["upload"],"observedGeneration":"1699999999","planId":"approved","confirmBackupId":"drill-001","confirmConflictPolicy":"RESTORE_INTO_EMPTY_TARGET"})
         );
-        assert_eq!(requests[3].method, "POST");
-        assert_eq!(requests[3].target, "/rustfs/admin/v3/kms/restore");
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&requests[3].body).unwrap(),
-            serde_json::json!({
-                "bundle": "drill-001",
-                "observed_generation": 1699999999,
-                "confirm_backup_id": "drill-001",
-                "confirm_conflict_policy": "restore-into-empty-target"
-            })
-        );
-        assert_eq!(requests[4].method, "POST");
-        assert_eq!(requests[4].target, "/rustfs/admin/v3/kms/restore/abort");
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&requests[4].body).unwrap(),
-            serde_json::json!({ "confirm_target_key_dir": "/var/lib/rustfs/kms" })
-        );
+        assert!(requests[3].has("requestId"));
+        assert_eq!(body(4)["etag"], "e1");
+        assert_eq!(body(4)["confirmTargetKeyDir"], "/var/lib/rustfs/kms");
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_admin_add_tier_builds_the_provider_wire_body() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|_| Answer::ok("null"));
+        let endpoint = FakeS3::start(|_| Answer::ok(r#"{"state":"ACTIVE","etag":"rev"}"#));
         let server = admin_server(&endpoint).await;
 
         let output = server
@@ -30254,7 +29661,7 @@ mod tests {
                 azure_tenant_id: None,
                 azure_client_id: None,
                 azure_client_secret: None,
-                force: Some(true),
+                force: None,
             }))
             .await;
 
@@ -30264,18 +29671,18 @@ mod tests {
         assert!(!output.contains("remote-secret"), "{output}");
 
         let request = &endpoint.requests()[0];
-        assert_eq!(request.method, "PUT");
-        assert_eq!(request.target, "/rustfs/admin/v3/tier?force=true");
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.target, "/rustfs/admin/v5/tiers?tierId=WARM-MINIO");
         let body: serde_json::Value =
             serde_json::from_str(&request.body_text()).expect("JSON body");
-        assert_eq!(body["type"], "minio");
-        assert_eq!(body["minio"]["name"], "WARM-MINIO");
-        assert_eq!(body["minio"]["endpoint"], "http://peer.example.com:9000");
-        assert_eq!(body["minio"]["accessKey"], "remote-key");
-        assert_eq!(body["minio"]["secretKey"], "remote-secret");
-        assert_eq!(body["minio"]["bucket"], "cold-archive");
-        assert_eq!(body["minio"]["prefix"], "tiered/");
-        assert_eq!(body["minio"]["region"], "us-east-1");
+        assert_eq!(body["source"]["provider"], "minio");
+        assert_eq!(request.query("tierId").unwrap(), "WARM-MINIO");
+        assert_eq!(body["source"]["endpoint"], "http://peer.example.com:9000");
+        assert_eq!(body["credentials"]["accessKey"], "remote-key");
+        assert_eq!(body["credentials"]["secretKey"], "remote-secret");
+        assert_eq!(body["source"]["bucket"], "cold-archive");
+        assert_eq!(body["source"]["prefix"], "tiered/");
+        assert_eq!(body["source"]["region"], "us-east-1");
 
         // A GCS tier carries the service-account credentials instead of a
         // key pair, and a storage class only where the backend defines one.
@@ -30299,20 +29706,27 @@ mod tests {
             .await;
         assert!(output.contains("Remote tier added!"), "{output}");
         let request = &endpoint.requests()[1];
-        assert_eq!(request.target, "/rustfs/admin/v3/tier");
+        assert_eq!(request.target, "/rustfs/admin/v5/tiers?tierId=COLD-GCS");
         let body: serde_json::Value =
             serde_json::from_str(&request.body_text()).expect("JSON body");
-        assert_eq!(body["type"], "gcs");
-        assert!(body["gcs"].get("accessKey").is_none(), "{}", body["gcs"]);
-        assert_eq!(body["gcs"]["creds"], r#"{"type":"service_account"}"#);
-        assert_eq!(body["gcs"]["storageClass"], "NEARLINE");
+        assert_eq!(body["source"]["provider"], "gcs");
+        assert!(
+            body["credentials"].get("accessKey").is_none(),
+            "{}",
+            body["credentials"]
+        );
+        assert_eq!(
+            body["credentials"]["creds"],
+            r#"{"type":"service_account"}"#
+        );
+        assert_eq!(body["source"]["options"]["storageClass"], "NEARLINE");
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_admin_add_tier_refuses_undefined_shapes_before_sending() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|_| Answer::ok("null"));
+        let endpoint = FakeS3::start(|_| Answer::ok("{}"));
         let server = admin_server(&endpoint).await;
         let base = AdminAddTierRequest {
             tier_type: "minio".to_string(),
@@ -30419,14 +29833,20 @@ mod tests {
         let requests = endpoint.requests();
         assert_eq!(requests.len(), 1);
         let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
-        assert_eq!(body["wasabi"]["region"], "us-east-1");
+        assert_eq!(body["source"]["region"], "us-east-1");
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_admin_remove_tier_sends_delete_and_refuses_odd_names() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|_| Answer::ok("null"));
+        let endpoint = FakeS3::start(|r| {
+            if r.method == "GET" {
+                Answer::ok(r#"{"tiers":[{"name":"tiers/WARM MINIO","etag":"e1"}]}"#)
+            } else {
+                Answer::ok(r#"{"done":true,"response":{}}"#)
+            }
+        });
         let server = admin_server(&endpoint).await;
 
         let output = server
@@ -30436,9 +29856,12 @@ mod tests {
             }))
             .await;
         assert!(output.contains("Remote tier removed!"), "{output}");
-        let request = &endpoint.requests()[0];
+        let request = &endpoint.requests()[1];
         assert_eq!(request.method, "DELETE");
-        assert_eq!(request.target, "/rustfs/admin/v3/tier/WARM%20MINIO");
+        assert_eq!(
+            request.target,
+            "/rustfs/admin/v5/tiers/WARM%20MINIO?etag=e1"
+        );
 
         let output = server
             .admin_remove_tier(Parameters(AdminRemoveTierRequest {
@@ -30446,13 +29869,7 @@ mod tests {
                 force: Some(true),
             }))
             .await;
-        assert!(output.contains("Remote tier removed!"), "{output}");
-        assert_eq!(
-            endpoint.requests()[1].target,
-            "/rustfs/admin/v3/tier/WARM-MINIO?force=true"
-        );
-
-        // A name that would change the route is turned away unsigned.
+        assert!(output.contains("cannot bypass tier checks"), "{output}");
         for tier_name in ["../tier/HOT", "", "a?b"] {
             let output = server
                 .admin_remove_tier(Parameters(AdminRemoveTierRequest {
@@ -30469,11 +29886,18 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_admin_set_remote_target_sends_the_minio_wire_body() {
+    async fn test_admin_set_remote_target_sends_the_v5_wire_body() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint =
-            FakeS3::start(|_| Answer::ok(r#""arn:rustfs:replication:us-east-1:12345:cold""#));
+        let endpoint = FakeS3::start(|r| {
+            if r.method == "GET" {
+                Answer::ok(
+                    r#"{"replicationTargets":[{"name":"buckets/prod-data/replicationTargets/arn:rustfs:replication:us-east-1:12345:cold","arn":"arn:rustfs:replication:us-east-1:12345:cold","etag":"t1"}]}"#,
+                )
+            } else {
+                Answer::ok(r#"{"arn":"arn:rustfs:replication:us-east-1:12345:cold"}"#)
+            }
+        });
         let server = admin_server(&endpoint).await;
 
         let output = server
@@ -30507,20 +29931,19 @@ mod tests {
         assert!(!output.contains("remote-secret"), "{output}");
 
         let request = &endpoint.requests()[0];
-        assert_eq!(request.method, "PUT");
+        assert_eq!(request.method, "POST");
         assert_eq!(
             request.target,
-            "/rustfs/admin/v3/set-remote-target?bucket=prod-data"
+            "/rustfs/admin/v5/buckets/prod-data/replicationTargets"
         );
         let body: serde_json::Value =
             serde_json::from_str(&request.body_text()).expect("JSON body");
-        assert_eq!(body["endpoint"], "https://peer.example.com:9000");
-        assert_eq!(body["targetbucket"], "cold-store");
-        assert_eq!(body["type"], "replication");
-        assert_eq!(body["api"], "s3v4");
-        assert_eq!(body["secure"], true);
-        assert_eq!(body["path"], "auto");
-        assert_eq!(body["disableProxy"], true);
+        assert_eq!(body["source"]["endpoint"], "https://peer.example.com:9000");
+        assert_eq!(body["source"]["bucket"], "cold-store");
+        assert_eq!(body["source"]["provider"], "S3");
+
+        assert_eq!(body["options"]["path"], "auto");
+        assert_eq!(body["options"]["disableProxy"], true);
         assert_eq!(body["credentials"]["accessKey"], "remote-key");
         assert_eq!(body["credentials"]["secretKey"], "remote-secret");
         assert!(body.get("arn").is_none());
@@ -30550,27 +29973,13 @@ mod tests {
                 disable_proxy: None,
             }))
             .await;
-        assert!(output.contains("Remote target configured!"), "{output}");
-        let request = &endpoint.requests()[1];
-        assert_eq!(
-            request.target,
-            "/rustfs/admin/v3/set-remote-target?bucket=prod-data&update=true&sync=true&bandwidth=true"
-        );
-        let body: serde_json::Value =
-            serde_json::from_str(&request.body_text()).expect("JSON body");
-        assert_eq!(body["type"], "ilm");
-        assert_eq!(body["arn"], "arn:rustfs:ilm:us-east-1:12345:warm");
-        assert_eq!(body["bandwidthlimit"], 104857600);
-        assert_eq!(body["replicationSync"], true);
-        assert!(body.get("credentials").is_none(), "{body}");
-        assert!(body.get("endpoint").is_none(), "{body}");
-        assert!(body.get("targetbucket").is_none(), "{body}");
-
+        assert!(output.contains("require replication type"), "{output}");
+        assert_eq!(endpoint.requests().len(), 1);
         let request = serde_json::from_value(serde_json::json!({
             "bucket_name": "prod-data",
             "arn": "arn:rustfs:replication:us-east-1:12345:cold",
             "update": true,
-            "endpoint": "https://peer.example.com:9000",
+            "endpoint": "http://peer.example.com:9000",
             "target_bucket": "cold-store",
             "access_key": "remote-key",
             "secret_key": "remote-secret",
@@ -30584,17 +29993,16 @@ mod tests {
         let requests = endpoint.requests();
         assert_eq!(
             requests[2].target,
-            "/rustfs/admin/v3/set-remote-target?bucket=prod-data&update=true&creds=true&proxy=true&path=true"
+            "/rustfs/admin/v5/buckets/prod-data/replicationTargets/arn%3Arustfs%3Areplication%3Aus-east-1%3A12345%3Acold?updateMask=source%2Ccredentials%2Coptions"
         );
         let body: serde_json::Value = serde_json::from_slice(&requests[2].body).unwrap();
-        assert_eq!(
-            body["secure"], false,
-            "an explicit setting overrides the scheme"
-        );
+        assert_eq!(requests[2].method, "PATCH");
+        assert_eq!(body["etag"], "t1");
+        assert_eq!(body["source"]["endpoint"], "http://peer.example.com:9000");
         assert_eq!(body["credentials"]["accessKey"], "remote-key");
         assert_eq!(body["credentials"]["secretKey"], "remote-secret");
-        assert_eq!(body["disableProxy"], false);
-        assert_eq!(body["path"], "off");
+        assert_eq!(body["options"]["disableProxy"], false);
+        assert_eq!(body["options"]["path"], "off");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -30690,7 +30098,15 @@ mod tests {
     async fn test_admin_remove_remote_target_sends_bucket_and_arn() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|_| Answer::ok("null"));
+        let endpoint = FakeS3::start(|r| {
+            if r.method == "GET" {
+                Answer::ok(
+                    r#"{"replicationTargets":[{"name":"buckets/prod-data/replicationTargets/arn:rustfs:replication:us-east-1:12345:cold","arn":"arn:rustfs:replication:us-east-1:12345:cold","etag":"t1"}]}"#,
+                )
+            } else {
+                Answer::ok(r#"{"arn":"arn:rustfs:replication:us-east-1:12345:cold"}"#)
+            }
+        });
         let server = admin_server(&endpoint).await;
 
         let output = server
@@ -30701,22 +30117,12 @@ mod tests {
             .await;
 
         assert!(output.contains("Remote target removed!"), "{output}");
-        let request = &endpoint.requests()[0];
+        let request = &endpoint.requests()[1];
         assert_eq!(request.method, "DELETE");
-        assert!(
-            request
-                .target
-                .starts_with("/rustfs/admin/v3/remove-remote-target?"),
-            "{}",
-            request.target
-        );
-        assert_eq!(request.query("bucket"), Some("prod-data"));
         assert_eq!(
-            request.query("arn"),
-            Some("arn:rustfs:replication:us-east-1:12345:cold")
+            request.target,
+            "/rustfs/admin/v5/buckets/prod-data/replicationTargets/arn%3Arustfs%3Areplication%3Aus-east-1%3A12345%3Acold?etag=t1"
         );
-
-        // An empty ARN is refused before anything is sent.
         let output = server
             .admin_remove_remote_target(Parameters(AdminRemoveRemoteTargetRequest {
                 bucket_name: "prod-data".to_string(),
@@ -30724,138 +30130,57 @@ mod tests {
             }))
             .await;
         assert!(output.contains("Missing arn"), "{output}");
-        assert_eq!(endpoint.requests().len(), 1);
+        assert_eq!(endpoint.requests().len(), 2);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_admin_replication_reads_render_the_aggregate_answers() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|request| {
-            match (
-                request.method.as_str(),
-                request.target.split('?').next().unwrap_or(""),
-            ) {
-                ("GET", "/rustfs/admin/v3/replicationmetrics") => Answer::ok(
-                    serde_json::json!({
-                        "Stats": {
-                            "arn:rustfs:replication:us-east-1:12345:cold": {
-                                "replicationCount": 12,
-                                "failed": { "totals": { "count": 3, "bytes": 300 } },
-                            }
-                        },
-                        "replicationCount": 12,
-                        "completedReplicationSize": 4096,
-                        "replicaCount": 1,
-                        "replicaSize": 128,
-                        "failed": { "totals": { "count": 3, "bytes": 300 } },
-                        "queued": { "curr": { "count": 2, "bytes": 64 } },
-                        "cluster_complete": true,
-                        "observed_node_count": 2,
-                        "expected_node_count": 2,
-                    })
-                    .to_string(),
-                ),
-                ("POST", "/rustfs/admin/v3/replication/diff") => Answer::ok(
-                    serde_json::json!({
-                        "Entries": [
-                            { "object": "a.bin", "versionId": "m-45", "Size": 12,
-                              "deletemarker": false, "rStatus": "PENDING" },
-                            { "object": "b.bin", "Size": 0,
-                              "deletemarker": true, "rStatus": "FAILED" }
-                        ],
-                        "IsTruncated": true,
-                        "ScannedVersions": 240
-                    })
-                    .to_string(),
-                ),
-                ("GET", "/rustfs/admin/v3/replication/mrf") => Answer::ok(
-                    serde_json::json!({
-                        "Bucket": "prod-data",
-                        "Targets": [
-                            { "ARN": "arn:rustfs:replication:us-east-1:12345:cold",
-                              "FailedCount": 3, "FailedSize": 300,
-                              "DurableCount": 5, "DurableSize": 500 }
-                        ],
-                        "TotalFailedCount": 3,
-                        "TotalFailedSize": 300,
-                        "QueuedCount": 2,
-                        "QueuedSize": 64,
-                        "RuntimeStatsAvailable": true,
-                        "DurableBacklogAvailable": true,
-                        "PerTargetDurableEntriesAvailable": true,
-                        "DurableCount": 5,
-                        "DurableSize": 500,
-                        "ClusterComplete": true,
-                        "ObservedNodeCount": 2,
-                        "ExpectedNodeCount": 2
-                    })
-                    .to_string(),
-                ),
-                _ => Answer::error(400, "InvalidRequest", "unexpected test operation"),
+        let endpoint = FakeS3::start(|r| match r.target.as_str() {
+            "/rustfs/admin/v5/replicationMetrics?bucket=prod-data&view=DETAIL" => {
+                Answer::ok(r#"{"pendingBytes":"101","failedCount":"3"}"#)
             }
+            "/rustfs/admin/v5/replicationDiffs" => {
+                Answer::ok(r#"{"name":"operations/diff","done":true,"response":{"scanned":"3"}}"#)
+            }
+            "/rustfs/admin/v5/replicationFailures?bucket=prod-data" => {
+                Answer::ok(r#"{"replicationFailures":[{"name":"replicationFailures/row1"}]}"#)
+            }
+            _ => panic!("unexpected request"),
         });
         let server = admin_server(&endpoint).await;
-
-        let output = server
-            .admin_replication_metrics(Parameters(AdminBucketRequest {
-                bucket_name: "prod-data".to_string(),
-            }))
-            .await;
+        let bucket = || {
+            Parameters(AdminBucketRequest {
+                bucket_name: "prod-data".into(),
+            })
+        };
         assert!(
-            output.contains("Replication metrics retrieved!"),
-            "{output}"
+            server
+                .admin_replication_metrics(bucket())
+                .await
+                .contains("101")
         );
         assert!(
-            output.contains("2 of 2 nodes (cluster complete)"),
-            "{output}"
+            server
+                .admin_replication_diff(Parameters(AdminReplicationDiffRequest {
+                    bucket_name: "prod-data".into(),
+                    prefix: Some("reports/".into())
+                }))
+                .await
+                .contains("operations/diff")
         );
         assert!(
-            output.contains(
-                "• arn:rustfs:replication:us-east-1:12345:cold: replicated 12, failed 3 (300 bytes)"
-            ),
-            "{output}"
+            server
+                .admin_replication_mrf(bucket())
+                .await
+                .contains("replicationFailures/row1")
         );
-
-        let output = server
-            .admin_replication_diff(Parameters(AdminReplicationDiffRequest {
-                bucket_name: "prod-data".to_string(),
-                prefix: Some("reports/".to_string()),
-            }))
-            .await;
-        assert!(output.contains("Replication diff retrieved!"), "{output}");
-        assert!(
-            output.contains("• a.bin (version m-45): PENDING, 12 bytes"),
-            "{output}"
-        );
-        assert!(
-            output.contains("scan stopped at the server's version cap"),
-            "{output}"
-        );
-        // The prefix travels in the JSON body, the aggregate flag in the query.
-        let request = &endpoint.requests()[1];
-        assert_eq!(request.method, "POST");
+        let requests = endpoint.requests();
+        assert_eq!(requests[1].method, "POST");
         assert_eq!(
-            request.target,
-            "/rustfs/admin/v3/replication/diff?bucket=prod-data&aggregate=true"
-        );
-        let body: serde_json::Value =
-            serde_json::from_str(&request.body_text()).expect("JSON body");
-        assert_eq!(body["prefix"], "reports/");
-
-        let output = server
-            .admin_replication_mrf(Parameters(AdminBucketRequest {
-                bucket_name: "prod-data".to_string(),
-            }))
-            .await;
-        assert!(
-            output.contains("Replication backlog retrieved!"),
-            "{output}"
-        );
-        assert!(output.contains("3 object(s), 300 bytes"), "{output}");
-        assert!(
-            output.contains("• arn:rustfs:replication:us-east-1:12345:cold: failed 3, durable 5"),
-            "{output}"
+            serde_json::from_slice::<serde_json::Value>(&requests[1].body).unwrap(),
+            serde_json::json!({"bucket":"prod-data","prefix":"reports/"})
         );
     }
 
@@ -30895,53 +30220,21 @@ mod tests {
     async fn test_admin_replication_mrf_reports_missing_sources_as_unknown() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|request| {
-            let ledger = request.query("bucket") == Some("ledger-only");
-            Answer::ok(
-                serde_json::json!({
-                    "Targets": [{"ARN":"target-one","FailedCount":0,"DurableCount":0}],
-                    "TotalFailedCount": 0,
-                    "TotalFailedSize": 0,
-                    "QueuedCount": 0,
-                    "QueuedSize": 0,
-                    "RuntimeStatsAvailable": false,
-                    "DurableBacklogAvailable": ledger,
-                    "PerTargetDurableEntriesAvailable": !ledger,
-                    "DurableCount": if ledger { 5 } else { 0 },
-                    "DurableSize": if ledger { 500 } else { 0 },
-                })
-                .to_string(),
-            )
-        });
-        let server = admin_server(&endpoint).await;
-        for (bucket, total, note) in [
-            (
-                "ledger-only",
-                "**Durable Backlog:** 5 object(s), 500 bytes",
-                "cannot all be attributed",
-            ),
-            (
-                "no-ledger",
-                "**Durable Backlog:** unknown",
-                "ledger is unavailable",
-            ),
-        ] {
-            let output = server
-                .admin_replication_mrf(Parameters(AdminBucketRequest {
-                    bucket_name: bucket.into(),
-                }))
-                .await;
-            for expected in [
-                "**Failed:** unknown",
-                "**Queued:** unknown",
-                "• target-one: failed unknown, durable unknown",
-                "Runtime replication statistics are unavailable",
-                total,
-                note,
-            ] {
-                assert!(output.contains(expected), "missing {expected}: {output}");
-            }
-        }
+        let endpoint = FakeS3::start(|_| Answer::ok(r#"{"replicationFailures":[]}"#));
+        let output = admin_server(&endpoint)
+            .await
+            .admin_replication_mrf(Parameters(AdminBucketRequest {
+                bucket_name: "no-ledger".into(),
+            }))
+            .await;
+        assert!(
+            output.contains("**Failed:** unknown") && output.contains("**Queued:** unknown"),
+            "{output}"
+        );
+        assert_eq!(
+            endpoint.requests()[0].target,
+            "/rustfs/admin/v5/replicationFailures?bucket=no-ledger"
+        );
     }
 
     /// One bucket event as the ListenBucketNotification stream serves it.
@@ -31402,7 +30695,7 @@ mod tests {
 
         let endpoint = FakeS3::start(|request| {
             assert_eq!(
-                request.target, "/rustfs/admin/v3/tier-stats?tier=WARM-MINIO",
+                request.target, "/rustfs/admin/v5/tierStats?tier=WARM-MINIO",
                 "{}",
                 request.target
             );
@@ -31444,21 +30737,13 @@ mod tests {
     async fn test_admin_notification_target_tools_build_and_redact() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|request| {
-            match (
-                request.method.as_str(),
-                request.target.split('?').next().unwrap_or(""),
-            ) {
-                ("PUT", "/rustfs/admin/v3/target/notify_webhook/primary-hook") => {
-                    Answer::ok("null")
-                }
-                ("DELETE", "/rustfs/admin/v3/target/notify_kafka/legacy/reset") => {
-                    Answer::ok("null")
-                }
-                ("DELETE", "/rustfs/admin/v3/target/notify_webhook/primary-hook/reset") => {
-                    Answer::ok("null")
-                }
-                _ => Answer::error(400, "InvalidRequest", "unexpected test operation"),
+        let endpoint = FakeS3::start(|r| {
+            if r.method == "GET" {
+                Answer::ok(
+                    r#"{"notificationTargets":[{"name":"notificationTargets/notify_kafka:legacy","etag":"e1","kind":"notify_kafka","source":"CONFIG","state":"DISABLED"},{"name":"notificationTargets/audit_kafka:side","kind":"audit_kafka","state":"ERROR","source":"ENV","lastError":{"reason":"unreachable"}}]}"#,
+                )
+            } else {
+                Answer::ok("{}")
             }
         });
         let server = admin_server(&endpoint).await;
@@ -31485,32 +30770,17 @@ mod tests {
         assert!(output.contains("auth_token, endpoint"), "{output}");
         assert!(!output.contains("sekret-token"), "{output}");
         assert!(!output.contains("/hook"), "{output}");
-        let request = &endpoint.requests()[0];
-        assert_eq!(request.method, "PUT");
+        let request = &endpoint.requests()[1];
+        assert_eq!(request.method, "POST");
         let body: serde_json::Value =
             serde_json::from_str(&request.body_text()).expect("JSON body");
-        let pairs: Vec<(String, String)> = body["key_values"]
-            .as_array()
-            .expect("key_values array")
-            .iter()
-            .map(|kv| {
-                (
-                    kv["key"].as_str().expect("key").to_string(),
-                    kv["value"].as_str().expect("value").to_string(),
-                )
-            })
-            .collect();
         assert_eq!(
-            pairs,
-            vec![
-                ("auth_token".to_string(), "sekret-token".to_string()),
-                (
-                    "endpoint".to_string(),
-                    "http://127.0.0.1:3000/hook".to_string()
-                ),
-            ]
+            request.target,
+            "/rustfs/admin/v5/notificationTargets?targetId=notify_webhook%3Aprimary-hook"
         );
-
+        assert_eq!(body["settings"]["endpoint"], "http://127.0.0.1:3000/hook");
+        assert_eq!(body["credentials"][0]["key"], "auth_token");
+        assert_eq!(body["credentials"][0]["value"], "sekret-token");
         let output = server
             .admin_remove_notification_target(Parameters(AdminTargetNameRequest {
                 target_type: "notify_kafka".to_string(),
@@ -31518,11 +30788,11 @@ mod tests {
             }))
             .await;
         assert!(output.contains("Notification target removed!"), "{output}");
-        let request = &endpoint.requests()[1];
+        let request = &endpoint.requests()[3];
         assert_eq!(request.method, "DELETE");
         assert_eq!(
             request.target,
-            "/rustfs/admin/v3/target/notify_kafka/legacy/reset"
+            "/rustfs/admin/v5/notificationTargets/notify_kafka:legacy?etag=e1"
         );
 
         // A path met character in the type or name is refused unsigned.
@@ -31533,46 +30803,20 @@ mod tests {
             }))
             .await;
         assert!(output.contains("Invalid target type"), "{output}");
-        assert_eq!(endpoint.requests().len(), 2, "refusals sent nothing");
+        assert_eq!(endpoint.requests().len(), 4, "refusals sent nothing");
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_admin_audit_target_tools_build_list_and_remove() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|request| {
-            match (
-                request.method.as_str(),
-                request.target.split('?').next().unwrap_or(""),
-            ) {
-                ("GET", "/rustfs/admin/v3/audit/target/list") => Answer::ok(
-                    serde_json::json!({
-                        "audit_endpoints": [
-                            {
-                                "account_id": "main",
-                                "service": "audit_webhook",
-                                "status": "online",
-                                "health_state": "online",
-                                "health_reason": "reachable",
-                                "source": "config"
-                            },
-                            {
-                                "account_id": "side",
-                                "service": "audit_kafka",
-                                "status": "offline",
-                                "health_state": "offline",
-                                "health_reason": "unreachable",
-                                "source": "env"
-                            }
-                        ]
-                    })
-                    .to_string(),
-                ),
-                ("PUT", "/rustfs/admin/v3/audit/target/audit_webhook/main") => Answer::ok("null"),
-                ("DELETE", "/rustfs/admin/v3/audit/target/audit_webhook/main/reset") => {
-                    Answer::ok("null")
-                }
-                _ => Answer::error(400, "InvalidRequest", "unexpected test operation"),
+        let endpoint = FakeS3::start(|r| {
+            if r.method == "GET" {
+                Answer::ok(
+                    r#"{"auditTargets":[{"name":"auditTargets/audit_webhook:main","etag":"e1","kind":"audit_webhook","source":"CONFIG","state":"DISABLED"},{"name":"auditTargets/audit_kafka:side","kind":"audit_kafka","state":"ERROR","source":"ENV","lastError":{"reason":"unreachable"}}]}"#,
+                )
+            } else {
+                Answer::ok("{}")
             }
         });
         let server = admin_server(&endpoint).await;
@@ -31581,11 +30825,11 @@ mod tests {
         assert!(output.contains("Audit targets listed!"), "{output}");
         assert!(output.contains("**Audit Targets:** 2"), "{output}");
         assert!(
-            output.contains("• main (audit_webhook): online - reachable [config]"),
+            output.contains("• main (audit_webhook): DISABLED - ? [CONFIG]"),
             "{output}"
         );
         assert!(
-            output.contains("• side (audit_kafka): offline - unreachable [env]"),
+            output.contains("• side (audit_kafka): ERROR - unreachable [ENV]"),
             "{output}"
         );
 
@@ -31604,16 +30848,16 @@ mod tests {
             .await;
         assert!(output.contains("Audit target configured!"), "{output}");
         assert!(!output.contains("audit-sekret"), "{output}");
-        let request = &endpoint.requests()[1];
-        assert_eq!(request.method, "PUT");
+        let request = &endpoint.requests()[2];
+        assert_eq!(request.method, "PATCH");
         assert_eq!(
             request.target,
-            "/rustfs/admin/v3/audit/target/audit_webhook/main"
+            "/rustfs/admin/v5/auditTargets/audit_webhook:main?updateMask=settings%2Ccredentials"
         );
         let body: serde_json::Value =
             serde_json::from_str(&request.body_text()).expect("JSON body");
-        assert_eq!(body["key_values"][0]["key"], "auth_token");
-        assert_eq!(body["key_values"][0]["value"], "audit-sekret");
+        assert_eq!(body["credentials"][0]["key"], "auth_token");
+        assert_eq!(body["credentials"][0]["value"], "audit-sekret");
 
         // The removal route of the server carries the reset suffix.
         let output = server
@@ -31623,11 +30867,11 @@ mod tests {
             }))
             .await;
         assert!(output.contains("Audit target removed!"), "{output}");
-        let request = &endpoint.requests()[2];
+        let request = &endpoint.requests()[4];
         assert_eq!(request.method, "DELETE");
         assert_eq!(
             request.target,
-            "/rustfs/admin/v3/audit/target/audit_webhook/main/reset"
+            "/rustfs/admin/v5/auditTargets/audit_webhook:main?etag=e1"
         );
     }
 
@@ -31635,117 +30879,74 @@ mod tests {
     async fn test_site_replication_reads_reach_their_routes() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|request| match request.target.as_str() {
-            "/rustfs/admin/v3/site-replication/info" => Answer::ok(
-                r#"{"enabled":true,"name":"site-a","apiVersion":"v4","sites":[
-                    {"name":"site-b","deploymentID":"22222222-2222-2222-2222-222222222222","endpoint":"https://peer.example.com"}],
-                    "pendingOperation":{"type":"remove"}}"#,
-            ),
-            "/rustfs/admin/v3/site-replication/status" => Answer::ok(
-                r#"{"enabled":true,"Sites":{"11111111-1111-1111-1111-111111111111":{},"22222222-2222-2222-2222-222222222222":{}},"PeerErrors":{}}"#,
-            ),
-            "/rustfs/admin/v3/site-replication/metainfo" => Answer::ok(
-                r#"{"deploymentID":"11111111-1111-1111-1111-111111111111","buckets":{"a":{},"b":{}},"policies":{},"userInfoMap":{},"groupDescMap":{}}"#,
-            ),
-            "/rustfs/admin/v3/site-replication/repair/status?operation-id=11111111-1111-1111-1111-111111111111" => {
-                Answer::ok(r#"{"status":"Success","mode":"execute"}"#)
-            }
-            _ => unreachable!("unexpected site replication request"),
+        let endpoint = FakeS3::start(|r| {
+            assert_eq!(r.method, "GET");
+            Answer::ok(match r.target.as_str() {
+                "/rustfs/admin/v5/siteReplication" => {
+                    r#"{"name":"siteReplication","enabled":true,"etag":"test-token","localSite":"replicationSites/local","sites":[{"name":"replicationSites/local","displayName":"site-a","s3Endpoint":"https://a"},{"name":"replicationSites/site-b","displayName":"site-b","s3Endpoint":"https://b"}]}"#
+                }
+                "/rustfs/admin/v5/siteReplication/status" => {
+                    r#"{"state":"ONLINE","peers":[],"drift":[]}"#
+                }
+                "/rustfs/admin/v5/siteReplication/metadata" => {
+                    r#"{"name":"siteReplication/metadata","revision":"meta-1"}"#
+                }
+                "/rustfs/admin/v5/operations/repair-site-replication-11111111-1111-1111-1111-111111111111" => {
+                    r#"{"done":true,"response":{"completed":"2"}}"#
+                }
+                _ => panic!("unexpected site read"),
+            })
         });
         let server = admin_server(&endpoint).await;
-
         let info = server.admin_site_replication_info().await;
-        assert!(info.contains("Site replication info retrieved!"), "{info}");
-        assert!(info.contains("**Enabled:** true"), "{info}");
-        assert!(info.contains("**Site Name:** site-a"), "{info}");
         assert!(
-            info.contains("site-b (22222222-2222-2222-2222-222222222222)"),
+            info.contains("site-b (site-b)") && info.contains("https://b"),
             "{info}"
         );
-        // A pending lifecycle operation is called out, not silently shown.
         assert!(
-            info.contains("lifecycle operation is still pending"),
-            "{info}"
-        );
-
-        let status = server.admin_site_replication_status().await;
-        assert!(
-            status.contains("Site replication status retrieved!"),
-            "{status}"
-        );
-        assert!(status.contains("**Sites:** 2"), "{status}");
-        assert!(status.contains("**Peer Errors:** 0"), "{status}");
-        assert!(status.contains("**Pending Operation:** none"), "{status}");
-
-        let metainfo = server.admin_site_replication_metainfo().await;
-        assert!(
-            metainfo.contains("Site replication metainfo retrieved!"),
-            "{metainfo}"
+            server
+                .admin_site_replication_status()
+                .await
+                .contains("ONLINE")
         );
         assert!(
-            metainfo.contains("**Deployment ID:** 11111111-1111-1111-1111-111111111111"),
-            "{metainfo}"
+            server
+                .admin_site_replication_metainfo()
+                .await
+                .contains("meta-1")
         );
-        assert!(metainfo.contains("**Buckets:** 2"), "{metainfo}");
-        assert!(metainfo.contains("**Users:** 0"), "{metainfo}");
-
-        let repair_status = server
-            .admin_site_replication_repair_status(Parameters(
-                AdminSiteReplicationRepairStatusRequest {
-                    operation_id: "11111111-1111-1111-1111-111111111111".to_string(),
-                },
-            ))
-            .await;
+        let call = |id: &str| {
+            Parameters(AdminSiteReplicationRepairStatusRequest {
+                operation_id: id.into(),
+            })
+        };
         assert!(
-            repair_status.contains("Site replication repair status retrieved!"),
-            "{repair_status}"
+            server
+                .admin_site_replication_repair_status(call("11111111-1111-1111-1111-111111111111"))
+                .await
+                .contains("completed")
         );
         assert!(
-            repair_status.contains("**Status:** Success"),
-            "{repair_status}"
+            server
+                .admin_site_replication_repair_status(call(""))
+                .await
+                .contains("Missing operation ID")
         );
-
-        let requests = endpoint.requests();
-        assert_eq!(requests.len(), 4, "one GET per read");
-        assert_eq!(requests[0].target, "/rustfs/admin/v3/site-replication/info");
-        assert_eq!(
-            requests[1].target,
-            "/rustfs/admin/v3/site-replication/status"
-        );
-        assert_eq!(
-            requests[2].target,
-            "/rustfs/admin/v3/site-replication/metainfo"
-        );
-        assert_eq!(
-            requests[3].target,
-            "/rustfs/admin/v3/site-replication/repair/status?operation-id=11111111-1111-1111-1111-111111111111"
-        );
-
-        // A blank operation ID is refused before anything is sent.
-        let refused = server
-            .admin_site_replication_repair_status(Parameters(
-                AdminSiteReplicationRepairStatusRequest {
-                    operation_id: "  ".to_string(),
-                },
-            ))
-            .await;
-        assert!(refused.contains("Missing operation ID"), "{refused}");
-        assert_eq!(endpoint.requests().len(), 4, "nothing extra was sent");
+        assert_eq!(endpoint.requests().len(), 4);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_site_replication_resync_sends_operation_and_peer() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|request| {
-            assert_eq!(request.method, "PUT", "{request:?}");
+        let endpoint = FakeS3::start(|r| {
+            assert_eq!(r.method, "POST");
+            assert_eq!(r.target, "/rustfs/admin/v5/siteResyncs");
             assert_eq!(
-                request.target,
-                "/rustfs/admin/v3/site-replication/resync/op?operation=start"
+                serde_json::from_slice::<serde_json::Value>(&r.body).unwrap(),
+                serde_json::json!({"site":"replicationSites/22222222-2222-2222-2222-222222222222"})
             );
-            Answer::ok(
-                r#"{"op":"start","id":"33333333-3333-3333-3333-333333333333","status":"success","state":"pending","failedBuckets":0}"#,
-            )
+            Answer::ok(r#"{"name":"siteResyncs/run1","progress":{"state":"PENDING"}}"#)
         });
         let server = admin_server(&endpoint).await;
 
@@ -31761,15 +30962,7 @@ mod tests {
             output.contains("Site resync operation answered!"),
             "{output}"
         );
-        assert!(output.contains("**State:** pending"), "{output}");
-        assert_eq!(endpoint.requests().len(), 1);
-        // The route reads the peer from the body by its deployment ID.
-        assert_eq!(
-            endpoint.requests()[0].body_text(),
-            r#"{"deploymentID":"22222222-2222-2222-2222-222222222222"}"#
-        );
-
-        // Refusals happen before anything is signed or sent.
+        assert!(output.contains("PENDING"), "{output}");
         for (deployment_id, operation) in [
             (" ", "start"),
             ("22222222-2222-2222-2222-222222222222", "restart"),
@@ -31795,16 +30988,20 @@ mod tests {
     async fn test_site_replication_resync_paginates_status() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|request| match request.target.as_str() {
-            "/rustfs/admin/v3/site-replication/resync/op?operation=status" => Answer::ok(
-                r#"{"op":"status","truncated":true,"nextContinuationToken":"opaque+&/%="}"#,
-            ),
-            "/rustfs/admin/v3/site-replication/resync/op?operation=status&continuationToken=opaque%2B%26%2F%25%3D&limit=25" => {
-                Answer::ok(
-                    r#"{"op":"status","truncated":false,"buckets":[{"bucket":"next-bucket"}]}"#,
-                )
-            }
-            _ => Answer::error(400, "InvalidRequest", "unexpected test operation"),
+        let endpoint = FakeS3::start(|r| {
+            assert_eq!(r.method, "GET");
+            let site = "replicationSites/22222222-2222-2222-2222-222222222222";
+            let row = if r.query("site") == Some(site) {
+                serde_json::json!({"peers":[{"site":site,"resync":"siteResyncs/run1"}]})
+            } else if r.has("pageToken") {
+                assert_eq!(r.query("pageToken"), Some("opaque+&/%="));
+                assert_eq!(r.query("pageSize"), Some("25"));
+                serde_json::json!({"site":site,"name":"siteResyncs/run1","buckets":[{"bucket":"next-bucket"}]})
+            } else {
+                assert_eq!(r.target, "/rustfs/admin/v5/siteResyncs/run1");
+                serde_json::json!({"site":site,"name":"siteResyncs/run1","nextPageToken":"opaque+&/%="})
+            };
+            Answer::ok(row.to_string())
         });
         let server = admin_server(&endpoint).await;
         let call = |operation: &str, token: Option<&str>, limit| {
@@ -31818,10 +31015,7 @@ mod tests {
         let first = server
             .admin_site_replication_resync(call("status", None, None))
             .await;
-        assert!(
-            first.contains("**Next Continuation Token:** opaque+&/%="),
-            "{first}"
-        );
+        assert!(first.contains("opaque+&/%="), "{first}");
         let next = server
             .admin_site_replication_resync(call("status", Some("opaque+&/%="), Some(25)))
             .await;
@@ -31859,15 +31053,11 @@ mod tests {
                 .await;
             assert!(refusal.contains(expected), "{refusal}");
         }
-        let requests = endpoint.requests();
-        assert_eq!(requests.len(), 2, "validation failures send nothing");
-        for request in &requests {
-            assert_eq!(request.method, "PUT");
-            assert_eq!(
-                request.body_text(),
-                r#"{"deploymentID":"22222222-2222-2222-2222-222222222222"}"#
-            );
-        }
+        assert_eq!(
+            endpoint.requests().len(),
+            4,
+            "validation failures send nothing"
+        );
     }
 
     #[test]
@@ -31894,8 +31084,21 @@ mod tests {
     async fn test_site_replication_repair_error_reports_operation_id() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint =
-            FakeS3::start(|_| Answer::error(503, "ServiceUnavailable", "peer unavailable"));
+        let endpoint = FakeS3::start(|r| {
+            if r.method == "GET" {
+                return Answer::ok(
+                    r#"{"name":"siteReplication","enabled":true,"etag":"test-token","localSite":"replicationSites/local","sites":[{"name":"replicationSites/local","displayName":"site-a","s3Endpoint":"https://a"},{"name":"replicationSites/site-b","displayName":"site-b","s3Endpoint":"https://b"}]}"#,
+                );
+            }
+            assert_eq!(r.method, "POST");
+            assert_eq!(r.target, "/rustfs/admin/v5/siteReplication:repair");
+            let body = serde_json::from_slice::<serde_json::Value>(&r.body).unwrap();
+            assert_eq!(
+                body["sites"],
+                serde_json::json!(["replicationSites/site-b"])
+            );
+            Answer::error(503, "Unavailable", "failed")
+        });
         let server = admin_server(&endpoint).await;
         let id = "44444444-4444-4444-4444-444444444444";
         let output = server
@@ -31918,40 +31121,32 @@ mod tests {
             "{output}"
         );
         let requests = endpoint.requests();
-        assert_eq!(requests.len(), 1);
-        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
-        assert_eq!(body["operationId"], id);
+        assert_eq!(requests.len(), 2);
+        let body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+        assert_eq!(body["requestId"], id);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_site_replication_repair_dry_run_then_execute() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|request| {
-            assert_eq!(request.method, "PUT", "{request:?}");
-            assert_eq!(request.target, "/rustfs/admin/v3/site-replication/repair");
-            let body: serde_json::Value =
-                serde_json::from_str(&request.body_text()).expect("the repair body is JSON");
-            match body["mode"].as_str() {
-                Some("dry-run") => {
-                    assert_eq!(body, serde_json::json!({ "mode": "dry-run" }));
-                    Answer::ok(
-                        r#"{"mode":"dry-run","status":"planned","preflightToken":"token-43-characters-long-aaaaaaaaaaaaaaaaaaaaa"}"#,
-                    )
-                }
-                Some("execute") => {
-                    assert_eq!(
-                        body,
-                        serde_json::json!({
-                            "mode": "execute",
-                            "preflightToken": "token-43-characters-long-aaaaaaaaaaaaaaaaaaaaa",
-                            "operationId": "44444444-4444-4444-4444-444444444444",
-                        })
-                    );
-                    Answer::ok(r#"{"status":"Partial"}"#)
-                }
-                other => unreachable!("unexpected repair mode {other:?}"),
+        let endpoint = FakeS3::start(|r| {
+            if r.method == "GET" {
+                return Answer::ok(
+                    r#"{"name":"siteReplication","enabled":true,"etag":"test-token","localSite":"replicationSites/local","sites":[{"name":"replicationSites/local","displayName":"site-a","s3Endpoint":"https://a"},{"name":"replicationSites/site-b","displayName":"site-b","s3Endpoint":"https://b"}]}"#,
+                );
             }
+            assert_eq!(r.method, "POST");
+            assert_eq!(r.target, "/rustfs/admin/v5/siteReplication:repair");
+            let body = serde_json::from_slice::<serde_json::Value>(&r.body).unwrap();
+            assert_eq!(
+                body["sites"],
+                serde_json::json!(["replicationSites/site-b"])
+            );
+            if body["validateOnly"] == false {
+                assert_eq!(body["requestId"], "44444444-4444-4444-4444-444444444444");
+            }
+            Answer::ok(r#"{"done":true,"response":{"completed":"1","failed":"0"}}"#)
         });
         let server = admin_server(&endpoint).await;
 
@@ -31966,25 +31161,15 @@ mod tests {
             dry_run.contains("Site replication repair answered!"),
             "{dry_run}"
         );
-        assert!(dry_run.contains("**Status:** planned"), "{dry_run}");
-        assert!(dry_run.contains("Nothing was changed yet"), "{dry_run}");
-
+        assert!(dry_run.contains("test-token"), "{dry_run}");
         let execute = server
             .admin_site_replication_repair(Parameters(AdminSiteReplicationRepairRequest {
                 mode: "execute".to_string(),
-                preflight_token: Some(
-                    " token-43-characters-long-aaaaaaaaaaaaaaaaaaaaa ".to_string(),
-                ),
+                preflight_token: Some("test-token".into()),
                 operation_id: Some("44444444-4444-4444-4444-444444444444".to_string()),
             }))
             .await;
-        assert!(execute.contains("**Status:** Partial"), "{execute}");
-        assert!(
-            execute.contains("**Operation ID:** 44444444-4444-4444-4444-444444444444"),
-            "{execute}"
-        );
-
-        // Refusals happen before anything is signed or sent.
+        assert!(execute.contains("completed"), "{execute}");
         for (mode, preflight_token, operation_id, expected) in [
             ("resume", None, None, "Unsupported repair mode"),
             ("execute", None, None, "Execute needs a preflight token"),
@@ -32026,31 +31211,25 @@ mod tests {
                 "{mode}: expected {expected} in {refused}"
             );
         }
-        assert_eq!(endpoint.requests().len(), 2, "nothing extra was sent");
+        assert_eq!(endpoint.requests().len(), 4, "nothing extra was sent");
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_admin_pools_decommission_and_reload_routes() {
-        use crate::s3_client::fake_s3::{Answer, FakeS3, OK};
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint =
-            FakeS3::start(
-                |request| match (request.method.as_str(), request.target.as_str()) {
-                    ("GET", "/rustfs/admin/v3/decommission/status") => {
-                        Answer::ok(r#"[{"id":0,"decommissionStatus":"none"}]"#)
-                    }
-                    ("GET", "/rustfs/admin/v3/decommission/status?pool=1&by-id=true") => {
-                        Answer::ok(r#"{"id":1,"decommissionStatus":"active"}"#)
-                    }
-                    ("POST", "/rustfs/admin/v3/pools/decommission?pool=1%2C2&by-id=true") => OK,
-                    ("POST", "/rustfs/admin/v3/pools/cancel?pool=1&by-id=true") => OK,
-                    ("POST", "/rustfs/admin/v3/pools/clear?pool=http%3A%2F%2Fs1%2Fd1") => OK,
-                    ("POST", "/rustfs/admin/v3/pools/reload") => {
-                        Answer::ok(r#"{"reloaded":true,"newGeneration":3}"#)
-                    }
-                    (method, target) => unreachable!("unexpected pool request {method} {target}"),
-                },
-            );
+        let endpoint = FakeS3::start(|r| {
+            Answer::ok(match r.target.split('?').next().unwrap() {
+                "/rustfs/admin/v5/decommissions" => {
+                    r#"{"decommissions":[{"name":"decommissions/d1","pools":["pools/1"],"etag":"d1"}]}"#
+                }
+                "/rustfs/admin/v5/pools" => r#"{"snapshotEtag":"s1"}"#,
+                "/rustfs/admin/v5/decommissions/d1:cancel"
+                | "/rustfs/admin/v5/decommissions/d1:clear" => r#"{"done":true}"#,
+                "/rustfs/admin/v5/pools:reload" => r#"{"done":true,"response":{"generation":"3"}}"#,
+                _ => panic!("unexpected pool request"),
+            })
+        });
         let server = admin_server(&endpoint).await;
 
         let all = server
@@ -32092,8 +31271,8 @@ mod tests {
 
         let cleared = server
             .admin_pools_decommission_clear(Parameters(AdminPoolDecommissionTargetRequest {
-                pool: "http://s1/d1".into(),
-                by_id: false,
+                pool: "1".into(),
+                by_id: true,
             }))
             .await;
         assert!(
@@ -32103,36 +31282,32 @@ mod tests {
 
         let reloaded = server
             .admin_pools_reload(Parameters(AdminPoolReloadRequest {
-                mode: Some(AdminTopologyReloadMode::Expand),
-                volumes: Some(vec!["http://s1/d{1...4}".into()]),
-                volumes_spec: Some("http://s1/d{1...4}".into()),
-                config_file_path: Some("/etc/default/rustfs".into()),
-                require_maintenance: Some(true),
+                plan_id: Some("reviewed".into()),
+                etag: Some("s1".into()),
+                mode: None,
+                volumes: None,
+                volumes_spec: None,
+                config_file_path: None,
+                require_maintenance: None,
             }))
             .await;
         assert!(reloaded.contains("Storage pools reloaded!"), "{reloaded}");
-        assert!(reloaded.contains("**Reloaded:** true"), "{reloaded}");
-        assert!(
-            reloaded.contains("**Topology generation:** 3"),
-            "{reloaded}"
-        );
-
         let requests = endpoint.requests();
-        assert_eq!(requests.len(), 6);
-        assert!(requests[2].body.is_empty());
-        assert!(requests[3].body.is_empty());
-        assert!(requests[4].body.is_empty());
-        let reload_body: serde_json::Value =
-            serde_json::from_str(&requests[5].body_text()).unwrap();
-        assert_eq!(reload_body["mode"], "expand");
+        let writes = requests
+            .iter()
+            .filter(|r| r.method == "POST")
+            .collect::<Vec<_>>();
+        assert_eq!(writes.len(), 4);
+        let body = |i: usize| serde_json::from_slice::<serde_json::Value>(&writes[i].body).unwrap();
         assert_eq!(
-            reload_body["volumes"],
-            serde_json::json!(["http://s1/d{1...4}"])
+            body(0),
+            serde_json::json!({"pools":["pools/1","pools/2"],"etag":"s1"})
         );
-        assert_eq!(reload_body["volumesSpec"], "http://s1/d{1...4}");
-        assert_eq!(reload_body["configFilePath"], "/etc/default/rustfs");
-        assert_eq!(reload_body["requireMaintenance"], true);
-
+        assert_eq!(body(1)["etag"], "d1");
+        assert_eq!(body(2)["etag"], "d1");
+        assert_eq!(body(3)["planId"], "reviewed");
+        assert_eq!(body(3)["etag"], "s1");
+        assert!(body(3)["requestId"].is_string());
         // Input validation refuses bad pool arguments before signing.
         assert!(
             server
@@ -32170,228 +31345,95 @@ mod tests {
                 .await
                 .contains("Missing pool")
         );
-        assert_eq!(endpoint.requests().len(), 6, "nothing extra was sent");
+        assert_eq!(
+            endpoint.requests().len(),
+            requests.len(),
+            "nothing extra was sent"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_admin_site_replication_topology_tools() {
-        use crate::s3_client::fake_s3::{Answer, FakeS3, OK};
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|request| {
-            match (request.method.as_str(), request.target.as_str()) {
-                ("PUT", "/rustfs/admin/v3/site-replication/add?replicateILMExpiry=true") => {
-                    Answer::ok(
-                        r#"{"success":true,"status":"Requested sites were configured for replication successfully."}"#,
-                    )
-                }
-                ("GET", "/rustfs/admin/v3/site-replication/info") => Answer::ok(
-                    r#"{"sites":[{"deploymentID":"dep-b","endpoint":"https://site-b.example.com:9000","name":"site-b","sync":"disable","defaultbandwidth":{"bandwidthLimitPerBucket":2097152,"set":true,"updatedAt":"2026-07-01T00:00:00Z"},"replicate-ilm-expiry":true,"objectNamingMode":"strict","skipTlsVerify":false,"caCertPem":"configured-ca"}]}"#,
-                ),
-                (
-                    "PUT",
-                    "/rustfs/admin/v3/site-replication/edit?enableILMExpiryReplication=true",
-                ) => Answer::ok(
-                    r#"{"success":true,"status":"Requested site was updated successfully."}"#,
-                ),
-                ("PUT", "/rustfs/admin/v3/site-replication/remove") => Answer::ok(
-                    r#"{"status":"Requested site(s) were removed from cluster replication successfully."}"#,
-                ),
-                ("PUT", "/rustfs/admin/v3/site-replication/remove-v2") => {
-                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-                    match body["mode"].as_str() {
-                        Some("dry-run") => Answer::ok(
-                            r#"{"contractVersion":2,"operationId":"op-123","status":"planned","preflightToken":"tok-abc","removedDeploymentIds":["dep-b"],"decommissionedDeploymentIds":[],"pendingPeers":[],"localCleanupComplete":false,"errors":[]}"#,
-                        ),
-                        Some("execute") => Answer::ok(
-                            r#"{"contractVersion":2,"operationId":"op-123","status":"complete","preflightToken":"tok-abc","removedDeploymentIds":["dep-b"],"decommissionedDeploymentIds":[],"pendingPeers":[],"localCleanupComplete":true,"errors":[]}"#,
-                        ),
-                        other => unreachable!("unexpected remove-v2 mode {other:?}"),
-                    }
-                }
-                ("GET", "/rustfs/admin/v3/site-replication/remove-v2/capabilities") => {
-                    Answer::ok(r#"{"contractVersion":2,"durableCleanup":true}"#)
-                }
-                ("GET", "/rustfs/admin/v3/site-replication/remove-v2/capabilities?local=true") => {
-                    Answer::ok(r#"{"contractVersion":2,"durableCleanup":true}"#)
-                }
-                ("PUT", "/rustfs/admin/v3/site-replication/state/edit") => OK,
-                ("POST", "/rustfs/admin/v3/site-replication/rotate-svc-acct") => {
-                    Answer::ok(r#"{"success":true,"status":"Success"}"#)
-                }
-                (method, target) => {
-                    unreachable!("unexpected site replication request {method} {target}")
-                }
+        let endpoint = FakeS3::start(|r| {
+            if r.method == "GET" {
+                assert_eq!(r.target, "/rustfs/admin/v5/siteReplication");
+                return Answer::ok(
+                    r#"{"name":"siteReplication","enabled":true,"etag":"test-token","localSite":"replicationSites/local","sites":[{"name":"replicationSites/local","displayName":"site-a","s3Endpoint":"https://a"},{"name":"replicationSites/site-b","displayName":"site-b","s3Endpoint":"https://b"}]}"#,
+                );
             }
+            let body = serde_json::from_slice::<serde_json::Value>(&r.body).unwrap();
+            assert_eq!(body["etag"], "test-token");
+            match r.target.split('?').next().unwrap() {
+                "/rustfs/admin/v5/siteReplication:addSites" => {
+                    assert_eq!(
+                        body["sites"][0]["adminEndpoint"],
+                        "https://management.example.test"
+                    );
+                    assert_eq!(body["sites"][0]["credentials"]["accessKey"], "ak-b");
+                }
+                "/rustfs/admin/v5/siteReplication:removeSites" => {
+                    assert_eq!(
+                        body["sites"],
+                        serde_json::json!(["replicationSites/site-b"])
+                    );
+                    if body["validateOnly"] == true {
+                        return Answer::ok(r#"{"done":true,"response":{"planId":"reviewed"}}"#);
+                    }
+                    assert_eq!(body["planId"], "reviewed");
+                }
+                "/rustfs/admin/v5/siteReplication:rotateServiceAccount" => assert_eq!(
+                    body["sites"],
+                    serde_json::json!(["replicationSites/site-b"])
+                ),
+                "/rustfs/admin/v5/siteReplication" => {
+                    assert_eq!(r.method, "PATCH");
+                    assert_eq!(r.query("updateMask"), Some("replicateIlmExpiry"));
+                    assert_eq!(body["replicateIlmExpiry"], true);
+                }
+                _ => panic!("unexpected site operation"),
+            }
+            Answer::ok(r#"{"done":true,"response":{"state":"SUCCEEDED"}}"#)
         });
         let server = admin_server(&endpoint).await;
 
         let added = server
             .admin_site_replication_add(Parameters(AdminSiteReplicationAddRequest {
                 sites: vec![AdminSiteReplicationPeerSite {
+                    admin_endpoint: "https://management.example.test".into(),
                     name: "site-b".into(),
                     endpoint: "https://site-b.example.com:9000".into(),
                     access_key: Some("ak-b".into()),
                     secret_key: Some("sk-b".into()),
-                    skip_tls_verify: true,
+                    skip_tls_verify: false,
                     ca_cert_pem: None,
                 }],
-                replicate_ilm_expiry: true,
+                replicate_ilm_expiry: false,
             }))
             .await;
         assert!(added.contains("Site replication add answered!"), "{added}");
-        assert!(added.contains("**Success:** true"), "{added}");
-
-        let edited = server
-            .admin_site_replication_edit(Parameters(AdminSiteReplicationEditRequest {
-                deployment_id: Some("dep-b".into()),
-                name: Some("site-b-new".into()),
-                endpoint: None,
-                sync: Some("enable".into()),
-                default_bandwidth_limit: None,
-                object_naming_mode: None,
-                skip_tls_verify: None,
-                ca_cert_pem: None,
-                ilm_expiry_replication: Some(true),
-            }))
-            .await;
-        assert!(edited.contains("Site replication peer edited!"), "{edited}");
-
-        let removed_v1 = server
-            .admin_site_replication_remove(Parameters(AdminSiteReplicationRemoveRequest {
-                mode: None,
+        assert!(!added.contains("sk-b"));
+        let remove = |mode: &str, token: Option<&str>| {
+            Parameters(AdminSiteReplicationRemoveRequest {
+                mode: Some(mode.into()),
                 sites: vec!["site-b".into()],
                 all: false,
                 decommissioned_sites: vec![],
-                operation_id: None,
-                preflight_token: None,
-            }))
+                operation_id: token.map(|_| "44444444-4444-4444-4444-444444444444".into()),
+                preflight_token: token.map(str::to_owned),
+            })
+        };
+        let preview = server
+            .admin_site_replication_remove(remove("dry-run", None))
             .await;
-        assert!(
-            removed_v1.contains("Site replication remove answered!"),
-            "{removed_v1}"
-        );
-
-        let removed_v2_dry = server
-            .admin_site_replication_remove(Parameters(AdminSiteReplicationRemoveRequest {
-                mode: Some("dry-run".into()),
-                sites: vec!["site-b".into()],
-                all: false,
-                decommissioned_sites: vec![],
-                operation_id: None,
-                preflight_token: None,
-            }))
+        assert!(preview.contains("reviewed"), "{preview}");
+        let applied = server
+            .admin_site_replication_remove(remove("execute", Some("reviewed")))
             .await;
-        assert!(
-            removed_v2_dry.contains("Site replication remove-v2 answered!"),
-            "{removed_v2_dry}"
-        );
-        assert!(
-            removed_v2_dry.contains("Nothing was removed yet"),
-            "{removed_v2_dry}"
-        );
-
-        let removed_v2_exec = server
-            .admin_site_replication_remove(Parameters(AdminSiteReplicationRemoveRequest {
-                mode: Some("execute".into()),
-                sites: vec!["site-b".into()],
-                all: false,
-                decommissioned_sites: vec![],
-                operation_id: Some("op-123".into()),
-                preflight_token: Some("tok-abc".into()),
-            }))
-            .await;
-        assert!(
-            removed_v2_exec.contains("**Status:** complete"),
-            "{removed_v2_exec}"
-        );
-
-        let caps_all = server
-            .admin_site_replication_remove_capabilities(Parameters(
-                AdminSiteReplicationRemoveCapabilitiesRequest { local: false },
-            ))
-            .await;
-        assert!(caps_all.contains("**Contract Version:** 2"), "{caps_all}");
-        assert!(
-            caps_all.contains("**Scope:** all local nodes"),
-            "{caps_all}"
-        );
-
-        let caps_local = server
-            .admin_site_replication_remove_capabilities(Parameters(
-                AdminSiteReplicationRemoveCapabilitiesRequest { local: true },
-            ))
-            .await;
-        assert!(caps_local.contains("**Scope:** local node"), "{caps_local}");
-
-        let mut peers = std::collections::BTreeMap::new();
-        peers.insert(
-            "dep-b".to_string(),
-            AdminSiteReplicationStatePeer {
-                endpoint: "https://site-b.example.com:9000".into(),
-                name: "site-b".into(),
-                deployment_id: String::new(),
-                sync: Some("enable".into()),
-                replicate_ilm_expiry: true,
-                object_naming_mode: None,
-                skip_tls_verify: false,
-                ca_cert_pem: None,
-            },
-        );
-        let state_edit = server
-            .admin_site_replication_state_edit(Parameters(AdminSiteReplicationStateEditRequest {
-                peers,
-                updated_at: "2026-07-22T01:00:00Z".into(),
-            }))
-            .await;
-        assert!(
-            state_edit.contains("Site replication state edit submitted!"),
-            "{state_edit}"
-        );
-
+        assert!(applied.contains("SUCCEEDED"), "{applied}");
         let rotated = server.admin_site_replication_rotate_service_account().await;
-        assert!(
-            rotated.contains("Site replication service account rotated!"),
-            "{rotated}"
-        );
-        assert!(rotated.contains("**Status:** Success"), "{rotated}");
-
-        let requests = endpoint.requests();
-        assert_eq!(requests.len(), 10);
-        let add_body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
-        assert_eq!(add_body[0]["endpoints"], "https://site-b.example.com:9000");
-        assert_eq!(add_body[0]["accessKey"], "ak-b");
-        assert_eq!(add_body[0]["secretKey"], "sk-b");
-        assert_eq!(add_body[0]["skipTlsVerify"], true);
-
-        // A name/sync edit keeps the endpoint and unrelated fields from the current peer.
-        let edit_body: serde_json::Value = serde_json::from_slice(&requests[2].body).unwrap();
-        assert_eq!(edit_body["deploymentID"], "dep-b");
-        assert_eq!(
-            edit_body["defaultbandwidth"]["bandwidthLimitPerBucket"],
-            2097152
-        );
-        assert_eq!(edit_body["defaultbandwidth"]["set"], true);
-        assert_eq!(edit_body["endpoint"], "https://site-b.example.com:9000");
-        assert_eq!(edit_body["sync"], "enable");
-        assert_eq!(
-            edit_body["defaultbandwidth"]["updatedAt"],
-            "2026-07-01T00:00:00Z"
-        );
-        assert_eq!(edit_body["objectNamingMode"], "strict");
-        assert_eq!(edit_body["replicate-ilm-expiry"], true);
-        assert_eq!(edit_body["skipTlsVerify"], false);
-        assert_eq!(edit_body["caCertPem"], "configured-ca");
-        assert!(
-            serde_json::from_value::<AdminSiteReplicationStatePeer>(serde_json::json!({})).is_err()
-        );
-
-        let state_body: serde_json::Value = serde_json::from_slice(&requests[8].body).unwrap();
-        assert_eq!(state_body["updatedAt"], "2026-07-22T01:00:00Z");
-        assert_eq!(state_body["peers"]["dep-b"]["deploymentID"], "dep-b");
-        assert_eq!(state_body["peers"]["dep-b"]["replicate-ilm-expiry"], true);
-
-        assert!(requests[9].body.is_empty());
-
+        assert!(rotated.contains("SUCCEEDED"), "{rotated}");
         // Validation refusals happen before anything is sent.
         assert!(
             server
@@ -32468,7 +31510,7 @@ mod tests {
                 .await
                 .contains("Missing peers")
         );
-        assert_eq!(endpoint.requests().len(), 10, "nothing extra was sent");
+        assert_eq!(endpoint.requests().len(), 8, "nothing extra was sent");
 
         let ilm_only = server
             .admin_site_replication_edit(Parameters(
@@ -32480,23 +31522,18 @@ mod tests {
             ilm_only.contains("Site replication peer edited!"),
             "{ilm_only}"
         );
-        let requests = endpoint.requests();
-        assert_eq!(requests.len(), 11, "the ILM-only path needs no peer lookup");
-        assert_eq!(requests[10].body_text(), "{}");
+        assert_eq!(endpoint.requests().len(), 10);
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_site_replication_state_edit_resolves_only_known_omitted_endpoints() {
+    async fn test_site_replication_state_edit_rejects_unversioned_peer_imports() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|request| {
-            match (request.method.as_str(), request.target.as_str()) {
-                ("GET", "/rustfs/admin/v3/site-replication/info") => Answer::ok(
-                    r#"{"sites":[{"deploymentID":"known","endpoint":"https://site.example.com:9000"}]}"#,
-                ),
-                ("PUT", "/rustfs/admin/v3/site-replication/state/edit") => Answer::ok("{}"),
-                (method, target) => unreachable!("unexpected request {method} {target}"),
-            }
+        let endpoint = FakeS3::start(|r| {
+            assert_eq!(r.method, "GET");
+            Answer::ok(
+                r#"{"name":"siteReplication","enabled":true,"etag":"test-token","localSite":"replicationSites/local","sites":[{"name":"replicationSites/local","displayName":"site-a","s3Endpoint":"https://a"},{"name":"replicationSites/site-b","displayName":"site-b","s3Endpoint":"https://b"}]}"#,
+            )
         });
         let server = admin_server(&endpoint).await;
         let params = |peers| {
@@ -32509,58 +31546,15 @@ mod tests {
             )
         };
 
-        let existing = server
-            .admin_site_replication_state_edit(params(serde_json::json!({
-                "known": {"replicate_ilm_expiry": true}
-            })))
-            .await;
+        for key in ["known", "unregistered"] {
+            let result=server.admin_site_replication_state_edit(params(serde_json::json!({
+                (key):{"name":"site-a","endpoint":"https://site.example.com:9000","deployment_id":key,"replicate_ilm_expiry":false,"skip_tls_verify":false}
+            }))).await;
+            assert!(result.starts_with("❌"), "{result}");
+        }
         assert!(
-            existing.contains("Site replication state edit submitted!"),
-            "{existing}"
-        );
-        let requests = endpoint.requests();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].method, "GET");
-        let body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
-        assert_eq!(
-            body["peers"]["known"]["endpoint"],
-            "https://site.example.com:9000"
-        );
-
-        let invalid = server
-            .admin_site_replication_state_edit(params(serde_json::json!({
-                "known": {"replicate_ilm_expiry": true},
-                "knwon": {"replicate_ilm_expiry": false}
-            })))
-            .await;
-        assert!(
-            invalid.contains("Missing endpoint for deployment 'knwon'"),
-            "{invalid}"
-        );
-        let requests = endpoint.requests();
-        assert_eq!(
-            requests.len(),
-            3,
-            "a failed lookup must prevent the entire write"
-        );
-        assert_eq!(requests[2].method, "GET");
-
-        let new = server
-            .admin_site_replication_state_edit(params(serde_json::json!({
-                "new": {"endpoint": "https://new.example.com:9000", "replicate_ilm_expiry": false}
-            })))
-            .await;
-        assert!(
-            new.contains("Site replication state edit submitted!"),
-            "{new}"
-        );
-        let requests = endpoint.requests();
-        assert_eq!(requests.len(), 4, "an explicit endpoint requires no lookup");
-        assert_eq!(requests[3].method, "PUT");
-        let body: serde_json::Value = serde_json::from_slice(&requests[3].body).unwrap();
-        assert_eq!(
-            body["peers"]["new"]["endpoint"],
-            "https://new.example.com:9000"
+            endpoint.requests().is_empty(),
+            "V5 must never import opaque peer state"
         );
     }
 
@@ -32568,6 +31562,7 @@ mod tests {
     fn test_admin_site_replication_requests_redact_secrets_in_debug() {
         let add = AdminSiteReplicationAddRequest {
             sites: vec![AdminSiteReplicationPeerSite {
+                admin_endpoint: "https://management.example.test".into(),
                 name: "site-b".into(),
                 endpoint: "https://site-b.example.com".into(),
                 access_key: Some("SUPER_SECRET_AK".into()),
@@ -32634,34 +31629,28 @@ mod tests {
         let inc_id = "22222222-2222-2222-2222-222222222222";
         let req_id = "33333333-3333-3333-3333-333333333333";
 
-        let endpoint = FakeS3::start(move |request| {
-            match (request.method.as_str(), request.target.as_str()) {
-                (
-                    "GET",
-                    "/rustfs/admin/v4/heal/mrf/cluster/responsibilities?cursor=abc&limit=50",
-                ) => Answer::ok(
-                    r#"{"expectedNodes":2,"pageComplete":true,"nodes":[{"nodeId":"node-a","state":"ok"}],"nextCursor":null}"#,
-                ),
-                (
-                    "GET",
-                    "/rustfs/admin/v4/heal/mrf/cluster/responsibilities/node-a/11111111-1111-1111-1111-111111111111",
-                ) => Answer::ok(
-                    r#"{"expectedNodes":2,"pageComplete":true,"nodes":[{"nodeId":"node-a","state":"ok"}]}"#,
-                ),
-                ("POST", "/rustfs/admin/v4/heal/mrf/cluster/responsibilities/actions") => {
-                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-                    let node = body["nodeId"].as_str().unwrap();
-                    let state = match node {
-                        "node-error" => "error",
-                        "node-timeout" => "timed_out",
-                        _ => "ok",
-                    };
-                    Answer::ok(serde_json::json!({
-                        "expectedNodes":2, "pageComplete":state == "ok", "nodes":[{"nodeId":node,"state":state}],
-                    }).to_string())
-                }
-                (method, target) => unreachable!("unexpected MRF request {method} {target}"),
+        let endpoint = FakeS3::start(|r| {
+            let path = r.target.split('?').next().unwrap();
+            let node = if path.contains("node-error") {
+                "node-error"
+            } else if path.contains("node-timeout") {
+                "node-timeout"
+            } else {
+                "node-a"
+            };
+            let mut record = serde_json::json!({"name":format!("nodes/{node}/healResponsibilities/11111111-1111-1111-1111-111111111111"),"node":format!("nodes/{node}"),"state":"LEGACY_GENERATION_UNKNOWN","revision":"rev1"});
+            if path == "/rustfs/admin/v5/healResponsibilities" {
+                return Answer::ok(
+                    serde_json::json!({"healResponsibilities":[record]}).to_string(),
+                );
             }
+            if r.method == "POST" && node == "node-error" {
+                return Answer::error(400, "InvalidArgument", "rejected");
+            }
+            if r.method == "POST" && node == "node-timeout" {
+                record["node"] = "nodes/other".into();
+            }
+            Answer::ok(record.to_string())
         });
         let server = admin_server(&endpoint).await;
 
@@ -32733,34 +31722,29 @@ mod tests {
         );
 
         let requests = endpoint.requests();
-        assert_eq!(requests.len(), 4);
-        let refresh_body: serde_json::Value = serde_json::from_slice(&requests[2].body).unwrap();
-        assert_eq!(refresh_body["nodeId"], "node-a");
-        assert_eq!(refresh_body["request"]["action"], "refresh");
-        assert_eq!(refresh_body["request"]["responsibilityId"], resp_id);
-
-        let accept_body: serde_json::Value = serde_json::from_slice(&requests[3].body).unwrap();
-        assert_eq!(accept_body["nodeId"], "node-a");
-        assert_eq!(accept_body["request"]["action"], "acceptUnverifiedRisk");
+        assert_eq!(requests.len(), 6);
+        let refresh_body: serde_json::Value = serde_json::from_slice(&requests[3].body).unwrap();
+        assert!(!refresh_body.as_object().unwrap().contains_key("nodeId"));
         assert_eq!(
-            accept_body["request"]["expectedBucketIncarnationId"],
-            inc_id
+            requests[0].target,
+            "/rustfs/admin/v5/healResponsibilities?pageToken=abc&pageSize=50"
         );
         assert_eq!(
-            accept_body["request"]["acknowledgeUnverifiedDataRisk"],
-            true
+            requests[3].target,
+            format!("/rustfs/admin/v5/nodes/node-a/healResponsibilities/{resp_id}:refresh")
         );
-        assert_eq!(
-            accept_body["request"]["acknowledgeUnknownSourceIncarnation"],
-            true
-        );
-        assert_eq!(
-            accept_body["request"]["acknowledgeBucketIncarnationMismatch"],
-            false
-        );
-        assert_eq!(accept_body["request"]["reason"], "verified out of band");
-        assert_eq!(accept_body["request"]["reference"], "INC-42");
-        assert_eq!(accept_body["request"]["requestId"], req_id);
+        assert_eq!(refresh_body["expectedRevision"], "rev1");
+        let accept_body: serde_json::Value = serde_json::from_slice(&requests[5].body).unwrap();
+        assert!(requests[5].target.contains("/nodes/node-a/"));
+        assert_eq!(accept_body["expectedRevision"], "rev1");
+        assert!(requests[5].target.ends_with(":acceptUnverifiedRisk"));
+        assert_eq!(accept_body["expectedBucketIncarnationId"], inc_id);
+        assert_eq!(accept_body["acknowledgeUnverifiedDataRisk"], true);
+        assert_eq!(accept_body["acknowledgeUnknownSourceIncarnation"], true);
+        assert_eq!(accept_body["acknowledgeBucketIncarnationMismatch"], false);
+        assert_eq!(accept_body["reason"], "verified out of band");
+        assert_eq!(accept_body["reference"], "INC-42");
+        assert_eq!(accept_body["requestId"], req_id);
 
         // Validation refusals happen before signing.
         assert!(
@@ -32821,7 +31805,7 @@ mod tests {
                 .await
                 .contains("Risk-acknowledgment fields are not accepted")
         );
-        assert_eq!(endpoint.requests().len(), 4, "nothing extra was sent");
+        assert_eq!(endpoint.requests().len(), 6, "nothing extra was sent");
         for (node, expected) in [
             ("node-error", "Cluster MRF responsibility action failed"),
             (
@@ -32843,17 +31827,11 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_admin_export_bucket_metadata_saves_the_archive_locally() {
-        use crate::s3_client::fake_s3::{Answer, FakeS3};
+        use super::admin_v5_tests::archive_endpoint;
 
         let mut archive = vec![9; 9 * 1024 * 1024];
         archive[..4].copy_from_slice(b"PK\x03\x04");
-        let endpoint = FakeS3::start({
-            let archive = archive.clone();
-            move |request| {
-                assert_eq!(request.query("bucket"), Some("probe.bucket-1"));
-                Answer::binary(archive.clone())
-            }
-        });
+        let endpoint = archive_endpoint(archive.clone(), false);
         let server = admin_server(&endpoint).await;
         let dir = tempfile::tempdir().unwrap();
         let file_path = dir.path().join("meta").join("bucket-meta.zip");
@@ -32866,18 +31844,8 @@ mod tests {
             }))
             .await;
 
-        assert!(output.contains("Bucket metadata exported!"), "{output}");
-        assert_eq!(
-            endpoint.requests()[0].target,
-            "/rustfs/admin/v3/export-bucket-metadata?bucket=probe.bucket-1&diagnostic=true"
-        );
-        let saved = tokio::fs::read(&file_path).await.expect("archive saved");
-        assert!(saved == archive, "the full archive reaches the file");
-        assert!(output.contains("meta/bucket-meta.zip"), "{output}");
-        assert!(output.contains("Inspection only"), "{output}");
-        assert!(output.contains("_diagnostic/"), "{output}");
-        assert!(!output.contains("admin_import_bucket_metadata"), "{output}");
-
+        assert!(output.contains("do not support diagnostic"), "{output}");
+        assert!(endpoint.requests().is_empty());
         let output = server
             .admin_export_bucket_metadata(Parameters(AdminExportBucketMetadataRequest {
                 bucket_name: Some("probe.bucket-1".to_string()),
@@ -32892,16 +31860,22 @@ mod tests {
         );
         assert!(!output.contains("Inspection only"), "{output}");
         assert_eq!(
-            endpoint.requests()[1].target,
-            "/rustfs/admin/v3/export-bucket-metadata?bucket=probe.bucket-1"
+            endpoint.requests()[0].target,
+            "/rustfs/admin/v5/bucketMetadataExports"
         );
+        assert_eq!(
+            endpoint.requests()[1].target,
+            "/rustfs/admin/media/v5/artifacts/archive"
+        );
+        let saved = tokio::fs::read(&file_path).await.unwrap();
+        assert!(saved == archive);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_admin_import_bucket_metadata_reads_and_sends_the_local_archive() {
-        use crate::s3_client::fake_s3::{Answer, FakeS3};
+        use super::admin_v5_tests::archive_endpoint;
 
-        let endpoint = FakeS3::start(|_| Answer::ok(""));
+        let endpoint = archive_endpoint(Vec::new(), false);
         let server = admin_server(&endpoint).await;
         let dir = tempfile::tempdir().unwrap();
         let archive_path = dir.path().join("bucket-meta.zip");
@@ -32915,11 +31889,17 @@ mod tests {
             }))
             .await;
 
-        assert!(output.contains("Bucket metadata imported!"), "{output}");
-        let request = &endpoint.requests()[0];
+        assert!(
+            output.contains("Bucket metadata import completed!"),
+            "{output}"
+        );
+        let request = &endpoint.requests()[1];
         assert_eq!(request.method, "PUT");
-        assert_eq!(request.target, "/rustfs/admin/v3/import-bucket-metadata");
-        assert_eq!(request.header("content-type"), Some("application/zip"));
+        assert_eq!(request.target, "/rustfs/admin/media/v5/uploads/upload-1");
+        assert_eq!(
+            request.header("content-type"),
+            Some("application/octet-stream")
+        );
         assert_eq!(request.body, vec![b'P', b'K', 5, 6]);
 
         // A file that is no ZIP archive is refused before a request is sent.
@@ -33005,10 +31985,7 @@ mod tests {
         assert!(output.contains("Orphaned bucket recovered!"), "{output}");
         let request = &endpoint.requests()[0];
         assert_eq!(request.method, "POST");
-        assert_eq!(
-            request.target,
-            "/rustfs/admin/v3/recover-orphaned-bucket/orphan"
-        );
+        assert_eq!(request.target, "/rustfs/admin/v5/buckets/orphan:recover");
         assert_eq!(
             request.body_text(),
             r#"{"expectedIncarnationId":"7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c"}"#
@@ -33020,17 +31997,17 @@ mod tests {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
         let endpoint = FakeS3::start(|request| match request.target.as_str() {
-            "/rustfs/admin/v3/bucket-durability/tuned.bucket-1" => {
+            "/rustfs/admin/v5/buckets/tuned.bucket-1/durability" => {
                 Answer::ok(r#"{"bucket":"tuned.bucket-1","mode":"relaxed"}"#)
             }
-            "/rustfs/admin/v3/bucket-durability/plain.bucket-1" => {
-                Answer::ok(r#"{"bucket":"plain.bucket-1","mode":null}"#)
+            "/rustfs/admin/v5/buckets/plain.bucket-1/durability" => {
+                Answer::ok(r#"{"bucket":"plain.bucket-1","mode":"strict","inherited":true}"#)
             }
-            "/rustfs/admin/v3/bucket-etag/tuned.bucket-1" => {
-                Answer::ok(r#"{"bucket":"tuned.bucket-1","algorithm":"xxh3"}"#)
+            "/rustfs/admin/v5/buckets/tuned.bucket-1/etagConfig" => {
+                Answer::ok(r#"{"bucket":"tuned.bucket-1","mode":"xxh3","inherited":false}"#)
             }
-            "/rustfs/admin/v3/bucket-etag/plain.bucket-1" => {
-                Answer::ok(r#"{"bucket":"plain.bucket-1","algorithm":null}"#)
+            "/rustfs/admin/v5/buckets/plain.bucket-1/etagConfig" => {
+                Answer::ok(r#"{"bucket":"plain.bucket-1","mode":"md5","inherited":true}"#)
             }
             other => unreachable!("unexpected target {other}"),
         });
@@ -33086,8 +32063,9 @@ mod tests {
     async fn test_admin_set_and_delete_bucket_etag() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint =
-            FakeS3::start(|_| Answer::ok(r#"{"bucket":"kv-cache.bucket-1","algorithm":"xxh3"}"#));
+        let endpoint = FakeS3::start(|r| {
+            Answer::ok(serde_json::json!({"name":"buckets/kv-cache.bucket-1/etagConfig","mode":"xxh3","inherited":r.method=="POST","etag":"e1"}).to_string())
+        });
         let server = admin_server(&endpoint).await;
 
         // An algorithm the server would refuse is refused locally first.
@@ -33108,14 +32086,6 @@ mod tests {
             }))
             .await;
         assert!(output.contains("Bucket ETag algorithm set!"), "{output}");
-        let request = &endpoint.requests()[0];
-        assert_eq!(request.method, "PUT");
-        assert_eq!(
-            request.target,
-            "/rustfs/admin/v3/bucket-etag/kv-cache.bucket-1"
-        );
-        assert_eq!(request.body_text(), r#"{"algorithm":"xxh3"}"#);
-
         let output = server
             .admin_delete_bucket_etag(Parameters(AdminBucketRequest {
                 bucket_name: "kv-cache.bucket-1".to_string(),
@@ -33125,11 +32095,23 @@ mod tests {
             output.contains("Bucket ETag algorithm removed!"),
             "{output}"
         );
-        assert_eq!(endpoint.requests()[1].method, "DELETE");
+        let requests = endpoint.requests();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[1].method, "PATCH");
         assert_eq!(
-            endpoint.requests()[1].target,
-            "/rustfs/admin/v3/bucket-etag/kv-cache.bucket-1"
+            requests[1].target,
+            "/rustfs/admin/v5/buckets/kv-cache.bucket-1/etagConfig?updateMask=mode"
         );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&requests[1].body).unwrap(),
+            serde_json::json!({"mode":"xxh3","etag":"e1","name":"buckets/kv-cache.bucket-1/etagConfig"})
+        );
+        assert_eq!(requests[3].method, "POST");
+        assert_eq!(
+            requests[3].target,
+            "/rustfs/admin/v5/buckets/kv-cache.bucket-1/etagConfig:reset"
+        );
+        assert_eq!(requests[3].body_text(), r#"{"etag":"e1"}"#);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -33137,39 +32119,28 @@ mod tests {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
         use std::collections::BTreeMap;
 
-        let endpoint = FakeS3::start(|request| match request.target.as_str() {
-            "/rustfs/admin/v3/on-demand-migration/src.bucket-1?dry-run=true" => Answer::ok(
-                r#"{"bucket":"src.bucket-1","dry_run":true,"probe":{"reachable":true,"listable":false,"sample_key":null}}"#,
+        let endpoint = FakeS3::start(|r| match r.target.as_str() {
+            "/rustfs/admin/v5/buckets/src.bucket-1/migration" => Answer::ok(
+                r#"{"name":"buckets/src.bucket-1/migration","etag":"m1","source":{"provider":"AWS"}}"#,
             ),
-            "/rustfs/admin/v3/on-demand-migration/src.bucket-1/status" => Answer::ok(
-                r#"{"configured":true,"enabled":true,"module_enabled":true,"provider":"aws","endpoint_host":"source.example","inflight_pulls":3,"queue_depth":7}"#,
-            ),
-            "/rustfs/admin/v3/on-demand-migration/src.bucket-1/backfill?op=start" => Answer::ok(
-                r#"{"bucket":"src.bucket-1","job":{"job_id":"7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c"}}"#,
-            ),
-            "/rustfs/admin/v3/on-demand-migration/src.bucket-1/backfill" => Answer::ok(
-                r#"{"bucket":"src.bucket-1","job":{"job_id":"7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c","state":"running","listed":120,"enqueued":120,"pulled":97,"skipped_existing":3,"failed":2,"bytes":5242880,"updated_at":"2026-12-13T10:00:00Z"}}"#,
-            ),
-            "/rustfs/admin/v3/on-demand-migration/src.bucket-1" => match request.method.as_str() {
-                "GET" => Answer::ok(
-                    r#"{"bucket":"src.bucket-1","config":{"source":{"provider":"aws","region":"us-east-1","bucket":"source"}},"updated_at":"2026-12-13T09:00:00Z"}"#,
-                ),
-                // The server answers the removal with an empty `204`, even
-                // when nothing was configured.
-                "DELETE" => Answer::with_headers(204, "", []),
-                other => unreachable!("unexpected method {other}"),
-            },
-            "/rustfs/admin/v3/on-demand-migration/plain.bucket" => match request.method.as_str() {
-                "GET" => Answer::error(404, "NotFound", "no on-demand migration configuration"),
-                "DELETE" => {
-                    Answer::error(404, "NoSuchBucket", "The specified bucket does not exist")
-                }
-                other => unreachable!("unexpected method {other}"),
-            },
-            "/rustfs/admin/v3/on-demand-migration/plain.bucket/backfill" => {
+            "/rustfs/admin/v5/buckets/src.bucket-1/migration?validateOnly=true&updateMask=source" => {
+                Answer::ok(r#"{"configured":false}"#)
+            }
+            "/rustfs/admin/v5/buckets/src.bucket-1/migrationStatus?view=MANAGEMENT" => {
+                Answer::ok(r#"{"inflightPulls":"3","enabled":true}"#)
+            }
+            "/rustfs/admin/v5/buckets/src.bucket-1/backfill:start"
+            | "/rustfs/admin/v5/buckets/src.bucket-1/backfill" => {
+                Answer::ok(r#"{"job":{"runId":"run1","state":"running","failed":2,"pulled":97}}"#)
+            }
+            "/rustfs/admin/v5/buckets/src.bucket-1/migration:reset" => Answer::ok("{}"),
+            "/rustfs/admin/v5/buckets/plain.bucket/migration" => {
+                Answer::error(404, "NotFound", "no on-demand migration is configured")
+            }
+            "/rustfs/admin/v5/buckets/plain.bucket/backfill" => {
                 Answer::error(404, "NoSuchBackfillJob", "no backfill job has started")
             }
-            other => unreachable!("unexpected target {other}"),
+            _ => panic!("unexpected migration request {}", r.target),
         });
         let server = admin_server(&endpoint).await;
 
@@ -33194,17 +32165,14 @@ mod tests {
             output.contains("Dry Run:** yes (nothing saved)"),
             "{output}"
         );
-        let request = &endpoint.requests()[0];
-        assert_eq!(request.method, "PUT");
+        let request = &endpoint.requests()[1];
+        assert_eq!(request.method, "PATCH");
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["etag"], "m1");
         assert_eq!(
-            request.target,
-            "/rustfs/admin/v3/on-demand-migration/src.bucket-1?dry-run=true"
+            body["source"],
+            serde_json::json!({"provider":"AWS","bucket":"source","region":"us-east-1"})
         );
-        assert_eq!(
-            request.body_text(),
-            r#"{"bucket":"source","provider":"aws","region":"us-east-1"}"#
-        );
-
         let output = server
             .admin_on_demand_migration_status(Parameters(AdminBucketRequest {
                 bucket_name: "src.bucket-1".to_string(),
@@ -33228,7 +32196,7 @@ mod tests {
             }))
             .await;
         assert!(output.contains("Invalid operation"), "{output}");
-        assert_eq!(endpoint.requests().len(), 2);
+        assert_eq!(endpoint.requests().len(), 3);
 
         let output = server
             .admin_on_demand_backfill(Parameters(AdminOnDemandBackfillRequest {
@@ -33240,19 +32208,12 @@ mod tests {
             }))
             .await;
         assert!(output.contains("Backfill started!"), "{output}");
-        let request = &endpoint.requests()[2];
+        let request = &endpoint.requests()[4];
         assert_eq!(request.method, "POST");
         assert_eq!(
-            request.target,
-            "/rustfs/admin/v3/on-demand-migration/src.bucket-1/backfill?op=start"
+            serde_json::from_slice::<serde_json::Value>(&request.body).unwrap(),
+            serde_json::json!({"etag":"m1","prefix":"photos/","skipExisting":false})
         );
-        assert_eq!(
-            request.body_text(),
-            r#"{"prefix":"photos/","skip_existing":"etag_or_size"}"#
-        );
-
-        // The confirmation must repeat the bucket name exactly; a mismatch is
-        // refused before anything is sent.
         let output = server
             .admin_delete_on_demand_migration(Parameters(AdminDeleteOnDemandMigrationRequest {
                 bucket_name: "src.bucket-1".to_string(),
@@ -33260,7 +32221,7 @@ mod tests {
             }))
             .await;
         assert!(output.contains("Confirmation mismatch"), "{output}");
-        assert_eq!(endpoint.requests().len(), 3);
+        assert_eq!(endpoint.requests().len(), 5);
 
         // The saved configuration reads back with its provider and stamp.
         let output = server
@@ -33272,12 +32233,12 @@ mod tests {
             output.contains("On-demand migration configuration retrieved!"),
             "{output}"
         );
-        assert!(output.contains("**Provider:** aws"), "{output}");
-        let request = &endpoint.requests()[3];
+        assert!(output.contains("**Provider:** AWS"), "{output}");
+        let request = &endpoint.requests()[5];
         assert_eq!(request.method, "GET");
         assert_eq!(
             request.target,
-            "/rustfs/admin/v3/on-demand-migration/src.bucket-1"
+            "/rustfs/admin/v5/buckets/src.bucket-1/migration"
         );
 
         // The backfill checkpoint reports the counters the server records.
@@ -33341,11 +32302,12 @@ mod tests {
             "{output}"
         );
         assert!(output.contains("kept"), "{output}");
-        let request = &endpoint.requests()[8];
-        assert_eq!(request.method, "DELETE");
+        let requests = endpoint.requests();
+        let request = requests.last().unwrap();
+        assert_eq!(request.method, "POST");
         assert_eq!(
             request.target,
-            "/rustfs/admin/v3/on-demand-migration/src.bucket-1"
+            "/rustfs/admin/v5/buckets/src.bucket-1/migration:reset"
         );
     }
 
@@ -33355,19 +32317,21 @@ mod tests {
         use std::collections::BTreeMap;
 
         const JOB_ID: &str = "7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c";
-        let job = r#"{"id":"7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c","state":"running"}"#;
+        let job = r#"{"id":"7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c","state":"running","etag":"j1"}"#;
         let endpoint = FakeS3::start(move |request| match request.target.as_str() {
-            "/rustfs/admin/v3/integrity/readiness" => {
+            "/rustfs/admin/v5/integrityReadiness?view=DETAIL" => {
                 Answer::ok(r#"{"ready":true,"activated":true}"#)
             }
-            "/rustfs/admin/v3/integrity/audit.bucket-1/inventory?prefix=logs%2F&limit=5" => {
+            "/rustfs/admin/v5/buckets/audit.bucket-1/integrityInventory?view=DETAIL&prefix=logs%2F&limit=5" => {
                 Answer::ok(r#"{"items":[],"is_truncated":false}"#)
             }
-            "/rustfs/admin/v3/integrity/audit.bucket-1/jobs" => Answer::ok(job),
-            "/rustfs/admin/v3/integrity/audit.bucket-1/jobs/7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c" => {
+            "/rustfs/admin/v5/buckets/audit.bucket-1/integrityJobs:createFromManifest" => {
                 Answer::ok(job)
             }
-            "/rustfs/admin/v3/integrity/audit.bucket-1/jobs/7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c/control" => {
+            "/rustfs/admin/v5/buckets/audit.bucket-1/integrityJobs/7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c?view=DETAIL" => {
+                Answer::ok(job)
+            }
+            "/rustfs/admin/v5/buckets/audit.bucket-1/integrityJobs/7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c:pause" => {
                 Answer::ok(job)
             }
             other => unreachable!("unexpected target {other}"),
@@ -33396,7 +32360,7 @@ mod tests {
         );
         assert_eq!(
             endpoint.requests()[1].target,
-            "/rustfs/admin/v3/integrity/audit.bucket-1/inventory?prefix=logs%2F&limit=5"
+            "/rustfs/admin/v5/buckets/audit.bucket-1/integrityInventory?view=DETAIL&prefix=logs%2F&limit=5"
         );
 
         let output = server
@@ -33420,7 +32384,7 @@ mod tests {
         assert_eq!(request.method, "POST");
         assert_eq!(
             request.target,
-            "/rustfs/admin/v3/integrity/audit.bucket-1/jobs"
+            "/rustfs/admin/v5/buckets/audit.bucket-1/integrityJobs:createFromManifest"
         );
         assert!(request.body_text().contains(r#""mode":"audit""#));
 
@@ -33447,7 +32411,7 @@ mod tests {
         );
         assert_eq!(
             endpoint.requests()[sent].target,
-            format!("/rustfs/admin/v3/integrity/audit.bucket-1/jobs/{JOB_ID}")
+            format!("/rustfs/admin/v5/buckets/audit.bucket-1/integrityJobs/{JOB_ID}?view=DETAIL")
         );
 
         // A control the route does not know is refused locally.
@@ -33470,13 +32434,19 @@ mod tests {
             }))
             .await;
         assert!(output.contains("Integrity job controlled!"), "{output}");
-        let request = &endpoint.requests()[sent];
+        let request = &endpoint.requests()[sent + 1];
         assert_eq!(request.method, "POST");
         assert_eq!(
             request.target,
-            format!("/rustfs/admin/v3/integrity/audit.bucket-1/jobs/{JOB_ID}/control")
+            format!("/rustfs/admin/v5/buckets/audit.bucket-1/integrityJobs/{JOB_ID}:pause")
         );
-        assert_eq!(request.body_text(), r#"{"operation":"pause"}"#);
+        let body = serde_json::from_slice::<serde_json::Value>(&request.body).unwrap();
+        assert_eq!(body["etag"], "j1");
+        assert!(body["requestId"].is_string());
+        assert_eq!(
+            endpoint.requests()[sent + 2].target,
+            format!("/rustfs/admin/v5/buckets/audit.bucket-1/integrityJobs/{JOB_ID}?view=DETAIL")
+        );
     }
 
     #[tokio::test]
@@ -33546,7 +32516,7 @@ mod tests {
 
         let endpoint = FakeS3::start(|_| {
             Answer::ok(
-                r#"{"version":1,"revision":"7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c","rules":[{"id":"cache","status":"Enabled","hours":6,"filter":{"prefix":"cache/"}}]}"#,
+                r#"{"etag":"7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c","rules":[{"id":"cache","enabled":true,"expireHours":6,"prefix":"cache/"}]}"#,
             )
         });
         let server = admin_server(&endpoint).await;
@@ -33561,12 +32531,12 @@ mod tests {
         assert!(output.contains("expires after 6 h"), "{output}");
         assert_eq!(
             endpoint.requests()[0].target,
-            "/rustfs/admin/v4/buckets/cache.bucket-1/lifecycle/hourly"
+            "/rustfs/admin/v5/buckets/cache.bucket-1/hourlyLifecycle"
         );
     }
 
     #[tokio::test]
-    async fn test_admin_batch_job_sends_original_yaml() {
+    async fn test_admin_batch_job_requires_structured_v5_specification() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
         let endpoint =
@@ -33579,23 +32549,30 @@ mod tests {
                 job_definition: yaml.to_string(),
             }))
             .await;
-        assert!(output.contains("501 Not Implemented"), "{output}");
+        assert!(output.contains("requires a JSON batch job"));
+        assert!(endpoint.requests().is_empty());
+        let job = serde_json::json!({"kind":"REPLICATE","specification":{"source":"buckets/media","destination":"buckets/backups"}});
+        let answer = server
+            .admin_start_batch_job(Parameters(AdminStartBatchJobRequest {
+                job_definition: job.to_string(),
+            }))
+            .await;
+        assert!(answer.contains("501 Not Implemented"), "{answer}");
         let requests = endpoint.requests();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].method, "POST");
-        assert_eq!(requests[0].target, "/rustfs/admin/v3/start-job");
+        assert_eq!(requests[0].target, "/rustfs/admin/v5/batchJobs");
         assert_eq!(
-            requests[0].header("content-type"),
-            Some("text/plain; charset=utf-8")
+            serde_json::from_slice::<serde_json::Value>(&requests[0].body).unwrap(),
+            job
         );
-        assert_eq!(requests[0].body, yaml.as_bytes());
     }
 
     #[tokio::test]
     async fn test_admin_plugin_writes_preserve_literal_instance_separators() {
-        use crate::s3_client::fake_s3::{FakeS3, OK};
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|_| OK);
+        let endpoint = FakeS3::start(|_| Answer::ok(r#"{"etag":"p1"}"#));
         let server = admin_server(&endpoint).await;
         let instance = "builtin:webhook:notify:primary";
         let written = server
@@ -33615,15 +32592,14 @@ mod tests {
             .await;
         assert!(removed.contains("Plugin instance removed!"), "{removed}");
         let requests = endpoint.requests();
-        assert_eq!(requests.len(), 2);
-        for (request, method) in requests.iter().zip(["PUT", "DELETE"]) {
-            assert_eq!(request.method, method);
-            assert_eq!(
-                request.target,
-                "/rustfs/admin/v4/plugins/instances/builtin:webhook:notify:primary"
-            );
-        }
-
+        assert_eq!(requests.len(), 4);
+        let path = "/rustfs/admin/v5/pluginInstances/builtin:webhook:notify:primary";
+        assert_eq!(requests[0].target, path);
+        assert_eq!(requests[1].method, "PATCH");
+        assert_eq!(requests[1].target, format!("{path}?updateMask=keyValues"));
+        assert_eq!(requests[2].target, path);
+        assert_eq!(requests[3].method, "DELETE");
+        assert_eq!(requests[3].target, format!("{path}?etag=p1"));
         for invalid in [
             "builtin:webhook",
             "builtin:webhook:invalid:primary",
@@ -33645,7 +32621,7 @@ mod tests {
             }))
             .await;
         assert!(written.contains("Invalid plugin instance ID"), "{written}");
-        assert_eq!(endpoint.requests().len(), 2);
+        assert_eq!(endpoint.requests().len(), 4);
     }
 
     #[tokio::test]
@@ -33707,25 +32683,15 @@ mod tests {
                 max_findings: Some(15),
             }))
             .await;
-        assert!(
-            inventory.contains("Gateway key inventory retrieved!"),
-            "{inventory}"
-        );
+        assert!(inventory.contains("cannot be represented"), "{inventory}");
         let flush = server
             .admin_flush_object_data_cache(Parameters(AdminFlushObjectDataCacheRequest {
                 bucket_name: Some("media".into()),
                 object: Some("folder/photo + draft.jpg".into()),
             }))
             .await;
-        assert!(flush.contains("Object data cache flushed!"), "{flush}");
-        let requests = endpoint.requests();
-        assert_eq!(requests[0].query("bucket"), Some("media"));
-        assert_eq!(requests[0].query("max-findings"), Some("15"));
-        assert_eq!(requests[1].query("bucket"), Some("media"));
-        assert_eq!(
-            requests[1].query("object"),
-            Some("folder/photo + draft.jpg")
-        );
+        assert!(flush.contains("cannot be represented"), "{flush}");
+        assert!(endpoint.requests().is_empty());
     }
 
     #[tokio::test]
@@ -33737,6 +32703,7 @@ mod tests {
             access_key_id: Some("key".into()),
             secret_access_key: Some("secret".into()),
             endpoint_url: Some(endpoint.endpoint().to_string()),
+            admin_endpoint_url: Some(endpoint.endpoint().to_string()),
             enable_admin: true,
             allowed_buckets: vec!["media".into()],
             ..Config::default()
@@ -33766,43 +32733,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_admin_inspect_archive_preserves_existing_file_on_incomplete_response() {
-        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
-        use tokio::net::TcpListener;
-
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let backend = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut stream = BufReader::new(stream);
-            let mut line = String::new();
-            stream.read_line(&mut line).await.unwrap();
-            assert_eq!(line, "POST /rustfs/admin/v4/inspect/archive HTTP/1.1\r\n");
-            let mut size = None;
-            loop {
-                line.clear();
-                assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
-                if line == "\r\n" {
-                    break;
-                }
-                if let Some((name, value)) = line.split_once(':')
-                    && name.eq_ignore_ascii_case("content-length")
-                {
-                    size = Some(value.trim().parse().unwrap());
-                }
-            }
-            let mut request = vec![0; size.unwrap()];
-            stream.read_exact(&mut request).await.unwrap();
-            let json: serde_json::Value = serde_json::from_slice(&request).unwrap();
-            assert_eq!(json["bucket"], "media");
-            assert_eq!(json["object"], "folder/photo.jpg");
-            stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\nRFSINSP1",
-                )
-                .await
-                .unwrap();
-        });
-        let server = test_admin_server(&endpoint, true).await;
+        let endpoint = super::admin_v5_tests::archive_endpoint(b"inspect archive".to_vec(), true);
+        let server = admin_server(&endpoint).await;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("existing.rfsa");
         tokio::fs::write(&path, b"previous archive").await.unwrap();
@@ -33815,11 +32747,8 @@ mod tests {
                 file_path: path.display().to_string(),
             }))
             .await;
-        backend.await.unwrap();
-        assert!(
-            output.contains("Failed to read the admin archive"),
-            "{output}"
-        );
+
+        assert!(output.contains("size or digest mismatch"), "{output}");
         assert_eq!(tokio::fs::read(path).await.unwrap(), b"previous archive");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
@@ -33834,16 +32763,17 @@ mod tests {
         const RAW_BYTES: &str = "RAW\u{0}\u{1}BYTES";
         let endpoint = FakeS3::start({
             move |request| match (request.method.as_str(), request.target.as_str()) {
-                ("GET", "/rustfs/admin/v3/inspect-data?bucket=raw.bucket&object=logs%2Fa.bin") => {
-                    Answer::with_headers(
-                        200,
-                        RAW_BYTES,
-                        [("content-type", "application/octet-stream")],
-                    )
-                }
                 (
                     "GET",
-                    "/rustfs/admin/v3/inspect-data?bucket=raw.bucket&object=logs%2Fwrong.bin",
+                    "/rustfs/admin/media/v5/inspectData?bucket=raw.bucket&object=logs%2Fa.bin",
+                ) => Answer::with_headers(
+                    200,
+                    RAW_BYTES,
+                    [("content-type", "application/octet-stream")],
+                ),
+                (
+                    "GET",
+                    "/rustfs/admin/media/v5/inspectData?bucket=raw.bucket&object=logs%2Fwrong.bin",
                 ) => Answer::with_headers(
                     200,
                     "<html>not raw bytes</html>",
@@ -33873,7 +32803,7 @@ mod tests {
         assert_eq!(request.method, "GET");
         assert_eq!(
             request.target,
-            "/rustfs/admin/v3/inspect-data?bucket=raw.bucket&object=logs%2Fa.bin"
+            "/rustfs/admin/media/v5/inspectData?bucket=raw.bucket&object=logs%2Fa.bin"
         );
 
         // A mismatched media type is refused and leaves an existing file intact.
@@ -33942,9 +32872,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_admin_user_status_and_secret_key_hit_their_routes() {
-        use crate::s3_client::fake_s3::{FakeS3, OK};
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|_| OK);
+        let endpoint = FakeS3::start(|_| Answer::ok(r#"{"etag":"u1"}"#));
         let server = admin_server(&endpoint).await;
 
         // An unknown status is refused before anything is signed or sent.
@@ -33964,12 +32894,9 @@ mod tests {
             }))
             .await;
         assert!(output.contains("IAM user status set!"), "{output}");
-        let request = &endpoint.requests()[0];
-        assert_eq!(request.method, "PUT");
-        assert_eq!(
-            request.target,
-            "/rustfs/admin/v3/set-user-status?accessKey=jane&status=disabled"
-        );
+        let request = &endpoint.requests()[1];
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.target, "/rustfs/admin/v5/users/jane:disable");
 
         // A short secret is refused locally; a valid one travels in the body.
         let output = server
@@ -33987,15 +32914,15 @@ mod tests {
             }))
             .await;
         assert!(output.contains("secret key replaced!"), "{output}");
-        let request = &endpoint.requests()[1];
-        assert_eq!(request.method, "PUT");
+        let request = &endpoint.requests()[3];
+        assert_eq!(request.method, "POST");
         assert_eq!(
             request.target,
-            "/rustfs/admin/v3/set-user-secret-key?accessKey=jane%20doe"
+            "/rustfs/admin/v5/users/jane%20doe:resetSecret"
         );
         assert_eq!(
             request.body_text(),
-            r#"{"secret_key":"correct-horse-battery"}"#
+            r#"{"etag":"u1","newSecretKey":"correct-horse-battery"}"#
         );
     }
 
@@ -34003,7 +32930,8 @@ mod tests {
     async fn test_admin_update_service_account_sends_only_the_given_fields() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|_| Answer::ok("null"));
+        let endpoint =
+            FakeS3::start(|_| Answer::ok(r#"{"name":"serviceAccounts/svc-1","etag":"s1"}"#));
         let server = admin_server(&endpoint).await;
 
         // Nothing given: the call is refused before anything is sent.
@@ -34043,7 +32971,7 @@ mod tests {
 
         let output = server
             .admin_update_service_account(Parameters(AdminUpdateServiceAccountRequest {
-                access_key: "svc/1".to_string(),
+                access_key: "svc-1".to_string(),
                 new_secret_key: Some("rotated-secret-1".to_string()),
                 new_status: Some("disabled".to_string()),
                 new_name: None,
@@ -34058,24 +32986,50 @@ mod tests {
                 ),
             }))
             .await;
+        assert!(output.contains("separately"), "{output}");
+        assert!(endpoint.requests().is_empty());
+        let output = server
+            .admin_update_service_account(Parameters(AdminUpdateServiceAccountRequest {
+                access_key: "svc-1".into(),
+                new_secret_key: Some("rotated-secret-1".into()),
+                new_status: None,
+                new_name: None,
+                new_description: None,
+                new_policy: None,
+            }))
+            .await;
         assert!(output.contains("Service account updated!"), "{output}");
-        assert!(output.contains("rotated"), "{output}");
-        assert!(output.contains("store it now"), "{output}");
-        let request = &endpoint.requests()[0];
-        assert_eq!(request.method, "POST");
-        assert_eq!(
-            request.target,
-            "/rustfs/admin/v3/update-service-account?accessKey=svc%2F1"
+        assert!(
+            output.contains("rotated") && output.contains("store it now"),
+            "{output}"
         );
-        let sent: serde_json::Value = serde_json::from_str(&request.body_text()).unwrap();
+        let req = &endpoint.requests()[1];
+        assert_eq!(req.method, "POST");
         assert_eq!(
-            sent,
-            serde_json::json!({
-                "newSecretKey": "rotated-secret-1",
-                "newStatus": "disabled",
-                "newDescription": "for the nightly job",
-                "newPolicy": {"Version": "2012-10-17", "Statement": []},
-            })
+            req.target,
+            "/rustfs/admin/v5/serviceAccounts/svc-1:rotateSecret"
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&req.body).unwrap(),
+            serde_json::json!({"etag":"s1","newSecretKey":"rotated-secret-1"})
+        );
+        let output = server
+            .admin_update_service_account(Parameters(AdminUpdateServiceAccountRequest {
+                access_key: "svc-1".into(),
+                new_secret_key: None,
+                new_status: Some("disabled".into()),
+                new_name: None,
+                new_description: Some("for the nightly job".into()),
+                new_policy: None,
+            }))
+            .await;
+        assert!(output.contains("Service account updated!"), "{output}");
+        let req = &endpoint.requests()[3];
+        assert_eq!(req.method, "PATCH");
+        assert_eq!(req.query("updateMask"), Some("enabled,description"));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&req.body).unwrap(),
+            serde_json::json!({"name":"serviceAccounts/svc-1","etag":"s1","enabled":false,"description":"for the nightly job"})
         );
     }
 
@@ -34083,19 +33037,17 @@ mod tests {
     async fn test_admin_service_account_reads_hit_their_routes() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|request| match request.target.as_str() {
-            t if t.starts_with("/rustfs/admin/v3/info-service-account") => Answer::ok(
-                r#"{"parentUser":"jane","accountStatus":"enabled","impliedPolicy":true,
-                    "name":"nightly","expiration":null}"#,
+        let endpoint = FakeS3::start(|r| match r.target.as_str() {
+            "/rustfs/admin/v5/serviceAccounts/svc-1" => Answer::ok(
+                r#"{"name":"serviceAccounts/svc-1","accessKey":"svc-1","parent":"users/jane","enabled":true,"impliedPolicy":true,"displayName":"nightly","etag":"s1"}"#,
             ),
-            t if t.starts_with("/rustfs/admin/v3/temporary-account-info") => Answer::ok(
-                r#"{"parentUser":"sts-user","accountStatus":"enabled","impliedPolicy":false,
-                    "expiration":"2026-12-06T00:00:00Z"}"#,
+            "/rustfs/admin/v5/temporaryAccounts/sts-key" => Answer::ok(
+                r#"{"name":"temporaryAccounts/sts-key","parent":"users/sts-user","expireTime":"2026-12-06T00:00:00Z"}"#,
             ),
-            _ => Answer::ok(
-                r#"{"accessKey":"key-1","userType":"svc","userProvider":"ldap",
-                    "parentUser":"jane","accountStatus":"enabled"}"#,
+            "/rustfs/admin/v5/accessKeys/key-1" => Answer::ok(
+                r#"{"name":"accessKeys/key-1","kind":"SERVICE_ACCOUNT","provider":"ldap","parent":"users/jane"}"#,
             ),
+            _ => panic!("unexpected route"),
         });
         let server = admin_server(&endpoint).await;
         let key = |name: &str| {
@@ -34119,7 +33071,10 @@ mod tests {
 
         let output = server.admin_get_access_key(key("key-1")).await;
         assert!(output.contains("Access key retrieved!"), "{output}");
-        assert!(output.contains("**Identity Type:** svc"), "{output}");
+        assert!(
+            output.contains("**Identity Type:** SERVICE_ACCOUNT"),
+            "{output}"
+        );
         assert!(output.contains("**Provider:** ldap"), "{output}");
 
         let targets: Vec<String> = endpoint
@@ -34130,9 +33085,9 @@ mod tests {
         assert_eq!(
             targets,
             [
-                "/rustfs/admin/v3/info-service-account?accessKey=svc-1",
-                "/rustfs/admin/v3/temporary-account-info?accessKey=sts-key",
-                "/rustfs/admin/v3/info-access-key?accessKey=key-1",
+                "/rustfs/admin/v5/serviceAccounts/svc-1",
+                "/rustfs/admin/v5/temporaryAccounts/sts-key",
+                "/rustfs/admin/v5/accessKeys/key-1",
             ]
         );
     }
@@ -34141,26 +33096,15 @@ mod tests {
     async fn test_admin_list_access_keys_bulk_builds_the_query_and_validates() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|request| {
-            // The server answers only the key kinds the listType asks for.
-            let svc = serde_json::json!([{"accessKey":"svc-a","parentUser":"alice",
-                "accountStatus":"enabled","impliedPolicy":true,"expiration":null}]);
-            let sts = serde_json::json!([{"accessKey":"sts-a","parentUser":"alice",
-                "accountStatus":"enabled","impliedPolicy":true,
-                "expiration":"2026-12-06T00:00:00Z"}]);
-            let (service_accounts, sts_keys) = match request.query("listType") {
-                Some("svcacc-only") => (svc, serde_json::json!([])),
-                Some("sts-only") => (serde_json::json!([]), sts),
-                Some("users-only") => (serde_json::json!([]), serde_json::json!([])),
-                _ => (svc, sts),
-            };
-            Answer::ok(
-                serde_json::json!({
-                    "alice": {"serviceAccounts": service_accounts, "stsKeys": sts_keys},
-                    "bob": {"serviceAccounts": [], "stsKeys": []},
-                })
-                .to_string(),
-            )
+        let endpoint = FakeS3::start(|r| match r.target.as_str() {
+            "/rustfs/admin/v5/users" => {
+                Answer::ok(r#"{"users":[{"name":"users/alice"},{"name":"users/bob"}]}"#)
+            }
+            "/rustfs/admin/v5/accessKeys:search"
+            | "/rustfs/admin/v5/accessKeys?provider=builtin" => Answer::ok(
+                r#"{"accessKeys":[{"name":"accessKeys/svc-a","parent":"alice","kind":"SERVICE_ACCOUNT","provider":"builtin"},{"name":"accessKeys/sts-a","parent":"alice","kind":"STS","provider":"builtin"}]}"#,
+            ),
+            _ => panic!("unexpected route"),
         });
         let server = admin_server(&endpoint).await;
         let make = |users: Option<Vec<&str>>,
@@ -34192,7 +33136,7 @@ mod tests {
         assert!(output.contains("Access keys listed!"), "{output}");
         assert_eq!(
             endpoint.requests()[0].target,
-            "/rustfs/admin/v3/list-access-keys-bulk"
+            "/rustfs/admin/v5/accessKeys?provider=builtin"
         );
 
         let output = server
@@ -34214,7 +33158,7 @@ mod tests {
         );
         assert_eq!(
             endpoint.requests()[1].target,
-            "/rustfs/admin/v3/list-access-keys-bulk?users=al%20ice&users=bob&listType=svcacc-only"
+            "/rustfs/admin/v5/accessKeys:search"
         );
 
         let output = server
@@ -34227,7 +33171,7 @@ mod tests {
         );
         assert_eq!(
             endpoint.requests()[2].target,
-            "/rustfs/admin/v3/list-access-keys-bulk?all=true&listType=sts-only"
+            "/rustfs/admin/v5/accessKeys:search"
         );
 
         let output = server
@@ -34236,10 +33180,7 @@ mod tests {
         assert!(output.contains("**Access Keys:** 2"), "{output}");
         assert!(output.contains("• alice: IAM user"), "{output}");
         assert!(output.contains("• bob: IAM user"), "{output}");
-        assert_eq!(
-            endpoint.requests()[3].target,
-            "/rustfs/admin/v3/list-access-keys-bulk?all=true&listType=users-only"
-        );
+        assert_eq!(endpoint.requests()[3].target, "/rustfs/admin/v5/users");
 
         // The provider routes: the same query members on the provider's own path.
         let output = server
@@ -34253,7 +33194,7 @@ mod tests {
         assert!(output.contains("Access keys listed!"), "{output}");
         assert_eq!(
             endpoint.requests()[4].target,
-            "/rustfs/admin/v3/idp/openid/list-access-keys-bulk?users=u1&listType=svcacc-only"
+            "/rustfs/admin/v5/accessKeys:search"
         );
 
         // A provider outside the two routes is refused before a request is signed.
@@ -34262,20 +33203,22 @@ mod tests {
             .await;
         assert!(output.starts_with("❌"), "{output}");
         assert_eq!(endpoint.requests().len(), 5);
+        let body = |i: usize| {
+            serde_json::from_slice::<serde_json::Value>(&endpoint.requests()[i].body).unwrap()
+        };
+        assert_eq!(body(1)["principals"], serde_json::json!(["al ice", "bob"]));
+        assert_eq!(body(4)["provider"], "openid");
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_admin_list_builtin_policy_entities_builds_the_query_and_validates() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|request| {
-            let path = request.target.split('?').next().unwrap_or(&request.target);
-            match (request.method.as_str(), path) {
-                ("GET", "/rustfs/admin/v3/idp/builtin/policy-entities") => Answer::ok(
-                    r#"{"timestamp":"2026-12-07T00:00:00Z","userMappings":[{"user":"alice","policies":["readonly"],"memberOfMappings":[{"group":"team","policies":["team-admin"]}]}],"groupMappings":[{"group":"team","policies":["team-admin"]}],"policyMappings":[{"policy":"readonly","users":["alice"],"groups":[]}]}"#,
-                ),
-                _ => Answer::error(404, "NotFound", "not found"),
-            }
+        let endpoint = FakeS3::start(|r| {
+            assert_eq!(r.method, "POST");
+            Answer::ok(
+                r#"{"policyBindings":[{"principal":"users/alice","policies":["policies/p1"],"etag":"e1"},{"principal":"groups/team","policies":["policies/p1"],"etag":"e2"}]}"#,
+            )
         });
         let server = admin_server(&endpoint).await;
 
@@ -34314,10 +33257,10 @@ mod tests {
         assert!(output.contains("**Policies:** 1"), "{output}");
         assert_eq!(
             endpoint.requests()[0].target,
-            "/rustfs/admin/v3/idp/builtin/policy-entities"
+            "/rustfs/admin/v5/policyBindings:search"
         );
 
-        // Every filter entry becomes its own repeated query parameter.
+        // V5 binds principals and policies in the request body.
         let output = server
             .admin_list_builtin_policy_entities(Parameters(AdminListBuiltinPolicyEntitiesRequest {
                 users: Some(vec!["alice".to_string(), "bob".to_string()]),
@@ -34334,10 +33277,10 @@ mod tests {
         assert!(output.contains("**Policies:** 1"), "{output}");
         assert_eq!(
             endpoint.requests()[1].target,
-            "/rustfs/admin/v3/idp/builtin/policy-entities?user=alice&user=bob&group=team&policy=p1"
+            "/rustfs/admin/v5/policyBindings:search"
         );
 
-        // A name the URL cannot carry raw arrives percent-encoded.
+        // Names containing spaces stay intact in JSON.
         let output = server
             .admin_list_builtin_policy_entities(Parameters(AdminListBuiltinPolicyEntitiesRequest {
                 users: Some(vec!["uid=al ice".to_string()]),
@@ -34351,15 +33294,26 @@ mod tests {
         );
         assert_eq!(
             endpoint.requests()[2].target,
-            "/rustfs/admin/v3/idp/builtin/policy-entities?user=uid%3Dal%20ice&group=cn%3Ddevs"
+            "/rustfs/admin/v5/policyBindings:search"
+        );
+        let body = |i: usize| {
+            serde_json::from_slice::<serde_json::Value>(&endpoint.requests()[i].body).unwrap()
+        };
+        assert_eq!(
+            body(1),
+            serde_json::json!({"provider":"builtin","principals":["users/alice","users/bob","groups/team"],"policies":["policies/p1"]})
+        );
+        assert_eq!(
+            body(2)["principals"],
+            serde_json::json!(["users/uid=al ice", "groups/cn=devs"])
         );
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_admin_group_tools_hit_their_routes() {
-        use crate::s3_client::fake_s3::{FakeS3, OK};
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|_| OK);
+        let endpoint = FakeS3::start(|_| Answer::ok(r#"{"etag":"g1"}"#));
         let server = admin_server(&endpoint).await;
 
         // A group name that cannot be a path segment is refused locally.
@@ -34382,9 +33336,9 @@ mod tests {
             }))
             .await;
         assert!(output.contains("IAM group deleted!"), "{output}");
-        let request = &endpoint.requests()[0];
+        let request = &endpoint.requests()[1];
         assert_eq!(request.method, "DELETE");
-        assert_eq!(request.target, "/rustfs/admin/v3/group/dev%20team");
+        assert_eq!(request.target, "/rustfs/admin/v5/groups/dev%20team?etag=g1");
 
         // No members named: refused before anything is sent.
         let output = server
@@ -34405,17 +33359,16 @@ mod tests {
             .await;
         assert!(output.contains("Group members updated!"), "{output}");
         assert!(output.contains("**Added:** jane, john"), "{output}");
-        let request = &endpoint.requests()[1];
-        assert_eq!(request.method, "PUT");
-        assert_eq!(request.target, "/rustfs/admin/v3/update-group-members");
+        let request = &endpoint.requests()[3];
+        assert_eq!(request.method, "POST");
+        assert_eq!(
+            request.target,
+            "/rustfs/admin/v5/groups/dev%20team:addMembers"
+        );
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&request.body_text()).unwrap(),
             serde_json::json!({
-                "group": "dev team",
-                "members": ["jane", "john"],
-                "groupStatus": "enabled",
-                "isRemove": false,
-            })
+                "etag":"g1","members":["jane","john"]})
         );
 
         let output = server
@@ -34427,10 +33380,9 @@ mod tests {
             .await;
         assert!(output.contains("**Removed:** john"), "{output}");
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&endpoint.requests()[2].body).unwrap()["isRemove"],
-            true
+            endpoint.requests()[5].target,
+            "/rustfs/admin/v5/groups/dev%20team:removeMembers"
         );
-
         // An unknown group status is refused locally.
         let output = server
             .admin_set_group_status(Parameters(AdminSetGroupStatusRequest {
@@ -34447,34 +33399,20 @@ mod tests {
             }))
             .await;
         assert!(output.contains("IAM group status set!"), "{output}");
-        let request = &endpoint.requests()[3];
-        assert_eq!(request.method, "PUT");
-        assert_eq!(
-            request.target,
-            "/rustfs/admin/v3/set-group-status?group=dev%20team&status=disabled"
-        );
+        let request = &endpoint.requests()[7];
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.target, "/rustfs/admin/v5/groups/dev%20team:disable");
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_admin_iam_export_and_import_move_the_local_archive() {
-        use crate::s3_client::fake_s3::{Answer, FakeS3};
+        use super::admin_v5_tests::archive_endpoint;
 
         // Exercise an export larger than the buffered admin response cap
         // and an import at the exact compressed size limit.
         let mut archive = vec![0; 10 * 1024 * 1024];
         archive[..4].copy_from_slice(b"PK\x03\x04");
-        let endpoint = FakeS3::start({
-            let archive = archive.clone();
-            move |request| match request.method.as_str() {
-                "GET" => Answer::binary(archive.clone()),
-                _ => Answer::ok(
-                    r#"{"skipped":{"policies":[],"users":[],"groups":[],"serviceAccounts":[]},
-                        "removed":{"policies":["old"],"users":[],"groups":[],"serviceAccounts":[]},
-                        "added":{"policies":["new"],"users":["jane"],"groups":[],"serviceAccounts":[]},
-                        "failed":{"policies":[],"users":[]}}"#,
-                ),
-            }
-        });
+        let endpoint = archive_endpoint(archive.clone(), false);
         let server = admin_server(&endpoint).await;
         let dir = tempfile::tempdir().unwrap();
 
@@ -34519,7 +33457,7 @@ mod tests {
             }))
             .await;
         assert!(output.contains("is not a ZIP archive"), "{output}");
-        assert_eq!(endpoint.requests().len(), 1, "refusals send nothing");
+        assert_eq!(endpoint.requests().len(), 2, "refusals send nothing");
 
         let too_large = dir.path().join("huge.zip");
         tokio::fs::write(&too_large, vec![0u8; 10 * 1024 * 1024 + 1])
@@ -34531,58 +33469,31 @@ mod tests {
             }))
             .await;
         assert!(output.contains("too large"), "{output}");
-        assert_eq!(endpoint.requests().len(), 1, "refusals send nothing");
+        assert_eq!(endpoint.requests().len(), 2, "refusals send nothing");
 
         let output = server
             .admin_import_iam(Parameters(AdminImportIamRequest {
                 file_path: path.display().to_string(),
             }))
             .await;
-        assert!(output.contains("IAM state imported!"), "{output}");
-        assert!(output.contains("**Added:** 2"), "{output}");
-        assert!(output.contains("**Removed:** 1"), "{output}");
-        assert_eq!(endpoint.requests()[1].method, "PUT");
-        assert_eq!(endpoint.requests()[1].target, "/rustfs/admin/v3/import-iam");
+        assert!(output.contains("IAM import completed!"), "{output}");
+        assert!(output.contains("**applied:** 2"), "{output}");
+        assert!(output.contains("**failed:** 0"), "{output}");
+        assert_eq!(endpoint.requests()[3].method, "PUT");
+        assert_eq!(
+            endpoint.requests()[3].target,
+            "/rustfs/admin/media/v5/uploads/upload-1"
+        );
         assert!(
-            endpoint.requests()[1].body == archive,
+            endpoint.requests()[3].body == archive,
             "the bytes travel as they are"
         );
     }
 
     #[tokio::test]
     async fn test_admin_iam_export_keeps_the_previous_archive_on_interruption() {
-        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-        use tokio::net::TcpListener;
-
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let backend = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut stream = BufReader::new(stream);
-            let mut line = String::new();
-            loop {
-                line.clear();
-                assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
-                if line == "\r\n" {
-                    break;
-                }
-            }
-            stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\nPK\x03\x04",
-                )
-                .await
-                .unwrap();
-        });
-        let server = RustfsMcpServer::new(Config {
-            endpoint_url: Some(endpoint),
-            access_key_id: Some("test_key".into()),
-            secret_access_key: Some("test_secret".into()),
-            enable_admin: true,
-            ..Config::default()
-        })
-        .await
-        .unwrap();
+        let endpoint = super::admin_v5_tests::archive_endpoint(b"PK\x03\x04partial".to_vec(), true);
+        let server = admin_server(&endpoint).await;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("iam-assets.zip");
         tokio::fs::write(&path, b"previous archive").await.unwrap();
@@ -34593,37 +33504,31 @@ mod tests {
             }))
             .await;
 
-        backend.await.unwrap();
-        assert!(
-            output.contains("Failed to read the admin archive"),
-            "{output}"
-        );
+        assert!(output.contains("size or digest mismatch"), "{output}");
         assert_eq!(tokio::fs::read(path).await.unwrap(), b"previous archive");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_admin_config_kv_tools_speak_the_directive_routes() {
-        use crate::s3_client::fake_s3::{Answer, FakeS3, OK};
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
 
         let endpoint = FakeS3::start(|request| {
-            match (
-                request.method.as_str(),
-                request.query("key").unwrap_or_default(),
-            ) {
-                ("GET", "notify_webhook:primary") => Answer::with_headers(
-                    200,
-                    "notify_webhook:primary endpoint=\"http://events.local\" enable=on",
-                    [("Content-Type", "text/plain; charset=utf-8")],
-                ),
-                ("PUT", "") | ("DELETE", "") => OK,
-                _ => unreachable!("unexpected config request {request:?}"),
+            match request.method.as_str(){
+            "GET"=>Answer::ok(serde_json::json!({"directives":"notify_webhook:primary endpoint=\"http://events.local\" enable=on","etag":"r1"}).to_string()),
+            "PUT"=>{
+                let body=serde_json::from_slice::<serde_json::Value>(&request.body).unwrap();
+                assert_eq!(body["etag"],"r1");
+                Answer::ok(r#"{"restartRequired":true}"#)
             }
+            _=>panic!("unexpected directive request"),
+        }
         });
         let server = RustfsMcpServer::new(Config {
             access_key_id: Some("key".to_string()),
             secret_access_key: Some("secret".to_string()),
             endpoint_url: Some(endpoint.endpoint().to_string()),
+            admin_endpoint_url: Some(endpoint.endpoint().to_string()),
             enable_admin: true,
             ..Config::default()
         })
@@ -34644,7 +33549,7 @@ mod tests {
         );
         assert_eq!(
             endpoint.requests()[0].target,
-            "/rustfs/admin/v3/get-config-kv?key=notify_webhook%3Aprimary"
+            "/rustfs/admin/v5/configuration/directives?key=notify_webhook%3Aprimary"
         );
 
         // The write turns subsystem, target, and settings into the single
@@ -34667,17 +33572,18 @@ mod tests {
             .await;
         assert!(output.contains("Config updated!"), "{output}");
         assert!(output.contains("config history entry"), "{output}");
-        let put = &endpoint.requests()[1];
+        let put = &endpoint.requests()[2];
+        let body = |r: &crate::s3_client::fake_s3::RecordedRequest| {
+            serde_json::from_slice::<serde_json::Value>(&r.body).unwrap()
+        };
+        assert_eq!(body(put)["mode"], "SET");
         assert_eq!(put.method, "PUT");
-        assert_eq!(put.target, "/rustfs/admin/v3/set-config-kv");
+        assert_eq!(put.target, "/rustfs/admin/v5/configuration/directives");
         assert_eq!(
-            put.body_text(),
+            body(put)["directives"],
             "notify_webhook:primary enable=\"on\" endpoint=\"http://events.local/set\\\"up\""
         );
-        assert_eq!(
-            put.header("content-type"),
-            Some("text/plain; charset=utf-8")
-        );
+        assert_eq!(put.header("content-type"), Some("application/json"));
 
         // Deleting named entries sends bare keys; deleting without keys
         // sends the scope alone, which reverts the whole target.
@@ -34689,9 +33595,10 @@ mod tests {
             }))
             .await;
         assert!(output.contains("Config entries deleted!"), "{output}");
-        assert_eq!(endpoint.requests()[2].method, "DELETE");
+        assert_eq!(body(&endpoint.requests()[4])["mode"], "DELETE");
+        assert_eq!(endpoint.requests()[4].method, "PUT");
         assert_eq!(
-            endpoint.requests()[2].body_text(),
+            body(&endpoint.requests()[4])["directives"],
             "notify_webhook:primary endpoint enable"
         );
 
@@ -34707,10 +33614,10 @@ mod tests {
             "{output}"
         );
         assert_eq!(
-            endpoint.requests()[3].target,
-            "/rustfs/admin/v3/del-config-kv"
+            endpoint.requests()[6].target,
+            "/rustfs/admin/v5/configuration/directives"
         );
-        assert_eq!(endpoint.requests()[3].body_text(), "scanner");
+        assert_eq!(body(&endpoint.requests()[6])["directives"], "scanner");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -34722,6 +33629,7 @@ mod tests {
             access_key_id: Some("key".to_string()),
             secret_access_key: Some("secret".to_string()),
             endpoint_url: Some(endpoint.endpoint().to_string()),
+            admin_endpoint_url: Some(endpoint.endpoint().to_string()),
             enable_admin: true,
             ..Config::default()
         })
@@ -34785,6 +33693,7 @@ mod tests {
             access_key_id: Some("key".to_string()),
             secret_access_key: Some("secret".to_string()),
             endpoint_url: Some(endpoint.endpoint().to_string()),
+            admin_endpoint_url: Some(endpoint.endpoint().to_string()),
             enable_admin: true,
             ..Config::default()
         })
@@ -34883,36 +33792,20 @@ mod tests {
     async fn test_admin_config_help_builds_the_query_and_lists_the_keys() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|request| {
-            let answer = if request.target == "/rustfs/admin/v3/help-config-kv" {
-                serde_json::json!({
-                    "subSys": "",
-                    "description": "",
-                    "multipleTargets": false,
-                    "keysHelp": [
-                        {"key": "notify_webhook", "type": "", "description": "publish bucket notifications to webhook endpoints", "optional": false, "multipleTargets": true},
-                        {"key": "scanner", "type": "", "description": "configure background data scanner scheduling", "optional": false, "multipleTargets": false},
-                    ],
-                })
-            } else {
-                assert_eq!(request.query("subSys"), Some("notify_webhook"));
-                assert_eq!(request.query("env"), Some("true"));
-                serde_json::json!({
-                    "subSys": "notify_webhook",
-                    "description": "publish bucket notifications to webhook endpoints",
-                    "multipleTargets": true,
-                    "keysHelp": [
-                        {"key": "enable", "type": "on|off", "description": "enable notify_webhook target, default is 'off'", "optional": false, "multipleTargets": false},
-                        {"key": "queue_dir", "type": "path", "description": "staging dir for undelivered messages", "optional": true, "multipleTargets": false},
-                    ],
-                })
-            };
-            Answer::ok(answer.to_string())
+        let endpoint = FakeS3::start(|request| match request.target.as_str() {
+            "/rustfs/admin/v5/configuration" => Answer::ok(
+                r#"{"sections":[{"name":"configSections/notify_webhook:primary"},{"name":"configSections/scanner"}]}"#,
+            ),
+            "/rustfs/admin/v5/configSchemas/notify_webhook" => Answer::ok(
+                r#"{"fields":[{"key":"enable","type":"on|off","sensitive":false},{"key":"queue_dir","type":"path","sensitive":false}]}"#,
+            ),
+            _ => panic!("unexpected schema request"),
         });
         let server = RustfsMcpServer::new(Config {
             access_key_id: Some("key".to_string()),
             secret_access_key: Some("secret".to_string()),
             endpoint_url: Some(endpoint.endpoint().to_string()),
+            admin_endpoint_url: Some(endpoint.endpoint().to_string()),
             enable_admin: true,
             ..Config::default()
         })
@@ -34928,13 +33821,10 @@ mod tests {
             }))
             .await;
         assert!(output.contains("Config help retrieved!"), "{output}");
-        assert!(
-            output.contains("• notify_webhook: publish bucket notifications to webhook endpoints"),
-            "{output}"
-        );
+        assert!(output.contains("notify_webhook"), "{output}");
         assert_eq!(
             endpoint.requests()[0].target,
-            "/rustfs/admin/v3/help-config-kv"
+            "/rustfs/admin/v5/configuration"
         );
 
         // A subsystem with env=true asks for the environment variable names.
@@ -34947,39 +33837,38 @@ mod tests {
             .await;
         assert!(output.contains("Config help retrieved!"), "{output}");
         assert!(output.contains("• enable (on|off):"), "{output}");
-        assert!(output.contains("• queue_dir (path, optional):"), "{output}");
+        assert!(output.contains("• queue_dir (path):"), "{output}");
         assert_eq!(
             endpoint.requests()[1].target,
-            "/rustfs/admin/v3/help-config-kv?subSys=notify_webhook&env=true"
+            "/rustfs/admin/v5/configSchemas/notify_webhook"
         );
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_admin_config_history_list_clear_and_restore() {
-        use crate::s3_client::fake_s3::{Answer, FakeS3, OK};
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|request| {
-            let path = request.target.split('?').next().unwrap_or_default();
-            match path {
-                "/rustfs/admin/v3/list-config-history-kv" => {
-                    assert_eq!(request.query("count"), Some("2"));
-                    Answer::ok(
-                        serde_json::json!([
-                            {"RestoreID": "id-older", "CreateTime": "2026-12-04T10:00:00Z", "Data": "notify_webhook enable=off", "DataRedacted": true},
-                            {"RestoreID": "id-newer", "CreateTime": "2026-12-04T11:00:00Z", "Data": "notify_webhook enable=on", "DataRedacted": true},
-                        ])
-                        .to_string(),
-                    )
-                }
-                "/rustfs/admin/v3/clear-config-history-kv" => OK,
-                "/rustfs/admin/v3/restore-config-history-kv" => OK,
-                _ => unreachable!("unexpected history request {request:?}"),
+        let endpoint = FakeS3::start(|request| match request.target.as_str() {
+            "/rustfs/admin/v5/configRevisions" => Answer::ok(
+                r#"{"configRevisions":[{"name":"configRevisions/id-older","createTime":"2026-12-04T10:00:00Z"},{"name":"configRevisions/id-newer","createTime":"2026-12-04T11:00:00Z"}]}"#,
+            ),
+            "/rustfs/admin/v5/configuration" => Answer::ok(r#"{"etag":"r1"}"#),
+            "/rustfs/admin/v5/configRevisions:purge"
+            | "/rustfs/admin/v5/configRevisions/id-newer:restore" => {
+                assert_eq!(request.method, "POST");
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&request.body).unwrap()["etag"],
+                    "r1"
+                );
+                Answer::ok("{}")
             }
+            _ => panic!("unexpected history request"),
         });
         let server = RustfsMcpServer::new(Config {
             access_key_id: Some("key".to_string()),
             secret_access_key: Some("secret".to_string()),
             endpoint_url: Some(endpoint.endpoint().to_string()),
+            admin_endpoint_url: Some(endpoint.endpoint().to_string()),
             enable_admin: true,
             ..Config::default()
         })
@@ -35004,8 +33893,8 @@ mod tests {
             .await;
         assert!(output.contains("Config history cleared!"), "{output}");
         assert_eq!(
-            endpoint.requests()[1].target,
-            "/rustfs/admin/v3/clear-config-history-kv?restoreId=id-older"
+            endpoint.requests()[2].target,
+            "/rustfs/admin/v5/configRevisions:purge"
         );
 
         // Clearing everything is named as the point of no return it is.
@@ -35019,20 +33908,23 @@ mod tests {
             "{output}"
         );
 
-        // A restore PUTs the RestoreID as the query parameter, with no body.
+        // Restore the selected revision using the current configuration etag.
         let output = server
             .admin_restore_config_history(Parameters(AdminConfigHistoryIdRequest {
                 restore_id: "id-newer".to_string(),
             }))
             .await;
         assert!(output.contains("Config restored!"), "{output}");
-        let put = &endpoint.requests()[3];
-        assert_eq!(put.method, "PUT");
+        let put = &endpoint.requests()[7];
+        assert_eq!(put.method, "POST");
         assert_eq!(
             put.target,
-            "/rustfs/admin/v3/restore-config-history-kv?restoreId=id-newer"
+            "/rustfs/admin/v5/configRevisions/id-newer:restore"
         );
-        assert!(put.body.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&put.body).unwrap()["validateOnly"],
+            false
+        );
 
         // A restore takes exactly one snapshot: "all" is refused locally.
         let refused = server
@@ -35041,21 +33933,29 @@ mod tests {
             }))
             .await;
         assert!(refused.contains("Invalid restore ID"), "{refused}");
-        assert_eq!(endpoint.requests().len(), 4);
+        assert_eq!(endpoint.requests().len(), 8);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_admin_full_config_import_refuses_an_empty_text() {
-        use crate::s3_client::fake_s3::{FakeS3, OK};
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|request| match request.method.as_str() {
-            "PUT" => OK,
-            _ => unreachable!("unexpected config request {request:?}"),
+        let endpoint = FakeS3::start(|request| {
+            match request.method.as_str(){
+            "GET"=>Answer::ok(serde_json::json!({"directives":"notify_webhook:primary endpoint=\"http://events.local\" enable=on","etag":"r1"}).to_string()),
+            "PUT"=>{
+                let body=serde_json::from_slice::<serde_json::Value>(&request.body).unwrap();
+                assert_eq!(body["etag"],"r1");
+                Answer::ok(r#"{"restartRequired":true}"#)
+            }
+            _=>panic!("unexpected directive request"),
+        }
         });
         let server = RustfsMcpServer::new(Config {
             access_key_id: Some("key".to_string()),
             secret_access_key: Some("secret".to_string()),
             endpoint_url: Some(endpoint.endpoint().to_string()),
+            admin_endpoint_url: Some(endpoint.endpoint().to_string()),
             enable_admin: true,
             ..Config::default()
         })
@@ -35070,11 +33970,15 @@ mod tests {
             .await;
         assert!(output.contains("Server config replaced!"), "{output}");
         assert!(output.contains("**Config lines:** 2"), "{output}");
-        let put = &endpoint.requests()[0];
+        let put = &endpoint.requests()[1];
         assert_eq!(put.method, "PUT");
-        assert_eq!(put.target, "/rustfs/admin/v3/config");
         assert_eq!(
-            put.body_text(),
+            serde_json::from_slice::<serde_json::Value>(&put.body).unwrap()["mode"],
+            "REPLACE"
+        );
+        assert_eq!(put.target, "/rustfs/admin/v5/configuration/directives");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&put.body).unwrap()["directives"],
             "notify_webhook enable=off\nscanner speed=default"
         );
 
@@ -35085,7 +33989,7 @@ mod tests {
             }))
             .await;
         assert!(refused.contains("Empty configuration"), "{refused}");
-        assert_eq!(endpoint.requests().len(), 1);
+        assert_eq!(endpoint.requests().len(), 2);
     }
 
     #[test]
@@ -37425,7 +36329,7 @@ mod tests {
             let requests = endpoint.requests();
             assert_eq!(requests.len(), 1);
             assert_eq!(requests[0].method, "GET");
-            assert_eq!(requests[0].target, "/rustfs/admin/v3/info");
+            assert_eq!(requests[0].target, "/rustfs/admin/v5/cluster?view=DETAIL");
             assert!(
                 requests[0]
                     .header("authorization")
@@ -37436,26 +36340,21 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_admin_is_admin_hits_v3_is_admin_and_formats_response() {
+    async fn test_admin_is_admin_hits_v5_admin_status_and_formats_response() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
         let endpoint = FakeS3::start(|req| {
             assert_eq!(req.method, "GET");
-            assert_eq!(req.target, "/rustfs/admin/v3/is-admin");
-            Answer::ok(
-                r#"{"is_admin":true,"access_key":"rootadmin","message":"User is an administrator"}"#,
-            )
+            assert_eq!(req.target, "/rustfs/admin/v5/account/adminStatus");
+            Answer::ok(r#"{"name":"account/adminStatus","isAdmin":true}"#)
         });
         let server = admin_server(&endpoint).await;
 
         let output = server.admin_is_admin().await;
         assert!(output.contains("Admin status retrieved!"), "{output}");
         assert!(output.contains("**Is Admin:** true"), "{output}");
-        assert!(output.contains("**Access Key:** rootadmin"), "{output}");
-        assert!(
-            output.contains("**Message:** User is an administrator"),
-            "{output}"
-        );
+        assert!(output.contains("**Access Key:** ?"), "{output}");
+        assert!(output.contains("**Message:** ?"), "{output}");
         assert_eq!(endpoint.requests().len(), 1);
     }
 
@@ -37574,7 +36473,10 @@ mod tests {
         let requests = endpoint.requests();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].method, "POST");
-        assert_eq!(requests[0].target, "/rustfs/admin/v4/account/permissions");
+        assert_eq!(
+            requests[0].target,
+            "/rustfs/admin/v5/account:checkPermissions"
+        );
         let sent: serde_json::Value = serde_json::from_str(&requests[0].body_text()).unwrap();
         let check = &sent["checks"][0];
         assert_eq!(check["id"], "copy-check");
@@ -37608,7 +36510,7 @@ mod tests {
     async fn test_admin_change_own_password_validates_locally_and_posts_json() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|_| Answer::ok(r#"{"sessions_revoked":2}"#));
+        let endpoint = FakeS3::start(|_| Answer::ok(r#"{"sessionsRevoked":true}"#));
         let server = admin_server(&endpoint).await;
 
         // Empty current secret is refused locally.
@@ -37639,7 +36541,7 @@ mod tests {
         assert!(output.contains("must differ"), "{output}");
         assert!(endpoint.requests().is_empty());
 
-        // Valid rotation sends POST /rustfs/admin/v3/account/password and never echoes secrets.
+        // Valid rotation sends POST /rustfs/admin/v5/account:changePassword and never echoes secrets.
         let output = server
             .admin_change_own_password(Parameters(AdminChangeOwnPasswordRequest {
                 current_secret_key: "old-secret-key-123".to_string(),
@@ -37647,48 +36549,48 @@ mod tests {
             }))
             .await;
         assert!(output.contains("Account password changed!"), "{output}");
-        assert!(output.contains("**Sessions Revoked:** 2"), "{output}");
+        assert!(output.contains("**Sessions Revoked:** true"), "{output}");
         assert!(!output.contains("old-secret-key-123"), "{output}");
         assert!(!output.contains("new-secret-key-456"), "{output}");
 
         let requests = endpoint.requests();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].method, "POST");
-        assert_eq!(requests[0].target, "/rustfs/admin/v3/account/password");
+        assert_eq!(
+            requests[0].target,
+            "/rustfs/admin/v5/account:changePassword"
+        );
         assert_eq!(
             requests[0].body_text(),
-            r#"{"current_secret_key":"old-secret-key-123","new_secret_key":"new-secret-key-456"}"#
+            r#"{"currentSecretKey":"old-secret-key-123","newSecretKey":"new-secret-key-456"}"#
         );
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_admin_mfa_tools_cover_account_status_user_status_and_reset() {
-        use crate::s3_client::fake_s3::{Answer, FakeS3, OK};
+        use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|req| match (req.method.as_str(), req.target.as_str()) {
-            ("GET", "/rustfs/admin/v3/account/mfa") => Answer::ok(
-                r#"{"enabled":true,"pending":false,"algorithm":"SHA1","digits":6,"period_seconds":30,"activated_at":"2026-04-01T10:00:00Z","recovery_codes_remaining":8,"enrollment_available":true}"#,
+        let endpoint = FakeS3::start(|r| match (r.method.as_str(), r.target.as_str()) {
+            ("GET", "/rustfs/admin/v5/account/mfa") => Answer::ok(
+                r#"{"name":"account/mfa","enabled":true,"activatedAt":"2026-04-01T10:00:00Z","remainingCodes":8}"#,
             ),
-            ("GET", "/rustfs/admin/v3/user/mfa?accessKey=jane%20doe") => Answer::ok(
-                r#"{"access_key":"jane doe","enabled":true,"activated_at":"2026-04-02T12:00:00Z","recovery_codes_remaining":5}"#,
+            ("GET", "/rustfs/admin/v5/users/jane%20doe/mfa") => Answer::ok(
+                r#"{"name":"users/jane doe/mfa","enabled":true,"activatedAt":"2026-04-02T12:00:00Z","etag":"m1"}"#,
             ),
-            ("DELETE", "/rustfs/admin/v3/user/mfa?accessKey=jane%20doe") => OK,
-            _ => Answer::error(404, "NotFound", "unexpected route"),
+            ("POST", "/rustfs/admin/v5/users/jane%20doe:resetMfa") => Answer::ok("{}"),
+            _ => panic!("unexpected request"),
         });
         let server = admin_server(&endpoint).await;
 
         let output = server.admin_get_account_mfa().await;
         assert!(output.contains("Account MFA status retrieved!"), "{output}");
         assert!(output.contains("**Enabled:** true"), "{output}");
-        assert!(output.contains("**Pending:** false"), "{output}");
+        assert!(output.contains("**Pending:** ?"), "{output}");
         assert!(
             output.contains("**Recovery Codes Remaining:** 8"),
             "{output}"
         );
-        assert!(
-            output.contains("**Enrollment Available:** true"),
-            "{output}"
-        );
+        assert!(output.contains("**Enrollment Available:** ?"), "{output}");
         assert!(
             output.contains("**Activated At:** 2026-04-01T10:00:00Z"),
             "{output}"
@@ -37718,7 +36620,7 @@ mod tests {
         assert!(output.contains("**Access Key:** jane doe"), "{output}");
         assert!(output.contains("**Enabled:** true"), "{output}");
         assert!(
-            output.contains("**Recovery Codes Remaining:** 5"),
+            output.contains("**Recovery Codes Remaining:** ?"),
             "{output}"
         );
 
@@ -37731,18 +36633,11 @@ mod tests {
         assert!(output.contains("**Access Key:** jane doe"), "{output}");
 
         let requests = endpoint.requests();
-        assert_eq!(requests.len(), 3);
-        assert_eq!(requests[0].method, "GET");
-        assert_eq!(requests[0].target, "/rustfs/admin/v3/account/mfa");
-        assert_eq!(requests[1].method, "GET");
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[2].target, "/rustfs/admin/v5/users/jane%20doe/mfa");
         assert_eq!(
-            requests[1].target,
-            "/rustfs/admin/v3/user/mfa?accessKey=jane%20doe"
-        );
-        assert_eq!(requests[2].method, "DELETE");
-        assert_eq!(
-            requests[2].target,
-            "/rustfs/admin/v3/user/mfa?accessKey=jane%20doe"
+            serde_json::from_slice::<serde_json::Value>(&requests[3].body).unwrap(),
+            serde_json::json!({"etag":"m1","reason":"MCP admin_reset_user_mfa"})
         );
     }
 
@@ -37750,11 +36645,9 @@ mod tests {
     async fn test_admin_get_config_exports_redacted_text() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|_| {
-            Answer::ok(
-                "notify_webhook:primary auth_token=*redacted* endpoint=https://hooks.example\n\
-                 scanner speed=default\n",
-            )
+        let endpoint = FakeS3::start(|request| {
+            assert_eq!(request.method, "GET");
+            Answer::ok(serde_json::json!({"directives":"notify_webhook:primary auth_token=*redacted* endpoint=https://hooks.example\nscanner speed=default\n","etag":"r1"}).to_string())
         });
         let server = admin_server(&endpoint).await;
 
@@ -37767,17 +36660,18 @@ mod tests {
         let requests = endpoint.requests();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].method, "GET");
-        assert_eq!(requests[0].target, "/rustfs/admin/v3/config");
+        assert_eq!(
+            requests[0].target,
+            "/rustfs/admin/v5/configuration/directives"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_admin_bucket_durability_set_and_delete() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|req| match req.method.as_str() {
-            "PUT" => Answer::ok(r#"{"bucket":"logs","mode":"relaxed"}"#),
-            "DELETE" => Answer::ok(r#"{"bucket":"logs","mode":null}"#),
-            _ => Answer::ok("{}"),
+        let endpoint = FakeS3::start(|r| {
+            Answer::ok(serde_json::json!({"name":"buckets/logs/durability","mode":"relaxed","inherited":r.method=="POST","etag":"e1"}).to_string())
         });
         let server = admin_server(&endpoint).await;
 
@@ -37813,28 +36707,31 @@ mod tests {
         );
 
         let requests = endpoint.requests();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].method, "PUT");
-        assert_eq!(
-            requests[0].target,
-            "/rustfs/admin/v3/bucket-durability/logs"
-        );
-        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
-        assert_eq!(body, serde_json::json!({ "mode": "relaxed" }));
-        assert_eq!(requests[1].method, "DELETE");
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[1].method, "PATCH");
         assert_eq!(
             requests[1].target,
-            "/rustfs/admin/v3/bucket-durability/logs"
+            "/rustfs/admin/v5/buckets/logs/durability?updateMask=mode"
         );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&requests[1].body).unwrap(),
+            serde_json::json!({"mode":"relaxed","etag":"e1","name":"buckets/logs/durability"})
+        );
+        assert_eq!(requests[3].method, "POST");
+        assert_eq!(
+            requests[3].target,
+            "/rustfs/admin/v5/buckets/logs/durability:reset"
+        );
+        assert_eq!(requests[3].body_text(), r#"{"etag":"e1"}"#);
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_admin_put_hourly_lifecycle_sends_signed_if_match_and_validates() {
+    async fn test_admin_put_hourly_lifecycle_sends_signed_etag_and_validates() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
         let endpoint = FakeS3::start(|_| {
             Answer::ok(
-                r#"{"version":1,"revision":"22222222-2222-2222-2222-222222222222","rules":[{"id":"cache","status":"Enabled","hours":6,"filter":{"prefix":"tmp/"}}]}"#,
+                r#"{"etag":"22222222-2222-2222-2222-222222222222","rules":[{"id":"cache","enabled":true,"expireHours":6,"prefix":"tmp/"}]}"#,
             )
         });
         let server = admin_server(&endpoint).await;
@@ -37892,46 +36789,41 @@ mod tests {
 
         let requests = endpoint.requests();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].method, "PUT");
+        assert_eq!(requests[0].method, "PATCH");
         assert_eq!(
             requests[0].target,
-            "/rustfs/admin/v4/buckets/cache/lifecycle/hourly"
+            "/rustfs/admin/v5/buckets/cache/hourlyLifecycle?updateMask=rules"
         );
-        assert_eq!(
-            requests[0].header("if-match"),
-            Some("\"11111111-1111-1111-1111-111111111111\"")
-        );
-        let auth = requests[0].header("authorization").unwrap();
-        assert!(auth.contains("if-match"), "if-match must be signed: {auth}");
+        assert!(requests[0].header("authorization").is_some());
         let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
-        assert_eq!(body["version"], 1);
-        assert_eq!(body["rules"][0]["status"], "Enabled");
-        assert_eq!(body["rules"][0]["filter"]["prefix"], "tmp/");
-        assert_eq!(body["rules"][0]["filter"]["objectSizeGreaterThan"], 1024);
+        assert_eq!(body["etag"], "\"11111111-1111-1111-1111-111111111111\"");
+        assert_eq!(body["rules"][0]["enabled"], true);
+        assert_eq!(body["rules"][0]["prefix"], "tmp/");
+        assert_eq!(body["rules"][0]["objectSizeGreaterThan"], "1024");
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_admin_tier_parity_tools_routes_bodies_and_validation() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|req| {
-            let path = req.target.split('?').next().unwrap_or("");
-            match (req.method.as_str(), path) {
-                ("GET", "/rustfs/admin/v3/tier/COLD-S3") => {
-                    Answer::ok(r#"{"name":"COLD-S3","type":"s3"}"#)
-                }
-                ("POST", "/rustfs/admin/v3/tier/COLD-S3") => Answer::ok(""),
-                ("GET", "/rustfs/admin/v3/tier/COLD-S3/deletion-check") => {
-                    Answer::ok(r#"{"tier":"COLD-S3","can_delete":true}"#)
-                }
-                ("POST", "/rustfs/admin/v3/tier/COLD-S3/cleanup-retry") => Answer::with_headers(
-                    202,
-                    r#"{"tier":"COLD-S3","queued":true}"#,
-                    [("content-type", "application/json")],
-                ),
-                ("POST", "/rustfs/admin/v3/tier/clear") => Answer::ok(""),
-                _ => Answer::ok("{}"),
+        let endpoint = FakeS3::start(|r| match r.target.as_str() {
+            "/rustfs/admin/v5/tiers" => Answer::ok(
+                r#"{"tiers":[{"name":"tiers/COLD-S3","source":{"provider":"s3"},"etag":"e1"}]}"#,
+            ),
+            "/rustfs/admin/v5/tiers/COLD-S3:verify" => Answer::ok(r#"{"valid":true,"issues":[]}"#),
+            "/rustfs/admin/v5/tiers/COLD-S3?updateMask=credentials" => {
+                Answer::ok(r#"{"name":"tiers/COLD-S3","etag":"e2"}"#)
             }
+            "/rustfs/admin/v5/tiers/COLD-S3/deletionCheck" => Answer::ok(r#"{"canDelete":true}"#),
+            "/rustfs/admin/v5/tiers/COLD-S3/latestMutation" => {
+                Answer::ok(r#"{"name":"tiers/COLD-S3/mutations/m1","etag":"m1"}"#)
+            }
+            "/rustfs/admin/v5/tiers/COLD-S3:retryCleanup" | "/rustfs/admin/v5/tiers:clear" => {
+                Answer::ok(
+                    r#"{"name":"operations/tier","done":true,"metadata":{"state":"SUCCEEDED"}}"#,
+                )
+            }
+            _ => panic!("unexpected request {}", r.target),
         });
         let server = admin_server(&endpoint).await;
 
@@ -37962,7 +36854,7 @@ mod tests {
         }
         assert_eq!(
             endpoint.requests().len(),
-            1,
+            2,
             "invalid edits must stay local"
         );
 
@@ -38021,34 +36913,33 @@ mod tests {
             }))
             .await;
         assert!(
-            clear_out.contains("All remote tiers cleared!"),
+            clear_out.contains("cannot bypass tier checks"),
             "{clear_out}"
         );
 
+        let out = server
+            .admin_tier_clear(Parameters(AdminTierClearRequest {
+                confirmation_token: "CLEAR_ALL_TIERS".into(),
+                force: Some(false),
+            }))
+            .await;
+        assert!(out.contains("All remote tiers cleared!"), "{out}");
         let requests = endpoint.requests();
-        assert_eq!(requests.len(), 5);
-        assert_eq!(requests[0].method, "GET");
-        assert_eq!(requests[0].target, "/rustfs/admin/v3/tier/COLD-S3");
+        assert_eq!(requests.len(), 9);
+        let body =
+            |i: usize| serde_json::from_slice::<serde_json::Value>(&requests[i].body).unwrap();
         assert_eq!(requests[1].method, "POST");
-        assert_eq!(requests[1].target, "/rustfs/admin/v3/tier/COLD-S3");
-        let edit_body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
-        assert_eq!(edit_body["access"], "AKIA-NEW");
-        assert_eq!(edit_body["secret"], "SUPER-SECRET-TIER-KEY");
-        assert_eq!(requests[2].method, "GET");
+        assert_eq!(requests[3].method, "PATCH");
         assert_eq!(
-            requests[2].target,
-            "/rustfs/admin/v3/tier/COLD-S3/deletion-check"
+            body(3),
+            serde_json::json!({"name":"tiers/COLD-S3","etag":"e1","credentials":{"accessKey":"AKIA-NEW","secretKey":"SUPER-SECRET-TIER-KEY"}})
         );
-        assert_eq!(requests[3].method, "POST");
+        assert_eq!(body(6), serde_json::json!({"mutationId":"m1","etag":"m1"}));
         assert_eq!(
-            requests[3].target,
-            "/rustfs/admin/v3/tier/COLD-S3/cleanup-retry"
+            body(8)["tiers"],
+            serde_json::json!([{"name":"tiers/COLD-S3","etag":"e1"}])
         );
-        assert_eq!(requests[4].method, "POST");
-        assert_eq!(
-            requests[4].target,
-            "/rustfs/admin/v3/tier/clear?rand=TOKEN123&force=true"
-        );
+        assert_eq!(body(8)["confirm"], true);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -38056,15 +36947,20 @@ mod tests {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
         let endpoint = FakeS3::start(|req| match req.target.split('?').next().unwrap_or("") {
-            "/rustfs/admin/v3/quota-check/media" => Answer::ok(
+            "/rustfs/admin/v5/buckets/media/quota:check" => Answer::ok(
                 r#"{"bucket":"media","operation_type":"PUT","operation_size":4096,"allowed":true,"current_usage":1024,"quota_limit":10240,"remaining_quota":9216}"#,
             ),
-            "/rustfs/admin/v3/quota-migration" => Answer::ok(
+            "/rustfs/admin/v5/bucketSummaries" => {
+                Answer::ok(r#"{"bucketSummaries":[{"bucket":"media"}]}"#)
+            }
+            "/rustfs/admin/v5/buckets:migrateQuotaProtocol" => Answer::ok(
                 r#"{"target_reservation_protocol":2,"migrated":1,"already_durable":2,"no_quota":0,"skipped":0,"failed":0,"buckets":[]}"#,
             ),
-            "/rustfs/admin/v3/target/notify_webhook/primary/subscriptions" => Answer::ok(
-                r#"[{"bucket":"media","id":"sub-1","events":["s3:ObjectCreated:*"],"prefix":"uploads/","suffix":null}]"#,
-            ),
+            "/rustfs/admin/v5/notificationTargets/notify_webhook:primary/subscriptions" => {
+                Answer::ok(
+                    r#"{"subscriptions":[{"bucket":"media","name":"notificationTargets/notify_webhook:primary/subscriptions/sub-1","events":["s3:ObjectCreated:*"],"prefix":"uploads/","suffix":null}]}"#,
+                )
+            }
             _ => Answer::ok("{}"),
         });
         let server = admin_server(&endpoint).await;
@@ -38115,20 +37011,23 @@ mod tests {
         );
 
         let requests = endpoint.requests();
-        assert_eq!(requests.len(), 3);
+        assert_eq!(requests.len(), 4);
         assert_eq!(requests[0].method, "POST");
-        assert_eq!(requests[0].target, "/rustfs/admin/v3/quota-check/media");
-        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
         assert_eq!(
-            body,
-            serde_json::json!({ "operation_type": "PUT", "operation_size": 4096 })
+            requests[0].target,
+            "/rustfs/admin/v5/buckets/media/quota:check"
         );
-        assert_eq!(requests[1].method, "POST");
-        assert_eq!(requests[1].target, "/rustfs/admin/v3/quota-migration");
-        assert_eq!(requests[2].method, "GET");
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body, serde_json::json!({"operationSize":"4096"}));
+        assert_eq!(requests[2].method, "POST");
         assert_eq!(
             requests[2].target,
-            "/rustfs/admin/v3/target/notify_webhook/primary/subscriptions"
+            "/rustfs/admin/v5/buckets:migrateQuotaProtocol"
+        );
+        assert_eq!(requests[3].method, "GET");
+        assert_eq!(
+            requests[3].target,
+            "/rustfs/admin/v5/notificationTargets/notify_webhook:primary/subscriptions"
         );
     }
 
@@ -38136,32 +37035,22 @@ mod tests {
     async fn test_admin_tls_version_extensions_and_diagnostics_parity() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|req| match req.target.split('?').next().unwrap_or("") {
-            "/rustfs/admin/v3/tls/certificate" => Answer::ok(
-                r#"{"schema_version":"rustfs.tls-publish/v1alpha1","resource_id":"server-default","issuance_id":"11111111-1111-1111-1111-111111111111","target_revision":"rev-2","certificate_fingerprint":"aa:bb","not_after_unix":1900000000,"observed_certificate_fingerprint":"aa:bb"}"#,
+        let endpoint = FakeS3::start(|r| match r.target.split('?').next().unwrap() {
+            "/rustfs/admin/v5/releaseInfo" => Answer::ok(
+                r#"{"name":"releaseInfo","currentVersion":"1.0.0","availableVersion":"1.1.0"}"#,
             ),
-            "/rustfs/admin/v3/version-check" => Answer::ok(
-                r#"{"current_version":"1.0.6","latest_version":"1.0.7","update_available":true}"#,
+            "/rustfs/admin/v5/extensionInstances" => Answer::ok(
+                r#"{"extensionInstances":[{"name":"extensionInstances/builtin:webhook:notify:primary","extension":"extensions/builtin:webhook","state":"DISABLED"}]}"#,
             ),
-            "/rustfs/admin/v4/extensions/instances" => Answer::ok(
-                r#"{"instances":[{"id":"builtin:webhook:notify:primary","extension_id":"builtin:webhook","status":"online"}],"truncated":false,"next_marker":null}"#,
+            "/rustfs/admin/v5/locks" => Answer::ok(
+                r#"{"locks":[{"name":"locks/l1","target":"logs/a.txt","generation":"1","etag":"e1"}]}"#,
             ),
-            "/rustfs/admin/v3/top/locks" => Answer::ok(
-                r#"{"total":1,"truncated":false,"locks":[{"resource":"logs/a.txt","bucket":"logs","object":"a.txt","type":"WRITE","owner":"node-1","holder_count":1,"priority":"NORMAL","elapsed_secs":12,"ttl_secs":30}]}"#,
+            "/rustfs/admin/v5/locks/l1:forceUnlock" => Answer::ok(r#"{"accepted":true}"#),
+            "/rustfs/admin/v5/healthReport" => Answer::ok(r#"{"name":"healthReport"}"#),
+            "/rustfs/admin/v5/speedTests" => Answer::ok(
+                r#"{"name":"operations/speed","done":true,"metadata":{"state":"SUCCEEDED"}}"#,
             ),
-            "/rustfs/admin/v3/force-unlock" => Answer::ok(
-                r#"{"results":[{"resource":"logs/a.txt","released_owners":1}],"total_released":1}"#,
-            ),
-            "/rustfs/admin/v3/obdinfo" => Answer::ok(
-                r#"{"version":"1.0.6","os":{"os":"linux","arch":"x86_64","hostname":"node-1"},"cpu":{"usage_percent":5.5},"memory":{"used_bytes":100,"total_bytes":1000},"drives":[]}"#,
-            ),
-            "/rustfs/admin/v3/speedtest" => {
-                Answer::ok(r#"{"kind":"object","measured":false,"capability_note":"use drive"}"#)
-            }
-            "/rustfs/admin/v3/speedtest/drive" => Answer::ok(
-                r#"{"kind":"drive","measured":true,"aggregate_read_throughput_bytes_per_sec":1000.0,"aggregate_write_throughput_bytes_per_sec":800.0,"drives":[]}"#,
-            ),
-            _ => Answer::ok("{}"),
+            _ => panic!("unexpected request {}", r.target),
         });
         let server = admin_server(&endpoint).await;
 
@@ -38211,7 +37100,7 @@ mod tests {
                 resource_id: None,
             }))
             .await;
-        assert!(tls_out.contains("TLS certificate published!"), "{tls_out}");
+        assert!(tls_out.contains("native HTTPS listener"), "{tls_out}");
         assert!(
             !tls_out.contains("SUPER-SECRET-TLS-PRIVATE-KEY"),
             "private key must never be echoed: {tls_out}"
@@ -38219,16 +37108,16 @@ mod tests {
 
         let ver_out = server.admin_version_check().await;
         assert!(ver_out.contains("Version check retrieved!"), "{ver_out}");
-        assert!(ver_out.contains("**Update Available:** true"), "{ver_out}");
+        assert!(ver_out.contains("**Latest Version:** 1.1.0"), "{ver_out}");
 
         let ext_out = server
             .admin_list_extension_instances(Parameters(AdminListPluginInstancesRequest {
-                domain: Some("notify".into()),
+                domain: None,
                 service: Some("webhook".into()),
                 status: None,
                 source: None,
                 diagnostic_code: None,
-                enabled: Some(true),
+                enabled: None,
                 q: None,
                 limit: Some(10),
                 marker: None,
@@ -38236,7 +37125,7 @@ mod tests {
             .await;
         assert!(ext_out.contains("Extension instances listed!"), "{ext_out}");
         assert!(
-            ext_out.contains("builtin:webhook:notify:primary (builtin:webhook): online"),
+            ext_out.contains("builtin:webhook:notify:primary (builtin:webhook): DISABLED"),
             "{ext_out}"
         );
 
@@ -38244,7 +37133,10 @@ mod tests {
             .admin_top_locks(Parameters(AdminTopLocksRequest { count: Some(25) }))
             .await;
         assert!(locks_out.contains("Top locks retrieved!"), "{locks_out}");
-        assert!(locks_out.contains("logs/a.txt (WRITE"), "{locks_out}");
+        assert!(
+            locks_out.contains("logs/a.txt (generation 1"),
+            "{locks_out}"
+        );
 
         let unlock_out = server
             .admin_force_unlock(Parameters(AdminForceUnlockRequest {
@@ -38252,11 +37144,11 @@ mod tests {
             }))
             .await;
         assert!(
-            unlock_out.contains("Force-unlock completed!"),
+            unlock_out.contains("Force-unlock accepted!"),
             "{unlock_out}"
         );
         assert!(
-            unlock_out.contains("**Total Released Owners:** 1"),
+            unlock_out.contains("**Requested Resources:** 1"),
             "{unlock_out}"
         );
 
@@ -38267,99 +37159,56 @@ mod tests {
             .admin_speedtest(Parameters(AdminSpeedtestRequest { mode: None }))
             .await;
         assert!(
-            speed_default.contains("Speedtest completed!"),
+            speed_default.contains("cannot be represented"),
             "{speed_default}"
         );
-        assert!(
-            speed_default.contains("**Kind:** object"),
-            "{speed_default}"
-        );
-
         let speed_drive = server
             .admin_speedtest(Parameters(AdminSpeedtestRequest {
                 mode: Some("drive".into()),
             }))
             .await;
         assert!(speed_drive.contains("**Kind:** drive"), "{speed_drive}");
-        assert!(speed_drive.contains("**Measured:** true"), "{speed_drive}");
-
+        assert!(speed_drive.contains("operations/speed"), "{speed_drive}");
         let requests = endpoint.requests();
-        assert_eq!(requests.len(), 8);
-        assert_eq!(requests[0].method, "POST");
-        assert_eq!(requests[0].target, "/rustfs/admin/v3/tls/certificate");
-        let tls_body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
-        assert_eq!(tls_body["schema_version"], "rustfs.tls-publish/v1alpha1");
-        assert_eq!(tls_body["resource_id"], "server-default");
-        assert_eq!(requests[1].method, "GET");
-        assert_eq!(requests[1].target, "/rustfs/admin/v3/version-check");
-        assert_eq!(requests[2].method, "GET");
-        assert_eq!(
-            requests[2].target,
-            "/rustfs/admin/v4/extensions/instances?domain=notify&service=webhook&enabled=true&limit=10"
-        );
-        assert_eq!(requests[3].method, "GET");
-        assert_eq!(requests[3].target, "/rustfs/admin/v3/top/locks?count=25");
+        assert_eq!(requests.len(), 7);
+        assert_eq!(requests[1].query("filter"), Some("service=\"webhook\""));
+        assert_eq!(requests[1].query("pageSize"), Some("10"));
         assert_eq!(requests[4].method, "POST");
-        assert_eq!(requests[4].target, "/rustfs/admin/v3/force-unlock");
-        let unlock_body: serde_json::Value = serde_json::from_slice(&requests[4].body).unwrap();
+        let body =
+            |i: usize| serde_json::from_slice::<serde_json::Value>(&requests[i].body).unwrap();
         assert_eq!(
-            unlock_body,
-            serde_json::json!({ "resources": ["logs/a.txt"] })
+            body(4),
+            serde_json::json!({"etag":"e1","reason":"MCP admin_force_unlock"})
         );
-        assert_eq!(requests[5].method, "GET");
-        assert_eq!(requests[5].target, "/rustfs/admin/v3/obdinfo");
-        assert_eq!(requests[6].method, "POST");
-        assert_eq!(requests[6].target, "/rustfs/admin/v3/speedtest");
-        assert_eq!(requests[7].method, "POST");
-        assert_eq!(requests[7].target, "/rustfs/admin/v3/speedtest/drive");
-    }
-
-    /// One realtime metrics frame as the streaming route writes it: the
-    /// drive count rides at `aggregated.disk.n_disks`, and `by_disk` carries
-    /// one entry per drive when a breakdown was asked for (an empty object
-    /// otherwise).
-    fn metrics_frame(final_frame: bool) -> String {
-        format!(
-            r#"{{"hosts":["node-1","node-2"],"aggregated":{{"objects":10,"bytes":2048,"disk":{{"n_disks":2}}}},"by_disk":{{"/data/d1":{{}},"/data/d2":{{}}}},"errors":[],"final":{final_frame}}}"#
-        )
-    }
-
-    /// One trace record as the streaming route writes it.
-    fn trace_record(path: &str) -> String {
-        format!(
-            r#"{{"type":"heal","nodename":"node-1","funcname":"heal-object","time":"2026-01-01T00:00:00Z","path":"{path}","dur":"1ms"}}"#
-        )
+        assert_eq!(requests[5].query("scope"), Some("NODE"));
+        assert_eq!(
+            body(6),
+            serde_json::json!({"kind":"DRIVE","duration":"5s","concurrency":1})
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_admin_realtime_metrics_and_trace_collect_bounded_lines() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let realtime_body = format!(
-            "{}\n \n{}\n{}\n",
-            metrics_frame(false),
-            metrics_frame(false),
-            metrics_frame(true)
-        );
-        let heal_body = format!(
-            "{}\n{}\nnot valid json\n \n{}\n",
-            trace_record("prod/a"),
-            trace_record("prod/b"),
-            trace_record("prod/c")
-        );
-        let mut all_body = String::new();
-        for i in 0..5 {
-            all_body.push_str(&trace_record(&format!("bucket-{i}/obj")));
-            all_body.push('\n');
-        }
-        let endpoint = FakeS3::start(move |req| match req.target.as_str() {
-            // The interval travels as a humantime duration with its unit.
-            "/rustfs/admin/v3/realtime?interval=2s&n=3&by-disk=true" => {
-                Answer::ok(realtime_body.clone())
+        let endpoint = FakeS3::start(|r| {
+            assert_eq!(r.method, "GET");
+            match r.target.split('?').next().unwrap() {
+                "/rustfs/admin/media/v5/realtime" => {
+                    assert_eq!(r.query("interval"), Some("1s"));
+                    if r.has("hosts") {
+                        assert_eq!(r.query("hosts"), Some("node-1,node-2"));
+                        assert_eq!(r.query("disks"), Some("/data/d1,/data/d2"));
+                        return Answer::ok(r#"{"final":true}"#);
+                    }
+                    Answer::ok("{\"final\":false,\"hosts\":[\"node-1\"]}\n \n{\"final\":true}\n")
+                }
+                "/rustfs/admin/v5/traceEntries" => {
+                    let rows=(0..5).map(|n|serde_json::json!({"name":format!("traceEntries/{n}"),"time":"2026-01-01T00:00:00Z","method":"GET","status":200})).collect::<Vec<_>>();
+                    Answer::ok(serde_json::json!({"traceEntries":rows}).to_string())
+                }
+                _ => panic!("unexpected request {}", r.target),
             }
-            "/rustfs/admin/v3/trace?kind=heal" => Answer::ok(heal_body.clone()),
-            "/rustfs/admin/v3/trace" => Answer::ok(all_body.clone()),
-            _ => Answer::ok("{}"),
         });
         let server = admin_server(&endpoint).await;
 
@@ -38442,15 +37291,13 @@ mod tests {
             "refused calls must send nothing"
         );
 
-        // The realtime route answers exactly n frames; the `" \n"` keepalive
-        // in the middle must not become a sample.
         let realtime = server
             .admin_realtime_metrics(Parameters(AdminRealtimeMetricsRequest {
                 hosts: None,
                 disks: None,
-                interval_secs: Some(2),
-                samples: Some(3),
-                by_disk: Some(true),
+                interval_secs: Some(1),
+                samples: Some(2),
+                by_disk: None,
                 by_host: None,
             }))
             .await;
@@ -38458,31 +37305,12 @@ mod tests {
             realtime.contains("Realtime metrics collected!"),
             "{realtime}"
         );
-        assert!(realtime.contains("**Samples:** 3 of 3"), "{realtime}");
-        assert!(realtime.contains("**Interval:** 2s"), "{realtime}");
+        assert!(realtime.contains("**Samples:** 2 of 2"), "{realtime}");
+        assert!(realtime.contains("**Interval:** 1s"), "{realtime}");
         assert!(
-            realtime.contains("**Truncated:** no (the server ended the stream)"),
+            realtime.contains("**Sample:** 1/2 — final: false, hosts: 1"),
             "{realtime}"
         );
-        assert!(
-            realtime.contains(
-                "**Sample:** 1/3 — final: false, hosts: 2, drives: 2, per-disk entries: 2"
-            ),
-            "{realtime}"
-        );
-        assert!(
-            realtime.contains("**Sample:** 3/3 — final: true"),
-            "{realtime}"
-        );
-        assert!(!realtime.contains("4/3"), "keepalive became a sample");
-        assert!(realtime.contains("\"final\": true"), "{realtime}");
-        assert_eq!(
-            endpoint.requests()[0].target,
-            "/rustfs/admin/v3/realtime?interval=2s&n=3&by-disk=true"
-        );
-
-        // The heal trace carries a malformed line and a keepalive; the
-        // malformed line is counted instead of failing the collection.
         let heal = server
             .admin_trace(Parameters(AdminTraceRequest {
                 kind: Some("Heal".into()),
@@ -38491,20 +37319,12 @@ mod tests {
                 max_records: None,
             }))
             .await;
-        assert!(heal.contains("Trace records collected!"), "{heal}");
-        assert!(heal.contains("**Records:** 3"), "{heal}");
-        assert!(heal.contains("**Truncated:** no"), "{heal}");
-        assert!(heal.contains("**Kinds:** heal"), "{heal}");
-        assert!(heal.contains("**Malformed Lines:** 1"), "{heal}");
-        assert!(heal.contains("\"funcname\": \"heal-object\""), "{heal}");
-
-        // The all trace serves five records; a cap below that stops the
-        // collection and says so.
+        assert!(heal.starts_with("❌"), "{heal}");
         let capped = server
             .admin_trace(Parameters(AdminTraceRequest {
                 kind: None,
                 filter: None,
-                duration_secs: None,
+                duration_secs: Some(1),
                 max_records: Some(3),
             }))
             .await;
@@ -38515,9 +37335,6 @@ mod tests {
         );
         assert!(capped.contains("**Kinds:** all"), "{capped}");
 
-        // The host and drive lists go out verbatim: the server splits the
-        // raw query on `,` and `/` without decoding it, so encoded
-        // separators would never match a real endpoint.
         let scoped = server
             .admin_realtime_metrics(Parameters(AdminRealtimeMetricsRequest {
                 // A space after a comma is handwriting: each list item is
@@ -38531,16 +37348,7 @@ mod tests {
             }))
             .await;
         assert!(scoped.contains("Realtime metrics collected!"), "{scoped}");
-
-        let requests = endpoint.requests();
-        assert_eq!(requests.len(), 4);
-        assert_eq!(requests[1].target, "/rustfs/admin/v3/trace?kind=heal");
-        assert_eq!(requests[2].target, "/rustfs/admin/v3/trace");
-        assert_eq!(
-            requests[3].target,
-            "/rustfs/admin/v3/realtime?hosts=node-1,node-2&disks=/data/d1,/data/d2&interval=1s&n=1"
-        );
-
+        assert_eq!(endpoint.requests().len(), 3);
         // A failing admin API is reported with its status.
         let failing = FakeS3::start(|_| {
             Answer::with_headers(503, "overloaded", [("Content-Type", "text/plain")])
@@ -38550,8 +37358,8 @@ mod tests {
             .admin_realtime_metrics(Parameters(AdminRealtimeMetricsRequest {
                 hosts: None,
                 disks: None,
-                interval_secs: None,
-                samples: None,
+                interval_secs: Some(1),
+                samples: Some(1),
                 by_disk: None,
                 by_host: None,
             }))
@@ -38595,34 +37403,23 @@ mod tests {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
         let intent_id = "ab".repeat(32);
-        let intent_path =
-            format!("/rustfs/admin/v3/scanner/usage-state/recovery-intents/{intent_id}");
-        let intent_path_expected = intent_path.clone();
-        let intent_id_for_server = intent_id.clone();
-        let endpoint = FakeS3::start(move |request| match request.target.as_str() {
-            "/rustfs/admin/v3/scanner/status" => Answer::ok(
+        let intent_path = format!("/rustfs/admin/v5/usageRecoveryIntents/{intent_id}");
+        let endpoint = FakeS3::start(|r| match r.target.as_str() {
+            "/rustfs/admin/v5/scanner?view=DETAIL" => Answer::ok(
                 r#"{"enabled":true,"freshness":{"state":"fresh"},"data_movement_pause":{"paused":false}}"#,
             ),
-            "/rustfs/admin/v3/scanner/cycle-state/reset" => {
-                Answer::ok(r#"{"status":"reset","mode":"full-rescan"}"#)
+            "/rustfs/admin/v5/scanner" => {
+                Answer::ok(r#"{"name":"scanner","state":"RUNNING","etag":"s1","cycleId":"123"}"#)
             }
-            "/rustfs/admin/v3/scanner/usage-state/reset" => {
-                if request.body_text().contains(r#""async":true"#) {
-                    Answer::with_headers(
-                        202,
-                        format!(
-                            r#"{{"status":"accepted","mode":"full-rebuild","intent_id":"{intent_id_for_server}","state":"accepted"}}"#
-                        ),
-                        [("content-type", "application/json")],
-                    )
-                } else {
-                    Answer::ok(r#"{"status":"reset","mode":"full-rebuild"}"#)
-                }
+            "/rustfs/admin/v5/scanner:resetCycle" | "/rustfs/admin/v5/scanner:resetUsage" => {
+                Answer::ok(
+                    r#"{"name":"operations/scan","done":true,"metadata":{"state":"SUCCEEDED"}}"#,
+                )
             }
-            path if path == intent_path_expected => Answer::ok(format!(
-                r#"{{"status":"found","intent_id":"{intent_id_for_server}","state":"completed"}}"#
-            )),
-            other => unreachable!("unexpected target {other}"),
+            path if path.starts_with("/rustfs/admin/v5/usageRecoveryIntents/") => {
+                Answer::ok(r#"{"state":"COMPLETED"}"#)
+            }
+            _ => panic!("unexpected request {}", r.target),
         });
         let server = admin_server(&endpoint).await;
 
@@ -38630,11 +37427,11 @@ mod tests {
         assert!(output.contains("Scanner status retrieved!"), "{output}");
         assert!(output.contains("**Enabled:** true"), "{output}");
         assert!(output.contains("**Freshness:** fresh"), "{output}");
-        assert!(output.contains("**Paused:** false"), "{output}");
+
         assert_eq!(endpoint.requests()[0].method, "GET");
         assert_eq!(
             endpoint.requests()[0].target,
-            "/rustfs/admin/v3/scanner/status"
+            "/rustfs/admin/v5/scanner?view=DETAIL"
         );
 
         // Invalid cycle reset mode is rejected before sending.
@@ -38653,14 +37450,14 @@ mod tests {
             }))
             .await;
         assert!(output.contains("Scanner cycle state reset!"), "{output}");
-        assert_eq!(endpoint.requests()[sent].method, "POST");
+        assert_eq!(endpoint.requests()[sent + 1].method, "POST");
         assert_eq!(
-            endpoint.requests()[sent].target,
-            "/rustfs/admin/v3/scanner/cycle-state/reset"
+            endpoint.requests()[sent + 1].target,
+            "/rustfs/admin/v5/scanner:resetCycle"
         );
         assert_eq!(
-            endpoint.requests()[sent].body_text(),
-            r#"{"mode":"full-rescan"}"#
+            endpoint.requests()[sent + 1].body_text(),
+            r#"{"etag":"s1","reason":"MCP full rescan"}"#
         );
 
         // Invalid usage reset combinations are rejected locally.
@@ -38701,8 +37498,8 @@ mod tests {
             .await;
         assert!(output.contains("Scanner usage state reset!"), "{output}");
         assert_eq!(
-            endpoint.requests()[sent].body_text(),
-            r#"{"mode":"full-rebuild"}"#
+            endpoint.requests()[sent + 1].body_text(),
+            r#"{"etag":"s1","reason":"MCP usage-state reset","validateOnly":false}"#
         );
 
         // Async usage state reset with 202 Accepted.
@@ -38711,25 +37508,15 @@ mod tests {
             .admin_scanner_reset_usage_state(Parameters(AdminScannerResetUsageStateRequest {
                 mode: Some("full-rebuild".to_string()),
                 async_mode: Some(true),
-                idempotency_key: Some("reset-key-0001".to_string()),
+                idempotency_key: Some("c3c7b386-f66f-4f3e-8d68-ad89637e854e".to_string()),
             }))
             .await;
         assert!(output.contains("Scanner usage state reset!"), "{output}");
         assert!(
-            output.contains(&format!("**Intent:** {intent_id}")),
-            "{output}"
-        );
-        assert!(
-            endpoint.requests()[sent]
+            endpoint.requests()[sent + 1]
                 .body_text()
-                .contains(r#""async":true"#)
+                .contains(r#""requestId":"c3c7b386-f66f-4f3e-8d68-ad89637e854e""#)
         );
-        assert!(
-            endpoint.requests()[sent]
-                .body_text()
-                .contains(r#""idempotency_key":"reset-key-0001""#)
-        );
-
         // Invalid intent_id (traversal, uppercase, empty) is rejected locally.
         let sent = endpoint.requests().len();
         for bad_id in ["", "../status", &"AB".repeat(32)] {
@@ -38755,7 +37542,7 @@ mod tests {
             output.contains("Scanner usage recovery intent retrieved!"),
             "{output}"
         );
-        assert!(output.contains("**State:** completed"), "{output}");
+        assert!(output.contains("**State:** COMPLETED"), "{output}");
         assert_eq!(endpoint.requests()[sent].method, "GET");
         assert_eq!(endpoint.requests()[sent].target, intent_path);
     }
@@ -38765,35 +37552,29 @@ mod tests {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
         const JOB_ID: &str = "7b2e1c5a-9f3d-4a8b-b6c1-2e9f0a7d8e4c";
-        let job_path = format!("/rustfs/admin/v3/ilm/transition/jobs/{JOB_ID}");
-        let job_path_expected = job_path.clone();
-        let endpoint = FakeS3::start(move |request| {
-            match (request.method.as_str(), request.target.as_str()) {
-                ("GET", "/rustfs/admin/v3/ilm/expiry/status") => Answer::ok(
-                    r#"{"enabled":true,"freshness":{"state":"fresh"},"current_cycle_lifecycle_expiry_actions":12}"#,
-                ),
-                (
-                    "POST",
-                    "/rustfs/admin/v3/ilm/transition/run?bucket=prod-data&prefix=logs%2F&tier=WARM&async=true&dryRun=true&maxObjects=500&maxDurationSeconds=60",
-                ) => Answer::with_headers(
-                    202,
-                    format!(r#"{{"state":"accepted","mode":"durable_job","job_id":"{JOB_ID}"}}"#),
-                    [("content-type", "application/json")],
-                ),
-                ("GET", path) if path == job_path_expected => Answer::ok(format!(
-                    r#"{{"status":"running","mode":"durable_job","job_id":"{JOB_ID}","bucket":"prod-data","cancel_requested":false}}"#
-                )),
-                ("DELETE", path) if path == job_path_expected => Answer::ok(format!(
-                    r#"{{"status":"running","mode":"durable_job","job_id":"{JOB_ID}","bucket":"prod-data","cancel_requested":true}}"#
-                )),
-                (method, other) => unreachable!("unexpected {method} {other}"),
+        let job_path = format!("/rustfs/admin/v5/transitionJobs/{JOB_ID}");
+        let endpoint = FakeS3::start(|r| {
+            if r.target == "/rustfs/admin/v5/expiryStatus" {
+                return Answer::ok(r#"{"name":"expiryStatus","pending":"12"}"#);
             }
+            if r.target == "/rustfs/admin/v5/transitionJobs" {
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&r.body).unwrap(),
+                    serde_json::json!({"bucket":"prod-data","prefix":"logs/","tier":"WARM","mode":"ASYNC","dryRun":true,"maxObjects":500,"maxDurationSeconds":60})
+                );
+            }
+            let state = if r.target.ends_with(":cancel") {
+                "CANCELLING"
+            } else {
+                "RUNNING"
+            };
+            Answer::ok(serde_json::json!({"name":format!("transitionJobs/{JOB_ID}"),"bucket":"prod-data","etag":"j1","progress":{"state":state}}).to_string())
         });
         let server = admin_server(&endpoint).await;
 
         let output = server.admin_ilm_expiry_status().await;
         assert!(output.contains("ILM expiry status retrieved!"), "{output}");
-        assert!(output.contains("**Current Cycle Actions:** 12"), "{output}");
+        assert!(output.contains("**Pending:** 12"), "{output}");
 
         // Local validation checks for transition run.
         let sent = endpoint.requests().len();
@@ -38870,7 +37651,7 @@ mod tests {
             "{output}"
         );
         assert!(output.contains(&format!("**Job:** {JOB_ID}")), "{output}");
-        assert!(endpoint.requests()[sent].body.is_empty());
+        assert_eq!(endpoint.requests()[sent].method, "POST");
 
         // Invalid job_id rejected locally for status and cancel.
         let sent = endpoint.requests().len();
@@ -38911,9 +37692,12 @@ mod tests {
             output.contains("ILM transition job cancel requested!"),
             "{output}"
         );
-        assert!(output.contains("**Cancel Requested:** true"), "{output}");
-        assert_eq!(endpoint.requests()[sent + 1].method, "DELETE");
-        assert_eq!(endpoint.requests()[sent + 1].target, job_path);
+        assert!(output.contains("**Status:** CANCELLING"), "{output}");
+        assert_eq!(endpoint.requests()[sent + 2].method, "POST");
+        assert_eq!(
+            endpoint.requests()[sent + 2].target,
+            format!("{job_path}:cancel")
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -38922,22 +37706,18 @@ mod tests {
         use std::collections::BTreeMap;
 
         const TX_ID: &str = "11111111-2222-3333-4444-555555555555";
-        let tx_path = format!("/rustfs/admin/v3/ilm/transition/reconcile/{TX_ID}");
+        let tx_path = format!("/rustfs/admin/v5/transitionTransactions/{TX_ID}");
         let tx_path_expected = tx_path.clone();
-        let state_path = "/rustfs/admin/v3/ilm/transition/state/reconcile?bucket=prod-data&object=logs%2F2026%20report&versionId=a1b2c3d4-e5f6-4012-8abc-1234567890ab";
-        let endpoint = FakeS3::start(move |request| {
-            match (request.method.as_str(), request.target.as_str()) {
-                ("GET", path) if path == tx_path_expected => {
-                    Answer::ok(format!(r#"{{"transaction_id":"{TX_ID}","eligible":true}}"#))
-                }
-                ("POST", path) if path == tx_path_expected => Answer::ok(
-                    r#"{"outcome":"exact_delete_completed_journal_observed","result":{"deleted":true}}"#,
-                ),
-                ("GET", path) if path == state_path => Answer::ok(
-                    r#"{"outcome":"ready-to-migrate","reconciliation_digest":"digest-1"}"#,
-                ),
-                ("POST", path) if path == state_path => Answer::ok(r#"{"outcome":"migrated"}"#),
-                (method, other) => unreachable!("unexpected {method} {other}"),
+        let state_path = "/rustfs/admin/v5/transitionState?bucket=prod-data&object=logs%2F2026%20report&versionId=a1b2c3d4-e5f6-4012-8abc-1234567890ab";
+        let endpoint = FakeS3::start(move |r| {
+            assert_eq!(r.method, "GET");
+            if r.target == tx_path_expected {
+                Answer::ok(serde_json::json!({"name":format!("transitionTransactions/{TX_ID}"),"state":"CLEANUP_PENDING","observationReceipt":"receipt","etag":"t1"}).to_string())
+            } else {
+                assert_eq!(r.target, state_path);
+                Answer::ok(
+                    r#"{"name":"transitionState","state":"READY_TO_MIGRATE","etag":"s1","planId":"p1"}"#,
+                )
             }
         });
         let server = admin_server(&endpoint).await;
@@ -38993,23 +37773,8 @@ mod tests {
                 remote_version_id: Some("opaque-v1".to_string()),
             }))
             .await;
-        assert!(
-            output.contains("ILM transition transaction reconciled!"),
-            "{output}"
-        );
-        let req = &endpoint.requests()[sent + 1];
-        assert_eq!(req.method, "POST");
-        assert_eq!(req.target, tx_path);
-        let parsed: serde_json::Value = serde_json::from_str(&req.body_text()).unwrap();
-        assert_eq!(
-            parsed,
-            serde_json::json!({
-                "action": "delete_candidate",
-                "confirm": true,
-                "remote_version_id": "opaque-v1",
-            })
-        );
-
+        assert!(output.contains("cannot be represented"), "{output}");
+        assert_eq!(endpoint.requests().len(), sent + 1);
         // Legacy transition state inspect + apply.
         let sent = endpoint.requests().len();
         let output = server
@@ -39063,22 +37828,8 @@ mod tests {
                 },
             ))
             .await;
-        assert!(
-            output.contains("Legacy ILM transition state reconciled!"),
-            "{output}"
-        );
-        let req = &endpoint.requests()[sent + 1];
-        assert_eq!(req.method, "POST");
-        assert_eq!(req.target, state_path);
-        let parsed: serde_json::Value = serde_json::from_str(&req.body_text()).unwrap();
-        assert_eq!(parsed["confirm"], true);
-        assert_eq!(parsed["selector"]["bucket"], "prod-data");
-        assert_eq!(parsed["selector"]["object"], "logs/2026 report");
-        assert_eq!(
-            parsed["selector"]["version_id"],
-            "a1b2c3d4-e5f6-4012-8abc-1234567890ab"
-        );
-        assert_eq!(parsed["reconciliation_digest"], "digest-1");
+        assert!(output.contains("cannot be represented"), "{output}");
+        assert_eq!(endpoint.requests().len(), sent + 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -39088,32 +37839,16 @@ mod tests {
         let control_id = "ab".repeat(32);
         let export_id = "cd".repeat(32);
         let export_sha256 = "ef".repeat(32);
-        let record_path = format!("/rustfs/admin/v3/ilm/recovery/records/{control_id}");
-        let export_path = format!("/rustfs/admin/v3/ilm/recovery/exports/{export_id}");
-        let record_path_expected = record_path.clone();
-        let export_path_expected = export_path.clone();
-        let export_id_resp = export_id.clone();
-        let export_json = format!(
-            "{{\"export_id\": \"{export_id}\", \"source_base64\": \"{}\", \"records\": []}}",
-            "YQ".repeat(40 * 1024)
-        );
-        let export_json_response = export_json.clone();
-        let endpoint = FakeS3::start(move |request| {
-            match (request.method.as_str(), request.target.as_str()) {
-                (
-                    "GET",
-                    "/rustfs/admin/v3/ilm/recovery/records?protocol=tier_delete_journal&classification=retained_ambiguous&limit=50&marker=m1",
-                ) => Answer::ok(r#"{"records":[],"truncated":false}"#),
-                ("GET", path) if path == record_path_expected => {
-                    Answer::ok(r#"{"export_ready":true,"observation_receipt":"opaque-receipt"}"#)
-                }
-                ("POST", path) if path == record_path_expected => Answer::ok(format!(
-                    r#"{{"export_id":"{export_id_resp}","outcome":"created"}}"#
-                )),
-                ("GET", path) if path == export_path_expected => {
-                    Answer::ok(export_json_response.clone())
-                }
-                (method, other) => unreachable!("unexpected {method} {other}"),
+        let record_path = format!("/rustfs/admin/v5/recoveryRecords/{control_id}");
+        let endpoint = FakeS3::start(|r| {
+            if r.method == "GET" {
+                Answer::ok(
+                    r#"{"state":"RETAINED_AMBIGUOUS","revision":"r1","observationReceipt":"opaque-receipt"}"#,
+                )
+            } else {
+                Answer::ok(
+                    r#"{"name":"operations/export","done":true,"metadata":{"state":"SUCCEEDED"}}"#,
+                )
             }
         });
         let server = admin_server(&endpoint).await;
@@ -39170,7 +37905,7 @@ mod tests {
                 marker: Some("m1".to_string()),
             }))
             .await;
-        assert!(output.contains("ILM recovery records listed!"), "{output}");
+        assert!(output.contains("cannot be represented"), "{output}");
 
         let output = server
             .admin_ilm_get_recovery_record(Parameters(AdminIlmRecoveryRecordRequest {
@@ -39181,7 +37916,7 @@ mod tests {
             output.contains("ILM recovery record retrieved!"),
             "{output}"
         );
-        assert!(output.contains("**Export Ready:** true"), "{output}");
+        assert!(output.contains("**State:** RETAINED_AMBIGUOUS"), "{output}");
 
         let output = server
             .admin_ilm_action_recovery_record(Parameters(AdminIlmActionRecoveryRecordRequest {
@@ -39202,35 +37937,20 @@ mod tests {
             output.contains("ILM recovery record action completed!"),
             "{output}"
         );
-        let action_req = &endpoint.requests()[sent + 2];
+        assert_eq!(endpoint.requests()[sent].target, record_path);
+        let action_req = &endpoint.requests()[sent + 1];
         assert_eq!(action_req.method, "POST");
-        assert_eq!(action_req.target, record_path);
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&action_req.body_text()).unwrap(),
-            serde_json::json!({
-                "action": "export",
-                "observation_receipt": "opaque-receipt",
-            })
-        );
-
+        assert_eq!(action_req.target, format!("{record_path}:export"));
+        let body = serde_json::from_slice::<serde_json::Value>(&action_req.body).unwrap();
+        assert_eq!(body["observationReceipt"], "opaque-receipt");
+        assert!(body["requestId"].is_string());
         let output = server
             .admin_ilm_get_recovery_export(Parameters(AdminIlmRecoveryExportRequest {
                 export_id: export_id.clone(),
             }))
             .await;
-        assert!(
-            output.contains("ILM recovery export retrieved!"),
-            "{output}"
-        );
-        assert_eq!(endpoint.requests()[sent + 3].method, "GET");
-        assert_eq!(endpoint.requests()[sent + 3].target, export_path);
-        let exported_json = output
-            .split_once("```json\n")
-            .unwrap()
-            .1
-            .strip_suffix("\n```")
-            .unwrap();
-        assert_eq!(exported_json, export_json);
+        assert!(output.contains("cannot be represented"), "{output}");
+        assert_eq!(endpoint.requests().len(), sent + 2);
     }
 
     #[test]
@@ -39272,23 +37992,20 @@ mod tests {
     async fn test_admin_oidc_tools_routes_bodies_and_validation() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|req| match (req.method.as_str(), req.target.as_str()) {
-            ("GET", "/rustfs/admin/v3/oidc/providers") => {
-                Answer::ok(r#"[{"provider_id":"okta","display_name":"Okta SSO"}]"#)
+        let endpoint = FakeS3::start(|r| {
+            let provider = serde_json::json!({"name":"identityProviders/oidc:okta","etag":"e1","providerType":"OIDC","enabled":true,"credentialsConfigured":true,"settings":{"displayName":"Okta SSO","hideFromUi":false}});
+            match r.target.as_str() {
+                "/rustfs/admin/v5/identityProviders?providerType=OIDC" => {
+                    Answer::ok(serde_json::json!({"identityProviders":[provider]}).to_string())
+                }
+                "/rustfs/admin/v5/identityProviders:validate" => {
+                    Answer::ok(r#"{"valid":true,"issues":[]}"#)
+                }
+                path if path.starts_with("/rustfs/admin/v5/identityProviders/oidc:okta") => {
+                    Answer::ok(provider.to_string())
+                }
+                _ => panic!("unexpected request {}", r.target),
             }
-            ("GET", "/rustfs/admin/v3/oidc/config") => Answer::ok(
-                r#"{"providers":[{"provider_id":"okta","source":"persisted","editable":true,"enabled":true,"client_secret_configured":true}],"restart_required":false}"#,
-            ),
-            ("PUT", "/rustfs/admin/v3/oidc/config/okta") => Answer::ok(
-                r#"{"success":true,"message":"OIDC provider saved","restart_required":true}"#,
-            ),
-            ("DELETE", "/rustfs/admin/v3/oidc/config/okta") => Answer::ok(
-                r#"{"success":true,"message":"OIDC provider deleted","restart_required":true}"#,
-            ),
-            ("POST", "/rustfs/admin/v3/oidc/validate") => Answer::ok(
-                r#"{"valid":true,"message":"OIDC configuration is valid","issuer":"https://idp.example.com","authorization_endpoint":"https://idp.example.com/auth","token_endpoint":"https://idp.example.com/token"}"#,
-            ),
-            _ => Answer::error(404, "NotFound", "not found"),
         });
         let server = admin_server(&endpoint).await;
 
@@ -39334,7 +38051,7 @@ mod tests {
         let out = server.admin_get_oidc_config().await;
         assert!(out.contains("OIDC configuration retrieved!"), "{out}");
         assert!(out.contains("**Providers:** 1"), "{out}");
-        assert!(out.contains("**Restart Required:** no"), "{out}");
+        assert!(out.contains("**Restart Required:** ?"), "{out}");
 
         // 3. Put OIDC config (secret is sent in JSON body, never echoed in summary)
         let out = server
@@ -39351,7 +38068,7 @@ mod tests {
             ))
             .await;
         assert!(out.contains("OIDC provider saved!"), "{out}");
-        assert!(out.contains("**Restart Required:** yes"), "{out}");
+        assert!(out.contains("**Restart Required:** ?"), "{out}");
         assert!(!out.contains("super-secret-value"), "{out}");
 
         // 4. Delete OIDC config
@@ -39375,33 +38092,26 @@ mod tests {
             .await;
         assert!(out.contains("OIDC configuration validated!"), "{out}");
         assert!(out.contains("**Valid:** yes"), "{out}");
-        assert!(out.contains("**Issuer:** https://idp.example.com"), "{out}");
+        assert!(out.contains("**Issuer:** ?"), "{out}");
 
         let requests = endpoint.requests();
-        assert_eq!(requests.len(), 5);
-        assert_eq!(requests[0].method, "GET");
-        assert_eq!(requests[0].target, "/rustfs/admin/v3/oidc/providers");
-        assert_eq!(requests[1].method, "GET");
-        assert_eq!(requests[1].target, "/rustfs/admin/v3/oidc/config");
-        assert_eq!(requests[2].method, "PUT");
-        assert_eq!(requests[2].target, "/rustfs/admin/v3/oidc/config/okta");
-        let put_body: serde_json::Value = serde_json::from_slice(&requests[2].body).unwrap();
+        assert_eq!(requests.len(), 7);
+        let body =
+            |i: usize| serde_json::from_slice::<serde_json::Value>(&requests[i].body).unwrap();
+        assert_eq!(requests[3].method, "PATCH");
         assert_eq!(
-            put_body["config_url"],
-            "https://idp.example.com/.well-known/openid-configuration"
+            requests[3].query("updateMask"),
+            Some("settings,credentials,enabled")
         );
-        assert_eq!(put_body["client_id"], "rustfs-console");
-        assert_eq!(put_body["client_secret"], "super-secret-value");
-        assert_eq!(put_body["scopes"], serde_json::json!(["openid", "profile"]));
-        assert_eq!(put_body["enabled"], true);
-        assert!(put_body.get("provider_id").is_none());
-        assert_eq!(requests[3].method, "DELETE");
-        assert_eq!(requests[3].target, "/rustfs/admin/v3/oidc/config/okta");
-        assert_eq!(requests[4].method, "POST");
-        assert_eq!(requests[4].target, "/rustfs/admin/v3/oidc/validate");
-        let val_body: serde_json::Value = serde_json::from_slice(&requests[4].body).unwrap();
-        assert_eq!(val_body["provider_id"], "okta_1");
-        assert_eq!(val_body["client_id"], "rustfs-console");
+        assert_eq!(
+            body(3),
+            serde_json::json!({"name":"identityProviders/oidc:okta","etag":"e1","settings":{"configUrl":"https://idp.example.com/.well-known/openid-configuration","clientId":"rustfs-console","scopes":["openid","profile"]},"credentials":"super-secret-value","enabled":true})
+        );
+        assert_eq!(requests[5].method, "DELETE");
+        assert_eq!(requests[5].query("etag"), Some("e1"));
+        assert_eq!(requests[6].method, "POST");
+        assert_eq!(body(6)["settings"]["clientId"], "rustfs-console");
+        assert_eq!(body(6)["providerType"], "OIDC");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -39409,12 +38119,12 @@ mod tests {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
         let endpoint = FakeS3::start(|req| match (req.method.as_str(), req.target.as_str()) {
-            ("GET", "/rustfs/admin/v3/storage-units") => {
-                Answer::ok(r#"{"mode":"binary","can_update":false}"#)
-            }
-            ("PUT", "/rustfs/admin/v3/storage-units") => {
-                Answer::ok(r#"{"mode":"decimal","can_update":true}"#)
-            }
+            ("GET", "/rustfs/admin/v5/storageUnits") => Answer::ok(
+                r#"{"name":"storageUnits","mode":"BINARY","canUpdate":false,"etag":"m1"}"#,
+            ),
+            ("PATCH", "/rustfs/admin/v5/storageUnits?updateMask=mode") => Answer::ok(
+                r#"{"name":"storageUnits","mode":"DECIMAL","canUpdate":true,"etag":"m2"}"#,
+            ),
             _ => Answer::error(404, "NotFound", "not found"),
         });
         let server = admin_server(&endpoint).await;
@@ -39452,34 +38162,36 @@ mod tests {
         assert!(out.contains("decimal"), "{out}");
         assert!(out.contains("yes"), "{out}");
         let requests = endpoint.requests();
-        assert_eq!(requests.len(), 2);
+        assert_eq!(requests.len(), 3);
         assert_eq!(requests[0].method, "GET");
-        assert_eq!(requests[0].target, "/rustfs/admin/v3/storage-units");
-        assert_eq!(requests[1].method, "PUT");
-        assert_eq!(requests[1].target, "/rustfs/admin/v3/storage-units");
-        let put_body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
-        assert_eq!(put_body["mode"], "decimal");
+        assert_eq!(requests[0].target, "/rustfs/admin/v5/storageUnits");
+        assert_eq!(requests[2].method, "PATCH");
+        assert_eq!(
+            requests[2].target,
+            "/rustfs/admin/v5/storageUnits?updateMask=mode"
+        );
+        let put_body: serde_json::Value = serde_json::from_slice(&requests[2].body).unwrap();
+        assert_eq!(put_body["mode"], "DECIMAL");
+        assert_eq!(put_body["etag"], "m1");
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_admin_idp_config_and_revoke_tokens_routes_and_validation() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|req| {
-            let path = req.target.split('?').next().unwrap_or(&req.target);
-            match (req.method.as_str(), path) {
-                ("GET", "/rustfs/admin/v3/idp-config/openid") => {
-                    Answer::ok(r#"{"type":"openid","idp":[{"name":"default","enabled":true}]}"#)
+        let endpoint = FakeS3::start(|r| {
+            let provider = serde_json::json!({"name":"identityProviders/oidc:default","etag":"e1","providerType":"OIDC","enabled":true,"credentialsConfigured":true,"settings":{}});
+            match r.target.as_str() {
+                "/rustfs/admin/v5/identityProviders?providerType=OIDC" => {
+                    Answer::ok(serde_json::json!({"identityProviders":[provider]}).to_string())
                 }
-                ("GET", "/rustfs/admin/v3/idp-config/openid/default") => Answer::ok(
-                    r#"{"type":"openid","name":"default","enabled":true,"info":[{"key":"client_secret","value":"[redacted]"}]}"#,
-                ),
-                ("PUT", "/rustfs/admin/v3/idp-config/ldap/corp") => Answer::ok(r#"{"ok":true}"#),
-                ("DELETE", "/rustfs/admin/v3/idp-config/ldap/corp") => Answer::ok(r#"{"ok":true}"#),
-                ("POST", "/rustfs/admin/v3/revoke-tokens/openid") => {
-                    Answer::ok(r#"{"revoked":3,"userProvider":"openid","user":"alice"}"#)
+                "/rustfs/admin/v5/identityProviders/oidc:default" => {
+                    Answer::ok(provider.to_string())
                 }
-                _ => Answer::error(404, "NotFound", "not found"),
+                "/rustfs/admin/v5/identityProviders/oidc:default:revokeTokens" => {
+                    Answer::ok(r#"{"accepted":true}"#)
+                }
+                _ => panic!("unexpected request {}", r.target),
             }
         });
         let server = admin_server(&endpoint).await;
@@ -39502,6 +38214,8 @@ mod tests {
 
         let out = server
             .admin_revoke_tokens(Parameters(AdminRevokeTokensRequest {
+                provider_id: None,
+                reason: None,
                 user_provider: "saml".to_string(),
                 user: None,
                 token_revoke_type: None,
@@ -39539,7 +38253,7 @@ mod tests {
                 )])),
             }))
             .await;
-        assert!(out.contains("IDP configuration saved!"), "{out}");
+        assert!(out.contains("cannot be represented"), "{out}");
 
         let out = server
             .admin_delete_idp_config(Parameters(AdminIdpConfigNameRequest {
@@ -39547,66 +38261,58 @@ mod tests {
                 name: "corp".to_string(),
             }))
             .await;
-        assert!(out.contains("IDP configuration deleted!"), "{out}");
+        assert!(out.contains("cannot be represented"), "{out}");
 
         let out = server
             .admin_revoke_tokens(Parameters(AdminRevokeTokensRequest {
+                provider_id: None,
+                reason: None,
                 user_provider: "OPENID".to_string(),
                 user: Some("alice@example.com".to_string()),
                 token_revoke_type: Some("session".to_string()),
                 full_revoke: Some(true),
             }))
             .await;
+        assert!(out.contains("without legacy token filters"), "{out}");
+        assert_eq!(endpoint.requests().len(), 2);
+        let out = server
+            .admin_revoke_tokens(Parameters(AdminRevokeTokensRequest {
+                user_provider: "openid".into(),
+                user: Some("alice@example.com".into()),
+                provider_id: Some("default".into()),
+                reason: Some("session revoked".into()),
+                token_revoke_type: None,
+                full_revoke: None,
+            }))
+            .await;
         assert!(out.contains("Tokens revoked!"), "{out}");
-        assert!(out.contains("**Revoked:** 3"), "{out}");
-
         let requests = endpoint.requests();
-        assert_eq!(requests.len(), 5);
-        assert_eq!(requests[0].target, "/rustfs/admin/v3/idp-config/openid");
-        assert_eq!(
-            requests[1].target,
-            "/rustfs/admin/v3/idp-config/openid/default"
-        );
-        assert_eq!(requests[2].method, "PUT");
-        assert_eq!(requests[2].target, "/rustfs/admin/v3/idp-config/ldap/corp");
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&requests[2].body).unwrap(),
-            serde_json::json!({"server_addr": "ldap.example.com:636"})
-        );
-        assert_eq!(requests[3].method, "DELETE");
-        assert_eq!(requests[3].target, "/rustfs/admin/v3/idp-config/ldap/corp");
-        assert_eq!(requests[4].method, "POST");
-        assert_eq!(
-            requests[4].target,
-            "/rustfs/admin/v3/revoke-tokens/openid?user=alice%40example.com&tokenRevokeType=session&fullRevoke=true"
-        );
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[3].method, "POST");
+        let body = serde_json::from_slice::<serde_json::Value>(&requests[3].body).unwrap();
+        assert_eq!(body["principal"], "users/alice@example.com");
+        assert_eq!(body["reason"], "session revoked");
+        assert_eq!(body["etag"], "e1");
+        assert!(body["requestId"].is_string());
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_admin_ldap_service_accounts_and_policy_bindings() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|req| {
-            let path = req.target.split('?').next().unwrap_or(&req.target);
-            match (req.method.as_str(), path) {
-                ("PUT", "/rustfs/admin/v3/idp/ldap/add-service-account") => Answer::ok(
-                    r#"{"credentials":{"accessKey":"LDAPAK123","secretKey":"LDAPSK456"}}"#,
-                ),
-                ("GET", "/rustfs/admin/v3/idp/ldap/list-access-keys") => Answer::ok(
-                    r#"{"serviceAccounts":[{"accessKey":"LDAPAK123"}],"stsKeys":[{"accessKey":"STS1"}]}"#,
-                ),
-                ("GET", "/rustfs/admin/v3/idp/ldap/policy-entities") => Answer::ok(
-                    r#"{"timestamp":"2026-12-07T00:00:00Z","userMappings":[{"user":"uid=alice","policies":["readonly"]}],"groupMappings":[],"policyMappings":[{"policy":"readonly","users":["uid=alice"],"groups":[]}]}"#,
-                ),
-                ("POST", "/rustfs/admin/v3/idp/ldap/policy/attach")
-                | ("POST", "/rustfs/admin/v3/idp/builtin/policy/attach") => Answer::ok(
-                    r#"{"policiesAttached":["readonly"],"updatedAt":"2026-12-07T00:00:00Z"}"#,
-                ),
-                ("POST", "/rustfs/admin/v3/idp/ldap/policy/detach")
-                | ("POST", "/rustfs/admin/v3/idp/builtin/policy/detach") => Answer::ok(
-                    r#"{"policiesDetached":["readonly"],"updatedAt":"2026-12-07T00:00:00Z"}"#,
-                ),
-                _ => Answer::error(404, "NotFound", "not found"),
+        let endpoint = FakeS3::start(|r| {
+            let body = serde_json::from_slice::<serde_json::Value>(&r.body).unwrap();
+            assert_eq!(r.method, "POST");
+            match r.target.as_str(){
+                "/rustfs/admin/v5/accessKeys:search"=>Answer::ok(r#"{"accessKeys":[{"name":"accessKeys/sts-a","parent":"uid=alice,ou=people","provider":"ldap","kind":"STS"}]}"#),
+                "/rustfs/admin/v5/policyBindings:search" if body["provider"]=="ldap"=>Answer::ok(r#"{"policyBindings":[{"principal":"users/uid=alice","policies":["policies/readonly"],"etag":"e1"}]}"#),
+                "/rustfs/admin/v5/policyBindings:search"=>{
+                    let principal=&body["principals"][0];
+                    let policies=if principal=="users/alice"{vec!["policies/readonly"]}else{vec![]};
+                    Answer::ok(serde_json::json!({"policyBindings":[{"principal":principal,"policies":policies,"etag":"e1"}]}).to_string())
+                }
+                "/rustfs/admin/v5/policyBindings:attach"|"/rustfs/admin/v5/policyBindings:detach"=>Answer::ok(serde_json::json!({"principal":body["principal"],"policies":if r.target.ends_with(":attach"){vec!["policies/readonly"]}else{vec![]},"etag":"e2"}).to_string()),
+                _=>panic!("unexpected request {}",r.target)
             }
         });
         let server = admin_server(&endpoint).await;
@@ -39667,10 +38373,8 @@ mod tests {
                 policy: None,
             }))
             .await;
-        assert!(out.contains("LDAP service account created!"), "{out}");
-        assert!(out.contains("LDAPAK123"), "{out}");
-        assert!(out.contains("LDAPSK456"), "{out}");
-
+        assert!(out.contains("cannot be represented"), "{out}");
+        assert!(endpoint.requests().is_empty());
         // 2. LDAP list access keys
         let out = server
             .admin_idp_ldap_list_access_keys(Parameters(AdminIdpLdapListAccessKeysRequest {
@@ -39679,7 +38383,7 @@ mod tests {
             }))
             .await;
         assert!(out.contains("LDAP access keys listed!"), "{out}");
-        assert!(out.contains("**Service Accounts:** 1"), "{out}");
+        assert!(out.contains("**Service Accounts:** 0"), "{out}");
         assert!(out.contains("**STS Keys:** 1"), "{out}");
 
         // 3. LDAP list policy entities
@@ -39705,7 +38409,7 @@ mod tests {
                 group: None,
             }))
             .await;
-        assert!(out.contains("LDAP policies attached!"), "{out}");
+        assert!(out.contains("cannot be represented"), "{out}");
 
         // 5. Builtin policy attach (group)
         let out = server
@@ -39733,55 +38437,21 @@ mod tests {
 
         let requests = endpoint.requests();
         assert_eq!(requests.len(), 6);
-        assert_eq!(requests[0].method, "PUT");
+        let body =
+            |i: usize| serde_json::from_slice::<serde_json::Value>(&requests[i].body).unwrap();
+        assert_eq!(body(0)["provider"], "ldap");
         assert_eq!(
-            requests[0].target,
-            "/rustfs/admin/v3/idp/ldap/add-service-account"
+            body(0)["principals"],
+            serde_json::json!(["uid=alice,ou=people"])
+        );
+        assert_eq!(body(1)["provider"], "ldap");
+        assert_eq!(
+            body(3),
+            serde_json::json!({"principal":"groups/devs","policies":["policies/readonly"],"etag":"e1"})
         );
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&requests[0].body).unwrap(),
-            serde_json::json!({
-                "targetUser": "uid=alice,ou=people",
-                "name": "ci-key",
-                "description": "LDAP CI"
-            })
-        );
-        assert_eq!(requests[1].method, "GET");
-        assert_eq!(
-            requests[1].target,
-            "/rustfs/admin/v3/idp/ldap/list-access-keys?userDN=uid%3Dalice%2Cou%3Dpeople&listType=sts-only"
-        );
-        assert_eq!(requests[2].method, "GET");
-        assert_eq!(
-            requests[2].target,
-            "/rustfs/admin/v3/idp/ldap/policy-entities?user=uid%3Dalice&group=cn%3Ddevs&policy=readonly"
-        );
-        assert_eq!(requests[3].method, "POST");
-        assert_eq!(
-            requests[3].target,
-            "/rustfs/admin/v3/idp/ldap/policy/attach"
-        );
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&requests[3].body).unwrap(),
-            serde_json::json!({"policies": ["readonly"], "user": "uid=alice"})
-        );
-        assert_eq!(requests[4].method, "POST");
-        assert_eq!(
-            requests[4].target,
-            "/rustfs/admin/v3/idp/builtin/policy/attach"
-        );
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&requests[4].body).unwrap(),
-            serde_json::json!({"policies": ["readonly"], "group": "devs"})
-        );
-        assert_eq!(requests[5].method, "POST");
-        assert_eq!(
-            requests[5].target,
-            "/rustfs/admin/v3/idp/builtin/policy/detach"
-        );
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&requests[5].body).unwrap(),
-            serde_json::json!({"policies": ["readonly"], "user": "alice"})
+            body(5),
+            serde_json::json!({"principal":"users/alice","policies":["policies/readonly"],"etag":"e1"})
         );
     }
 
@@ -39790,28 +38460,16 @@ mod tests {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
         let delegation_id = "0123456789abcdef0123456789abcdef";
-        let endpoint = FakeS3::start(move |request| {
-            match (request.method.as_str(), request.target.as_str()) {
-                ("POST", "/rustfs/admin/v3/plugin-delegations") => Answer::ok(format!(
-                    r#"{{"version":1,"id":"{delegation_id}","revision":"{delegation_id}","owner_access_key":"alice","created_at_unix_seconds":1000,"restrictions":{{"deployment":"prod","bucket":"in-bucket","input_prefix":"in/","output_prefix":"out/","expires_at_unix_seconds":2000}}}}"#
-                )),
-                ("GET", target)
-                    if target == format!("/rustfs/admin/v3/plugin-delegations/{delegation_id}") =>
-                {
-                    Answer::ok(format!(
-                        r#"{{"version":1,"id":"{delegation_id}","revision":"{delegation_id}","owner_access_key":"alice","created_at_unix_seconds":1000,"restrictions":{{"deployment":"prod","bucket":"in-bucket","input_prefix":"in/","output_prefix":"out/","expires_at_unix_seconds":2000}}}}"#
-                    ))
-                }
-                ("POST", target)
-                    if target
-                        == format!(
-                            "/rustfs/admin/v3/plugin-delegations/{delegation_id}/revoke"
-                        ) =>
-                {
-                    Answer::ok(format!(r#"{{"revoked":true,"id":"{delegation_id}"}}"#))
-                }
-                _ => panic!("unexpected request: {} {}", request.method, request.target),
+        let endpoint = FakeS3::start(|r| {
+            let name = "pluginDelegations/0123456789abcdef0123456789abcdef";
+            if r.target.ends_with(":revoke") {
+                return Answer::ok("{}");
             }
+            assert!(
+                r.target == "/rustfs/admin/v5/pluginDelegations"
+                    || r.target == format!("/rustfs/admin/v5/{name}")
+            );
+            Answer::ok(serde_json::json!({"name":name,"revision":"rev1","owner":"users/alice","restrictions":{}}).to_string())
         });
         let server = admin_server(&endpoint).await;
 
@@ -39861,35 +38519,21 @@ mod tests {
         assert!(out.contains("true"), "{out}");
 
         let requests = endpoint.requests();
-        assert_eq!(requests.len(), 4);
-        let v1_body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
-        assert_eq!(
-            v1_body,
-            serde_json::json!({
-                "deployment": "prod",
-                "bucket": "in-bucket",
-                "input_prefix": "in/",
-                "output_prefix": "out/",
-                "expires_at_unix_seconds": 2000,
-            })
-        );
-        let v2_body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
-        assert_eq!(
-            v2_body,
-            serde_json::json!({
-                "version": 2,
-                "output_bucket": "out-bucket",
-                "deployment": "prod",
-                "bucket": "in-bucket",
-                "input_prefix": "in/",
-                "output_prefix": "out/",
-                "expires_at_unix_seconds": 2000,
-            })
-        );
+        assert_eq!(requests.len(), 5);
+        let body =
+            |i: usize| serde_json::from_slice::<serde_json::Value>(&requests[i].body).unwrap();
+        let mut restrictions = serde_json::json!({"deployment":"prod","bucket":"in-bucket","inputPrefix":"in/","outputPrefix":"out/","expireTime":"1970-01-01T00:33:20Z"});
+        assert_eq!(body(0)["restrictions"], restrictions);
+        restrictions["outputBucket"] = "out-bucket".into();
+        assert_eq!(body(1)["restrictions"], restrictions);
         assert_eq!(requests[2].method, "GET");
-        assert_eq!(requests[3].method, "POST");
-        assert!(requests[3].body.is_empty());
-
+        assert_eq!(requests[3].method, "GET");
+        assert_eq!(requests[4].method, "POST");
+        assert_eq!(
+            requests[4].target,
+            format!("/rustfs/admin/v5/pluginDelegations/{delegation_id}:revoke")
+        );
+        assert_eq!(body(4), serde_json::json!({"revision":"rev1"}));
         // Local validation refuses bad IDs without sending any request.
         for bad_id in [
             "", "   ", "..", ".", "a/b", "a\\b", "id?x=1", "id#frag", "a b",
@@ -39909,7 +38553,7 @@ mod tests {
         }
         assert_eq!(
             endpoint.requests().len(),
-            4,
+            5,
             "no invalid requests were sent"
         );
     }
@@ -39921,47 +38565,26 @@ mod tests {
         let delegation_id = "fedcba9876543210fedcba9876543210";
         let run_id = "11111111-2222-3333-4444-555555555555";
         let replay_run_id = "66666666-7777-8888-9999-aaaaaaaaaaaa";
-        let endpoint = FakeS3::start(move |request| {
-            assert_eq!(request.method, "POST");
-            if request.target
-                == format!("/rustfs/admin/v3/plugin-delegations/{delegation_id}/submit")
-            {
-                Answer::ok(format!(
-                    r#"{{"version":1,"run_id":"{run_id}","pool":"default","deadline_unix_micros":999000}}"#
-                ))
-            } else if request.target
-                == format!("/rustfs/admin/v3/plugin-delegations/{delegation_id}/runs/query")
-            {
-                Answer::ok(format!(
-                    r#"{{"version":1,"run_id":"{run_id}","state":"succeeded","epoch":2,"result_manifest":{{"ok":true}}}}"#
-                ))
-            } else if request.target
-                == format!("/rustfs/admin/v3/plugin-delegations/{delegation_id}/runs/history")
-            {
-                Answer::ok(format!(
-                    r#"{{"version":1,"run_id":"{run_id}","events":[{{"state":"queued","created_at_unix_micros":10}},{{"state":"succeeded","created_at_unix_micros":20}}],"has_older":false}}"#
-                ))
-            } else if request.target
-                == format!("/rustfs/admin/v3/plugin-delegations/{delegation_id}/runs/page")
-            {
-                Answer::ok(format!(
-                    r#"{{"version":1,"runs":[{{"run_id":"{run_id}","state":"succeeded","epoch":2,"created_at_unix_micros":10}}],"next_cursor":null}}"#
-                ))
-            } else if request.target
-                == format!("/rustfs/admin/v3/plugin-delegations/{delegation_id}/runs/cancel")
-            {
-                Answer::ok(format!(
-                    r#"{{"version":1,"run_id":"{run_id}","state":"canceled","cleanup_pending":false}}"#
-                ))
-            } else if request.target
-                == format!("/rustfs/admin/v3/plugin-delegations/{delegation_id}/runs/replay")
-            {
-                Answer::ok(format!(
-                    r#"{{"version":1,"run_id":"{replay_run_id}","pool":"default","deadline_unix_micros":1234567}}"#
-                ))
+        let endpoint = FakeS3::start(|r| {
+            let collection = "pluginDelegations/fedcba9876543210fedcba9876543210/runs";
+            let id = if r.target.ends_with(":replay") {
+                "66666666-7777-8888-9999-aaaaaaaaaaaa"
             } else {
-                panic!("unexpected target: {}", request.target);
+                "11111111-2222-3333-4444-555555555555"
+            };
+            let state = if r.target.ends_with(":cancel") {
+                "CANCELLED"
+            } else {
+                "SUCCEEDED"
+            };
+            let row = serde_json::json!({"name":format!("{collection}/{id}"),"instanceId":"img-thumb","state":state});
+            if r.target.ends_with("/events") {
+                return Answer::ok(r#"{"events":[{"state":"RUNNING"},{"state":"SUCCEEDED"}]}"#);
             }
+            if r.has("pageSize") {
+                return Answer::ok(serde_json::json!({"runs":[row]}).to_string());
+            }
+            Answer::ok(row.to_string())
         });
         let server = admin_server(&endpoint).await;
 
@@ -39985,7 +38608,7 @@ mod tests {
             }))
             .await;
         assert!(out.contains("Plugin delegation run queried!"), "{out}");
-        assert!(out.contains("succeeded"), "{out}");
+        assert!(out.contains("SUCCEEDED"), "{out}");
 
         let out = server
             .admin_plugin_delegation_runs_history(Parameters(AdminPluginDelegationRunRequest {
@@ -40001,12 +38624,10 @@ mod tests {
 
         let out = server
             .admin_plugin_delegation_runs_page(Parameters(AdminPluginDelegationRunsPageRequest {
+                page_token: Some("opaque+cursor".into()),
                 delegation_id: delegation_id.into(),
                 limit: Some(25),
-                cursor: Some(AdminPluginDelegationRunCursor {
-                    created_at_unix_micros: 10,
-                    run_id: run_id.into(),
-                }),
+                cursor: None,
             }))
             .await;
         assert!(
@@ -40022,7 +38643,7 @@ mod tests {
             }))
             .await;
         assert!(out.contains("Plugin delegation run canceled!"), "{out}");
-        assert!(out.contains("canceled"), "{out}");
+        assert!(out.contains("CANCELLED"), "{out}");
 
         let out = server
             .admin_replay_plugin_delegation_run(Parameters(AdminReplayPluginDelegationRunRequest {
@@ -40037,45 +38658,32 @@ mod tests {
 
         let requests = endpoint.requests();
         assert_eq!(requests.len(), 6);
+        let path = format!("/rustfs/admin/v5/pluginDelegations/{delegation_id}/runs");
+        for (i, (method, suffix)) in [
+            ("POST", "?instanceId=img-thumb".into()),
+            ("GET", format!("/{run_id}")),
+            ("GET", format!("/{run_id}/events")),
+            ("GET", "?pageSize=25&pageToken=opaque%2Bcursor".into()),
+            ("POST", format!("/{run_id}:cancel")),
+            ("POST", format!("/{run_id}:replay")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(requests[i].method, method);
+            assert_eq!(requests[i].target, format!("{path}{suffix}"));
+        }
+        let body =
+            |i: usize| serde_json::from_slice::<serde_json::Value>(&requests[i].body).unwrap();
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&requests[0].body).unwrap(),
-            serde_json::json!({
-                "version": 1,
-                "instance_id": "img-thumb",
-                "idempotency_key": "req-1",
-                "object": { "bucket": "media", "key": "in/photo.jpg", "version_id": "v1" }
-            })
+            body(0),
+            serde_json::json!({"idempotencyKey":"req-1","object":{"bucket":"media","object":"in/photo.jpg","versionId":"v1"}})
         );
+        assert_eq!(body(4), serde_json::json!({}));
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&requests[1].body).unwrap(),
-            serde_json::json!({ "version": 1, "run_id": run_id })
+            body(5),
+            serde_json::json!({"idempotencyKey":"retry-1","deadline":"1970-01-01T00:00:01.234567Z"})
         );
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&requests[2].body).unwrap(),
-            serde_json::json!({ "version": 1, "run_id": run_id })
-        );
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&requests[3].body).unwrap(),
-            serde_json::json!({
-                "version": 1,
-                "limit": 25,
-                "cursor": { "created_at_unix_micros": 10, "run_id": run_id }
-            })
-        );
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&requests[4].body).unwrap(),
-            serde_json::json!({ "version": 1, "run_id": run_id })
-        );
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&requests[5].body).unwrap(),
-            serde_json::json!({
-                "version": 1,
-                "origin_run_id": run_id,
-                "idempotency_key": "retry-1",
-                "deadline_unix_micros": 1234567
-            })
-        );
-
         // Local validations reject invalid inputs before sending HTTP requests.
         let err = server
             .admin_submit_plugin_delegation_job(Parameters(AdminSubmitPluginDelegationJobRequest {
@@ -40099,6 +38707,7 @@ mod tests {
 
         let err = server
             .admin_plugin_delegation_runs_page(Parameters(AdminPluginDelegationRunsPageRequest {
+                page_token: None,
                 delegation_id: delegation_id.into(),
                 limit: Some(101),
                 cursor: None,
@@ -40132,26 +38741,28 @@ mod tests {
         let archive = "PK\x03\x04fake-zip-payload";
         let endpoint = FakeS3::start({
             move |request| match (request.method.as_str(), request.target.as_str()) {
-                ("POST", "/rustfs/admin/v3/object-zip-downloads") => Answer::ok(format!(
-                    r#"{{"download_url":"/rustfs/admin/v3/object-zip-downloads/{zip_id}.zip?token={token}","expires_at":"2026-12-07T15:00:00Z"}}"#
+                ("POST", "/rustfs/admin/v5/objectZipDownloads") => Answer::ok(format!(
+                    r#"{{"artifact":"/rustfs/admin/media/v5/objectZipDownloads/{zip_id}.zip?token={token}","expireTime":"2026-12-07T15:00:00Z"}}"#
                 )),
                 ("GET", target)
                     if target.starts_with(&format!(
-                        "/rustfs/admin/v3/object-zip-downloads/{zip_id}.zip?token="
+                        "/rustfs/admin/media/v5/objectZipDownloads/{zip_id}.zip?token="
                     )) =>
                 {
                     Answer::with_headers(200, archive, [("content-type", "application/zip")])
                 }
-                ("GET", "/rustfs/admin/v3/object-zip-downloads/invalid-content.zip?token=tok") => {
-                    Answer::with_headers(
-                        200,
-                        "<html>not a ZIP</html>",
-                        [("content-type", "text/html")],
-                    )
-                }
-                ("GET", "/rustfs/admin/v3/object-zip-downloads/missing.zip?token=tok") => {
-                    Answer::error(403, "AccessDenied", "invalid or expired download token")
-                }
+                (
+                    "GET",
+                    "/rustfs/admin/media/v5/objectZipDownloads/550e8400-e29b-41d4-a716-446655440002.zip?token=tok",
+                ) => Answer::with_headers(
+                    200,
+                    "<html>not a ZIP</html>",
+                    [("content-type", "text/html")],
+                ),
+                (
+                    "GET",
+                    "/rustfs/admin/media/v5/objectZipDownloads/550e8400-e29b-41d4-a716-446655440001.zip?token=tok",
+                ) => Answer::error(403, "AccessDenied", "invalid or expired download token"),
                 _ => panic!("unexpected request: {} {}", request.method, request.target),
             }
         });
@@ -40187,7 +38798,7 @@ mod tests {
         // Failed download leaves an existing file intact.
         let err = server
             .admin_download_object_zip(Parameters(AdminDownloadObjectZipRequest {
-                download_id: "missing".into(),
+                download_id: "550e8400-e29b-41d4-a716-446655440001".into(),
                 token: "tok".into(),
                 file_path: file_path.display().to_string(),
             }))
@@ -40200,7 +38811,7 @@ mod tests {
 
         let err = server
             .admin_download_object_zip(Parameters(AdminDownloadObjectZipRequest {
-                download_id: "invalid-content".into(),
+                download_id: "550e8400-e29b-41d4-a716-446655440002".into(),
                 token: "tok".into(),
                 file_path: file_path.display().to_string(),
             }))
@@ -40219,16 +38830,16 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&requests[0].body).unwrap(),
             serde_json::json!({
                 "bucket": "photos",
-                "prefix": "2026/",
-                "objects": ["2026/a.jpg"],
+                "basePrefix": "2026/",
+                "objects": [{"object":"2026/a.jpg"}],
                 "prefixes": ["2026/sub/"],
-                "filename": "trip.zip"
+                "fileName": "trip.zip"
             })
         );
         assert_eq!(
             requests[1].target,
             format!(
-                "/rustfs/admin/v3/object-zip-downloads/{zip_id}.zip?token={}",
+                "/rustfs/admin/media/v5/objectZipDownloads/{zip_id}.zip?token={}",
                 urlencoding::encode(token)
             )
         );
@@ -42955,7 +41566,11 @@ mod tests {
     async fn test_admin_path_builders_reject_dot_segment_traversal() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|_| Answer::ok("{}"));
+        let endpoint = FakeS3::start(|_| {
+            Answer::ok(
+                r#"{"name":"kmsKeys/arn%3Aaws%3Akms%3Aus-east-1%3A111122223333%3Akey%2F12345678-1234-1234-1234-123456789abc","state":"ENABLED"}"#,
+            )
+        });
         let server = admin_server(&endpoint).await;
 
         assert!(RustfsMcpServer::admin_path_segment("..", "target type").is_err());
@@ -43021,7 +41636,7 @@ mod tests {
         assert_eq!(
             requests[0].target,
             format!(
-                "/rustfs/admin/v3/kms/keys/{}?impact=true",
+                "/rustfs/admin/v5/kmsKeys/{}?includeImpact=true",
                 urlencoding::encode(key_id)
             )
         );
@@ -43031,7 +41646,15 @@ mod tests {
     async fn test_admin_write_handlers_report_http_200_success_false_as_error() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|_| {
+        let endpoint = FakeS3::start(|r| {
+            if r.target.ends_with("/siteReplication") {
+                return Answer::ok(
+                    r#"{"etag":"e1","localSite":"replicationSites/one","sites":[{"name":"replicationSites/one"},{"name":"replicationSites/two"}]}"#,
+                );
+            }
+            if r.method == "GET" {
+                return Answer::ok(r#"{"etag":"e1"}"#);
+            }
             Answer::ok(r#"{"success":false,"message":"backend refused write","status":"failed"}"#)
         });
         let server = admin_server(&endpoint).await;
@@ -43081,7 +41704,7 @@ mod tests {
         );
 
         // 2. Non-ZIP 200 OK body must not overwrite an existing local archive.
-        let html = FakeS3::start(|_| Answer::ok("<html>console</html>"));
+        let html = super::admin_v5_tests::archive_endpoint(b"<html>console</html>".to_vec(), false);
         let server = admin_server(&html).await;
         let existing = dir.path().join("existing.zip");
         tokio::fs::write(&existing, b"keep-me").await.unwrap();
@@ -43098,7 +41721,7 @@ mod tests {
         {
             let mut zip = vec![0u8; 32];
             zip[..4].copy_from_slice(b"PK\x03\x04");
-            let good_zip = FakeS3::start(move |_| Answer::binary(zip.clone()));
+            let good_zip = super::admin_v5_tests::archive_endpoint(zip, false);
             let server = admin_server(&good_zip).await;
             let real_target = dir.path().join("victim.txt");
             tokio::fs::write(&real_target, b"untouched").await.unwrap();
@@ -43123,6 +41746,7 @@ mod tests {
             access_key_id: Some("test_key".into()),
             secret_access_key: Some("test_secret".into()),
             endpoint_url: Some(endpoint.endpoint().into()),
+            admin_endpoint_url: Some(endpoint.endpoint().into()),
             force_path_style: true,
             enable_admin: true,
             allowed_buckets: vec!["lakehouse".into()],

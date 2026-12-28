@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The admin API client: SigV4-signed JSON requests to the same listener
-//! that serves S3 (`/rustfs/admin/...`, the plain-JSON prefix; the
+//! SigV4-signed JSON requests to the configured management listener
+//! (`/rustfs/admin/...`, the plain-JSON prefix; the
 //! `/minio/admin` compatibility alias encrypts payloads and is not used).
 //!
 //! The admin routes answer admin-IAM-authorized JSON after the signature
@@ -41,6 +41,7 @@ use aws_smithy_types::body::SdkBody;
 use aws_smithy_types::byte_stream::ByteStream;
 use http::header::{ACCEPT, CONTENT_TYPE, HOST, HeaderValue, LOCATION};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncWrite, AsyncWriteExt as _};
@@ -48,6 +49,8 @@ use tokio::time::{Instant, timeout_at};
 use tracing::{debug, info};
 
 use crate::config::Config;
+
+mod v5;
 
 /// How long one admin call may take, connecting and reading included.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -91,6 +94,7 @@ pub(crate) struct AdminArchiveStream {
     body: SdkBody,
     deadline: Instant,
     max_bytes: u64,
+    expected: Option<(u64, String)>,
 }
 
 impl AdminArchiveStream {
@@ -104,6 +108,7 @@ impl AdminArchiveStream {
         timeout_at(self.deadline, async {
             let mut stream = ByteStream::new(self.body);
             let mut bytes_written = 0u64;
+            let mut digest = Sha256::new();
             let mut header = [0u8; 4];
             let mut header_len = 0usize;
             while let Some(chunk) = stream.next().await {
@@ -124,6 +129,9 @@ impl AdminArchiveStream {
                         );
                     }
                 }
+                if self.expected.is_some() {
+                    digest.update(&chunk);
+                }
                 writer
                     .write_all(&chunk)
                     .await
@@ -136,6 +144,12 @@ impl AdminArchiveStream {
                     "The admin archive response is not a valid ZIP archive"
                 );
             }
+            if let Some((size, hash)) = self.expected {
+                anyhow::ensure!(
+                    size == bytes_written && digest_hex(&digest.finalize()) == hash,
+                    "Admin archive size or digest mismatch"
+                );
+            }
             writer
                 .flush()
                 .await
@@ -145,6 +159,15 @@ impl AdminArchiveStream {
         .await
         .context("Timed out streaming the admin archive")?
     }
+}
+
+fn digest_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(&mut hex, "{byte:02x}").expect("writing to string");
+    }
+    hex
 }
 
 fn is_zip_magic(header: &[u8; 4]) -> bool {
@@ -209,10 +232,17 @@ impl AdminClient {
     fn build(config: &Config, admin_surface: bool) -> Result<Self> {
         info!("Initializing the admin API client");
 
-        let endpoint = config.endpoint_url.as_deref().context(
-            "The admin API tools need --endpoint-url: they talk to the same listener \
-                 that serves S3",
-        )?;
+        let endpoint = if admin_surface {
+            config
+                .admin_endpoint_url
+                .as_deref()
+                .context("The admin tools require --admin-endpoint-url")?
+        } else {
+            config
+                .endpoint_url
+                .as_deref()
+                .context("Signed S3 requests require --endpoint-url")?
+        };
         let uri: http::Uri = endpoint
             .parse()
             .context("Invalid --endpoint-url for the admin API tools")?;
@@ -293,6 +323,12 @@ impl AdminClient {
         anyhow::ensure!(
             !path_and_query.contains('#'),
             "The admin request path cannot contain a URL fragment"
+        );
+        anyhow::ensure!(
+            !path_and_query.starts_with("/rustfs/admin/")
+                || path_and_query.starts_with("/rustfs/admin/v5/")
+                || path_and_query.starts_with("/rustfs/admin/media/v5/"),
+            "Only Admin V5 requests can be signed. No request was sent."
         );
         let uri: http::Uri = format!("{}{path_and_query}", self.base_url)
             .parse()
@@ -405,7 +441,7 @@ impl AdminClient {
                 .and_then(|value| value.to_str().ok())
         {
             message.push_str(&format!(
-                " and redirects to {location} (check --endpoint-url and ingress routing)"
+                " and redirects to {location} (check --admin-endpoint-url and ingress routing)"
             ));
         }
         message.push_str(": ");
@@ -468,6 +504,15 @@ impl AdminClient {
         expected_media_type: Option<&str>,
         max_bytes: u64,
     ) -> Result<AdminArchiveStream> {
+        let download = if v5::is_tool(path_and_query) {
+            Some(self.download(path_and_query, request).await?)
+        } else {
+            None
+        };
+        let (path_and_query, request, expected_media_type) = match &download {
+            Some(d) => (d.path.as_str(), None, Some(d.media_type)),
+            None => (path_and_query, request, expected_media_type),
+        };
         let (method, payload) = match request {
             Some(body) => (
                 "POST",
@@ -511,6 +556,7 @@ impl AdminClient {
             body,
             deadline,
             max_bytes,
+            expected: download.and_then(|d| d.expected),
         })
     }
 
@@ -534,6 +580,17 @@ impl AdminClient {
         max_lines: usize,
         max_bytes: u64,
     ) -> Result<BoundedLines> {
+        let media_path;
+        let path_and_query = if let Some(params) = path_and_query.strip_prefix("tool:realtime?") {
+            media_path = format!("/rustfs/admin/media/v5/realtime?{params}");
+            &media_path
+        } else if v5::is_tool(path_and_query) {
+            return self
+                .observations(path_and_query, read_for, max_lines, max_bytes)
+                .await;
+        } else {
+            path_and_query
+        };
         let deadline = Instant::now() + read_for;
         let (parts, body) = match self
             .send_signed_response(
@@ -647,6 +704,9 @@ impl AdminClient {
 
     /// Upload archive bytes and parse the JSON import response.
     pub(crate) async fn put_archive(&self, path: &str, archive: Vec<u8>) -> Result<Value> {
+        if v5::is_tool(path) {
+            return self.import_archive(path, archive).await;
+        }
         self.request_with_content_type("PUT", path, "application/zip", archive)
             .await
     }
@@ -755,6 +815,12 @@ impl AdminClient {
     /// GET an admin path and decode the answer as UTF-8 text: the config
     /// routes answer `text/plain` directive lines rather than JSON.
     pub async fn get_text(&self, path_and_query: &str) -> Result<String> {
+        if v5::is_tool(path_and_query) {
+            return self.get_json(path_and_query).await?["directives"]
+                .as_str()
+                .map(str::to_owned)
+                .context("Missing configuration directives");
+        }
         let (_, body) = self
             .send_signed(
                 "GET",
@@ -822,6 +888,11 @@ impl AdminClient {
         extra_headers: &[(&str, &str)],
         payload: Vec<u8>,
     ) -> Result<Value> {
+        if v5::is_tool(path_and_query) {
+            return self
+                .v5_tool(method, path_and_query, content_type, extra_headers, payload)
+                .await;
+        }
         let (parts, body) = self
             .send_signed(method, path_and_query, content_type, extra_headers, payload)
             .await?;
@@ -929,7 +1000,7 @@ mod tests {
             access_key_id: Some("AKIDEXAMPLE".to_string()),
             secret_access_key: Some("wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".to_string()),
             session_token: session_token.map(str::to_string),
-            endpoint_url: Some(endpoint.to_string()),
+            admin_endpoint_url: Some(endpoint.to_string()),
             force_path_style: true,
             ..Config::default()
         };
@@ -962,7 +1033,7 @@ mod tests {
         let client = client(endpoint.endpoint(), None);
 
         let value = client
-            .get_json("/rustfs/admin/v3/info")
+            .get_json("/rustfs/admin/v5/cluster")
             .await
             .expect("the admin answer parses");
 
@@ -972,7 +1043,7 @@ mod tests {
         let request = &requests[0];
         assert_eq!(request.method, "GET");
         // The encoded path reaches the server untouched.
-        assert_eq!(request.target, "/rustfs/admin/v3/info");
+        assert_eq!(request.target, "/rustfs/admin/v5/cluster");
         assert_eq!(request.header("host"), Some(endpoint.address()));
         assert!(request.body.is_empty());
 
@@ -1011,12 +1082,12 @@ mod tests {
         // A path that is already encoded reaches the server as it is: the
         // transport does not encode again.
         client
-            .get_json("/rustfs/admin/v3/quota/a%2Fb?prefix=a%20b")
+            .get_json("/rustfs/admin/v5/buckets/a%2Fb?prefix=a%20b")
             .await
             .expect("the admin answer parses");
         assert_eq!(
             endpoint.requests()[1].target,
-            "/rustfs/admin/v3/quota/a%2Fb?prefix=a%20b"
+            "/rustfs/admin/v5/buckets/a%2Fb?prefix=a%20b"
         );
     }
 
@@ -1031,13 +1102,16 @@ mod tests {
         );
 
         client
-            .get_json("/rustfs/admin/v3/info?prefix=a%20b")
+            .get_json("/rustfs/admin/v5/cluster?prefix=a%20b")
             .await
             .expect("the admin answer parses");
 
         let requests = endpoint.requests();
         let request = &requests[0];
-        assert_eq!(request.target, "/storage/rustfs/admin/v3/info?prefix=a%20b");
+        assert_eq!(
+            request.target,
+            "/storage/rustfs/admin/v5/cluster?prefix=a%20b"
+        );
 
         let date = request.header("x-amz-date").expect("the signing timestamp");
         let timestamp = format!(
@@ -1129,7 +1203,7 @@ mod tests {
             // The body is still being produced while the caller's deadline elapses.
             let _ = stream.read_line(&mut line).await;
         });
-        let request = http::Request::get(format!("{endpoint}/rustfs/admin/v3/info"))
+        let request = http::Request::get(format!("{endpoint}/rustfs/admin/v5/cluster"))
             .body(SdkBody::empty())
             .unwrap()
             .try_into()
@@ -1154,7 +1228,7 @@ mod tests {
 
         let body = serde_json::json!({ "quota": 1024, "quotatype": "hard" });
         let value = client
-            .put_json("/rustfs/admin/v3/quota/bucket-a", &body)
+            .put_json("/rustfs/admin/v5/buckets/bucket-a", &body)
             .await
             .expect("the empty answer is null");
 
@@ -1163,7 +1237,7 @@ mod tests {
         assert_eq!(requests.len(), 1);
         let request = &requests[0];
         assert_eq!(request.method, "PUT");
-        assert_eq!(request.target, "/rustfs/admin/v3/quota/bucket-a");
+        assert_eq!(request.target, "/rustfs/admin/v5/buckets/bucket-a");
         assert_eq!(request.body_text(), body.to_string());
         // The signed digest is the digest of the body that was sent.
         assert_eq!(
@@ -1181,14 +1255,14 @@ mod tests {
         let body = serde_json::json!({ "example": 1 });
 
         let value = client
-            .post_json("/rustfs/admin/v3/example", &body)
+            .post_json("/rustfs/admin/v5/example", &body)
             .await
             .expect("the POST answer parses");
 
         assert_eq!(value, serde_json::json!({ "ok": true }));
         let requests = endpoint.requests();
         assert_eq!(requests[0].method, "POST");
-        assert_eq!(requests[0].target, "/rustfs/admin/v3/example");
+        assert_eq!(requests[0].target, "/rustfs/admin/v5/example");
         assert_eq!(requests[0].body_text(), body.to_string());
     }
 
@@ -1199,7 +1273,7 @@ mod tests {
         let body = serde_json::json!({ "key_id": "key-a", "force_immediate": true, "confirm_key_id": "key-a" });
 
         let value = client
-            .delete_json_with_body("/rustfs/admin/v3/kms/keys/delete", &body)
+            .delete_json_with_body("/rustfs/admin/v5/kms/keys/delete", &body)
             .await
             .expect("the DELETE answer parses");
 
@@ -1208,7 +1282,7 @@ mod tests {
         assert_eq!(requests.len(), 1);
         let request = &requests[0];
         assert_eq!(request.method, "DELETE");
-        assert_eq!(request.target, "/rustfs/admin/v3/kms/keys/delete");
+        assert_eq!(request.target, "/rustfs/admin/v5/kms/keys/delete");
         assert_eq!(request.body_text(), body.to_string());
         // The signature covers the body that was sent.
         assert_eq!(
@@ -1224,14 +1298,14 @@ mod tests {
         let archive: Vec<u8> = [b'P', b'K', 5, 6].into_iter().collect();
 
         let value = client
-            .put_archive("/rustfs/admin/v3/import-iam", archive.clone())
+            .put_archive("/rustfs/admin/v5/import-iam", archive.clone())
             .await
             .expect("the import report parses");
 
         assert_eq!(value["added"]["policies"][0], "p1");
         let request = &endpoint.requests()[0];
         assert_eq!(request.method, "PUT");
-        assert_eq!(request.target, "/rustfs/admin/v3/import-iam");
+        assert_eq!(request.target, "/rustfs/admin/v5/import-iam");
         assert_eq!(request.body, archive);
         assert_eq!(request.header("content-type"), Some("application/zip"));
     }
@@ -1249,7 +1323,7 @@ mod tests {
         let client = client(endpoint.endpoint(), None);
 
         let text = client
-            .get_text("/rustfs/admin/v3/get-config-kv?key=notify_webhook%3Aprimary")
+            .get_text("/rustfs/admin/v5/get-config-kv?key=notify_webhook%3Aprimary")
             .await
             .expect("the text answer decodes");
 
@@ -1261,7 +1335,7 @@ mod tests {
         assert_eq!(request.method, "GET");
         assert_eq!(
             request.target,
-            "/rustfs/admin/v3/get-config-kv?key=notify_webhook%3Aprimary"
+            "/rustfs/admin/v5/get-config-kv?key=notify_webhook%3Aprimary"
         );
         assert_eq!(request.query("key"), Some("notify_webhook:primary"));
         assert!(request.body.is_empty());
@@ -1273,7 +1347,7 @@ mod tests {
         let client = client(endpoint.endpoint(), None);
 
         let error = client
-            .get_text("/rustfs/admin/v3/config")
+            .get_text("/rustfs/admin/v5/config")
             .await
             .expect_err("bytes no text decodes are an error")
             .to_string();
@@ -1288,14 +1362,14 @@ mod tests {
         let directives = "notify_webhook:primary endpoint=\"http://events.local/rustfs\" enable=on";
 
         let value = client
-            .put_text("/rustfs/admin/v3/set-config-kv", directives)
+            .put_text("/rustfs/admin/v5/set-config-kv", directives)
             .await
             .expect("the empty answer is null");
 
         assert!(value.is_null());
         let request = &endpoint.requests()[0];
         assert_eq!(request.method, "PUT");
-        assert_eq!(request.target, "/rustfs/admin/v3/set-config-kv");
+        assert_eq!(request.target, "/rustfs/admin/v5/set-config-kv");
         assert_eq!(request.body_text(), directives);
         // The signed digest is the digest of the text body that was sent.
         assert_eq!(
@@ -1314,14 +1388,14 @@ mod tests {
         let client = client(endpoint.endpoint(), None);
 
         let value = client
-            .delete_with_text_body("/rustfs/admin/v3/del-config-kv", "notify_webhook endpoint")
+            .delete_with_text_body("/rustfs/admin/v5/del-config-kv", "notify_webhook endpoint")
             .await
             .expect("the empty answer is null");
 
         assert!(value.is_null());
         let request = &endpoint.requests()[0];
         assert_eq!(request.method, "DELETE");
-        assert_eq!(request.target, "/rustfs/admin/v3/del-config-kv");
+        assert_eq!(request.target, "/rustfs/admin/v5/del-config-kv");
         assert_eq!(request.body_text(), "notify_webhook endpoint");
         assert_eq!(
             request.header("content-type"),
@@ -1360,7 +1434,7 @@ mod tests {
         let client = client(endpoint.endpoint(), None);
 
         let value = client
-            .get_json("/rustfs/admin/v3/datausageinfo")
+            .get_json("/rustfs/admin/v5/datausageinfo")
             .await
             .expect("the chunked answer parses");
 
@@ -1381,7 +1455,7 @@ mod tests {
         let client = client(endpoint.endpoint(), None);
 
         let error = client
-            .get_json("/rustfs/admin/v3/info")
+            .get_json("/rustfs/admin/v5/cluster")
             .await
             .expect_err("a failed answer is an error")
             .to_string();
@@ -1403,14 +1477,14 @@ mod tests {
                 "",
                 [(
                     "Location",
-                    "https://rustfs.internal:9000/rustfs/admin/v3/info",
+                    "https://rustfs.internal:9000/rustfs/admin/v5/cluster",
                 )],
             )
         });
         let client = client(endpoint.endpoint(), None);
 
         let error = client
-            .get_json("/rustfs/admin/v3/info")
+            .get_json("/rustfs/admin/v5/cluster")
             .await
             .expect_err("a redirect is not an admin answer")
             .to_string();
@@ -1420,7 +1494,7 @@ mod tests {
             error.contains("redirects to https://rustfs.internal:9000"),
             "{error}"
         );
-        assert!(error.contains("--endpoint-url"), "{error}");
+        assert!(error.contains("--admin-endpoint-url"), "{error}");
         assert!(error.ends_with(": (no body)"), "{error}");
     }
 
@@ -1432,7 +1506,7 @@ mod tests {
         let client = client(endpoint.endpoint(), None);
 
         let error = client
-            .get_json("/rustfs/admin/v3/info")
+            .get_json("/rustfs/admin/v5/cluster")
             .await
             .expect_err("HTML is not an admin answer")
             .to_string();
@@ -1449,7 +1523,7 @@ mod tests {
         let client = client(endpoint.endpoint(), Some("the-session-token"));
 
         client
-            .get_json("/rustfs/admin/v3/info")
+            .get_json("/rustfs/admin/v5/cluster")
             .await
             .expect("the admin answer parses");
 
@@ -1473,7 +1547,7 @@ mod tests {
         let client = client("http://127.0.0.1:9", None);
 
         let error = client
-            .get_json("/rustfs/admin/v3/info")
+            .get_json("/rustfs/admin/v5/cluster")
             .await
             .expect_err("nothing answers on the discard port")
             .to_string();
@@ -1492,12 +1566,12 @@ mod tests {
             ..Config::default()
         };
         let error = AdminClient::new(&missing)
-            .expect_err("the admin tools need the S3 listener")
+            .expect_err("the admin tools need the management listener")
             .to_string();
-        assert!(error.contains("--endpoint-url"), "{error}");
+        assert!(error.contains("--admin-endpoint-url"), "{error}");
 
         let other_scheme = Config {
-            endpoint_url: Some("ftp://127.0.0.1:9000".to_string()),
+            admin_endpoint_url: Some("ftp://127.0.0.1:9000".to_string()),
             ..missing.clone()
         };
         let error = AdminClient::new(&other_scheme)
@@ -1511,7 +1585,7 @@ mod tests {
             "https://user@rustfs.example.com",
         ] {
             let config = Config {
-                endpoint_url: Some(endpoint.to_string()),
+                admin_endpoint_url: Some(endpoint.to_string()),
                 ..missing.clone()
             };
             let error = AdminClient::new(&config).expect_err("ambiguous endpoint must be rejected");
@@ -1524,7 +1598,7 @@ mod tests {
         }
 
         let remote_http = Config {
-            endpoint_url: Some("http://storage.example.com:9000".to_string()),
+            admin_endpoint_url: Some("http://storage.example.com:9000".to_string()),
             ..missing.clone()
         };
         let error =
@@ -1544,7 +1618,7 @@ mod tests {
             "https://[::1]:9000/",
         ] {
             let config = Config {
-                endpoint_url: Some(endpoint.to_string()),
+                admin_endpoint_url: Some(endpoint.to_string()),
                 ..missing.clone()
             };
             let client = AdminClient::new(&config)
@@ -1627,7 +1701,7 @@ mod tests {
         let revision = "\"11111111-1111-1111-1111-111111111111\"";
         let value = client
             .put_json_with_headers(
-                "/rustfs/admin/v4/buckets/cache/lifecycle/hourly",
+                "/rustfs/admin/v5/buckets/cache/lifecycle/hourly",
                 &body,
                 &[("if-match", revision)],
             )
@@ -1641,7 +1715,7 @@ mod tests {
         assert_eq!(request.method, "PUT");
         assert_eq!(
             request.target,
-            "/rustfs/admin/v4/buckets/cache/lifecycle/hourly"
+            "/rustfs/admin/v5/buckets/cache/lifecycle/hourly"
         );
         assert_eq!(request.header("if-match"), Some(revision));
         let signed = signed_header_names(request);
@@ -1682,10 +1756,10 @@ mod tests {
         let client = client(endpoint.endpoint(), None);
 
         for bad_path in [
-            "/rustfs/admin/v3/heal/prod-data/..",
-            "/rustfs/admin/v3/target/../info",
-            "/rustfs/admin/v3/kms/keys/.",
-            "/rustfs/admin/v3/info#fragment",
+            "/rustfs/admin/v5/heal/prod-data/..",
+            "/rustfs/admin/v5/target/../info",
+            "/rustfs/admin/v5/kms/keys/.",
+            "/rustfs/admin/v5/cluster#fragment",
         ] {
             let err = client
                 .get_json(bad_path)
@@ -1712,7 +1786,7 @@ mod tests {
         };
         for endpoint in ["HTTPS://rustfs.example.com", "HTTP://127.0.0.1:9000"] {
             let config = Config {
-                endpoint_url: Some(endpoint.to_string()),
+                admin_endpoint_url: Some(endpoint.to_string()),
                 ..base.clone()
             };
             assert!(AdminClient::new(&config).is_ok(), "{endpoint}");
@@ -1724,7 +1798,7 @@ mod tests {
         let html_endpoint = FakeS3::start(|_| Answer::ok("<html>not a zip</html>"));
         let client = client(html_endpoint.endpoint(), None);
         let stream = client
-            .open_archive_stream("/rustfs/admin/v3/export-iam", None, None, 1024)
+            .open_archive_stream("/rustfs/admin/v5/export-iam", None, None, 1024)
             .await
             .unwrap();
         let mut sink = Vec::new();
@@ -1742,7 +1816,7 @@ mod tests {
         });
         let client = super::tests::client(large_endpoint.endpoint(), None);
         let err = client
-            .open_archive_stream("/rustfs/admin/v3/export-iam", None, None, 16)
+            .open_archive_stream("/rustfs/admin/v5/export-iam", None, None, 16)
             .await
             .err()
             .expect("oversized archive must be refused")

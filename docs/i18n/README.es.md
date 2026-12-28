@@ -300,7 +300,8 @@ Los argumentos CLI tienen prioridad sobre las variables de entorno. Ejecuta `rus
 | `--force-path-style` | — | No | `false` (activado automáticamente en endpoints personalizados) | Fuerza direccionamiento S3 en estilo path-style |
 | `--read-only` | `RUSTFS_MCP_READ_ONLY` | No | `false` | Oculta y bloquea todas las herramientas de mutación (incluido `get_object` en modo `download`); solo se atienden llamadas de lectura, listado y S3 Select |
 | `--allowed-buckets` | `RUSTFS_MCP_ALLOWED_BUCKETS` | No | Todos los buckets | Lista permitida de buckets separados por comas aplicada a argumentos de herramientas, destinos de replicación y salida de `list_buckets`. Cuando se configura la lista, se ocultan `assume_role`, `admin_add_service_account` y `admin_add_user` y se bloquean sus llamadas. |
-| `--enable-admin` | `RUSTFS_MCP_ENABLE_ADMIN` | No | `false` | Sirve las herramientas de la API de administración de RustFS (`admin_*`) en el endpoint que nombra `--endpoint-url`; requieren credenciales de administrador y están ocultas por defecto |
+| `--admin-endpoint-url` | `RUSTFS_MCP_ADMIN_ENDPOINT_URL` | `--enable-admin` | — | RustFS Admin V5 (HTTPS) |
+| `--enable-admin` | `RUSTFS_MCP_ENABLE_ADMIN` | No | `false` | Sirve las herramientas de la API de administración de RustFS (`admin_*`) en el endpoint que nombra `--admin-endpoint-url`; requieren credenciales de administrador y están ocultas por defecto |
 | `--log-level` | `RUST_LOG` | No | `rustfs_mcp=info` | Filtro de registros (se escriben en `stderr` para no interferir con MCP stdio) |
 
 ### Ejemplos de prompts para probar

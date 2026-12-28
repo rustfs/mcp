@@ -387,7 +387,7 @@ pub struct AdminKmsBackupCreateRequest {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct AdminKmsRestoreDryRunRequest {
     #[schemars(
-        description = "Bundle name under the server's RUSTFS_KMS_BACKUP_DIR to preflight (single name component, no path separators)"
+        description = "V5 sealed upload ID (kms-restore-UUID), or legacy bundle name under the server's RUSTFS_KMS_BACKUP_DIR to preflight (single name component, no path separators)"
     )]
     pub bundle: String,
     #[serde(default)]
@@ -400,8 +400,11 @@ pub struct AdminKmsRestoreDryRunRequest {
 /// Request payload for executing a KMS restore from a sealed server-side bundle.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct AdminKmsRestoreRequest {
+    #[serde(default)]
+    #[schemars(description = "Required on V5. Pass the planId from the validated upload.")]
+    pub plan_id: Option<String>,
     #[schemars(
-        description = "Bundle name under the server's RUSTFS_KMS_BACKUP_DIR to restore (single name component, no path separators)"
+        description = "V5 sealed upload ID (kms-restore-UUID), or legacy bundle name under the server's RUSTFS_KMS_BACKUP_DIR to restore (single name component, no path separators)"
     )]
     pub bundle: String,
     #[serde(default)]
@@ -422,6 +425,12 @@ pub struct AdminKmsRestoreRequest {
 /// Request payload for aborting an interrupted KMS restore.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct AdminKmsRestoreAbortRequest {
+    #[serde(default)]
+    #[schemars(description = "Required on V5. The interrupted restore ID.")]
+    pub restore_id: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "Required on V5. The exact revision of the interrupted restore.")]
+    pub etag: Option<String>,
     #[schemars(
         description = "Confirmation: the exact target_key_dir reported by admin_kms_backup_status whose interrupted restore is being rolled back"
     )]

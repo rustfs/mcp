@@ -306,11 +306,23 @@ pub struct AdminPoolMaintenanceExitRequest {
     pub config_file_path: Option<String>,
 }
 
+/// Explicit V5 erasure layout for an inline pool candidate.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminPoolSpec {
+    pub endpoints: Vec<String>,
+    pub stripe_width: u32,
+    pub standard_parity: u32,
+    pub rrs_parity: u32,
+}
+
 /// Request payload for the read-only pool config check and reload preflight
 /// reports: what a topology with these volumes would look like, and whether
 /// the cluster could apply it right now.
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct AdminPoolConfigCheckRequest {
+    #[serde(default)]
+    pub pools: Option<Vec<AdminPoolSpec>>,
     #[serde(default)]
     #[schemars(description = "Topology change to check against: expand or decommission")]
     pub mode: Option<AdminTopologyReloadMode>,
@@ -360,6 +372,12 @@ pub struct AdminPoolDecommissionTargetRequest {
 /// Request payload for triggering a live storage pool hot-reload.
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct AdminPoolReloadRequest {
+    #[serde(default)]
+    #[schemars(description = "V5 planId from the reviewed pool preflight")]
+    pub plan_id: Option<String>,
+    #[serde(default)]
+    #[schemars(description = "V5 topology etag from the same preflight")]
+    pub etag: Option<String>,
     #[serde(default)]
     #[schemars(description = "Topology change mode: expand or decommission")]
     pub mode: Option<AdminTopologyReloadMode>,

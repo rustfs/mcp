@@ -300,7 +300,8 @@ claude mcp add rustfs \
 | `--force-path-style` | — | 아니오 | `false` (커스텀 엔드포인트 시 자동 활성) | Path-Style S3 주소 지정 강제 |
 | `--read-only` | `RUSTFS_MCP_READ_ONLY` | 아니오 | `false` | 모든 변경 도구를 숨기고 차단(`get_object`의 `download` 모드 포함); 읽기·목록·S3 Select 호출만 제공 |
 | `--allowed-buckets` | `RUSTFS_MCP_ALLOWED_BUCKETS` | 아니오 | 모든 버킷 | 도구 인자, 복제 대상, `list_buckets` 출력에 적용되는 쉼표 구분 버킷 허용 목록. 허용 목록이 설정되면 `assume_role`, `admin_add_service_account`, `admin_add_user`가 숨겨지고 호출도 차단됩니다. |
-| `--enable-admin` | `RUSTFS_MCP_ENABLE_ADMIN` | 아니오 | `false` | `--endpoint-url`이 가리키는 엔드포인트로 RustFS 관리 API 도구(`admin_*`)를 제공. 관리자 등급 자격 증명이 필요하며 기본적으로 숨겨져 있음 |
+| `--admin-endpoint-url` | `RUSTFS_MCP_ADMIN_ENDPOINT_URL` | `--enable-admin` | — | RustFS Admin V5 (HTTPS) |
+| `--enable-admin` | `RUSTFS_MCP_ENABLE_ADMIN` | 아니오 | `false` | `--admin-endpoint-url`이 가리키는 엔드포인트로 RustFS 관리 API 도구(`admin_*`)를 제공. 관리자 등급 자격 증명이 필요하며 기본적으로 숨겨져 있음 |
 | `--log-level` | `RUST_LOG` | 아니오 | `rustfs_mcp=info` | 로그 필터 (MCP `stdout`을 방해하지 않도록 `stderr`로 출력) |
 
 ### 추천 프롬프트 예시

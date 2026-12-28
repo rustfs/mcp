@@ -170,6 +170,8 @@ pub struct AdminSiteReplicationRepairRequest {
 /// One site entry in a site-replication add request.
 #[derive(Serialize, Deserialize, JsonSchema, Clone)]
 pub struct AdminSiteReplicationPeerSite {
+    #[schemars(description = "The peer's dedicated RustFS management endpoint URL")]
+    pub admin_endpoint: String,
     #[serde(default)]
     #[schemars(description = "Human-readable site name, e.g. 'site-a'")]
     pub name: String,
