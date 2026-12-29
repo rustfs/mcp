@@ -2295,15 +2295,15 @@ Run the full live reload preflight — config check, maintenance state, movement
 
 Eleven tools (ten detailed below plus `admin_get_config` in [v0.9.5 additions](#admin-parity-completion-19-tools)) manage the server configuration through the RustFS admin API: reading and changing settings per subsystem, the help the server publishes for them, the config history the server records before every change, and the deployment-wide storage-unit preference. Like the other admin tools they are hidden and refused without `--enable-admin`, need admin-grade credentials and the `--admin-endpoint-url` of the RustFS listener, and render the raw answer (JSON or config lines) alongside the curated fields, cut at 64 KiB with a notice.
 
-The server stores its configuration as config lines — one subsystem per line, `subsystem key="value" ...`, with an optional `subsystem:target` scope for multi-target subsystems such as `notify_webhook:primary`. A subsystem is *dynamic* when the server applies changes to it at once (notifications, scanner, storage class, audit sinks); every other subsystem takes its new configuration at the next restart. Before each change the server records the previous configuration as a history snapshot, so every change can be rolled back with `admin_restore_config_history`. Sensitive values (secrets, passwords, tokens, private keys) are masked as `*redacted*` by the server itself; no secret ever leaves it unmasked.
+The V5 directive tools read and write only `scanner`, `heal`, `storage_class`, `s3vectors_maintenance` and `identity_openid`. Use one line per subsystem, such as `scanner cycle=61`. A named OpenID provider uses a scope such as `identity_openid:work`. Manage notification and audit targets through their dedicated tools. The server masks sensitive values as `*redacted*`.
 
 ### `admin_get_config_kv`
 
-Read the current config entries of one subsystem, optionally of one named target. The server answers with the config lines it would accept back, sensitive values masked as `*redacted*`; lines beginning with `#` are environment variable overrides that take precedence over the stored values.
+Read configuration directives for one editable subsystem or named provider. The server masks sensitive values as `*redacted*`.
 
 **Parameters:**
 
-- `key` (string): Subsystem to read, optionally with a target: `notify_webhook` or `notify_webhook:primary` (the default target when no `:target` is given)
+- `key` (string): Editable subsystem or named provider, e.g. `scanner` or `identity_openid:work`.
 
 ### `admin_set_config_kv`
 
@@ -2311,9 +2311,9 @@ Set one or more entries of a server config subsystem (and optionally one named t
 
 **Parameters:**
 
-- `subsystem` (string): Subsystem to change, e.g. `notify_webhook` or `scanner`
-- `target` (string, optional): Named target of a multi-target subsystem, e.g. `primary` to change `notify_webhook:primary` (default: the subsystem's default target)
-- `settings` (object): Entries to set as key/value pairs, e.g. `{"enable": "on", "endpoint": "http://host:8080/rustfs"}`; keys are single words without whitespace or `=`
+- `subsystem` (string): Editable subsystem to change, e.g. `scanner` or `identity_openid`.
+- `target` (string, optional): Named provider, e.g. `work` to change `identity_openid:work`. Omit for the default target.
+- `settings` (object): Entries to set as key/value pairs, e.g. `{"cycle": "61"}` for `scanner`. Use single words without whitespace or `=` as keys.
 
 ### `admin_delete_config_kv`
 
@@ -2321,7 +2321,7 @@ Delete entries of a subsystem target; the deleted entries fall back to their def
 
 **Parameters:**
 
-- `subsystem` (string): Subsystem to change, e.g. `notify_webhook`
+- `subsystem` (string): Editable subsystem to change, e.g. `scanner`.
 - `target` (string, optional): Named target of a multi-target subsystem (default: the subsystem's default target)
 - `keys` (array of strings, optional): Keys to delete from the target; omit or send an empty list to delete the whole target, every entry it has included
 
@@ -2331,7 +2331,7 @@ Show the config help the server publishes: the keys, types, and defaults one sub
 
 **Parameters:**
 
-- `sub_system` (string, optional): Subsystem to describe, e.g. `notify_webhook` (default: list the subsystems)
+- `sub_system` (string, optional): Subsystem to describe, e.g. `scanner`. Omit to list the subsystems.
 - `key` (string, optional): Single key of the subsystem to describe (needs `sub_system`)
 - `env` (boolean, optional): Set true to name the environment variables instead of the config keys (default: false)
 
@@ -2361,7 +2361,7 @@ Restore the server configuration from one history snapshot: the ENTIRE current c
 
 ### `admin_set_config`
 
-Import server configuration directives. Omitted ordinary settings reset to defaults. RustFS preserves notification and audit targets and LDAP settings. Omit LDAP settings. You may omit target lines or include them exactly as exported. Never submit `*redacted*` placeholders. Use `admin_set_config_kv` for individual changes. The configuration as it was is kept as a history entry, so the import can be rolled back with `admin_restore_config_history`.
+Replace settings in `scanner`, `heal`, `storage_class`, `s3vectors_maintenance` and `identity_openid`. Omitted settings in these five sections reset to defaults. RustFS preserves every other section, including notification and audit targets and LDAP, and rejects any import that includes their directives, even unchanged. Never submit `*redacted*` placeholders. Use `admin_set_config_kv` for individual changes. To roll back an import, use `admin_restore_config_history`.
 
 **Parameters:**
 
@@ -2911,7 +2911,7 @@ All 125 tools added in `v0.9.5` require `--enable-admin`. See the [MCP parameter
 
 ### Admin Parity Completion (19 Tools)
 
-- `admin_get_config` (read-only): Export full server configuration text (secrets redacted by server).
+- `admin_get_config` (read-only): Export the five editable configuration sections with sensitive values masked.
 - `admin_set_bucket_durability` (write, bucket-scoped): Set per-bucket durability mode (`strict`, `file-sync`, `relaxed`, `none`).
 - `admin_delete_bucket_durability` (write, bucket-scoped): Clear bucket durability override back to cluster default.
 - `admin_put_hourly_lifecycle` (write, bucket-scoped): Replace hourly lifecycle rules with SigV4-signed `If-Match` revision guard.
@@ -3018,7 +3018,7 @@ Field names and types below match the MCP input schemas. A nested field is requi
 
 #### `admin_get_config`
 
-Export the full server configuration as plain-text directive lines (one subsystem/target per line. Sensitive values are masked as *redacted*). Complements admin_set_config.
+Export directives for `scanner`, `heal`, `storage_class`, `s3vectors_maintenance` and `identity_openid` only. The server masks sensitive values as `*redacted*`. Never pass these placeholders to `admin_set_config`.
 
 **Parameters**
 

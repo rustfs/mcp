@@ -17792,7 +17792,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: read the current server config entries of one subsystem, optionally of one named target (key like notify_webhook or notify_webhook:primary). The server shows sensitive values as *redacted*. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: read one editable subsystem or named provider, e.g. scanner or identity_openid:work. The server masks sensitive values as *redacted*. Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
     )]
     pub async fn admin_get_config_kv(
@@ -17803,7 +17803,7 @@ impl RustfsMcpServer {
         if !valid_config_component(key) {
             return "❌ **Invalid config key**\n\n\
                     Give the subsystem to read, optionally with a target such as \
-                    notify_webhook:primary - a single word with no whitespace, quotes, \
+                    identity_openid:work - a single word with no whitespace, quotes, \
                     backslashes, or '='. admin_help_config_kv lists the subsystems."
                 .to_string();
         }
@@ -17841,7 +17841,7 @@ impl RustfsMcpServer {
         if !valid_config_component(subsystem) {
             return "❌ **Invalid config subsystem**\n\n\
                     Give the subsystem to change as a single word with no whitespace, \
-                    quotes, backslashes, or '=' (e.g. notify_webhook) - \
+                    quotes, backslashes, or '=' (e.g. scanner) - \
                     admin_help_config_kv lists the subsystems and their keys."
                 .to_string();
         }
@@ -17898,9 +17898,8 @@ impl RustfsMcpServer {
         ];
         let mut text = Self::admin_json_answer("Config updated!", fields, &value);
         text.push_str(
-            "\nℹ️ **Note:** Dynamic subsystems (notifications, scanner, storage class, ...) \
-             apply at once; the rest takes effect after a restart. The configuration as it \
-             was is kept as a config history entry - roll back with \
+            "\nℹ️ **Note:** Dynamic settings apply immediately. Other settings require a \
+             restart. To roll back, use the previous config history entry with \
              admin_restore_config_history.",
         );
         text
@@ -17918,7 +17917,7 @@ impl RustfsMcpServer {
         if !valid_config_component(subsystem) {
             return "❌ **Invalid config subsystem**\n\n\
                     Give the subsystem to change as a single word with no whitespace, \
-                    quotes, backslashes, or '=' (e.g. notify_webhook)."
+                    quotes, backslashes, or '=' (e.g. scanner)."
                 .to_string();
         }
         if let Some(target) = req.target.as_deref().map(str::trim).filter(|target| {
@@ -18212,7 +18211,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: export the full server configuration as plain-text directive lines (one subsystem/target per line; sensitive values are masked as *redacted*). Complements admin_set_config. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: export directives for scanner, heal, storage_class, s3vectors_maintenance and identity_openid only. The server masks sensitive values as *redacted*. Never submit these placeholders to admin_set_config. Needs --enable-admin and admin-grade credentials",
         annotations(read_only_hint = true)
     )]
     pub async fn admin_get_config(&self) -> String {
@@ -18237,7 +18236,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: import configuration lines (e.g. scanner cycle=61). Omitted ordinary settings reset to defaults. RustFS preserves notification and audit targets and LDAP settings. Omit those sections and never submit *redacted* placeholders. Use admin_set_config_kv for individual changes. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: replace settings in scanner, heal, storage_class, s3vectors_maintenance and identity_openid (e.g. scanner cycle=61). Omitted settings in these sections reset to defaults. Omit all other sections, including notification and audit targets and LDAP. RustFS preserves them and rejects their directives. Never submit *redacted* placeholders. Use admin_set_config_kv for individual changes. Needs --enable-admin and admin-grade credentials",
         annotations(destructive_hint = true, idempotent_hint = true)
     )]
     pub async fn admin_set_config(
@@ -18248,7 +18247,7 @@ impl RustfsMcpServer {
         if config.is_empty() {
             return "❌ **Empty configuration**\n\n\
                     Provide at least one configuration line, e.g. scanner cycle=61. \
-                    Omitted ordinary settings reset to defaults. For individual changes, \
+                    Omitted settings in the five editable sections reset to defaults. For individual changes, \
                     use admin_set_config_kv instead."
                 .to_string();
         }
@@ -34192,7 +34191,7 @@ mod tests {
 
         let endpoint = FakeS3::start(|request| {
             match request.method.as_str(){
-            "GET"=>Answer::ok(serde_json::json!({"directives":"notify_webhook:primary endpoint=\"http://events.local\" enable=on","etag":"r1"}).to_string()),
+            "GET"=>Answer::ok(serde_json::json!({"directives":"identity_openid:primary config_url=\"https://issuer.invalid/discovery\" client_id=app","etag":"r1"}).to_string()),
             "PUT"=>{
                 let body=serde_json::from_slice::<serde_json::Value>(&request.body).unwrap();
                 assert_eq!(body["etag"],"r1");
@@ -34216,17 +34215,17 @@ mod tests {
         // parses and renders the answer's directive lines verbatim.
         let output = server
             .admin_get_config_kv(Parameters(AdminGetConfigKvRequest {
-                key: "notify_webhook:primary".to_string(),
+                key: "identity_openid:primary".to_string(),
             }))
             .await;
         assert!(output.contains("Config retrieved!"), "{output}");
         assert!(
-            output.contains("notify_webhook:primary endpoint=\"http://events.local\" enable=on"),
+            output.contains("identity_openid:primary config_url=\"https://issuer.invalid/discovery\" client_id=app"),
             "{output}"
         );
         assert_eq!(
             endpoint.requests()[0].target,
-            "/rustfs/admin/v5/configuration/directives?key=notify_webhook%3Aprimary"
+            "/rustfs/admin/v5/configuration/directives?key=identity_openid%3Aprimary"
         );
 
         // The write turns subsystem, target, and settings into the single
@@ -34234,14 +34233,11 @@ mod tests {
         // escaped the way its renderer quotes them.
         let output = server
             .admin_set_config_kv(Parameters(AdminSetConfigKvRequest {
-                subsystem: "notify_webhook".to_string(),
+                subsystem: "identity_openid".to_string(),
                 target: Some("primary".to_string()),
                 settings: [
-                    ("enable".to_string(), "on".to_string()),
-                    (
-                        "endpoint".to_string(),
-                        "http://events.local/set\"up".to_string(),
-                    ),
+                    ("client_id".to_string(), "app".to_string()),
+                    ("display_name".to_string(), "set\"up".to_string()),
                 ]
                 .into_iter()
                 .collect(),
@@ -34258,7 +34254,7 @@ mod tests {
         assert_eq!(put.target, "/rustfs/admin/v5/configuration/directives");
         assert_eq!(
             body(put)["directives"],
-            "notify_webhook:primary enable=\"on\" endpoint=\"http://events.local/set\\\"up\""
+            "identity_openid:primary client_id=\"app\" display_name=\"set\\\"up\""
         );
         assert_eq!(put.header("content-type"), Some("application/json"));
 
@@ -34266,9 +34262,9 @@ mod tests {
         // sends the scope alone, which reverts the whole target.
         let output = server
             .admin_delete_config_kv(Parameters(AdminDeleteConfigKvRequest {
-                subsystem: "notify_webhook".to_string(),
+                subsystem: "identity_openid".to_string(),
                 target: Some("primary".to_string()),
-                keys: Some(vec!["endpoint".to_string(), "enable".to_string()]),
+                keys: Some(vec!["display_name".to_string(), "client_id".to_string()]),
             }))
             .await;
         assert!(output.contains("Config entries deleted!"), "{output}");
@@ -34276,7 +34272,7 @@ mod tests {
         assert_eq!(endpoint.requests()[4].method, "PUT");
         assert_eq!(
             body(&endpoint.requests()[4])["directives"],
-            "notify_webhook:primary endpoint enable"
+            "identity_openid:primary display_name client_id"
         );
 
         let output = server
@@ -34628,6 +34624,24 @@ mod tests {
             );
             assert!(help.contains("preserv") && help.contains("defaults"));
             assert!(!help.contains("notify_webhook enable=off"));
+            assert!(help.contains("*redacted*") && help.contains("rejects"));
+        }
+        let export = router.get("admin_get_config").unwrap();
+        for help in [
+            tool.description.as_deref().unwrap(),
+            config["description"].as_str().unwrap(),
+            export.description.as_deref().unwrap(),
+        ] {
+            for section in [
+                "scanner",
+                "heal",
+                "storage_class",
+                "s3vectors_maintenance",
+                "identity_openid",
+            ] {
+                assert!(help.contains(section), "missing {section} in {help}");
+            }
+            assert!(!help.contains("full server configuration"));
         }
         assert_eq!(hints("admin_set_config"), (None, Some(true), Some(true)));
     }
@@ -34636,16 +34650,14 @@ mod tests {
     async fn test_admin_full_config_import_refuses_an_empty_text() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
 
-        let endpoint = FakeS3::start(|request| {
-            match request.method.as_str(){
-            "GET"=>Answer::ok(serde_json::json!({"directives":"notify_webhook:primary endpoint=\"http://127.0.0.1:9998\"","etag":"r1"}).to_string()),
-            "PUT"=>{
-                let body=serde_json::from_slice::<serde_json::Value>(&request.body).unwrap();
-                assert_eq!(body["etag"],"r1");
+        let endpoint = FakeS3::start(|request| match request.method.as_str() {
+            "GET" => Answer::ok(r#"{"directives":"scanner cycle=60","etag":"r1"}"#),
+            "PUT" => {
+                let body = serde_json::from_slice::<serde_json::Value>(&request.body).unwrap();
+                assert_eq!(body["etag"], "r1");
                 Answer::ok(r#"{"restartRequired":true}"#)
             }
-            _=>panic!("unexpected directive request"),
-        }
+            _ => panic!("unexpected directive request"),
         });
         let server = RustfsMcpServer::new(Config {
             access_key_id: Some("key".to_string()),
@@ -34658,12 +34670,10 @@ mod tests {
         .await
         .unwrap();
 
-        // The import trims the text and leaves the exported target line unchanged.
+        // Preserve both editable directives and trim only the surrounding whitespace.
         let output = server
             .admin_set_config(Parameters(AdminSetConfigRequest {
-                config:
-                    "scanner cycle=61\nnotify_webhook:primary endpoint=\"http://127.0.0.1:9998\"\n"
-                        .to_string(),
+                config: "scanner cycle=61\nidentity_openid:work config_url=https://issuer.invalid/discovery\n".to_string(),
             }))
             .await;
         assert!(output.contains("Server config replaced!"), "{output}");
@@ -34677,7 +34687,7 @@ mod tests {
         assert_eq!(put.target, "/rustfs/admin/v5/configuration/directives");
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&put.body).unwrap()["directives"],
-            "scanner cycle=61\nnotify_webhook:primary endpoint=\"http://127.0.0.1:9998\""
+            "scanner cycle=61\nidentity_openid:work config_url=https://issuer.invalid/discovery"
         );
 
         // Reject empty imports before issuing any request.
@@ -37347,7 +37357,7 @@ mod tests {
 
         let endpoint = FakeS3::start(|request| {
             assert_eq!(request.method, "GET");
-            Answer::ok(serde_json::json!({"directives":"notify_webhook:primary auth_token=*redacted* endpoint=https://hooks.example\nscanner speed=default\n","etag":"r1"}).to_string())
+            Answer::ok(serde_json::json!({"directives":"identity_openid:work client_secret=*redacted* config_url=https://issuer.invalid/discovery\nscanner speed=default\n","etag":"r1"}).to_string())
         });
         let server = admin_server(&endpoint).await;
 
