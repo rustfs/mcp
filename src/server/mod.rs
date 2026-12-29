@@ -18237,7 +18237,7 @@ impl RustfsMcpServer {
     }
 
     #[tool(
-        description = "Admin: replace the ENTIRE server configuration with the given config lines (one subsystem per line, e.g. notify_webhook enable=off) - every subsystem the text does not name is reset to its defaults. Prefer admin_set_config_kv to change single entries. Needs --enable-admin and admin-grade credentials",
+        description = "Admin: import configuration lines (e.g. scanner cycle=61). Omitted ordinary settings reset to defaults. RustFS preserves notification and audit targets and LDAP settings. Omit those sections and never submit *redacted* placeholders. Use admin_set_config_kv for individual changes. Needs --enable-admin and admin-grade credentials",
         annotations(destructive_hint = true, idempotent_hint = true)
     )]
     pub async fn admin_set_config(
@@ -18247,9 +18247,9 @@ impl RustfsMcpServer {
         let config = req.config.trim();
         if config.is_empty() {
             return "❌ **Empty configuration**\n\n\
-                    This import replaces the whole server config: give at least one config \
-                    line, e.g. notify_webhook enable=off. To change single entries use \
-                    admin_set_config_kv instead."
+                    Provide at least one configuration line, e.g. scanner cycle=61. \
+                    Omitted ordinary settings reset to defaults. For individual changes, \
+                    use admin_set_config_kv instead."
                 .to_string();
         }
         let admin = match self.admin() {
@@ -34613,6 +34613,25 @@ mod tests {
         assert_eq!(endpoint.requests().len(), 8);
     }
 
+    #[test]
+    fn test_admin_full_config_import_describes_protected_sections() {
+        let router = RustfsMcpServer::tool_router();
+        let tool = router.get("admin_set_config").unwrap();
+        let config = &tool.input_schema["properties"]["config"];
+        for help in [
+            tool.description.as_deref().unwrap(),
+            config["description"].as_str().unwrap(),
+        ] {
+            assert!(help.contains("scanner cycle=61"));
+            assert!(
+                help.contains("notification") && help.contains("audit") && help.contains("LDAP")
+            );
+            assert!(help.contains("preserv") && help.contains("defaults"));
+            assert!(!help.contains("notify_webhook enable=off"));
+        }
+        assert_eq!(hints("admin_set_config"), (None, Some(true), Some(true)));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn test_admin_full_config_import_refuses_an_empty_text() {
         use crate::s3_client::fake_s3::{Answer, FakeS3};
@@ -34639,10 +34658,10 @@ mod tests {
         .await
         .unwrap();
 
-        // The import sends the config lines as the text body, trimmed.
+        // The import trims the text and leaves the exported target line unchanged.
         let output = server
             .admin_set_config(Parameters(AdminSetConfigRequest {
-                config: "notify_webhook enable=off\nscanner speed=default\n".to_string(),
+                config: "scanner cycle=61\nnotify_webhook:primary endpoint=\"http://events.local\" enable=on\n".to_string(),
             }))
             .await;
         assert!(output.contains("Server config replaced!"), "{output}");
@@ -34656,16 +34675,18 @@ mod tests {
         assert_eq!(put.target, "/rustfs/admin/v5/configuration/directives");
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&put.body).unwrap()["directives"],
-            "notify_webhook enable=off\nscanner speed=default"
+            "scanner cycle=61\nnotify_webhook:primary endpoint=\"http://events.local\" enable=on"
         );
 
-        // An empty text would wipe the config to defaults: refused locally.
+        // Reject empty imports before issuing any request.
         let refused = server
             .admin_set_config(Parameters(AdminSetConfigRequest {
                 config: "   ".to_string(),
             }))
             .await;
         assert!(refused.contains("Empty configuration"), "{refused}");
+        assert!(refused.contains("scanner cycle=61") && refused.contains("admin_set_config_kv"));
+        assert!(!refused.contains("notify_webhook enable=off"));
         assert_eq!(endpoint.requests().len(), 2);
     }
 

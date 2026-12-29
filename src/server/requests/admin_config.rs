@@ -117,11 +117,11 @@ pub struct AdminConfigHistoryIdRequest {
     pub restore_id: String,
 }
 
-/// Request payload for importing a full server configuration.
+/// Request payload for importing server configuration directives.
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct AdminSetConfigRequest {
     #[schemars(
-        description = "The complete server configuration as config lines, one subsystem per line, e.g. \"notify_webhook enable=off\\nscanner speed=default\"; every subsystem the text does not name is reset to its defaults"
+        description = "One configuration directive per line, e.g. scanner cycle=61. Omitted ordinary settings reset to defaults. RustFS preserves notification and audit targets and LDAP settings. Omit those sections and never submit *redacted* placeholders."
     )]
     pub config: String,
 }

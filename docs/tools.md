@@ -2361,11 +2361,11 @@ Restore the server configuration from one history snapshot: the ENTIRE current c
 
 ### `admin_set_config`
 
-Replace the ENTIRE server configuration with the given config lines (one subsystem per line, e.g. `notify_webhook enable=off`): every subsystem the text does not name is reset to its defaults. Prefer `admin_set_config_kv` to change single entries. The configuration as it was is kept as a history entry, so the import can be rolled back with `admin_restore_config_history`.
+Import server configuration directives. Omitted ordinary settings reset to defaults. RustFS preserves notification and audit targets and LDAP settings. Omit LDAP settings. You may omit target lines or include them exactly as exported. Never submit `*redacted*` placeholders. Use `admin_set_config_kv` for individual changes. The configuration as it was is kept as a history entry, so the import can be rolled back with `admin_restore_config_history`.
 
 **Parameters:**
 
-- `config` (string): The complete server configuration as config lines, e.g. `notify_webhook enable=off\nscanner speed=default`
+- `config` (string): One configuration directive per line, e.g. `scanner cycle=61`.
 
 ### `admin_get_storage_units`
 
