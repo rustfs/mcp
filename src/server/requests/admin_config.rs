@@ -38,7 +38,7 @@ pub struct AdminSetStorageUnitsRequest {
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct AdminGetConfigKvRequest {
     #[schemars(
-        description = "Subsystem to read, optionally with a named target: \"notify_webhook\" or \"notify_webhook:primary\" (the default target when no :target is given); admin_help_config_kv lists the subsystems"
+        description = "Editable subsystem or named provider, e.g. scanner or identity_openid:work"
     )]
     pub key: String,
 }
@@ -46,17 +46,15 @@ pub struct AdminGetConfigKvRequest {
 /// Request payload for setting server config entries of one subsystem.
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct AdminSetConfigKvRequest {
-    #[schemars(
-        description = "Subsystem to change, e.g. notify_webhook or scanner; unknown subsystems or keys are refused"
-    )]
+    #[schemars(description = "Editable subsystem to change, e.g. scanner or identity_openid")]
     pub subsystem: String,
     #[serde(default)]
     #[schemars(
-        description = "Named target of a multi-target subsystem, e.g. primary to change notify_webhook:primary (default: the subsystem's default target)"
+        description = "Named provider, e.g. work to change identity_openid:work. Omit for the default target."
     )]
     pub target: Option<String>,
     #[schemars(
-        description = "Entries to set as key/value pairs, e.g. {\"enable\": \"on\", \"endpoint\": \"http://host:8080/rustfs\"}; values are sent as quoted strings, existing entries with the same key are replaced"
+        description = "Entries to set as key/value pairs, e.g. {\"cycle\": \"61\"} for scanner. Existing values with the same key are replaced."
     )]
     pub settings: std::collections::BTreeMap<String, String>,
 }
@@ -64,7 +62,7 @@ pub struct AdminSetConfigKvRequest {
 /// Request payload for deleting server config entries.
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct AdminDeleteConfigKvRequest {
-    #[schemars(description = "Subsystem to change, e.g. notify_webhook")]
+    #[schemars(description = "Editable subsystem to change, e.g. scanner")]
     pub subsystem: String,
     #[serde(default)]
     #[schemars(
@@ -83,7 +81,7 @@ pub struct AdminDeleteConfigKvRequest {
 pub struct AdminHelpConfigKvRequest {
     #[serde(default)]
     #[schemars(
-        description = "Subsystem to describe, e.g. notify_webhook (default: list the subsystems this server takes)"
+        description = "Subsystem to describe, e.g. scanner (default: list the server's subsystems)"
     )]
     pub sub_system: Option<String>,
     #[serde(default)]
@@ -117,11 +115,11 @@ pub struct AdminConfigHistoryIdRequest {
     pub restore_id: String,
 }
 
-/// Request payload for importing a full server configuration.
+/// Request payload for importing server configuration directives.
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct AdminSetConfigRequest {
     #[schemars(
-        description = "The complete server configuration as config lines, one subsystem per line, e.g. \"notify_webhook enable=off\\nscanner speed=default\"; every subsystem the text does not name is reset to its defaults"
+        description = "One directive per line, e.g. scanner cycle=61. Only scanner, heal, storage_class, s3vectors_maintenance and identity_openid are editable. Omitted settings in these sections reset to defaults. RustFS preserves all other sections, including notification and audit targets and LDAP, and rejects their directives. Never submit *redacted* placeholders."
     )]
     pub config: String,
 }
