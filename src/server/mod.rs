@@ -34638,7 +34638,7 @@ mod tests {
 
         let endpoint = FakeS3::start(|request| {
             match request.method.as_str(){
-            "GET"=>Answer::ok(serde_json::json!({"directives":"notify_webhook:primary endpoint=\"http://events.local\" enable=on","etag":"r1"}).to_string()),
+            "GET"=>Answer::ok(serde_json::json!({"directives":"notify_webhook:primary endpoint=\"http://127.0.0.1:9998\"","etag":"r1"}).to_string()),
             "PUT"=>{
                 let body=serde_json::from_slice::<serde_json::Value>(&request.body).unwrap();
                 assert_eq!(body["etag"],"r1");
@@ -34661,7 +34661,9 @@ mod tests {
         // The import trims the text and leaves the exported target line unchanged.
         let output = server
             .admin_set_config(Parameters(AdminSetConfigRequest {
-                config: "scanner cycle=61\nnotify_webhook:primary endpoint=\"http://events.local\" enable=on\n".to_string(),
+                config:
+                    "scanner cycle=61\nnotify_webhook:primary endpoint=\"http://127.0.0.1:9998\"\n"
+                        .to_string(),
             }))
             .await;
         assert!(output.contains("Server config replaced!"), "{output}");
@@ -34675,7 +34677,7 @@ mod tests {
         assert_eq!(put.target, "/rustfs/admin/v5/configuration/directives");
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&put.body).unwrap()["directives"],
-            "scanner cycle=61\nnotify_webhook:primary endpoint=\"http://events.local\" enable=on"
+            "scanner cycle=61\nnotify_webhook:primary endpoint=\"http://127.0.0.1:9998\""
         );
 
         // Reject empty imports before issuing any request.
