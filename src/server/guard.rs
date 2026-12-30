@@ -26,19 +26,20 @@ use serde_json::Value;
 /// `vector_bucket_*` fields name vector buckets, which are a namespace of
 /// their own: the whole S3 Vectors group is hidden and refused under
 /// `--allowed-buckets` before these fields are read.
-pub(super) const BUCKET_ARGUMENT_FIELDS: [&str; 8] = [
+pub(super) const BUCKET_ARGUMENT_FIELDS: [&str; 9] = [
     "bucket_name",
     "confirm_bucket",
     "source_bucket",
     "destination_bucket",
     "target_bucket",
+    "output_bucket",
     "warehouse",
     "vector_bucket_name",
     "vector_bucket_arn",
 ];
 
 /// Admin tools that only read but whose names carry no read verb prefix.
-const NAMED_ADMIN_READ_TOOLS: [&str; 81] = [
+const NAMED_ADMIN_READ_TOOLS: [&str; 87] = [
     "admin_server_info",
     "admin_storage_info",
     "admin_cluster_usage",
@@ -120,6 +121,12 @@ const NAMED_ADMIN_READ_TOOLS: [&str; 81] = [
     "admin_iceberg_get_external_catalog_bridge",
     "admin_iceberg_get_table_maintenance_job",
     "admin_iceberg_get_table_maintenance_scheduler",
+    "admin_inspect_delete_residue",
+    "admin_verify_kv_entry_read",
+    "admin_search_object_versions",
+    "admin_inspect_object_metadata",
+    "admin_check_vector_keys",
+    "admin_query_vectors_by_key",
 ];
 
 /// Whether a tool only reads from the storage. The listing, reading, and
@@ -181,6 +188,14 @@ fn manages_credentials(name: &str) -> bool {
             | "admin_export_iam"
             | "admin_import_iam"
             | "admin_iceberg_get_table_credentials"
+            | "admin_begin_mfa_challenge"
+            | "admin_enroll_account_mfa"
+            | "admin_activate_account_mfa"
+            | "admin_disable_account_mfa"
+            | "admin_regenerate_mfa_recovery_codes"
+            | "admin_create_service_account"
+            | "admin_issue_plugin_attempt"
+            | "admin_register_site_admin_endpoint"
     )
 }
 
@@ -273,6 +288,8 @@ impl ToolGuard {
                 | "list_vector_resource_tags"
                 | "tag_vector_resource"
                 | "untag_vector_resource"
+                | "admin_check_vector_keys"
+                | "admin_query_vectors_by_key"
         ) {
             Some("vector buckets live outside the S3 bucket allowlist.")
         } else if matches!(
@@ -284,6 +301,7 @@ impl ToolGuard {
                 | "admin_site_replication_remove"
                 | "admin_site_replication_state_edit"
                 | "admin_site_replication_rotate_service_account"
+                | "admin_test_site_network"
         ) {
             Some("this whole-site operation cannot be restricted to allowed buckets.")
         } else if name == "admin_download_object_zip" {
@@ -322,6 +340,30 @@ impl ToolGuard {
                 | "admin_list_table_buckets"
                 | "admin_realtime_metrics"
                 | "admin_trace"
+                | "admin_get_account_usage"
+                | "admin_get_oidc_runtime"
+                | "admin_list_operations"
+                | "admin_get_operation"
+                | "admin_list_operation_results"
+                | "admin_get_profiling_status"
+                | "admin_get_server_license"
+                | "admin_list_log_entries"
+                | "admin_list_metric_samples"
+                | "admin_get_top_locks"
+                | "admin_get_pool"
+                | "admin_get_upload"
+                | "admin_get_artifact"
+                | "admin_get_background_heal"
+                | "admin_get_heal_job"
+                | "admin_list_node_heal_responsibilities"
+                | "admin_list_delete_residues"
+                | "admin_get_delete_residue"
+                | "admin_get_scanner_config"
+                | "admin_get_scanner_progress"
+                | "admin_get_config_section"
+                | "admin_get_tier_mutation"
+                | "admin_get_site_admin_endpoint"
+                | "admin_get_site_replication_repair_status"
         ) {
             Some("the site-wide response can include metadata for buckets outside the allowlist.")
         } else if matches!(
@@ -411,6 +453,34 @@ impl ToolGuard {
                 | "admin_submit_plugin_delegation_job"
                 | "admin_cancel_plugin_delegation_run"
                 | "admin_replay_plugin_delegation_run"
+                | "admin_set_user_access"
+                | "admin_batch_delete_users"
+                | "admin_batch_modify_group_members"
+                | "admin_batch_replace_policy_bindings"
+                | "admin_batch_delete_service_accounts"
+                | "admin_cancel_operation"
+                | "admin_freeze_node"
+                | "admin_unfreeze_node"
+                | "admin_restart_node"
+                | "admin_stop_node"
+                | "admin_create_profile"
+                | "admin_stop_profile"
+                | "admin_import_server_license"
+                | "admin_create_diagnostic_report"
+                | "admin_delete_upload"
+                | "admin_cancel_heal_job"
+                | "admin_refresh_heal_responsibility"
+                | "admin_recheck_heal_responsibility"
+                | "admin_accept_heal_unverified_risk"
+                | "admin_discard_delete_residue"
+                | "admin_update_scanner_config"
+                | "admin_update_config_section"
+                | "admin_reset_config_section"
+                | "admin_update_configuration"
+                | "admin_kms_update_config"
+                | "admin_cancel_tier_mutation"
+                | "admin_resume_bucket_provisioning"
+                | "admin_repair_legacy_replica_metadata"
         ) {
             Some("this operation changes cluster-wide state outside the bucket allowlist.")
         } else if manages_credentials(name) {
@@ -803,7 +873,7 @@ mod tests {
     /// `admin_` prefix counts as a read for `--read-only`, so a tool that
     /// changes something has to be named here — or start with `add_`,
     /// `delete_`, or `set_`, which the guard reads as a change too.
-    const CHANGING_ADMIN_TOOLS: [&str; 155] = [
+    const CHANGING_ADMIN_TOOLS: [&str; 208] = [
         "admin_add_user",
         "admin_delete_user",
         "admin_set_user_policy",
@@ -959,6 +1029,59 @@ mod tests {
         "admin_iceberg_sync_external_catalog",
         "admin_iceberg_get_table_credentials",
         "admin_iceberg_run_table_maintenance",
+        "admin_begin_mfa_challenge",
+        "admin_enroll_account_mfa",
+        "admin_activate_account_mfa",
+        "admin_disable_account_mfa",
+        "admin_regenerate_mfa_recovery_codes",
+        "admin_set_user_access",
+        "admin_batch_delete_users",
+        "admin_batch_modify_group_members",
+        "admin_batch_replace_policy_bindings",
+        "admin_create_service_account",
+        "admin_batch_delete_service_accounts",
+        "admin_issue_plugin_attempt",
+        "admin_cancel_operation",
+        "admin_freeze_node",
+        "admin_unfreeze_node",
+        "admin_restart_node",
+        "admin_stop_node",
+        "admin_create_profile",
+        "admin_stop_profile",
+        "admin_import_server_license",
+        "admin_create_diagnostic_report",
+        "admin_delete_upload",
+        "admin_cancel_heal_job",
+        "admin_refresh_heal_responsibility",
+        "admin_recheck_heal_responsibility",
+        "admin_accept_heal_unverified_risk",
+        "admin_discard_delete_residue",
+        "admin_update_scanner_config",
+        "admin_update_config_section",
+        "admin_reset_config_section",
+        "admin_update_configuration",
+        "admin_kms_update_config",
+        "admin_cancel_tier_mutation",
+        "admin_register_site_admin_endpoint",
+        "admin_test_site_network",
+        "admin_provision_bucket",
+        "admin_resume_bucket_provisioning",
+        "admin_delete_bucket",
+        "admin_update_bucket_settings",
+        "admin_clear_bucket_setting",
+        "admin_save_bucket_lifecycle_rule",
+        "admin_remove_bucket_lifecycle_rule",
+        "admin_save_bucket_notification_rule",
+        "admin_remove_bucket_notification_rule",
+        "admin_save_bucket_replication_rule",
+        "admin_remove_bucket_replication_rule",
+        "admin_create_integrity_job",
+        "admin_modify_object_tags",
+        "admin_create_object_deletion",
+        "admin_create_object_transfer",
+        "admin_repair_legacy_replica_metadata",
+        "admin_repair_replica_metadata",
+        "admin_repair_replica_tags",
     ];
 
     /// Every admin tool is either a read or a change, and the guard, the
@@ -1001,8 +1124,8 @@ mod tests {
             );
         }
         // Reads and changes together: the admin surface of this release.
-        assert_eq!(admin_tools.len(), 286);
-        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 155);
+        assert_eq!(admin_tools.len(), 376);
+        assert_eq!(CHANGING_ADMIN_TOOLS.len(), 208);
     }
 
     /// `--denied-tools` hides and refuses exactly the tools it names, in an
