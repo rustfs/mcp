@@ -23,7 +23,7 @@ use crate::server::requests::{
 use rmcp::{handler::server::wrapper::Parameters, tool, tool_router};
 use serde_json::{Map, Value, json};
 
-#[tool_router(router = admin_v5_account_iam_router, vis = "pub(super)")]
+#[tool_router(router = admin_account_iam_router, vis = "pub(super)")]
 impl RustfsMcpServer {
     #[tool(
         description = "Admin V5: inspect the authenticated account's storage usage summary or detail (GET /account/usage). Requires --enable-admin",
@@ -35,8 +35,11 @@ impl RustfsMcpServer {
     ) -> String {
         let mut path = "account/usage".to_owned();
         append_query_opt(&mut path, "view", req.view.as_deref());
-        self.v5_get_answer(
+        self.admin_call(
+            "GET",
             &path,
+            None,
+            false,
             "Account usage retrieved",
             "Failed to get account usage",
             vec![],
@@ -49,9 +52,11 @@ impl RustfsMcpServer {
         annotations(destructive_hint = false, idempotent_hint = false)
     )]
     pub async fn admin_begin_mfa_challenge(&self) -> String {
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             "account:beginMfaChallenge",
-            &json!({}),
+            Some(&json!({})),
+            false,
             "MFA challenge started",
             "Failed to begin MFA challenge",
             vec![],
@@ -70,9 +75,11 @@ impl RustfsMcpServer {
         let mut body = Map::new();
         insert_opt_str(&mut body, "currentSecretKey", req.current_secret_key);
         insert_opt_str(&mut body, "code", req.code);
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             "account/mfa:enroll",
-            &Value::Object(body),
+            Some(&Value::Object(body)),
+            false,
             "Account MFA enrollment initiated",
             "Failed to enroll account MFA",
             vec![],
@@ -88,9 +95,11 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminMfaCodeRequest>,
     ) -> String {
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             "account/mfa:activate",
-            &json!({"code": req.code}),
+            Some(&json!({"code": req.code})),
+            false,
             "Account MFA activated",
             "Failed to activate account MFA",
             vec![],
@@ -106,12 +115,14 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminDisableAccountMfaRequest>,
     ) -> String {
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             "account/mfa:disable",
-            &json!({
+            Some(&json!({
                 "currentSecretKey": req.current_secret_key,
                 "code": req.code,
-            }),
+            })),
+            true,
             "Account MFA disabled",
             "Failed to disable account MFA",
             vec![],
@@ -127,9 +138,11 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminMfaCodeRequest>,
     ) -> String {
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             "account/mfa:regenerateRecoveryCodes",
-            &json!({"code": req.code}),
+            Some(&json!({"code": req.code})),
+            false,
             "MFA recovery codes regenerated",
             "Failed to regenerate MFA recovery codes",
             vec![],
@@ -142,8 +155,11 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true, idempotent_hint = true)
     )]
     pub async fn admin_get_oidc_runtime(&self) -> String {
-        self.v5_get_answer(
+        self.admin_call(
+            "GET",
             "oidcRuntime",
+            None,
+            false,
             "OIDC runtime status retrieved",
             "Failed to get OIDC runtime",
             vec![],
@@ -159,7 +175,7 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminSetUserAccessRequest>,
     ) -> String {
-        let user = match AdminClient::v5_segment(&req.user) {
+        let user = match AdminClient::segment(&req.user) {
             Ok(u) => u,
             Err(e) => return Self::admin_error("Failed to set user access", e),
         };
@@ -175,9 +191,11 @@ impl RustfsMcpServer {
             body.insert("removeGroups".into(), json!(remove_groups));
         }
         insert_opt_str(&mut body, "requestId", req.request_id);
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             &format!("users/{user}:setAccess"),
-            &Value::Object(body),
+            Some(&Value::Object(body)),
+            false,
             "User access updated",
             "Failed to set user access",
             vec![("User", req.user)],
@@ -194,9 +212,11 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminBatchIamRequest>,
     ) -> String {
         let request_id = request_id_or_new(req.request_id);
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             "users:batchDelete",
-            &json!({"requestId": request_id, "requests": req.requests}),
+            Some(&json!({"requestId": request_id, "requests": req.requests})),
+            false,
             "Batch user deletion submitted",
             "Failed to batch delete users",
             vec![("Request ID", request_id)],
@@ -213,9 +233,11 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminBatchIamRequest>,
     ) -> String {
         let request_id = request_id_or_new(req.request_id);
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             "groups:batchModifyMembers",
-            &json!({"requestId": request_id, "requests": req.requests}),
+            Some(&json!({"requestId": request_id, "requests": req.requests})),
+            false,
             "Batch group member modification submitted",
             "Failed to batch modify group members",
             vec![("Request ID", request_id)],
@@ -232,9 +254,11 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminBatchIamRequest>,
     ) -> String {
         let request_id = request_id_or_new(req.request_id);
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             "policyBindings:batchReplace",
-            &json!({"requestId": request_id, "requests": req.requests}),
+            Some(&json!({"requestId": request_id, "requests": req.requests})),
+            false,
             "Batch policy binding replacement submitted",
             "Failed to batch replace policy bindings",
             vec![("Request ID", request_id)],
@@ -260,9 +284,11 @@ impl RustfsMcpServer {
         insert_opt_str(&mut body, "expireTime", req.expire_time);
         insert_opt_str(&mut body, "displayName", req.display_name);
         insert_opt_str(&mut body, "description", req.description);
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             &path,
-            &Value::Object(body),
+            Some(&Value::Object(body)),
+            false,
             "Service account created",
             "Failed to create service account",
             vec![("Parent", req.parent)],
@@ -279,9 +305,11 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminBatchIamRequest>,
     ) -> String {
         let request_id = request_id_or_new(req.request_id);
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             "serviceAccounts:batchDelete",
-            &json!({"requestId": request_id, "requests": req.requests}),
+            Some(&json!({"requestId": request_id, "requests": req.requests})),
+            false,
             "Batch service account deletion submitted",
             "Failed to batch delete service accounts",
             vec![("Request ID", request_id)],
@@ -297,7 +325,7 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminIssuePluginAttemptRequest>,
     ) -> String {
-        let id = match AdminClient::v5_segment(&req.delegation_id) {
+        let id = match AdminClient::segment(&req.delegation_id) {
             Ok(id) => id,
             Err(e) => return Self::admin_error("Failed to issue plugin attempt", e),
         };
@@ -312,9 +340,11 @@ impl RustfsMcpServer {
             "outputPrefix": req.output_prefix,
             "ttl": req.ttl,
         });
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             &format!("pluginDelegations/{id}:issueAttempt"),
-            &body,
+            Some(&body),
+            false,
             "Plugin attempt credentials issued",
             "Failed to issue plugin attempt",
             vec![("Delegation", req.delegation_id)],

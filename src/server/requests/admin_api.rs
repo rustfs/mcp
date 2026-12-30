@@ -293,7 +293,7 @@ pub struct AdminListNodeHealResponsibilitiesRequest {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct AdminHealResponsibilityActionV5Request {
+pub struct AdminHealResponsibilityActionRequest {
     #[schemars(
         description = "Heal responsibility ID (without the 'healResponsibilities/' prefix)."
     )]
@@ -561,7 +561,7 @@ pub struct AdminResumeBucketProvisioningRequest {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct AdminDeleteBucketV5Request {
+pub struct AdminDeleteBucketRequest {
     #[schemars(description = "Bucket name to delete.")]
     pub bucket_name: String,
     #[schemars(description = "Conditional ETag from the bucket resource.")]
@@ -607,7 +607,7 @@ pub struct AdminClearBucketSettingRequest {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct AdminBucketNameV5Request {
+pub struct AdminBucketNameRequest {
     #[schemars(description = "Bucket name.")]
     pub bucket_name: String,
 }

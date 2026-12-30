@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{append_query_opt, append_query_u32, insert_opt_str, strip_prefix_segment};
+use super::{
+    append_query_opt, append_query_u32, insert_opt_str, operation_receipt_fields,
+    strip_prefix_segment,
+};
 use crate::admin_client::AdminClient;
 use crate::server::RustfsMcpServer;
 use crate::server::requests::{
@@ -24,16 +27,19 @@ use crate::server::requests::{
 use rmcp::{handler::server::wrapper::Parameters, tool, tool_router};
 use serde_json::{Map, Value, json};
 
-#[tool_router(router = admin_v5_cluster_ops_router, vis = "pub(super)")]
+#[tool_router(router = admin_cluster_ops_router, vis = "pub(super)")]
 impl RustfsMcpServer {
     #[tool(
         description = "Admin V5: inspect server-supported Admin V5 methods, views, and feature flags (GET /apiCapabilities). Requires --enable-admin",
         annotations(read_only_hint = true, idempotent_hint = true)
     )]
     pub async fn admin_get_api_capabilities(&self) -> String {
-        self.v5_get_answer(
+        self.admin_call(
+            "GET",
             "apiCapabilities",
-            "Admin V5 API capabilities retrieved",
+            None,
+            false,
+            "Admin API capabilities retrieved",
             "Failed to get API capabilities",
             vec![],
         )
@@ -53,8 +59,11 @@ impl RustfsMcpServer {
         append_query_opt(&mut path, "filter", req.filter.as_deref());
         append_query_u32(&mut path, "pageSize", req.page_size);
         append_query_opt(&mut path, "pageToken", req.page_token.as_deref());
-        self.v5_get_answer(
+        self.admin_call(
+            "GET",
             &path,
+            None,
+            false,
             "Operations listed",
             "Failed to list operations",
             vec![],
@@ -70,17 +79,27 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminOperationIdRequest>,
     ) -> String {
-        let id = match strip_prefix_segment(&req.operation_id, "operations/") {
-            Ok(id) => id,
+        let raw_id = req
+            .operation_id
+            .strip_prefix("operations/")
+            .unwrap_or(&req.operation_id);
+        let admin = match self.admin() {
+            Ok(a) => a,
             Err(e) => return Self::admin_error("Failed to get operation", e),
         };
-        self.v5_get_answer(
-            &format!("operations/{id}"),
-            "Operation retrieved",
-            "Failed to get operation",
-            vec![("Operation", req.operation_id)],
-        )
-        .await
+        match admin.admin_get_operation(raw_id).await {
+            Ok(v) => {
+                let title = if v["done"] == false {
+                    "Operation retrieved (pending)"
+                } else if !v["error"].is_null() {
+                    "Operation retrieved (failed)"
+                } else {
+                    "Operation retrieved"
+                };
+                Self::admin_json_answer(title, operation_receipt_fields(&v), &v)
+            }
+            Err(e) => Self::admin_error("Failed to get operation", e),
+        }
     }
 
     #[tool(
@@ -99,8 +118,11 @@ impl RustfsMcpServer {
         append_query_opt(&mut path, "filter", req.filter.as_deref());
         append_query_u32(&mut path, "pageSize", req.page_size);
         append_query_opt(&mut path, "pageToken", req.page_token.as_deref());
-        self.v5_get_answer(
+        self.admin_call(
+            "GET",
             &path,
+            None,
+            false,
             "Operation results listed",
             "Failed to list operation results",
             vec![("Operation", req.operation_id)],
@@ -120,9 +142,11 @@ impl RustfsMcpServer {
             Ok(id) => id,
             Err(e) => return Self::admin_error("Failed to cancel operation", e),
         };
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             &format!("operations/{id}:cancel"),
-            &json!({}),
+            Some(&json!({})),
+            false,
             "Operation cancellation requested",
             "Failed to cancel operation",
             vec![("Operation", req.operation_id)],
@@ -208,9 +232,11 @@ impl RustfsMcpServer {
         body.insert("etag".into(), Value::String(req.etag));
         body.insert("reason".into(), Value::String(req.reason));
         insert_opt_str(&mut body, "requestId", req.request_id);
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             &format!("nodes/{node}:{action}"),
-            &Value::Object(body),
+            Some(&Value::Object(body)),
+            false,
             ok_title,
             err_label,
             vec![("Node", req.node)],
@@ -223,8 +249,11 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true, idempotent_hint = true)
     )]
     pub async fn admin_get_profiling_status(&self) -> String {
-        self.v5_get_answer(
+        self.admin_call(
+            "GET",
             "profilingStatus",
+            None,
+            false,
             "Profiling status retrieved",
             "Failed to get profiling status",
             vec![],
@@ -243,9 +272,11 @@ impl RustfsMcpServer {
         let mut path = "profiles".to_owned();
         append_query_opt(&mut path, "requestId", req.request_id.as_deref());
         let body = json!({"kind": req.kind, "duration": req.duration});
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             &path,
-            &body,
+            Some(&body),
+            false,
             "Profile session started",
             "Failed to create profile",
             vec![("Kind", req.kind), ("Duration", req.duration)],
@@ -268,9 +299,11 @@ impl RustfsMcpServer {
         let mut body = Map::new();
         body.insert("etag".into(), Value::String(req.etag));
         insert_opt_str(&mut body, "requestId", req.request_id);
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             &format!("profiles/{id}:stop"),
-            &Value::Object(body),
+            Some(&Value::Object(body)),
+            false,
             "Profile stop requested",
             "Failed to stop profile",
             vec![("Profile", req.profile_id)],
@@ -283,8 +316,11 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true, idempotent_hint = true)
     )]
     pub async fn admin_get_server_license(&self) -> String {
-        self.v5_get_answer(
+        self.admin_call(
+            "GET",
             "serverLicense",
+            None,
+            false,
             "Server license retrieved",
             "Failed to get server license",
             vec![],
@@ -300,9 +336,11 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminImportServerLicenseRequest>,
     ) -> String {
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             "serverLicense:import",
-            &json!({"license": req.license}),
+            Some(&json!({"license": req.license})),
+            false,
             "Server license imported",
             "Failed to import server license",
             vec![],
@@ -323,9 +361,11 @@ impl RustfsMcpServer {
         let mut body = Map::new();
         body.insert("sections".into(), json!(req.sections));
         insert_opt_str(&mut body, "duration", req.duration);
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             &path,
-            &Value::Object(body),
+            Some(&Value::Object(body)),
+            false,
             "Diagnostic report requested",
             "Failed to create diagnostic report",
             vec![],
@@ -347,8 +387,11 @@ impl RustfsMcpServer {
         append_query_opt(&mut path, "filter", req.filter.as_deref());
         append_query_u32(&mut path, "pageSize", req.page_size);
         append_query_opt(&mut path, "pageToken", req.page_token.as_deref());
-        self.v5_get_answer(
+        self.admin_call(
+            "GET",
             &path,
+            None,
+            false,
             "Log entries retrieved",
             "Failed to list log entries",
             vec![],
@@ -370,8 +413,11 @@ impl RustfsMcpServer {
         append_query_opt(&mut path, "filter", req.filter.as_deref());
         append_query_u32(&mut path, "pageSize", req.page_size);
         append_query_opt(&mut path, "pageToken", req.page_token.as_deref());
-        self.v5_get_answer(
+        self.admin_call(
+            "GET",
             &path,
+            None,
+            false,
             "Metric samples retrieved",
             "Failed to list metric samples",
             vec![],
@@ -391,8 +437,11 @@ impl RustfsMcpServer {
             Ok(id) => id,
             Err(e) => return Self::admin_error("Failed to get upload", e),
         };
-        self.v5_get_answer(
+        self.admin_call(
+            "GET",
             &format!("uploads/{id}"),
+            None,
+            false,
             "Upload metadata retrieved",
             "Failed to get upload",
             vec![("Upload", req.upload_id)],
@@ -412,10 +461,13 @@ impl RustfsMcpServer {
             Ok(id) => id,
             Err(e) => return Self::admin_error("Failed to delete upload", e),
         };
-        let mut path = AdminClient::v5_query(&format!("uploads/{id}"), "etag", &req.etag);
+        let mut path = AdminClient::query(&format!("uploads/{id}"), "etag", &req.etag);
         append_query_opt(&mut path, "requestId", req.request_id.as_deref());
-        self.v5_delete_answer(
+        self.admin_call(
+            "DELETE",
             &path,
+            None,
+            true,
             "Upload deleted",
             "Failed to delete upload",
             vec![("Upload", req.upload_id)],
@@ -435,8 +487,11 @@ impl RustfsMcpServer {
             Ok(id) => id,
             Err(e) => return Self::admin_error("Failed to get artifact", e),
         };
-        self.v5_get_answer(
+        self.admin_call(
+            "GET",
             &format!("artifacts/{id}"),
+            None,
+            false,
             "Artifact metadata retrieved",
             "Failed to get artifact",
             vec![("Artifact", req.artifact_id)],

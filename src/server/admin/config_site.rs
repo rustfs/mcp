@@ -24,7 +24,7 @@ use crate::server::requests::{
 use rmcp::{handler::server::wrapper::Parameters, tool, tool_router};
 use serde_json::{Map, Value, json};
 
-#[tool_router(router = admin_v5_config_site_router, vis = "pub(super)")]
+#[tool_router(router = admin_config_site_router, vis = "pub(super)")]
 impl RustfsMcpServer {
     #[tool(
         description = "Admin V5: inspect a single structured configuration section (GET /configSections/{section}). Requires --enable-admin",
@@ -38,8 +38,11 @@ impl RustfsMcpServer {
             Ok(id) => id,
             Err(e) => return Self::admin_error("Failed to get config section", e),
         };
-        self.v5_get_answer(
+        self.admin_call(
+            "GET",
             &format!("configSections/{id}"),
+            None,
+            false,
             "Configuration section retrieved",
             "Failed to get config section",
             vec![("Section", req.section)],
@@ -59,11 +62,11 @@ impl RustfsMcpServer {
             .section
             .strip_prefix("configSections/")
             .unwrap_or(&req.section);
-        let id = match AdminClient::v5_segment(raw_id) {
+        let id = match AdminClient::segment(raw_id) {
             Ok(id) => id,
             Err(e) => return Self::admin_error("Failed to update config section", e),
         };
-        let mut path = AdminClient::v5_query(
+        let mut path = AdminClient::query(
             &format!("configSections/{id}"),
             "updateMask",
             &req.update_mask,
@@ -77,9 +80,11 @@ impl RustfsMcpServer {
         body.insert("etag".into(), Value::String(req.etag));
         insert_opt_val(&mut body, "values", req.values);
         insert_opt_val(&mut body, "secrets", req.secrets);
-        self.v5_patch_answer(
+        self.admin_call(
+            "PATCH",
             &path,
-            &Value::Object(body),
+            Some(&Value::Object(body)),
+            false,
             "Configuration section updated",
             "Failed to update config section",
             vec![("Section", req.section)],
@@ -103,9 +108,11 @@ impl RustfsMcpServer {
         body.insert("etag".into(), Value::String(req.etag));
         body.insert("keys".into(), json!(req.keys));
         insert_opt_str(&mut body, "requestId", req.request_id);
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             &format!("configSections/{id}:reset"),
-            &Value::Object(body),
+            Some(&Value::Object(body)),
+            false,
             "Configuration section keys reset",
             "Failed to reset config section",
             vec![("Section", req.section)],
@@ -121,16 +128,18 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminUpdateConfigurationRequest>,
     ) -> String {
-        let mut path = AdminClient::v5_query("configuration", "updateMask", &req.update_mask);
+        let mut path = AdminClient::query("configuration", "updateMask", &req.update_mask);
         append_query_opt(&mut path, "requestId", req.request_id.as_deref());
         let body = json!({
             "name": "configuration",
             "etag": req.etag,
             "sections": req.sections,
         });
-        self.v5_patch_answer(
+        self.admin_call(
+            "PATCH",
             &path,
-            &body,
+            Some(&body),
+            false,
             "Configuration updated",
             "Failed to update configuration",
             vec![],
@@ -147,16 +156,18 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminKmsUpdateConfigRequest>,
     ) -> String {
         let mask = req.update_mask.as_deref().unwrap_or("defaultKey");
-        let mut path = AdminClient::v5_query("kms/config", "updateMask", mask);
+        let mut path = AdminClient::query("kms/config", "updateMask", mask);
         append_query_opt(&mut path, "requestId", req.request_id.as_deref());
         let body = json!({
             "name": "kms/config",
             "etag": req.etag,
             "defaultKey": req.default_key,
         });
-        self.v5_patch_answer(
+        self.admin_call(
+            "PATCH",
             &path,
-            &body,
+            Some(&body),
+            false,
             "KMS configuration updated",
             "Failed to update KMS config",
             vec![("Default Key", req.default_key)],
@@ -172,16 +183,19 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminGetTierMutationRequest>,
     ) -> String {
-        let tier = match AdminClient::v5_segment(&req.tier) {
+        let tier = match AdminClient::segment(&req.tier) {
             Ok(t) => t,
             Err(e) => return Self::admin_error("Failed to get tier mutation", e),
         };
-        let mutation = match AdminClient::v5_segment(&req.mutation_id) {
+        let mutation = match AdminClient::segment(&req.mutation_id) {
             Ok(m) => m,
             Err(e) => return Self::admin_error("Failed to get tier mutation", e),
         };
-        self.v5_get_answer(
+        self.admin_call(
+            "GET",
             &format!("tiers/{tier}/mutations/{mutation}"),
+            None,
+            false,
             "Tier mutation retrieved",
             "Failed to get tier mutation",
             vec![("Tier", req.tier), ("Mutation", req.mutation_id)],
@@ -197,20 +211,22 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminCancelTierMutationRequest>,
     ) -> String {
-        let tier = match AdminClient::v5_segment(&req.tier) {
+        let tier = match AdminClient::segment(&req.tier) {
             Ok(t) => t,
             Err(e) => return Self::admin_error("Failed to cancel tier mutation", e),
         };
-        let mutation = match AdminClient::v5_segment(&req.mutation_id) {
+        let mutation = match AdminClient::segment(&req.mutation_id) {
             Ok(m) => m,
             Err(e) => return Self::admin_error("Failed to cancel tier mutation", e),
         };
         let mut body = Map::new();
         body.insert("etag".into(), Value::String(req.etag));
         insert_opt_str(&mut body, "requestId", req.request_id);
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             &format!("tiers/{tier}/mutations/{mutation}:cancel"),
-            &Value::Object(body),
+            Some(&Value::Object(body)),
+            false,
             "Tier mutation cancellation requested",
             "Failed to cancel tier mutation",
             vec![("Tier", req.tier), ("Mutation", req.mutation_id)],
@@ -226,13 +242,16 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminGetSiteAdminEndpointRequest>,
     ) -> String {
-        let path = AdminClient::v5_query(
+        let path = AdminClient::query(
             "siteReplication/adminEndpoint",
             "deploymentId",
             &req.deployment_id,
         );
-        self.v5_get_answer(
+        self.admin_call(
+            "GET",
             &path,
+            None,
+            false,
             "Site admin endpoint retrieved",
             "Failed to get site admin endpoint",
             vec![("Deployment ID", req.deployment_id)],
@@ -260,9 +279,11 @@ impl RustfsMcpServer {
             Value::String(req.expected_deployment_id.clone()),
         );
         body.insert("expectedRevision".into(), json!(req.expected_revision));
-        self.v5_put_answer(
+        self.admin_call(
+            "PUT",
             "siteReplication/adminEndpoint",
-            &Value::Object(body),
+            Some(&Value::Object(body)),
+            false,
             "Site admin endpoint registered",
             "Failed to register site admin endpoint",
             vec![("Deployment ID", req.expected_deployment_id)],
@@ -282,9 +303,11 @@ impl RustfsMcpServer {
         body.insert("sites".into(), json!(req.sites));
         body.insert("duration".into(), Value::String(req.duration.clone()));
         insert_opt_str(&mut body, "requestId", req.request_id);
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             "siteReplication:testNetwork",
-            &Value::Object(body),
+            Some(&Value::Object(body)),
+            false,
             "Site network test started",
             "Failed to test site network",
             vec![("Duration", req.duration)],

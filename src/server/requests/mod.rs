@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod admin_api;
 mod admin_bucket;
 mod admin_config;
 mod admin_iam;
@@ -24,7 +25,6 @@ mod admin_observability;
 mod admin_plugins;
 mod admin_replication;
 mod admin_tiers;
-mod admin_v5;
 mod admin_zip;
 mod bucket;
 mod bucket_configuration;
@@ -39,6 +39,7 @@ mod sts;
 mod vector;
 mod versioning;
 
+pub use admin_api::*;
 pub use admin_bucket::*;
 pub use admin_config::*;
 pub use admin_iam::*;
@@ -51,7 +52,6 @@ pub use admin_observability::*;
 pub use admin_plugins::*;
 pub use admin_replication::*;
 pub use admin_tiers::*;
-pub use admin_v5::*;
 pub use admin_zip::*;
 pub use bucket::*;
 pub use bucket_configuration::*;
