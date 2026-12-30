@@ -103,6 +103,75 @@ fn alias(mut v: Value, fields: &[(&str, &str)]) -> Value {
 }
 
 impl AdminClient {
+    /// Validate and percent-encode a single Admin V5 resource path segment.
+    pub(crate) fn v5_segment(raw: &str) -> Result<String> {
+        segment(raw)
+    }
+
+    /// Append a percent-encoded query parameter to a relative Admin V5 path.
+    pub(crate) fn v5_query(path: &str, key: &str, value: &str) -> String {
+        query(path, key, value)
+    }
+
+    /// Issue a direct Admin V5 request under `/rustfs/admin/v5/{path}` without
+    /// legacy `tool:` translation or blocking operation polling, so callers can
+    /// inspect asynchronous `Operation` receipts and empty `200`/`204` bodies.
+    async fn v5_raw(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+        let bytes = body
+            .map(serde_json::to_vec)
+            .transpose()?
+            .unwrap_or_default();
+        let (parts, raw) = self
+            .send_signed(
+                method,
+                &format!("{PREFIX}{path}"),
+                "application/json",
+                &[],
+                bytes,
+            )
+            .await?;
+        let answer = Self::parse_json_answer(&parts, &raw).with_context(|| {
+            if method == "GET" {
+                "Invalid Admin V5 response"
+            } else {
+                "The write outcome is unknown. Inspect the resource before retrying."
+            }
+        })?;
+        if answer.is_null() {
+            return Ok(json!({}));
+        }
+        ensure!(
+            answer["error"].is_null() && answer.get("accepted") != Some(&Value::Bool(false)),
+            "Admin V5 operation was not successful"
+        );
+        Ok(answer)
+    }
+
+    /// Direct `GET /rustfs/admin/v5/{path}`.
+    pub(crate) async fn v5_get(&self, path: &str) -> Result<Value> {
+        self.v5_raw("GET", path, None).await
+    }
+
+    /// Direct `POST /rustfs/admin/v5/{path}` with a JSON body.
+    pub(crate) async fn v5_post(&self, path: &str, body: &Value) -> Result<Value> {
+        self.v5_raw("POST", path, Some(body)).await
+    }
+
+    /// Direct `PUT /rustfs/admin/v5/{path}` with a JSON body.
+    pub(crate) async fn v5_put(&self, path: &str, body: &Value) -> Result<Value> {
+        self.v5_raw("PUT", path, Some(body)).await
+    }
+
+    /// Direct `PATCH /rustfs/admin/v5/{path}` with a JSON body.
+    pub(crate) async fn v5_patch(&self, path: &str, body: &Value) -> Result<Value> {
+        self.v5_raw("PATCH", path, Some(body)).await
+    }
+
+    /// Direct `DELETE /rustfs/admin/v5/{path}`.
+    pub(crate) async fn v5_delete(&self, path: &str) -> Result<Value> {
+        self.v5_raw("DELETE", path, None).await
+    }
+
     async fn v5(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
         let bytes = body
             .map(serde_json::to_vec)
