@@ -88,9 +88,30 @@ fn child<'a>(v: &'a Value, parent: &str) -> Result<&'a str> {
     Ok(id)
 }
 
+fn push_query(path: &mut String, key: &str, value: &str) {
+    path.push(if path.contains('?') { '&' } else { '?' });
+    path.push_str(key);
+    path.push('=');
+    path.push_str(&encode(value));
+}
+
 fn query(path: &str, key: &str, value: &str) -> String {
-    let sep = if path.contains('?') { '&' } else { '?' };
-    format!("{path}{sep}{key}={}", encode(value))
+    let encoded = encode(value);
+    let mut out = String::with_capacity(path.len() + key.len() + encoded.len() + 2);
+    out.push_str(path);
+    out.push(if path.contains('?') { '&' } else { '?' });
+    out.push_str(key);
+    out.push('=');
+    out.push_str(&encoded);
+    out
+}
+
+fn encode_json_body(body: Option<&Value>) -> Result<Vec<u8>> {
+    match body {
+        None => Ok(Vec::new()),
+        Some(Value::Object(map)) if map.is_empty() => Ok(b"{}".to_vec()),
+        Some(v) => Ok(serde_json::to_vec(v)?),
+    }
 }
 
 fn alias(mut v: Value, fields: &[(&str, &str)]) -> Value {
@@ -113,14 +134,16 @@ impl AdminClient {
         query(path, key, value)
     }
 
+    /// Append a percent-encoded query parameter in place without reallocating a new `String`.
+    pub(crate) fn v5_push_query(path: &mut String, key: &str, value: &str) {
+        push_query(path, key, value);
+    }
+
     /// Issue a direct Admin V5 request under `/rustfs/admin/v5/{path}` without
     /// legacy `tool:` translation or blocking operation polling, so callers can
     /// inspect asynchronous `Operation` receipts and empty `200`/`204` bodies.
     async fn v5_raw(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
-        let bytes = body
-            .map(serde_json::to_vec)
-            .transpose()?
-            .unwrap_or_default();
+        let bytes = encode_json_body(body)?;
         let (parts, raw) = self
             .send_signed(
                 method,
@@ -173,10 +196,16 @@ impl AdminClient {
     }
 
     async fn v5(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
-        let bytes = body
-            .map(serde_json::to_vec)
-            .transpose()?
-            .unwrap_or_default();
+        Ok(self.v5_with_size(method, path, body).await?.0)
+    }
+
+    async fn v5_with_size(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<(Value, usize)> {
+        let bytes = encode_json_body(body)?;
         let (parts, raw) = self
             .send_signed(
                 method,
@@ -186,6 +215,7 @@ impl AdminClient {
                 bytes,
             )
             .await?;
+        let raw_len = raw.len();
         let mut answer = Self::parse_json_answer(&parts, &raw).with_context(|| {
             if method == "GET" {
                 "Invalid Admin V5 response"
@@ -206,7 +236,7 @@ impl AdminClient {
                 answer["name"] == path && answer["done"].is_boolean(),
                 "Unexpected operation receipt"
             );
-            return Ok(answer);
+            return Ok((answer, raw_len));
         }
         if method == "GET" && path.starts_with("kmsKeys") {
             ensure!(answer.get("done").is_none(), "Expected a KMS key resource");
@@ -234,7 +264,7 @@ impl AdminClient {
                 }
             }
         }
-        Ok(answer)
+        Ok((answer, raw_len))
     }
 
     // Only poll the receipt returned by this submission. Never re-submit its write.
@@ -336,20 +366,29 @@ impl AdminClient {
         self.post(&format!("{path}:{action}"), body).await
     }
     async fn pages(&self, path: &str, field: &str) -> Result<Vec<Value>> {
-        Ok(std::mem::take(
-            self.collection(path, field).await?[field]
+        Ok(self.pages_with_size(path, field).await?.0)
+    }
+    async fn pages_with_size(&self, path: &str, field: &str) -> Result<(Vec<Value>, usize)> {
+        let (mut page, size) = self.collection_with_size(path, field).await?;
+        let rows = std::mem::take(
+            page[field]
                 .as_array_mut()
                 .context("Missing Admin V5 collection")?,
-        ))
+        );
+        Ok((rows, size))
     }
     async fn collection(&self, path: &str, field: &str) -> Result<Value> {
+        Ok(self.collection_with_size(path, field).await?.0)
+    }
+    async fn collection_with_size(&self, path: &str, field: &str) -> Result<(Value, usize)> {
         let mut rows = Vec::new();
         let mut target = path.to_owned();
         let mut seen = HashSet::new();
         let mut remaining = MAX_BODY;
+        let mut total_bytes = 0usize;
         let mut snapshot = None;
         loop {
-            let mut page = self.read(&target).await?;
+            let (mut page, page_bytes) = self.v5_with_size("GET", &target, None).await?;
             if path == "pools?view=OPERATIONS" {
                 let current = text(&page, "snapshotEtag")?;
                 ensure!(
@@ -358,8 +397,9 @@ impl AdminClient {
                 );
             }
             remaining = remaining
-                .checked_sub(serde_json::to_vec(&page)?.len())
+                .checked_sub(page_bytes)
                 .context("Combined Admin V5 pages exceed the response limit")?;
+            total_bytes += page_bytes;
             rows.append(
                 page[field]
                     .as_array_mut()
@@ -367,14 +407,14 @@ impl AdminClient {
             );
             let Some(next) = page.get("nextPageToken") else {
                 page[field] = Value::Array(rows);
-                return Ok(page);
+                return Ok((page, total_bytes));
             };
             let token = next
                 .as_str()
                 .context("Invalid Admin V5 continuation token")?;
             if token.is_empty() {
                 page[field] = Value::Array(rows);
-                return Ok(page);
+                return Ok((page, total_bytes));
             }
             ensure!(
                 seen.len() < 1024 && seen.insert(token.to_owned()),

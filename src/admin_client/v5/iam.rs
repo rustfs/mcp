@@ -276,9 +276,9 @@ impl AdminClient {
         let mut seen = HashSet::new();
         let mut remaining = MAX_BODY;
         loop {
-            let mut page = self.post(path, body.clone()).await?;
+            let (mut page, page_bytes) = self.v5_with_size("POST", path, Some(&body)).await?;
             remaining = remaining
-                .checked_sub(serde_json::to_vec(&page)?.len())
+                .checked_sub(page_bytes)
                 .context("Combined Admin V5 pages exceed the response limit")?;
             rows.append(
                 page[field]
