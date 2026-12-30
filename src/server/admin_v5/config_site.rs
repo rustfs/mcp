@@ -17,7 +17,7 @@ use crate::admin_client::AdminClient;
 use crate::server::RustfsMcpServer;
 use crate::server::requests::{
     AdminCancelTierMutationRequest, AdminGetConfigSectionRequest, AdminGetSiteAdminEndpointRequest,
-    AdminGetSiteRepairStatusV5Request, AdminGetTierMutationRequest, AdminKmsUpdateConfigRequest,
+    AdminGetTierMutationRequest, AdminKmsUpdateConfigRequest,
     AdminRegisterSiteAdminEndpointRequest, AdminResetConfigSectionRequest,
     AdminTestSiteNetworkRequest, AdminUpdateConfigSectionRequest, AdminUpdateConfigurationRequest,
 };
@@ -266,25 +266,6 @@ impl RustfsMcpServer {
             "Site admin endpoint registered",
             "Failed to register site admin endpoint",
             vec![("Deployment ID", req.expected_deployment_id)],
-        )
-        .await
-    }
-
-    #[tool(
-        description = "Admin V5: inspect site-replication repair status via the dedicated V5 resource (GET /siteReplication/repairStatus). Requires --enable-admin",
-        annotations(read_only_hint = true, idempotent_hint = true)
-    )]
-    pub async fn admin_get_site_replication_repair_status(
-        &self,
-        Parameters(req): Parameters<AdminGetSiteRepairStatusV5Request>,
-    ) -> String {
-        let mut path = "siteReplication/repairStatus".to_owned();
-        append_query_opt(&mut path, "site", req.site.as_deref());
-        self.v5_get_answer(
-            &path,
-            "Site replication repair status retrieved",
-            "Failed to get site replication repair status",
-            vec![],
         )
         .await
     }

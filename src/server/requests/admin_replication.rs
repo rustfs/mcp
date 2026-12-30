@@ -115,13 +115,19 @@ pub struct AdminReplicationDiffRequest {
     pub prefix: Option<String>,
 }
 
-/// Request payload naming one site-replication repair operation.
+/// Request payload naming one site-replication repair operation or site status query.
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct AdminSiteReplicationRepairStatusRequest {
+    #[serde(default)]
     #[schemars(
-        description = "Operation ID (a UUID) of the repair to look up, as supplied to execute"
+        description = "Optional operation ID (a UUID) of a specific repair to look up. Omit to query the canonical V5 siteReplication/repairStatus resource."
     )]
-    pub operation_id: String,
+    pub operation_id: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Optional site resource name filter (e.g. 'replicationSites/<uuid>') when querying siteReplication/repairStatus."
+    )]
+    pub site: Option<String>,
 }
 
 /// Request payload for one site-replication resync operation against a peer.

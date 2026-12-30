@@ -186,7 +186,6 @@ impl AdminClient {
                     .await?,
                 )
             }
-            ["integrity", "readiness"] => self.read("integrityReadiness?view=DETAIL").await,
             ["integrity", _, "inventory"] => {
                 let mut path = format!("{parent}/integrityInventory?view=DETAIL");
                 for (old, new) in [

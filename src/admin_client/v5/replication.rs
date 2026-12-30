@@ -141,19 +141,7 @@ impl AdminClient {
     pub(super) async fn sites(&self, t: &Tool<'_>) -> Result<Value> {
         let b = &t.body;
         match t.route {
-            "site-replication/info" => self.read("siteReplication").await,
             "site-replication/status" => self.collection("siteReplication/status", "drift").await,
-            "site-replication/metainfo" => self.read("siteReplication/metadata").await,
-            "site-replication/remove-v2/capabilities" if t.query.is_empty() => {
-                self.read("siteReplication/removalCapabilities").await
-            }
-            "site-replication/repair/status" => {
-                self.read(&format!(
-                    "operations/repair-site-replication-{}",
-                    t.id("operation-id")?
-                ))
-                .await
-            }
             "site-replication/resync/op" => {
                 let peer = text(b, "deploymentID")?;
                 segment(peer)?;

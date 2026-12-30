@@ -51,23 +51,6 @@ impl AdminClient {
     pub(super) async fn cluster(&self, t: &Tool<'_>) -> Result<Value> {
         let b = &t.body;
         let parts = t.route.split('/').collect::<Vec<_>>();
-        let plain = match t.route {
-            "healthinfo" => "healthReport?view=DETAIL",
-            "obdinfo" => "healthReport?scope=NODE",
-
-            "version-check" => "releaseInfo",
-            "scanner/status" => "scanner?view=DETAIL",
-            "ilm/expiry/status" => "expiryStatus",
-            "object-data-cache/stats" => "objectDataCache",
-            "background-heal/status" => "healSummary?view=DETAIL",
-            "heal/replacement-recovery" => "replacementRecovery",
-            "rebalance/status" => "rebalance",
-            "pools/maintenance/status" => "poolMaintenance",
-            _ => "",
-        };
-        if !plain.is_empty() {
-            return self.read(plain).await;
-        }
         match parts.as_slice() {
             ["tls", "certificate-state"] => Ok(alias(
                 self.read("tlsCertificate").await?,
@@ -87,10 +70,6 @@ impl AdminClient {
                     .await?;
                 self.post("tlsCertificate:publish",json!({"resourceId":b["resource_id"],"expectedTargetRevision":b["expected_target_revision"],"issuanceId":b["issuance_id"],"upload":upload,"requestId":uuid::Uuid::new_v4().to_string()})).await
             }
-            ["info"] => self.read("cluster?view=DETAIL").await,
-            ["storageinfo"] => self.read("storage?view=DETAIL").await,
-            ["cluster", "snapshot"] => self.read("clusterSnapshot?view=DETAIL").await,
-            ["datausageinfo"] => self.read("dataUsage").await,
             ["runtime", "capabilities"] => {
                 let mut data = self.read("runtimeCapabilities").await?;
                 data["advertised"]=json!(data["features"].as_array().context("Missing runtime features")?.iter().map(|f|json!({"name":f["id"],"status":if f["supported"]==true{"supported"}else{f["reason"].as_str().unwrap_or("unknown")}})).collect::<Vec<_>>());
@@ -158,14 +137,6 @@ impl AdminClient {
                     serde_json::from_str(b.as_str().context("Expected a JSON job definition")?)
                         .context("Admin V5 requires a JSON batch job specification")?;
                 self.post("batchJobs", document).await
-            }
-            ["top", "locks"] => {
-                let mut rows = self.pages("locks", "locks").await?;
-                let total = rows.len();
-                if let Some(limit) = t.param("count") {
-                    rows.truncate(limit.parse()?);
-                }
-                Ok(json!({"total":total,"truncated":rows.len()<total,"locks":rows}))
             }
             ["force-unlock"] => {
                 let resources = b["resources"].as_array().context("Missing lock resource")?;
@@ -378,7 +349,6 @@ impl AdminClient {
                 )
                 .await
             }
-            ["rebalance", "start"] => self.post("cluster:startRebalance", json!({})).await,
             ["rebalance", "stop"] => self.cancel_operation("rebalance").await,
             ["scanner", "cycle-state", "reset"] => {
                 self.action("scanner", "resetCycle", json!({"reason":"MCP full rescan"}))

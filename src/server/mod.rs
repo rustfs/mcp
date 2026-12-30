@@ -7692,6 +7692,20 @@ impl RustfsMcpServer {
         admin.get_json(path).await
     }
 
+    async fn admin_v5_get(&self, path: &str) -> anyhow::Result<serde_json::Value> {
+        let admin = self.admin()?;
+        admin.v5_get(path).await
+    }
+
+    async fn admin_v5_post(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> anyhow::Result<serde_json::Value> {
+        let admin = self.admin()?;
+        admin.v5_post(path, body).await
+    }
+
     async fn admin_put(
         &self,
         path: &str,
@@ -8207,7 +8221,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_server_info(&self) -> String {
-        let value = match self.admin_get("tool:info").await {
+        let value = match self.admin_v5_get("cluster?view=DETAIL").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the server info", e),
         };
@@ -8257,7 +8271,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_storage_info(&self) -> String {
-        let value = match self.admin_get("tool:storageinfo").await {
+        let value = match self.admin_v5_get("storage?view=DETAIL").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the storage info", e),
         };
@@ -8280,7 +8294,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_cluster_usage(&self) -> String {
-        let value = match self.admin_get("tool:datausageinfo?view=snapshot").await {
+        let value = match self.admin_v5_get("dataUsage").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the cluster usage", e),
         };
@@ -10580,7 +10594,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_get_cluster_snapshot(&self) -> String {
-        let value = match self.admin_get("tool:cluster/snapshot").await {
+        let value = match self.admin_v5_get("clusterSnapshot?view=DETAIL").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the cluster snapshot", e),
         };
@@ -10853,7 +10867,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_get_extensions_catalog(&self) -> String {
-        let value = match self.admin_get("tool:extensions/catalog").await {
+        let value = match self.admin_v5_get("extensions?view=DETAIL").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the extension catalog", e),
         };
@@ -11387,7 +11401,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_get_health_info(&self) -> String {
-        let value = match self.admin_get("tool:healthinfo").await {
+        let value = match self.admin_v5_get("healthReport?view=DETAIL").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the health info", e),
         };
@@ -11431,7 +11445,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_obd_info(&self) -> String {
-        let value = match self.admin_get("tool:obdinfo").await {
+        let value = match self.admin_v5_get("healthReport?scope=NODE").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the OBD info", e),
         };
@@ -11474,7 +11488,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_version_check(&self) -> String {
-        let value = match self.admin_get("tool:version-check").await {
+        let value = match self.admin_v5_get("releaseInfo").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to check the server version", e),
         };
@@ -11510,20 +11524,28 @@ impl RustfsMcpServer {
                  `count` must be between 1 and 10000."
             );
         }
-        let path = match req.count {
-            Some(count) => format!("tool:top/locks?count={count}"),
-            None => "tool:top/locks".to_string(),
+        let mut path = "topLocks".to_owned();
+        if let Some(count) = req.count {
+            path = crate::admin_client::AdminClient::v5_query(&path, "count", &count.to_string());
+        }
+        let admin = match self.admin() {
+            Ok(a) => a,
+            Err(e) => return Self::admin_error("Failed to list the top locks", e),
         };
-        let value = match self.admin_get(&path).await {
+        let value = match admin.v5_get(&path).await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to list the top locks", e),
         };
         let mut lines = String::new();
         if let Some(locks) = value.get("locks").and_then(|v| v.as_array()) {
             for lock in locks {
-                let target = lock["target"].as_str().unwrap_or("?");
-                let generation = lock["generation"].as_str().unwrap_or("?");
-                lines.push_str(&format!("• {target} (generation {generation})\n"));
+                let resource = lock["resource"]
+                    .as_str()
+                    .or_else(|| lock["target"].as_str())
+                    .unwrap_or("?");
+                let lock_type = lock["type"].as_str().unwrap_or("?");
+                let owner = lock["owner"].as_str().unwrap_or("?");
+                lines.push_str(&format!("• {resource} ({lock_type}, owner {owner})\n"));
             }
         }
         let fields = vec![
@@ -11856,7 +11878,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_get_object_data_cache(&self) -> String {
-        let value = match self.admin_get("tool:object-data-cache/stats").await {
+        let value = match self.admin_v5_get("objectDataCache").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the object data cache stats", e),
         };
@@ -12281,7 +12303,11 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_background_heal_status(&self) -> String {
-        let value = match self.admin_get("tool:background-heal/status").await {
+        let admin = match self.admin() {
+            Ok(a) => a,
+            Err(e) => return Self::admin_error("Failed to read the background heal status", e),
+        };
+        let value = match admin.v5_get("backgroundHeal").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the background heal status", e),
         };
@@ -12302,20 +12328,20 @@ impl RustfsMcpServer {
             ),
             (
                 "Queue length",
-                Self::admin_number(&value, "healQueueLength", "0"),
+                Self::admin_number(&value, "queueLength", "0"),
             ),
             (
                 "Active tasks",
-                Self::admin_number(&value, "healActiveTasks", "0"),
+                Self::admin_number(&value, "activeTasks", "0"),
             ),
             (
                 "Healed items",
-                Self::admin_number(&value, "healed_items", "0"),
+                Self::admin_number(&value, "healedItems", "0"),
             ),
             (
-                "Cluster status complete",
+                "Partial",
                 value
-                    .get("clusterStatusComplete")
+                    .get("partial")
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "?".into()),
             ),
@@ -12750,7 +12776,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_heal_replacement_recovery_status(&self) -> String {
-        let value = match self.admin_get("tool:heal/replacement-recovery").await {
+        let value = match self.admin_v5_get("replacementRecovery").await {
             Ok(v) => v,
             Err(e) => {
                 return Self::admin_error("Failed to read the replacement-recovery status", e);
@@ -12798,7 +12824,7 @@ impl RustfsMcpServer {
     )]
     pub async fn admin_rebalance_start(&self) -> String {
         let value = match self
-            .admin_post("tool:rebalance/start", &serde_json::json!({}))
+            .admin_v5_post("cluster:startRebalance", &serde_json::json!({}))
             .await
         {
             Ok(v) => v,
@@ -12827,7 +12853,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_rebalance_status(&self) -> String {
-        let value = match self.admin_get("tool:rebalance/status").await {
+        let value = match self.admin_v5_get("rebalance").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the rebalance status", e),
         };
@@ -12944,17 +12970,28 @@ impl RustfsMcpServer {
         let Some(pool) = req.pool.as_deref().map(str::trim).filter(|p| !p.is_empty()) else {
             return self.admin_pools_list().await;
         };
-        let mut path = "tool:pools/status".to_string();
-        let mut query = Vec::new();
-        query.push(format!("pool={}", urlencoding::encode(pool)));
-        if req.by_id {
-            query.push("by-id=true".to_string());
-        }
-        path.push('?');
-        path.push_str(&query.join("&"));
-        let value = match self.admin_get(&path).await {
-            Ok(v) => v,
-            Err(e) => return Self::admin_error("Failed to read the pool status", e),
+        let value = if req.by_id && crate::admin_client::is_lowercase_sha256(pool) {
+            let admin = match self.admin() {
+                Ok(a) => a,
+                Err(e) => return Self::admin_error("Failed to read the pool status", e),
+            };
+            match admin.v5_get(&format!("pools/{pool}")).await {
+                Ok(row) => serde_json::json!({"pool": row}),
+                Err(e) => return Self::admin_error("Failed to read the pool status", e),
+            }
+        } else {
+            let mut path = "tool:pools/status".to_string();
+            let mut query = Vec::new();
+            query.push(format!("pool={}", urlencoding::encode(pool)));
+            if req.by_id {
+                query.push("by-id=true".to_string());
+            }
+            path.push('?');
+            path.push_str(&query.join("&"));
+            match self.admin_get(&path).await {
+                Ok(v) => v,
+                Err(e) => return Self::admin_error("Failed to read the pool status", e),
+            }
         };
         let fields = vec![
             ("Pool requested", pool.to_string()),
@@ -13096,7 +13133,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_pools_maintenance_status(&self) -> String {
-        let value = match self.admin_get("tool:pools/maintenance/status").await {
+        let value = match self.admin_v5_get("poolMaintenance").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the maintenance status", e),
         };
@@ -14212,7 +14249,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_integrity_readiness(&self) -> String {
-        let value = match self.admin_get("tool:integrity/readiness").await {
+        let value = match self.admin_v5_get("integrityReadiness?view=DETAIL").await {
             Ok(v) => v,
             Err(e) => {
                 return Self::admin_error("Failed to read the integrity readiness", e);
@@ -14679,7 +14716,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_scanner_status(&self) -> String {
-        let value = match self.admin_get("tool:scanner/status").await {
+        let value = match self.admin_v5_get("scanner?view=DETAIL").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the scanner status", e),
         };
@@ -14875,7 +14912,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_ilm_expiry_status(&self) -> String {
-        let value = match self.admin_get("tool:ilm/expiry/status").await {
+        let value = match self.admin_v5_get("expiryStatus").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the ILM expiry status", e),
         };
@@ -16983,7 +17020,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_site_replication_info(&self) -> String {
-        let value = match self.admin_get("tool:site-replication/info").await {
+        let value = match self.admin_v5_get("siteReplication").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the site replication info", e),
         };
@@ -17088,7 +17125,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_site_replication_metainfo(&self) -> String {
-        let value = match self.admin_get("tool:site-replication/metainfo").await {
+        let value = match self.admin_v5_get("siteReplication/metadata").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the site replication metainfo", e),
         };
@@ -17110,38 +17147,72 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminSiteReplicationRepairStatusRequest>,
     ) -> String {
-        let operation_id = req.operation_id.trim();
-        if operation_id.is_empty() {
-            return "❌ **Missing operation ID**\n\n\
-                 Pass the operation ID (a UUID) a dry-run or execute answer reported."
-                .to_string();
-        }
-        if !crate::admin_client::is_uuid_string(operation_id) {
-            return format!(
-                "❌ **Invalid operation ID '{operation_id}'**\n\n\
-                 Pass a non-nil UUID reported by a dry-run or supplied to execute."
+        let admin = match self.admin() {
+            Ok(a) => a,
+            Err(e) => {
+                return Self::admin_error("Failed to read site replication repair status", e);
+            }
+        };
+        if let Some(raw_id) = req.operation_id.as_deref() {
+            let operation_id = raw_id.trim();
+            if operation_id.is_empty() {
+                return "❌ **Missing operation ID**\n\n\
+                     Pass the operation ID (a UUID) a dry-run or execute answer reported, or omit `operation_id` to inspect siteReplication/repairStatus."
+                    .to_string();
+            }
+            if !crate::admin_client::is_uuid_string(operation_id) {
+                return format!(
+                    "❌ **Invalid operation ID '{operation_id}'**\n\n\
+                     Pass a non-nil UUID reported by a dry-run or supplied to execute."
+                );
+            }
+            let value = match admin
+                .v5_get(&format!(
+                    "operations/repair-site-replication-{operation_id}"
+                ))
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    return Self::admin_error(
+                        &format!("Failed to read the repair status of operation '{operation_id}'"),
+                        e,
+                    );
+                }
+            };
+            let fields = vec![
+                ("Operation ID", operation_id.to_string()),
+                (
+                    "Status",
+                    Self::admin_number(&value["metadata"], "state", "?"),
+                ),
+                ("Done", Self::admin_number(&value, "done", "?")),
+            ];
+            return Self::admin_json_answer(
+                "Site replication repair status retrieved!",
+                fields,
+                &value,
             );
         }
-        let path = format!(
-            "tool:site-replication/repair/status?operation-id={}",
-            urlencoding::encode(operation_id)
-        );
-        let value = match self.admin_get(&path).await {
+        let mut path = "siteReplication/repairStatus".to_owned();
+        if let Some(site) = req.site.as_deref().filter(|s| !s.is_empty()) {
+            path = crate::admin_client::AdminClient::v5_query(&path, "site", site);
+        }
+        let value = match admin.v5_get(&path).await {
             Ok(v) => v,
             Err(e) => {
-                return Self::admin_error(
-                    &format!("Failed to read the repair status of operation '{operation_id}'"),
-                    e,
-                );
+                return Self::admin_error("Failed to read site replication repair status", e);
             }
         };
         let fields = vec![
-            ("Operation ID", operation_id.to_string()),
             (
-                "Status",
-                Self::admin_number(&value["metadata"], "state", "?"),
+                "State",
+                Self::admin_number(&value["progress"], "state", "?"),
             ),
-            ("Done", Self::admin_number(&value, "done", "?")),
+            (
+                "Operation",
+                value["operation"].as_str().unwrap_or("none").to_string(),
+            ),
         ];
         Self::admin_json_answer("Site replication repair status retrieved!", fields, &value)
     }
@@ -17456,7 +17527,7 @@ impl RustfsMcpServer {
             if req.ilm_expiry_replication.is_some() {
                 return "❌ Change the global ILM setting separately from peer settings.".into();
             }
-            let info = match self.admin_get("tool:site-replication/info").await {
+            let info = match self.admin_v5_get("siteReplication").await {
                 Ok(info) => info,
                 Err(e) => {
                     return Self::admin_error(
@@ -17667,12 +17738,18 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminSiteReplicationRemoveCapabilitiesRequest>,
     ) -> String {
-        let path = if req.local {
-            "tool:site-replication/remove-v2/capabilities?local=true"
-        } else {
-            "tool:site-replication/remove-v2/capabilities"
-        };
-        let value = match self.admin_get(path).await {
+        if req.local {
+            return Self::admin_error(
+                "Failed to inspect site replication removal capabilities",
+                anyhow::anyhow!(
+                    "This tool's input cannot be represented by Admin V5. No write was sent."
+                ),
+            );
+        }
+        let value = match self
+            .admin_v5_get("siteReplication/removalCapabilities")
+            .await
+        {
             Ok(v) => v,
             Err(e) => {
                 return Self::admin_error(
@@ -18279,7 +18356,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_kms_status(&self) -> String {
-        let value = match self.admin_get("tool:kms/status").await {
+        let value = match self.admin_v5_get("kms/status").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the KMS service status", e),
         };
@@ -18986,7 +19063,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_kms_get_config(&self) -> String {
-        let value = match self.admin_get("tool:kms/config").await {
+        let value = match self.admin_v5_get("kms/config").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the KMS configuration", e),
         };
@@ -19028,7 +19105,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_kms_service_status(&self) -> String {
-        let value = match self.admin_get("tool:kms/service-status").await {
+        let value = match self.admin_v5_get("kms").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the KMS service status", e),
         };
@@ -19144,7 +19221,10 @@ impl RustfsMcpServer {
         annotations(destructive_hint = false, idempotent_hint = true)
     )]
     pub async fn admin_kms_clear_cache(&self) -> String {
-        let value = match self.admin_post_empty("tool:kms/clear-cache").await {
+        let value = match self
+            .admin_v5_post("kms:clearCache", &serde_json::json!({}))
+            .await
+        {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to clear the KMS cache", e),
         };
@@ -19199,7 +19279,7 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true)
     )]
     pub async fn admin_kms_rekey_status(&self) -> String {
-        let value = match self.admin_get("tool:kms/keys/rekey/status").await {
+        let value = match self.admin_v5_get("kms/rekeyStatus?view=FULL").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the KMS rekey status", e),
         };
@@ -27715,7 +27795,7 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 484);
+        assert_eq!(router.list_all().len(), 480);
 
         // The credential-minting tools are not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
@@ -28049,7 +28129,7 @@ mod tests {
         assert_eq!(endpoint.requests()[1].method, "GET");
         assert_eq!(
             endpoint.requests()[1].target,
-            "/rustfs/admin/v5/healSummary?view=DETAIL"
+            "/rustfs/admin/v5/backgroundHeal"
         );
 
         let mrf = server
@@ -31448,7 +31528,8 @@ mod tests {
         );
         let call = |id: &str| {
             Parameters(AdminSiteReplicationRepairStatusRequest {
-                operation_id: id.into(),
+                operation_id: Some(id.into()),
+                site: None,
             })
         };
         assert!(
@@ -37775,6 +37856,9 @@ mod tests {
             "/rustfs/admin/v5/extensionInstances" => Answer::ok(
                 r#"{"extensionInstances":[{"name":"extensionInstances/builtin:webhook:notify:primary","extension":"extensions/builtin:webhook","state":"DISABLED"}]}"#,
             ),
+            "/rustfs/admin/v5/topLocks" => Answer::ok(
+                r#"{"total":1,"truncated":false,"locks":[{"resource":"logs/a.txt","bucket":"logs","object":"a.txt","type":"WRITE","owner":"node-1","holder_count":1,"priority":"NORMAL","elapsed_secs":3,"ttl_secs":30}]}"#,
+            ),
             "/rustfs/admin/v5/locks" => Answer::ok(
                 r#"{"locks":[{"name":"locks/l1","target":"logs/a.txt","generation":"1","etag":"e1"}]}"#,
             ),
@@ -37867,7 +37951,7 @@ mod tests {
             .await;
         assert!(locks_out.contains("Top locks retrieved!"), "{locks_out}");
         assert!(
-            locks_out.contains("logs/a.txt (generation 1"),
+            locks_out.contains("logs/a.txt (WRITE, owner node-1)"),
             "{locks_out}"
         );
 

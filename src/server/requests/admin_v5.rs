@@ -229,20 +229,6 @@ pub struct AdminObservationQueryRequest {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct AdminGetTopLocksRequest {
-    #[schemars(description = "Optional maximum number of top locks to return.")]
-    pub count: Option<u32>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct AdminGetPoolRequest {
-    #[schemars(
-        description = "Pool identifier (64-char hex pool ID, without the 'pools/' prefix)."
-    )]
-    pub pool_id: String,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
 pub struct AdminUploadIdRequest {
     #[schemars(description = "Upload identifier (without the 'uploads/' prefix).")]
     pub upload_id: String,
@@ -520,14 +506,6 @@ pub struct AdminRegisterSiteAdminEndpointRequest {
     pub expected_deployment_id: String,
     #[schemars(description = "Expected revision integer for optimistic concurrency.")]
     pub expected_revision: u64,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct AdminGetSiteRepairStatusV5Request {
-    #[schemars(
-        description = "Optional site resource name filter (e.g. 'replicationSites/<uuid>')."
-    )]
-    pub site: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

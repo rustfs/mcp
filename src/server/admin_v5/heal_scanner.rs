@@ -28,20 +28,6 @@ use serde_json::{Map, Value, json};
 #[tool_router(router = admin_v5_heal_scanner_router, vis = "pub(super)")]
 impl RustfsMcpServer {
     #[tool(
-        description = "Admin V5: inspect canonical background heal state and coverage (GET /backgroundHeal). Requires --enable-admin",
-        annotations(read_only_hint = true, idempotent_hint = true)
-    )]
-    pub async fn admin_get_background_heal(&self) -> String {
-        self.v5_get_answer(
-            "backgroundHeal",
-            "Background heal retrieved",
-            "Failed to get background heal",
-            vec![],
-        )
-        .await
-    }
-
-    #[tool(
         description = "Admin V5: inspect a heal job and paginate its findings (GET /healJobs/{job}). Requires --enable-admin",
         annotations(read_only_hint = true, idempotent_hint = true)
     )]
