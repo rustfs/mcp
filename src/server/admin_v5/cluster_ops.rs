@@ -27,6 +27,20 @@ use serde_json::{Map, Value, json};
 #[tool_router(router = admin_v5_cluster_ops_router, vis = "pub(super)")]
 impl RustfsMcpServer {
     #[tool(
+        description = "Admin V5: inspect server-supported Admin V5 methods, views, and feature flags (GET /apiCapabilities). Requires --enable-admin",
+        annotations(read_only_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_get_api_capabilities(&self) -> String {
+        self.v5_get_answer(
+            "apiCapabilities",
+            "Admin V5 API capabilities retrieved",
+            "Failed to get API capabilities",
+            vec![],
+        )
+        .await
+    }
+
+    #[tool(
         description = "Admin V5: list long-running Admin V5 operations (GET /operations). Requires --enable-admin",
         annotations(read_only_hint = true, idempotent_hint = true)
     )]

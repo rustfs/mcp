@@ -18,15 +18,34 @@ use crate::server::RustfsMcpServer;
 use crate::server::requests::{
     AdminAcceptHealUnverifiedRiskRequest, AdminCancelHealJobRequest,
     AdminDiscardDeleteResidueRequest, AdminGetDeleteResidueRequest, AdminGetHealJobRequest,
-    AdminHealResponsibilityActionV5Request, AdminInspectDeleteResidueRequest,
-    AdminListDeleteResiduesRequest, AdminListNodeHealResponsibilitiesRequest,
-    AdminUpdateScannerConfigRequest,
+    AdminGetHealSummaryRequest, AdminHealResponsibilityActionV5Request,
+    AdminInspectDeleteResidueRequest, AdminListDeleteResiduesRequest,
+    AdminListNodeHealResponsibilitiesRequest, AdminUpdateScannerConfigRequest,
 };
 use rmcp::{handler::server::wrapper::Parameters, tool, tool_router};
 use serde_json::{Map, Value, json};
 
 #[tool_router(router = admin_v5_heal_scanner_router, vis = "pub(super)")]
 impl RustfsMcpServer {
+    #[tool(
+        description = "Admin V5: inspect cluster heal summary and pending/unreachable counts (GET /healSummary). Requires --enable-admin",
+        annotations(read_only_hint = true, idempotent_hint = true)
+    )]
+    pub async fn admin_get_heal_summary(
+        &self,
+        Parameters(req): Parameters<AdminGetHealSummaryRequest>,
+    ) -> String {
+        let mut path = "healSummary".to_owned();
+        append_query_opt(&mut path, "view", req.view.as_deref());
+        self.v5_get_answer(
+            &path,
+            "Heal summary retrieved",
+            "Failed to get heal summary",
+            vec![],
+        )
+        .await
+    }
+
     #[tool(
         description = "Admin V5: inspect a heal job and paginate its findings (GET /healJobs/{job}). Requires --enable-admin",
         annotations(read_only_hint = true, idempotent_hint = true)

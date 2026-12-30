@@ -366,6 +366,9 @@ async fn v5_account_mfa_and_batch_iam_tools_hit_canonical_routes() {
 #[tokio::test]
 async fn v5_cluster_operations_nodes_profiling_license_and_uploads_routes() {
     let admin = FakeS3::start(|req| match (req.method.as_str(), req.target.as_str()) {
+        ("GET", "/rustfs/admin/v5/apiCapabilities") => {
+            Answer::ok(r#"{"name":"apiCapabilities","apiVersion":"v5","methods":[]}"#)
+        }
         ("GET", "/rustfs/admin/v5/operations?target=buckets&pageSize=10") => {
             Answer::ok(r#"{"operations":[]}"#)
         }
@@ -420,6 +423,7 @@ async fn v5_cluster_operations_nodes_profiling_license_and_uploads_routes() {
     });
     let srv = server(&admin, &admin).await;
 
+    assert!(!srv.admin_get_api_capabilities().await.starts_with('❌'));
     assert!(
         !srv.admin_list_operations(Parameters(AdminListOperationsRequest {
             target: Some("buckets".into()),
@@ -569,7 +573,7 @@ async fn v5_cluster_operations_nodes_profiling_license_and_uploads_routes() {
         .await
         .starts_with('❌')
     );
-    assert_eq!(admin.requests().len(), 21);
+    assert_eq!(admin.requests().len(), 22);
 }
 
 #[tokio::test]
@@ -577,6 +581,9 @@ async fn v5_heal_delete_residues_scanner_config_and_site_tools_routes() {
     let admin = FakeS3::start(|req| match (req.method.as_str(), req.target.as_str()) {
         ("GET", "/rustfs/admin/v5/backgroundHeal") => {
             Answer::ok(r#"{"name":"backgroundHeal","state":"IDLE"}"#)
+        }
+        ("GET", "/rustfs/admin/v5/healSummary") => {
+            Answer::ok(r#"{"name":"healSummary","pending":"0"}"#)
         }
         ("GET", "/rustfs/admin/v5/healJobs/j1") => Answer::ok(r#"{"name":"healJobs/j1"}"#),
         ("POST", "/rustfs/admin/v5/healJobs/j1:cancel") => Answer::ok(r#"{"accepted":true}"#),
@@ -634,6 +641,11 @@ async fn v5_heal_delete_residues_scanner_config_and_site_tools_routes() {
     let srv = server(&admin, &admin).await;
 
     assert!(!srv.admin_background_heal_status().await.starts_with('❌'));
+    assert!(
+        !srv.admin_get_heal_summary(Parameters(AdminGetHealSummaryRequest { view: None }))
+            .await
+            .starts_with('❌')
+    );
     assert!(
         !srv.admin_get_heal_job(Parameters(AdminGetHealJobRequest {
             job_id: "j1".into(),
@@ -858,7 +870,7 @@ async fn v5_heal_delete_residues_scanner_config_and_site_tools_routes() {
         .await
         .starts_with('❌')
     );
-    assert_eq!(admin.requests().len(), 25);
+    assert_eq!(admin.requests().len(), 26);
 }
 
 #[tokio::test]
