@@ -28,19 +28,19 @@ mod heal_scanner;
 
 pub(super) fn append_query_opt(path: &mut String, key: &str, value: Option<&str>) {
     if let Some(val) = value.filter(|v| !v.is_empty()) {
-        *path = AdminClient::v5_query(path, key, val);
+        AdminClient::v5_push_query(path, key, val);
     }
 }
 
 pub(super) fn append_query_u32(path: &mut String, key: &str, value: Option<u32>) {
     if let Some(val) = value {
-        *path = AdminClient::v5_query(path, key, &val.to_string());
+        AdminClient::v5_push_query(path, key, &val.to_string());
     }
 }
 
 pub(super) fn append_query_bool(path: &mut String, key: &str, value: Option<bool>) {
     if let Some(val) = value {
-        *path = AdminClient::v5_query(path, key, if val { "true" } else { "false" });
+        AdminClient::v5_push_query(path, key, if val { "true" } else { "false" });
     }
 }
 

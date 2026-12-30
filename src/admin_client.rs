@@ -176,18 +176,28 @@ fn is_zip_magic(header: &[u8; 4]) -> bool {
 // Admin V5 signs the path after decoding it once and applying S3 path encoding.
 // Keep encoded separators on the wire so a key name still occupies one segment.
 fn admin_v5_signing_target(uri: &http::Uri, strict: bool) -> String {
-    let encode = |part: &str| {
-        urlencoding::encode_binary(&urlencoding::decode_binary(part.as_bytes())).into_owned()
-    };
-    let mut target = if strict {
-        uri.path()
-            .split('/')
-            .map(encode)
-            .collect::<Vec<_>>()
-            .join("/")
+    let path = uri.path();
+    let query_len = uri.query().map_or(0, |q| q.len() + 1);
+    let mut target = String::with_capacity(path.len() + query_len + 16);
+    if strict {
+        for (idx, part) in path.split('/').enumerate() {
+            if idx > 0 {
+                target.push('/');
+            }
+            let decoded = urlencoding::decode_binary(part.as_bytes());
+            target.push_str(&urlencoding::encode_binary(&decoded));
+        }
     } else {
-        encode(uri.path()).replace("%2F", "/")
-    };
+        let decoded = urlencoding::decode_binary(path.as_bytes());
+        let encoded = urlencoding::encode_binary(&decoded);
+        let mut rest = encoded.as_ref();
+        while let Some(pos) = rest.find("%2F") {
+            target.push_str(&rest[..pos]);
+            target.push('/');
+            rest = &rest[pos + 3..];
+        }
+        target.push_str(rest);
+    }
     if let Some(query) = uri.query() {
         target.push('?');
         target.push_str(query);
@@ -234,6 +244,9 @@ pub struct AdminClient {
     connector: Arc<Connector>,
     identity: Identity,
     region: String,
+    /// Cached `STRICT_PATH_SEGMENTS` capability discovered once from
+    /// `GET /rustfs/admin/v5/apiCapabilities`. Errors are never cached.
+    strict_path_segments: Arc<tokio::sync::OnceCell<bool>>,
 }
 
 impl AdminClient {
@@ -324,6 +337,7 @@ impl AdminClient {
             )
             .into(),
             region: config.region.clone(),
+            strict_path_segments: Arc::new(tokio::sync::OnceCell::new()),
         })
     }
 
@@ -374,42 +388,47 @@ impl AdminClient {
         {
             return Ok(target);
         }
-        let discovery = self.request_target("/rustfs/admin/v5/apiCapabilities")?;
-        let (parts, body) = self
-            .send_signed_response(
-                "GET",
-                discovery,
-                "application/json",
-                &[],
-                Vec::new(),
-                deadline,
-            )
-            .await?;
-        let body = Self::read_body(body, deadline).await?;
-        if parts.status != http::StatusCode::OK {
-            return Err(Self::status_error(&parts, &body));
-        }
-        let offer = Self::parse_json_answer(&parts, &body)?;
-        let unique_strings = |value: &Value| {
-            value.as_array().is_some_and(|items| {
-                let mut seen = std::collections::HashSet::new();
-                items.iter().all(|item| {
-                    item.as_str()
-                        .is_some_and(|s| !s.is_empty() && s.trim() == s && seen.insert(s))
-                })
+        let strict = *self
+            .strict_path_segments
+            .get_or_try_init(|| async {
+                let discovery = self.request_target("/rustfs/admin/v5/apiCapabilities")?;
+                let (parts, body) = self
+                    .send_signed_response(
+                        "GET",
+                        discovery,
+                        "application/json",
+                        &[],
+                        Vec::new(),
+                        deadline,
+                    )
+                    .await?;
+                let body = Self::read_body(body, deadline).await?;
+                if parts.status != http::StatusCode::OK {
+                    return Err(Self::status_error(&parts, &body));
+                }
+                let offer = Self::parse_json_answer(&parts, &body)?;
+                let unique_strings = |value: &Value| {
+                    value.as_array().is_some_and(|items| {
+                        let mut seen = std::collections::HashSet::new();
+                        items.iter().all(|item| {
+                            item.as_str()
+                                .is_some_and(|s| !s.is_empty() && s.trim() == s && seen.insert(s))
+                        })
+                    })
+                };
+                anyhow::ensure!(
+                    offer["name"] == "apiCapabilities"
+                        && offer["apiVersion"] == "v5"
+                        && unique_strings(&offer["methods"])
+                        && offer.get("features").is_none_or(unique_strings),
+                    "Invalid Admin V5 capabilities. The requested operation was not sent."
+                );
+                Ok(offer["features"].as_array().is_some_and(|features| {
+                    features.iter().any(|name| name == "STRICT_PATH_SEGMENTS")
+                }))
             })
-        };
-        anyhow::ensure!(
-            offer["name"] == "apiCapabilities"
-                && offer["apiVersion"] == "v5"
-                && unique_strings(&offer["methods"])
-                && offer.get("features").is_none_or(unique_strings),
-            "Invalid Admin V5 capabilities. The requested operation was not sent."
-        );
-        if offer["features"]
-            .as_array()
-            .is_some_and(|features| features.iter().any(|name| name == "STRICT_PATH_SEGMENTS"))
-        {
+            .await?;
+        if strict {
             target.admin_signing_path = Some(admin_v5_signing_target(&target.uri, true));
         }
         Ok(target)

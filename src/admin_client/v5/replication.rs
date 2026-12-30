@@ -44,14 +44,14 @@ impl AdminClient {
             let mut remaining = MAX_BODY;
             for bucket in buckets {
                 let name = segment(child(&bucket, "buckets")?)?;
-                let rows = self
-                    .pages(
+                let (rows, page_bytes) = self
+                    .pages_with_size(
                         &format!("buckets/{name}/replicationTargets"),
                         "replicationTargets",
                     )
                     .await?;
                 remaining = remaining
-                    .checked_sub(serde_json::to_vec(&rows)?.len())
+                    .checked_sub(page_bytes)
                     .context("Replication targets exceed the response limit")?;
                 for mut row in rows {
                     row["endpoint"] = text(&row["source"], "endpoint")?.into();
