@@ -27795,7 +27795,7 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 480);
+        assert_eq!(router.list_all().len(), 482);
 
         // The credential-minting tools are not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
@@ -29915,7 +29915,7 @@ mod tests {
                     .iter()
                     .filter(|request| request.target == "/rustfs/admin/v5/apiCapabilities")
                     .count(),
-                2
+                1
             );
             assert_eq!(
                 requests

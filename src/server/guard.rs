@@ -342,6 +342,7 @@ impl ToolGuard {
                 | "admin_trace"
                 | "admin_get_account_usage"
                 | "admin_get_oidc_runtime"
+                | "admin_get_api_capabilities"
                 | "admin_list_operations"
                 | "admin_get_operation"
                 | "admin_list_operation_results"
@@ -351,6 +352,7 @@ impl ToolGuard {
                 | "admin_list_metric_samples"
                 | "admin_get_upload"
                 | "admin_get_artifact"
+                | "admin_get_heal_summary"
                 | "admin_get_heal_job"
                 | "admin_list_node_heal_responsibilities"
                 | "admin_list_delete_residues"
@@ -1120,7 +1122,7 @@ mod tests {
             );
         }
         // Reads and changes together: the admin surface of this release.
-        assert_eq!(admin_tools.len(), 372);
+        assert_eq!(admin_tools.len(), 374);
         assert_eq!(CHANGING_ADMIN_TOOLS.len(), 208);
     }
 

@@ -255,6 +255,12 @@ pub struct AdminArtifactIdRequest {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct AdminGetHealSummaryRequest {
+    #[schemars(description = "Optional view selector (e.g. 'BASIC' or 'DETAIL').")]
+    pub view: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct AdminGetHealJobRequest {
     #[schemars(description = "Heal job ID (without the 'healJobs/' prefix).")]
     pub job_id: String,
