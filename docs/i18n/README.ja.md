@@ -3,7 +3,7 @@
 # RustFS MCP Server
 
 <p align="center">
-  <strong>AI アシスタント向けの本格的な S3 オブジェクトストレージ管理・操作サーバー — 単一 Rust バイナリに 394 の MCP ツールを搭載</strong>
+  <strong>AI アシスタント向けの本格的な S3 オブジェクトストレージ管理・操作サーバー — 単一 Rust バイナリに 482 の MCP ツールを搭載</strong>
 </p>
 
 <p align="center">
@@ -18,7 +18,7 @@
 
 <p align="center">
   <a href="https://docs.rustfs.com/">📖 ドキュメント</a> ·
-  <a href="../tools.md">🛠️ 全 394 ツール詳細リファレンス</a> ·
+  <a href="../tools.md">🛠️ 全 482 ツール詳細リファレンス</a> ·
   <a href="https://github.com/rustfs/mcp/issues">🐛 バグ報告</a> ·
   <a href="https://github.com/rustfs/rustfs/discussions">💬 ディスカッション</a>
 </p>
@@ -101,11 +101,11 @@ cargo install rustfs-mcp
 
 ## 🎯 なぜ RustFS MCP を選ぶのか？
 
-多くの S3 MCP サーバーは基本的な `list` / `get` / `put` / `delete` のみに留まっています。**RustFS MCP Server** は、本番運用レベルの S3 管理とデータ操作を AI エージェントに提供するために設計されており、**35 分野・全 394 ツール** をメモリ安全な単一 Rust バイナリに集約し、**RustFS**・**AWS S3**・**MinIO** の 3 バックエンドで動作検証済みです。
+多くの S3 MCP サーバーは基本的な `list` / `get` / `put` / `delete` のみに留まっています。**RustFS MCP Server** は、本番運用レベルの S3 管理とデータ操作を AI エージェントに提供するために設計されており、**35 分野・全 482 ツール** をメモリ安全な単一 Rust バイナリに集約し、**RustFS**・**AWS S3**・**MinIO** の 3 バックエンドで動作検証済みです。
 
 | 比較項目 | 一般的な S3 MCP サーバー | RustFS MCP Server |
 | --- | --- | --- |
-| **S3 対応範囲** | 5〜10 個の基本 CRUD ツール（`list`, `get`, `put`, `delete`） | **394 ツール**：パブリックアクセスブロック＆ポリシーステータス、バケット所有権コントロール、転送アクセラレーション、Glacier 復元＆S3 Select、ライフサイクル、バケット間レプリケーション、Object Lock（WORM 保持・リーガルホールド）、マルチパートアップロード＆サーバー側 `upload_part_copy`、バージョニング、暗号化（SSE-S3/KMS/DSSE）、バケットポリシー＆リードバック検証付き ACL、CORS、イベント通知、アクセスログ、静的ウェブサイト、タグ管理、リクエスト元払い、署名付き URL、条件付き書き込み＆範囲読み取り、STS `assume_role` 一時認証情報、RustFS 管理 API ツール（`--enable-admin` 必須） |
+| **S3 対応範囲** | 5〜10 個の基本 CRUD ツール（`list`, `get`, `put`, `delete`） | **482 ツール**：パブリックアクセスブロック＆ポリシーステータス、バケット所有権コントロール、転送アクセラレーション、Glacier 復元＆S3 Select、ライフサイクル、バケット間レプリケーション、Object Lock（WORM 保持・リーガルホールド）、マルチパートアップロード＆サーバー側 `upload_part_copy`、バージョニング、暗号化（SSE-S3/KMS/DSSE）、バケットポリシー＆リードバック検証付き ACL、CORS、イベント通知、アクセスログ、静的ウェブサイト、タグ管理、リクエスト元払い、署名付き URL、条件付き書き込み＆範囲読み取り、STS `assume_role` 一時認証情報、RustFS 管理 API ツール（`--enable-admin` 必須） |
 | **AI エージェント向け安全設計** | クライアントへの安全性ヒントが乏しい | 全ツールに **MCP アノテーション**（`readOnlyHint`, `destructiveHint`, `idempotentHint`）を付与、サーバー側 `--read-only` モードと `--allowed-buckets` 許可リスト、一時的な STS `--session-token` サポート、変更前のローカル検証、ACL・レプリケーション削除後のリードバック確認、完全な SDK エラー原因チェーン（`{:#}`）を返却 |
 | **マルチバックエンド互換** | AWS 専用またはエラー解析が不安定 | **RustFS**・**AWS S3**・**MinIO** 間の仕様差を吸収（Object Lock／パブリックアクセスブロック／所有権コントロール未設定時の統一挙動、RustFS サイトレプリケーションの残存検出、ACL 非適用サーバーの検知、空 PUT による設定クリア） |
 | **配布とランタイム** | Python/Node 実行環境と依存パッケージ群 | 単一ネイティブ **Rust** バイナリ＋ビルド済みリリースアーカイブ（`cargo-binstall`）＋公開済みマルチアーキテクチャ Docker イメージ（`linux/amd64`, `linux/arm64`）、オプションの Linux `io_uring`、**Apache-2.0** ライセンス |
@@ -322,9 +322,9 @@ claude mcp add rustfs \
 
 ---
 
-## 🛠️ 対応 S3 ツール一覧（全 394 ツール）
+## 🛠️ 対応 S3 ツール一覧（全 482 ツール）
 
-すべてのツールに MCP アノテーション（`readOnlyHint`, `destructiveHint`, `idempotentHint`）が付与されており、クライアントが確認ダイアログ要否を自動判定できます。全 394 ツールの詳細なパラメータ・警告・RustFS / AWS S3 / MinIO 間の挙動差については **[`docs/tools.md`](../tools.md)** をご覧ください。
+すべてのツールに MCP アノテーション（`readOnlyHint`, `destructiveHint`, `idempotentHint`）が付与されており、クライアントが確認ダイアログ要否を自動判定できます。全 482 ツールの詳細なパラメータ・警告・RustFS / AWS S3 / MinIO 間の挙動差については **[`docs/tools.md`](../tools.md)** をご覧ください。
 
 | カテゴリ | 数 | ツール一覧 |
 | --- | :---: | --- |
@@ -376,7 +376,7 @@ rustfs-mcp/
 │   ├── config.rs                  # 設定管理、STS トークン、ガードレール用 CLI・環境変数オプション
 │   ├── admin_client.rs             # RustFS 管理 API クライアント（HTTPS 対応トランスポート、SigV4 署名）
 │   ├── server/                    # MCP プロトコル層
-│   │   ├── mod.rs                 # ツール登録（rmcp tool_router）と 394 ツールハンドラ
+│   │   ├── mod.rs                 # ツール登録（rmcp tool_router）と 482 ツールハンドラ
 │   │   ├── guard.rs               # 実行時の --read-only と --allowed-buckets 強制
 │   │   ├── requests.rs            # ツールリクエスト型定義（JSON スキーマ）
 │   │   ├── read_mode.rs           # get_object 読み込みモード処理
@@ -416,7 +416,7 @@ rustfs-mcp/
 │       ├── website/               # 静的ウェブサイト設定
 │       └── …                      # 個別操作ファイル（get_object, restore_object, select_object_content 等）
 ├── docs/
-│   ├── tools.md                   # 全 394 ツールの完全パラメータリファレンス
+│   ├── tools.md                   # 全 482 ツールの完全パラメータリファレンス
 │   └── i18n/                      # 多言語 README・利用ガイド（8 言語）
 ├── Dockerfile                     # ルート配置マルチステージ Dockerfile（io-uring 対応）
 └── Cargo.toml                     # クレートメタデータ、Feature、cargo-binstall 設定

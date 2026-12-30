@@ -3,7 +3,7 @@
 # RustFS MCP Server
 
 <p align="center">
-  <strong>面向 AI 助手的全能力 S3 对象存储管理与操作服务 —— 单一 Rust 二进制集成 394 个 MCP 工具</strong>
+  <strong>面向 AI 助手的全能力 S3 对象存储管理与操作服务 —— 单一 Rust 二进制集成 482 个 MCP 工具</strong>
 </p>
 
 <p align="center">
@@ -18,7 +18,7 @@
 
 <p align="center">
   <a href="https://docs.rustfs.com/">📖 官方文档</a> ·
-  <a href="../tools.md">🛠️ 394 个工具完整参考</a> ·
+  <a href="../tools.md">🛠️ 482 个工具完整参考</a> ·
   <a href="https://github.com/rustfs/mcp/issues">🐛 问题反馈</a> ·
   <a href="https://github.com/rustfs/rustfs/discussions">💬 社区讨论</a>
 </p>
@@ -103,11 +103,11 @@ cargo install rustfs-mcp
 
 ## 🎯 为什么选择 RustFS MCP？
 
-市面上大多数 S3 MCP Server 仅封装了最基础的 `list` / `get` / `put` / `delete` 接口。**RustFS MCP Server** 则面向真实的生产级存储运维与数据操作，通过单一内存安全的 Rust 二进制提供 **35 大能力域、共 394 个 S3 工具**，并针对 **RustFS**、**AWS S3** 与 **MinIO** 三端完成兼容测试与语义对齐。
+市面上大多数 S3 MCP Server 仅封装了最基础的 `list` / `get` / `put` / `delete` 接口。**RustFS MCP Server** 则面向真实的生产级存储运维与数据操作，通过单一内存安全的 Rust 二进制提供 **35 大能力域、共 482 个 S3 工具**，并针对 **RustFS**、**AWS S3** 与 **MinIO** 三端完成兼容测试与语义对齐。
 
 | 维度 | 普通 S3 MCP Server | RustFS MCP Server |
 | --- | --- | --- |
-| **S3 能力覆盖** | 仅 5–10 个基础 CRUD 工具（列举、读写、删除） | **394 个生产工具**：公共访问阻止与策略公开状态（Public Access Block & Policy Status）、存储桶所有权控制（Ownership Controls）、传输加速（Transfer Acceleration）、Glacier 归档恢复与 S3 Select、生命周期管理、跨桶复制、对象锁定（WORM 合规保留与法律保留）、分段上传与服务端 `upload_part_copy`、版本控制、服务端加密（SSE-S3/KMS/DSSE）、存储桶策略与回读核验 ACL、CORS、事件通知、访问日志、静态网站、标签管理、请求者付费、预签名 URL、条件写与范围读、STS `assume_role` 临时凭证、RustFS 管理 API 工具（需 `--enable-admin`） |
+| **S3 能力覆盖** | 仅 5–10 个基础 CRUD 工具（列举、读写、删除） | **482 个生产工具**：公共访问阻止与策略公开状态（Public Access Block & Policy Status）、存储桶所有权控制（Ownership Controls）、传输加速（Transfer Acceleration）、Glacier 归档恢复与 S3 Select、生命周期管理、跨桶复制、对象锁定（WORM 合规保留与法律保留）、分段上传与服务端 `upload_part_copy`、版本控制、服务端加密（SSE-S3/KMS/DSSE）、存储桶策略与回读核验 ACL、CORS、事件通知、访问日志、静态网站、标签管理、请求者付费、预签名 URL、条件写与范围读、STS `assume_role` 临时凭证、RustFS 管理 API 工具（需 `--enable-admin`） |
 | **AI Agent 安全护栏** | 几乎没有客户端安全提示 | 全量 **MCP 工具注解**（`readOnlyHint`、`destructiveHint`、`idempotentHint`）、服务端 `--read-only` 模式与 `--allowed-buckets` 白名单、STS `--session-token` 临时凭证支持、写入前本地规则校验、ACL 与复制删除回读确认、完整 SDK 错误因果链透传（`{:#}`） |
 | **多后端兼容一致性** | 往往仅适配 AWS 或错误解析脆弱 | 面向 **RustFS**、**AWS S3** 与 **MinIO** 归一化处理后端差异（如 Object Lock / 公共访问阻止 / 所有权控制的未配置语义、RustFS 站点复制规则保留、未生效 ACL 识别、空 PUT 清除配置） |
 | **部署与运行时** | 依赖 Python/Node 运行环境与庞大依赖树 | 单一原生 **Rust** 可执行文件 + 预编译发布压缩包（`cargo-binstall`）+ 官方多架构 Docker 镜像（`linux/amd64`、`linux/arm64`），支持可选 Linux `io_uring`，采用 **Apache-2.0** 协议 |
@@ -324,9 +324,9 @@ claude mcp add rustfs \
 
 ---
 
-## 🛠️ 支持的 S3 工具总览（共 394 个）
+## 🛠️ 支持的 S3 工具总览（共 482 个）
 
-每个工具均带有 MCP 安全注解（`readOnlyHint`、`destructiveHint`、`idempotentHint`），帮助客户端自动决定是否弹出人工确认。全部 394 个工具的详细参数、风险提示及 RustFS / AWS S3 / MinIO 行为差异请参阅 **[`docs/tools.md`](../tools.md)**。
+每个工具均带有 MCP 安全注解（`readOnlyHint`、`destructiveHint`、`idempotentHint`），帮助客户端自动决定是否弹出人工确认。全部 482 个工具的详细参数、风险提示及 RustFS / AWS S3 / MinIO 行为差异请参阅 **[`docs/tools.md`](../tools.md)**。
 
 | 能力域 | 数量 | 包含工具 |
 | --- | :---: | --- |
@@ -378,7 +378,7 @@ rustfs-mcp/
 │   ├── config.rs                  # 配置管理、STS 令牌与安全护栏 CLI/环境变量选项
 │   ├── admin_client.rs            # RustFS 管理 API 客户端（支持 HTTPS 传输，SigV4 签名）
 │   ├── server/                    # MCP 协议层
-│   │   ├── mod.rs                 # 工具注册（rmcp tool_router）与 394 个工具处理器
+│   │   ├── mod.rs                 # 工具注册（rmcp tool_router）与 482 个工具处理器
 │   │   ├── guard.rs               # 运行时 --read-only 与 --allowed-buckets 强制执行
 │   │   ├── requests.rs            # 工具请求结构与 JSON Schema 定义
 │   │   ├── read_mode.rs           # get_object 读取模式处理
@@ -418,7 +418,7 @@ rustfs-mcp/
 │       ├── website/               # 静态网站配置
 │       └── …                      # 单操作模块（get_object、restore_object、select_object_content 等）
 ├── docs/
-│   ├── tools.md                   # 全部 394 个工具的完整参数参考手册
+│   ├── tools.md                   # 全部 482 个工具的完整参数参考手册
 │   └── i18n/                      # 多语言 README 与使用说明（8 种语言）
 ├── Dockerfile                     # 根目录多阶段 Dockerfile（支持可选 io-uring）
 └── Cargo.toml                     # Crate 元数据、特性与 cargo-binstall 配置
