@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod accelerate;
+mod admin_v5;
 #[cfg(test)]
 mod admin_v5_tests;
 mod download_mode;
@@ -206,7 +207,15 @@ fn append_copy_source_version(
     }
 }
 
-#[tool_router(router = tool_router)]
+impl RustfsMcpServer {
+    /// Combined tool router merging the core S3/Admin router with the native
+    /// Admin V5 tool submodules.
+    pub(crate) fn tool_router() -> ToolRouter<Self> {
+        Self::core_tool_router() + Self::admin_v5_tool_router()
+    }
+}
+
+#[tool_router(router = core_tool_router)]
 impl RustfsMcpServer {
     /// Build a server instance from validated configuration.
     pub async fn new(config: Config) -> Result<Self> {
@@ -27706,7 +27715,7 @@ mod tests {
     #[test]
     fn test_v0_9_2_tools_have_expected_annotations_and_total_count() {
         let router = RustfsMcpServer::tool_router();
-        assert_eq!(router.list_all().len(), 394);
+        assert_eq!(router.list_all().len(), 484);
 
         // The credential-minting tools are not read-only and not idempotent:
         // a second call mints a fresh, independently expiring credential.
