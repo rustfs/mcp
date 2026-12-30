@@ -261,9 +261,6 @@ impl AdminClient {
                     json!({"name":target,"progress":{"state":"CANCELED"},"etag":canceled,"aborted":true}),
                 )
             }
-            "kms/status" => self.read("kms/status").await,
-            "kms/config" => self.read("kms/config").await,
-            "kms/service-status" => self.read("kms").await,
             "kms/start" if b["force"] == true => {
                 self.action(
                     "kms",
@@ -297,7 +294,6 @@ impl AdminClient {
                     json!({"name":name,"success":true,"state":text(&receipt["response"],"state")?,"message":"KMS reload confirmed"}),
                 )
             }
-            "kms/clear-cache" => self.post("kms:clearCache", json!({})).await,
             "kms/backup" if t.method == "GET" => self.read("kms/backupStatus").await,
             "kms/backup" => {
                 let mut body = json!({});
@@ -307,7 +303,6 @@ impl AdminClient {
                 self.post(&query("kmsBackups", "requestId", &request_id(b)?), body)
                     .await
             }
-            "kms/keys/rekey/status" => self.read("kms/rekeyStatus?view=FULL").await,
             "kms/keys/rekey/cancel" => self.cancel_operation("kms/rekeyStatus").await,
             "kms/keys/rekey" => {
                 let buckets = b.get("buckets").cloned().unwrap_or_else(|| json!([]));

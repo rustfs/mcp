@@ -17,10 +17,9 @@ use crate::admin_client::AdminClient;
 use crate::server::RustfsMcpServer;
 use crate::server::requests::{
     AdminArtifactIdRequest, AdminCreateDiagnosticReportRequest, AdminCreateProfileRequest,
-    AdminDeleteUploadRequest, AdminGetPoolRequest, AdminGetTopLocksRequest,
-    AdminImportServerLicenseRequest, AdminListOperationResultsRequest, AdminListOperationsRequest,
-    AdminNodeControlRequest, AdminObservationQueryRequest, AdminOperationIdRequest,
-    AdminStopProfileRequest, AdminUploadIdRequest,
+    AdminDeleteUploadRequest, AdminImportServerLicenseRequest, AdminListOperationResultsRequest,
+    AdminListOperationsRequest, AdminNodeControlRequest, AdminObservationQueryRequest,
+    AdminOperationIdRequest, AdminStopProfileRequest, AdminUploadIdRequest,
 };
 use rmcp::{handler::server::wrapper::Parameters, tool, tool_router};
 use serde_json::{Map, Value, json};
@@ -362,43 +361,6 @@ impl RustfsMcpServer {
             "Metric samples retrieved",
             "Failed to list metric samples",
             vec![],
-        )
-        .await
-    }
-
-    #[tool(
-        description = "Admin V5: inspect top held locks via the dedicated V5 endpoint (GET /topLocks). Requires --enable-admin",
-        annotations(read_only_hint = true, idempotent_hint = true)
-    )]
-    pub async fn admin_get_top_locks(
-        &self,
-        Parameters(req): Parameters<AdminGetTopLocksRequest>,
-    ) -> String {
-        let mut path = "topLocks".to_owned();
-        append_query_u32(&mut path, "count", req.count);
-        self.v5_get_answer(
-            &path,
-            "Top locks retrieved",
-            "Failed to get top locks",
-            vec![],
-        )
-        .await
-    }
-
-    #[tool(
-        description = "Admin V5: inspect a single storage pool by its stable pool ID (GET /pools/{pool}). Requires --enable-admin",
-        annotations(read_only_hint = true, idempotent_hint = true)
-    )]
-    pub async fn admin_get_pool(&self, Parameters(req): Parameters<AdminGetPoolRequest>) -> String {
-        let id = match strip_prefix_segment(&req.pool_id, "pools/") {
-            Ok(id) => id,
-            Err(e) => return Self::admin_error("Failed to get pool", e),
-        };
-        self.v5_get_answer(
-            &format!("pools/{id}"),
-            "Pool retrieved",
-            "Failed to get pool",
-            vec![("Pool", req.pool_id)],
         )
         .await
     }

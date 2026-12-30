@@ -349,11 +349,8 @@ impl ToolGuard {
                 | "admin_get_server_license"
                 | "admin_list_log_entries"
                 | "admin_list_metric_samples"
-                | "admin_get_top_locks"
-                | "admin_get_pool"
                 | "admin_get_upload"
                 | "admin_get_artifact"
-                | "admin_get_background_heal"
                 | "admin_get_heal_job"
                 | "admin_list_node_heal_responsibilities"
                 | "admin_list_delete_residues"
@@ -363,7 +360,6 @@ impl ToolGuard {
                 | "admin_get_config_section"
                 | "admin_get_tier_mutation"
                 | "admin_get_site_admin_endpoint"
-                | "admin_get_site_replication_repair_status"
         ) {
             Some("the site-wide response can include metadata for buckets outside the allowlist.")
         } else if matches!(
@@ -1124,7 +1120,7 @@ mod tests {
             );
         }
         // Reads and changes together: the admin surface of this release.
-        assert_eq!(admin_tools.len(), 376);
+        assert_eq!(admin_tools.len(), 372);
         assert_eq!(CHANGING_ADMIN_TOOLS.len(), 208);
     }
 

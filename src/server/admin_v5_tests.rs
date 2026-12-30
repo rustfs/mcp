@@ -405,9 +405,12 @@ async fn v5_cluster_operations_nodes_profiling_license_and_uploads_routes() {
         ("GET", "/rustfs/admin/v5/topLocks?count=20") => {
             Answer::ok(r#"{"total":0,"truncated":false,"locks":[]}"#)
         }
-        ("GET", "/rustfs/admin/v5/pools/pool-1") => {
-            Answer::ok(r#"{"name":"pools/pool-1","state":"CONFIGURED"}"#)
-        }
+        (
+            "GET",
+            "/rustfs/admin/v5/pools/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ) => Answer::ok(
+            r#"{"name":"pools/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","state":"CONFIGURED"}"#,
+        ),
         ("GET", "/rustfs/admin/v5/uploads/up-1") => {
             Answer::ok(r#"{"name":"uploads/up-1","state":"READY"}"#)
         }
@@ -531,13 +534,14 @@ async fn v5_cluster_operations_nodes_profiling_license_and_uploads_routes() {
             .starts_with('❌')
     );
     assert!(
-        !srv.admin_get_top_locks(Parameters(AdminGetTopLocksRequest { count: Some(20) }))
+        !srv.admin_top_locks(Parameters(AdminTopLocksRequest { count: Some(20) }))
             .await
             .starts_with('❌')
     );
     assert!(
-        !srv.admin_get_pool(Parameters(AdminGetPoolRequest {
-            pool_id: "pool-1".into(),
+        !srv.admin_pools_status(Parameters(AdminPoolStatusRequest {
+            pool: Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into()),
+            by_id: true,
         }))
         .await
         .starts_with('❌')
@@ -629,7 +633,7 @@ async fn v5_heal_delete_residues_scanner_config_and_site_tools_routes() {
     });
     let srv = server(&admin, &admin).await;
 
-    assert!(!srv.admin_get_background_heal().await.starts_with('❌'));
+    assert!(!srv.admin_background_heal_status().await.starts_with('❌'));
     assert!(
         !srv.admin_get_heal_job(Parameters(AdminGetHealJobRequest {
             job_id: "j1".into(),
@@ -836,8 +840,11 @@ async fn v5_heal_delete_residues_scanner_config_and_site_tools_routes() {
         .starts_with('❌')
     );
     assert!(
-        !srv.admin_get_site_replication_repair_status(Parameters(
-            AdminGetSiteRepairStatusV5Request { site: None }
+        !srv.admin_site_replication_repair_status(Parameters(
+            AdminSiteReplicationRepairStatusRequest {
+                operation_id: None,
+                site: None,
+            }
         ))
         .await
         .starts_with('❌')
