@@ -3,7 +3,7 @@
 # RustFS MCP Server
 
 <p align="center">
-  <strong>Umfassende S3-Administration und Objektspeicher-Operationen für KI-Assistenten — 394 MCP-Tools in einer einzigen Rust-Binary</strong>
+  <strong>Umfassende S3-Administration und Objektspeicher-Operationen für KI-Assistenten — 482 MCP-Tools in einer einzigen Rust-Binary</strong>
 </p>
 
 <p align="center">
@@ -18,7 +18,7 @@
 
 <p align="center">
   <a href="https://docs.rustfs.com/">📖 Dokumentation</a> ·
-  <a href="../tools.md">🛠️ Referenz aller 394 Tools</a> ·
+  <a href="../tools.md">🛠️ Referenz aller 482 Tools</a> ·
   <a href="https://github.com/rustfs/mcp/issues">🐛 Fehlerberichte</a> ·
   <a href="https://github.com/rustfs/rustfs/discussions">💬 Diskussionen</a>
 </p>
@@ -101,11 +101,11 @@ Fragen Sie Ihren Assistenten anschließend: **„Liste meine Buckets auf“** (o
 
 ## 🎯 Warum RustFS MCP?
 
-Die meisten S3-MCP-Server beschränken sich auf einfache `list`-/ `get`-/ `put`-/ `delete`-Wrapper. **RustFS MCP Server** stellt KI-Agenten produktionsreife S3-Administration und Datenoperationen bereit — **394 Tools in 35 Fachbereichen** — gebündelt in einer einzigen speichersicheren Rust-Binary, getestet gegen **RustFS**, **AWS S3** und **MinIO**.
+Die meisten S3-MCP-Server beschränken sich auf einfache `list`-/ `get`-/ `put`-/ `delete`-Wrapper. **RustFS MCP Server** stellt KI-Agenten produktionsreife S3-Administration und Datenoperationen bereit — **482 Tools in 35 Fachbereichen** — gebündelt in einer einzigen speichersicheren Rust-Binary, getestet gegen **RustFS**, **AWS S3** und **MinIO**.
 
 | Merkmal | Übliche S3-MCP-Server | RustFS MCP Server |
 | --- | --- | --- |
-| **S3-Funktionsumfang** | 5–10 einfache CRUD-Tools (`list`, `get`, `put`, `delete`) | **394 Tools**: Public Access Block & Policy-Status, Bucket Ownership Controls, Transfer Acceleration, Glacier-Wiederherstellung & S3 Select, Lifecycle-Regeln, Bucket-Replikation, Object Lock (WORM & Legal Hold), Multipart-Uploads inkl. serverseitigem `upload_part_copy`, Versionierung, Verschlüsselung (SSE-S3/KMS/DSSE), Bucket-Policies & rückgelesene ACLs, CORS, Event-Benachrichtigungen, Zugriffsprotokolle, Statische Websites, Tagging, Request Payment, Presigned URLs, Bedingte Schreibvorgänge & Byte-Range-Lesezugriffe, Temporäre STS-Anmeldeinformationen via `assume_role`, RustFS-Admin-API-Tools (mit `--enable-admin`) |
+| **S3-Funktionsumfang** | 5–10 einfache CRUD-Tools (`list`, `get`, `put`, `delete`) | **482 Tools**: Public Access Block & Policy-Status, Bucket Ownership Controls, Transfer Acceleration, Glacier-Wiederherstellung & S3 Select, Lifecycle-Regeln, Bucket-Replikation, Object Lock (WORM & Legal Hold), Multipart-Uploads inkl. serverseitigem `upload_part_copy`, Versionierung, Verschlüsselung (SSE-S3/KMS/DSSE), Bucket-Policies & rückgelesene ACLs, CORS, Event-Benachrichtigungen, Zugriffsprotokolle, Statische Websites, Tagging, Request Payment, Presigned URLs, Bedingte Schreibvorgänge & Byte-Range-Lesezugriffe, Temporäre STS-Anmeldeinformationen via `assume_role`, RustFS-Admin-API-Tools (mit `--enable-admin`) |
 | **KI-Sicherheit & Leitplanken** | Kaum oder keine Client-Hinweise | Vollständige **MCP-Tool-Annotationen** (`readOnlyHint`, `destructiveHint`, `idempotentHint`), serverseitiger `--read-only`-Modus und `--allowed-buckets`-Allowlist, Unterstützung für temporäre STS-`--session-token`, lokale Vorab-Validierung vor Änderungen, Rücklese-Prüfung für ACLs und Replikations-Löschungen sowie vollständige SDK-Fehlerketten (`{:#}`) |
 | **Multi-Backend-Parität** | Oft nur AWS oder fragiles Fehler-Parsing | Vereinheitlicht für **RustFS**, **AWS S3** und **MinIO** — behandelt Backend-Unterschiede sauber (nicht konfigurierte Zustände für Object Lock / Public Access Block / Ownership Controls, Erhalt von RustFS-Site-Replikationsregeln, Erkennung nicht durchgesetzter ACLs, Leeren per leerem PUT) |
 | **Deployment & Runtime** | Python-/Node-Laufzeitumgebung & Abhängigkeiten | Einzelne native **Rust**-Binary + vorkompilierte Release-Archive (`cargo-binstall`) + veröffentlichtes Multi-Arch-Docker-Image (`linux/amd64`, `linux/arm64`), optionales Linux `io_uring`, **Apache-2.0**-Lizenz |
@@ -322,9 +322,9 @@ CLI-Argumente haben Vorrang vor Umgebungsvariablen. Mit `rustfs-mcp --help` werd
 
 ---
 
-## 🛠️ Unterstützte S3-Tools (394 Tools)
+## 🛠️ Unterstützte S3-Tools (482 Tools)
 
-Jedes Tool enthält MCP-Annotationen (`readOnlyHint`, `destructiveHint`, `idempotentHint`), damit MCP-Clients automatisch entscheiden können, wann eine Bestätigung erforderlich ist. Vollständige Parameterbeschreibungen, Warnhinweise und Backend-Hinweise zu RustFS / AWS S3 / MinIO für alle 394 Tools finden Sie in **[`docs/tools.md`](../tools.md)**.
+Jedes Tool enthält MCP-Annotationen (`readOnlyHint`, `destructiveHint`, `idempotentHint`), damit MCP-Clients automatisch entscheiden können, wann eine Bestätigung erforderlich ist. Vollständige Parameterbeschreibungen, Warnhinweise und Backend-Hinweise zu RustFS / AWS S3 / MinIO für alle 482 Tools finden Sie in **[`docs/tools.md`](../tools.md)**.
 
 | Bereich | Anzahl | Tools |
 | --- | :---: | --- |
@@ -376,7 +376,7 @@ rustfs-mcp/
 │   ├── config.rs                  # Konfigurationsverwaltung, STS-Token und Leitplanken-CLI-/Env-Optionen
 │   ├── admin_client.rs             # RustFS-Admin-API-Client (HTTPS-fähiger Transport, SigV4-signiert)
 │   ├── server/                    # MCP-Protokollschicht
-│   │   ├── mod.rs                 # Tool-Registrierung (rmcp tool_router) und 394 Tool-Handler
+│   │   ├── mod.rs                 # Tool-Registrierung (rmcp tool_router) und 482 Tool-Handler
 │   │   ├── guard.rs               # Laufzeit-Durchsetzung von --read-only und --allowed-buckets
 │   │   ├── requests.rs            # Request-Payload-Typen (JSON-Schemas)
 │   │   ├── read_mode.rs           # Lesemodus für get_object
@@ -416,7 +416,7 @@ rustfs-mcp/
 │       ├── website/               # Statische Website-Konfiguration
 │       └── …                      # Einzeloperations-Module (get_object, restore_object, select_object_content, …)
 ├── docs/
-│   ├── tools.md                   # Vollständige Parameterreferenz für alle 394 Tools
+│   ├── tools.md                   # Vollständige Parameterreferenz für alle 482 Tools
 │   └── i18n/                      # Mehrsprachige README- & Nutzungsanleitungen (8 Sprachen)
 ├── Dockerfile                     # Multi-Stage-Dockerfile im Root (optionales io-uring)
 └── Cargo.toml                     # Crate-Metadaten, Features und cargo-binstall-Konfiguration

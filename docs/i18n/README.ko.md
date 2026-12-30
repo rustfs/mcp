@@ -3,7 +3,7 @@
 # RustFS MCP Server
 
 <p align="center">
-  <strong>AI 어시스턴트를 위한 풀스택 S3 오브젝트 스토리지 관리·운영 서버 — 단일 Rust 바이너리에 394개 MCP 도구 탑재</strong>
+  <strong>AI 어시스턴트를 위한 풀스택 S3 오브젝트 스토리지 관리·운영 서버 — 단일 Rust 바이너리에 482개 MCP 도구 탑재</strong>
 </p>
 
 <p align="center">
@@ -18,7 +18,7 @@
 
 <p align="center">
   <a href="https://docs.rustfs.com/">📖 공식 문서</a> ·
-  <a href="../tools.md">🛠️ 394개 도구 전체 레퍼런스</a> ·
+  <a href="../tools.md">🛠️ 482개 도구 전체 레퍼런스</a> ·
   <a href="https://github.com/rustfs/mcp/issues">🐛 버그 제보</a> ·
   <a href="https://github.com/rustfs/rustfs/discussions">💬 커뮤니티 토론</a>
 </p>
@@ -101,11 +101,11 @@ cargo install rustfs-mcp
 
 ## 🎯 왜 RustFS MCP인가요?
 
-대부분의 S3 MCP 서버는 단순한 `list` / `get` / `put` / `delete` 수준에 머물러 있습니다. **RustFS MCP Server**는 AI 에이전트가 실제 운영 환경의 S3 관리 및 데이터 작업을 수행할 수 있도록 **35개 영역, 총 394개 도구**를 메모리 안전한 단일 Rust 바이너리로 제공하며, **RustFS**, **AWS S3**, **MinIO** 백엔드 전반에서 검증되었습니다.
+대부분의 S3 MCP 서버는 단순한 `list` / `get` / `put` / `delete` 수준에 머물러 있습니다. **RustFS MCP Server**는 AI 에이전트가 실제 운영 환경의 S3 관리 및 데이터 작업을 수행할 수 있도록 **35개 영역, 총 482개 도구**를 메모리 안전한 단일 Rust 바이너리로 제공하며, **RustFS**, **AWS S3**, **MinIO** 백엔드 전반에서 검증되었습니다.
 
 | 비교 항목 | 일반 S3 MCP 서버 | RustFS MCP Server |
 | --- | --- | --- |
-| **S3 지원 범위** | 5~10개의 기본 CRUD 도구(`list`, `get`, `put`, `delete`) | **394개 프로덕션 도구**: 퍼블릭 액세스 차단 및 정책 상태(Public Access Block & Policy Status), 버킷 소유권 제어(Ownership Controls), 전송 가속화(Transfer Acceleration), Glacier 복원 및 S3 Select, 수명 주기(Lifecycle), 버킷 간 복제(Replication), Object Lock(WORM 보존 및 법적 보존), 멀티파트 업로드 및 서버 측 `upload_part_copy`, 버전 관리, 서버 측 암호화(SSE-S3/KMS/DSSE), 버킷 정책 및 재조회 검증 ACL, CORS, 이벤트 알림, 액세스 로그, 정적 웹사이트, 태깅, 요청자 지불(Request Payment), 프리사인드 URL, 조건부 쓰기 및 범위 읽기, STS `assume_role` 임시 자격 증명, RustFS 관리 API 도구(`--enable-admin` 필요) |
+| **S3 지원 범위** | 5~10개의 기본 CRUD 도구(`list`, `get`, `put`, `delete`) | **482개 프로덕션 도구**: 퍼블릭 액세스 차단 및 정책 상태(Public Access Block & Policy Status), 버킷 소유권 제어(Ownership Controls), 전송 가속화(Transfer Acceleration), Glacier 복원 및 S3 Select, 수명 주기(Lifecycle), 버킷 간 복제(Replication), Object Lock(WORM 보존 및 법적 보존), 멀티파트 업로드 및 서버 측 `upload_part_copy`, 버전 관리, 서버 측 암호화(SSE-S3/KMS/DSSE), 버킷 정책 및 재조회 검증 ACL, CORS, 이벤트 알림, 액세스 로그, 정적 웹사이트, 태깅, 요청자 지불(Request Payment), 프리사인드 URL, 조건부 쓰기 및 범위 읽기, STS `assume_role` 임시 자격 증명, RustFS 관리 API 도구(`--enable-admin` 필요) |
 | **AI 에이전트 안전장치** | 클라이언트 안전 힌트가 거의 없음 | 모든 도구에 **MCP 어노테이션**(`readOnlyHint`, `destructiveHint`, `idempotentHint`) 제공, 서버 측 `--read-only` 모드 및 `--allowed-buckets` 허용 목록, 임시 STS `--session-token` 지원, 변경 전 로컬 규칙 검증, ACL 및 복제 삭제 재조회 확인, 전체 SDK 오류 원인 체인(`{:#}`) 전달 |
 | **멀티 백엔드 호환성** | AWS 전용이거나 오류 파싱이 불안정함 | **RustFS**, **AWS S3**, **MinIO** 간 동작 차이를 정규화(Object Lock / 퍼블릭 액세스 차단 / 버킷 소유권 제어 미설정 상태 통일, RustFS 사이트 복제 규칙 보존 감지, 미적용 ACL 판별, 빈 PUT 초기화) |
 | **배포 및 런타임** | Python/Node 런타임 및 복잡한 의존성 트리 | 단일 네이티브 **Rust** 바이너리 + 사전 빌드 릴리스 아카이브(`cargo-binstall`) + 공식 멀티 아키텍처 Docker 이미지(`linux/amd64`, `linux/arm64`), 선택적 Linux `io_uring`, **Apache-2.0** 라이선스 |
@@ -322,9 +322,9 @@ claude mcp add rustfs \
 
 ---
 
-## 🛠️ 지원하는 S3 도구 (총 394개)
+## 🛠️ 지원하는 S3 도구 (총 482개)
 
-모든 도구는 MCP 안전 어노테이션(`readOnlyHint`, `destructiveHint`, `idempotentHint`)을 포함하여 클라이언트가 사용자 확인 여부를 자동으로 판단할 수 있습니다. 394개 도구의 전체 파라미터, 경고 및 RustFS / AWS S3 / MinIO 백엔드별 동작 세부 사항은 **[`docs/tools.md`](../tools.md)**를 참조하세요.
+모든 도구는 MCP 안전 어노테이션(`readOnlyHint`, `destructiveHint`, `idempotentHint`)을 포함하여 클라이언트가 사용자 확인 여부를 자동으로 판단할 수 있습니다. 482개 도구의 전체 파라미터, 경고 및 RustFS / AWS S3 / MinIO 백엔드별 동작 세부 사항은 **[`docs/tools.md`](../tools.md)**를 참조하세요.
 
 | 영역 | 개수 | 도구 |
 | --- | :---: | --- |
@@ -376,7 +376,7 @@ rustfs-mcp/
 │   ├── config.rs                  # 설정 관리, STS 토큰 및 안전장치 CLI/환경 변수 옵션
 │   ├── admin_client.rs             # RustFS 관리 API 클라이언트(HTTPS 전송, SigV4 서명)
 │   ├── server/                    # MCP 프로토콜 계층
-│   │   ├── mod.rs                 # 도구 등록(rmcp tool_router) 및 394개 도구 핸들러
+│   │   ├── mod.rs                 # 도구 등록(rmcp tool_router) 및 482개 도구 핸들러
 │   │   ├── guard.rs               # 런타임 --read-only 및 --allowed-buckets 강제 적용
 │   │   ├── requests.rs            # 도구 요청 페이로드 타입 (JSON 스키마)
 │   │   ├── read_mode.rs           # get_object 읽기 모드 처리
@@ -416,7 +416,7 @@ rustfs-mcp/
 │       ├── website/               # 정적 웹사이트 설정
 │       └── …                      # 개별 작업 파일 (get_object, restore_object, select_object_content 등)
 ├── docs/
-│   ├── tools.md                   # 전체 394개 도구 상세 파라미터 레퍼런스
+│   ├── tools.md                   # 전체 482개 도구 상세 파라미터 레퍼런스
 │   └── i18n/                      # 다국어 README 및 사용 가이드 (8개 언어)
 ├── Dockerfile                     # 루트 멀티스테이지 Dockerfile (선택적 io-uring)
 └── Cargo.toml                     # 크레이트 메타데이터, 피처 및 cargo-binstall 설정

@@ -1,4 +1,4 @@
-# RustFS MCP Server — Complete Tools Reference (394 Tools)
+# RustFS MCP Server — Complete Tools Reference (482 Tools)
 
 <p>
   <a href="../README.md">← Back to README (English)</a> ·
@@ -12,7 +12,7 @@
   <a href="./i18n/README.ar.md">العربية</a>
 </p>
 
-This reference documents all **394 tools** (108 S3-compatible, 286 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
+This reference documents all **482 tools** (108 S3-compatible, 374 admin) exposed by `rustfs-mcp`, including every parameter, safety warning, and backend behavior note across **RustFS**, **AWS S3**, and **MinIO**.
 
 ## MCP Tool Safety Annotations
 
@@ -2129,7 +2129,7 @@ Under `--read-only` this tool stays served (with `--enable-admin` set). Under `-
 
 ## Admin Ops — Heal, Rebalance & Pools (RustFS, behind --enable-admin)
 
-Twenty-three tools (fifteen detailed below plus eight pool-decommission, reload, and cluster MRF tools in [v0.9.5 additions](#admin-cluster-ops-additions-14-tools)) drive the RustFS operations surface: erasure heals, pool rebalancing, pool decommission, and the pool maintenance / preflight workflow. Like the other admin tools they are hidden and refused without `--enable-admin`, need admin-grade credentials and the `--admin-endpoint-url` of the RustFS listener, and render the raw JSON alongside the curated fields. Among the fifteen tools detailed below, eight read and seven change cluster state (including `admin_pools_config_check` and `admin_pools_preflight`, which record maintenance bookkeeping). Service stop/restart/freeze actions remain unexposed.
+Twenty-three tools (fifteen detailed below plus eight pool-decommission, reload, and cluster MRF tools in [v0.9.5 additions](#admin-cluster-ops-additions-14-tools)) drive the RustFS operations surface: erasure heals, pool rebalancing, pool decommission, and the pool maintenance / preflight workflow. Like the other admin tools they are hidden and refused without `--enable-admin`, need admin-grade credentials and the `--admin-endpoint-url` of the RustFS listener, and render the raw JSON alongside the curated fields. Among the fifteen tools detailed below, eight read and seven change cluster state (including `admin_pools_config_check` and `admin_pools_preflight`, which record maintenance bookkeeping). Node control actions (`admin_freeze_node`, `admin_unfreeze_node`, `admin_restart_node`, `admin_stop_node`) are available behind `--enable-admin` and blocked under `--read-only` and `--allowed-buckets`.
 
 ### `admin_heal`
 
@@ -4641,3 +4641,24 @@ Run catalog diagnostics for an Iceberg table (metadata consistency, orphan metad
 - `namespace` (required, string) — Namespace name (single level like 'analytics', or nested levels separated by '.' or '\u001f')
 - `table` (required, string) — Name of the table
 - `warehouse` (required, string) — Name of the S3 bucket acting as the Iceberg warehouse
+
+---
+
+## Admin API Full Coverage Additions (88 Net New Tools)
+
+All management routes speak `/rustfs/admin/v5/` and `/rustfs/admin/media/v5/` exclusively.
+
+### Operation Receipt Semantics & Capability Cache
+
+- **Required JSON vs. empty acknowledgements**: Every read (`GET`) and resource-returning write rejects an empty/null response body. Only explicit empty-acknowledgement routes (`admin_delete_bucket`, `admin_delete_upload`, `admin_disable_account_mfa`) accept an empty `200`/`204` body.
+- **Honest `Operation` receipts**: Asynchronous mutations (`done: false`) preserve the `Operation` name (`operations/...`), `done`, and `metadata.state` without auto-retrying writes; follow up with `admin_get_operation`, `admin_list_operation_results`, or `admin_cancel_operation`. `admin_get_operation` preserves terminal failed receipts (`done: true` with `error`) so callers can inspect the failure cause.
+- **Capability discovery cache**: When a request path carries an escaped slash (`%2F`), `AdminClient` discovers `STRICT_PATH_SEGMENTS` from `GET /rustfs/admin/v5/apiCapabilities` and caches the verified result for 5 minutes. Errors are never cached, and any `403 Forbidden` or transport error on an escaped-slash request invalidates the cache immediately so long-lived clients adapt to rolling upgrades without auto-retrying writes.
+- **Guard modes**: All read tools (`admin_get_*`, `admin_list_*`, `admin_inspect_delete_residue`, `admin_verify_kv_entry_read`, `admin_search_object_versions`, `admin_inspect_object_metadata`, `admin_check_vector_keys`, `admin_query_vectors_by_key`) are permitted under `--read-only`. Cluster-wide, credential-managing, and vector tools are refused under `--allowed-buckets`; bucket-scoped tools enforce `--allowed-buckets` on `bucket_name`, `source_bucket`, `destination_bucket`, and `output_bucket`.
+
+### Added Tool Inventory by Domain
+
+- **Account MFA, Usage, OIDC Runtime & Batch IAM (14 tools)**: `admin_get_account_usage`, `admin_begin_mfa_challenge`, `admin_enroll_account_mfa`, `admin_activate_account_mfa`, `admin_disable_account_mfa`, `admin_regenerate_mfa_recovery_codes`, `admin_get_oidc_runtime`, `admin_set_user_access`, `admin_batch_delete_users`, `admin_batch_modify_group_members`, `admin_batch_replace_policy_bindings`, `admin_create_service_account`, `admin_batch_delete_service_accounts`, `admin_issue_plugin_attempt`.
+- **Operations, Node Control, Profiling, License, Diagnostics, Logs/Metrics & Uploads/Artifacts (20 tools)**: `admin_get_api_capabilities`, `admin_list_operations`, `admin_get_operation`, `admin_list_operation_results`, `admin_cancel_operation`, `admin_freeze_node`, `admin_unfreeze_node`, `admin_restart_node`, `admin_stop_node`, `admin_get_profiling_status`, `admin_create_profile`, `admin_stop_profile`, `admin_get_server_license`, `admin_import_server_license`, `admin_create_diagnostic_report`, `admin_list_log_entries`, `admin_list_metric_samples`, `admin_get_upload`, `admin_delete_upload`, `admin_get_artifact`.
+- **Heal, Delete Residues & Scanner (14 tools)**: `admin_get_heal_summary`, `admin_get_heal_job`, `admin_cancel_heal_job`, `admin_list_node_heal_responsibilities`, `admin_refresh_heal_responsibility`, `admin_recheck_heal_responsibility`, `admin_accept_heal_unverified_risk`, `admin_inspect_delete_residue`, `admin_list_delete_residues`, `admin_get_delete_residue`, `admin_discard_delete_residue`, `admin_get_scanner_config`, `admin_update_scanner_config`, `admin_get_scanner_progress`.
+- **Config Sections, KMS Config, Tier Mutations & Site Replication Extensions (10 tools)**: `admin_get_config_section`, `admin_update_config_section`, `admin_reset_config_section`, `admin_update_configuration`, `admin_kms_update_config`, `admin_get_tier_mutation`, `admin_cancel_tier_mutation`, `admin_get_site_admin_endpoint`, `admin_register_site_admin_endpoint`, `admin_test_site_network`.
+- **Buckets, KV, Objects, Legacy Replica Repair & Vector Admin (30 tools)**: `admin_provision_bucket`, `admin_resume_bucket_provisioning`, `admin_delete_bucket`, `admin_get_bucket_settings`, `admin_update_bucket_settings`, `admin_clear_bucket_setting`, `admin_get_bucket_lifecycle`, `admin_save_bucket_lifecycle_rule`, `admin_remove_bucket_lifecycle_rule`, `admin_get_bucket_notifications`, `admin_save_bucket_notification_rule`, `admin_remove_bucket_notification_rule`, `admin_get_bucket_replication`, `admin_save_bucket_replication_rule`, `admin_remove_bucket_replication_rule`, `admin_create_integrity_job`, `admin_get_kv_overview`, `admin_verify_kv_entry_read`, `admin_list_object_entries`, `admin_search_object_versions`, `admin_inspect_object_metadata`, `admin_modify_object_tags`, `admin_create_object_deletion`, `admin_create_object_transfer`, `admin_get_legacy_replica_metadata`, `admin_repair_legacy_replica_metadata`, `admin_repair_replica_metadata`, `admin_repair_replica_tags`, `admin_check_vector_keys`, `admin_query_vectors_by_key`.
