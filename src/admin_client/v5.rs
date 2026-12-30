@@ -124,25 +124,40 @@ fn alias(mut v: Value, fields: &[(&str, &str)]) -> Value {
 }
 
 impl AdminClient {
-    /// Validate and percent-encode a single Admin V5 resource path segment.
-    pub(crate) fn v5_segment(raw: &str) -> Result<String> {
+    /// Validate and percent-encode a single Admin API resource path segment.
+    pub(crate) fn segment(raw: &str) -> Result<String> {
         segment(raw)
     }
 
-    /// Append a percent-encoded query parameter to a relative Admin V5 path.
-    pub(crate) fn v5_query(path: &str, key: &str, value: &str) -> String {
+    /// Append a percent-encoded query parameter to a relative Admin API path.
+    pub(crate) fn query(path: &str, key: &str, value: &str) -> String {
         query(path, key, value)
     }
 
     /// Append a percent-encoded query parameter in place without reallocating a new `String`.
-    pub(crate) fn v5_push_query(path: &mut String, key: &str, value: &str) {
+    pub(crate) fn push_query(path: &mut String, key: &str, value: &str) {
         push_query(path, key, value);
     }
 
-    /// Issue a direct Admin V5 request under `/rustfs/admin/v5/{path}` without
-    /// legacy `tool:` translation or blocking operation polling, so callers can
-    /// inspect asynchronous `Operation` receipts and empty `200`/`204` bodies.
-    async fn v5_raw(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+    /// Issue a direct Admin API request under `/rustfs/admin/v5/{path}`.
+    ///
+    /// - When `allow_empty` is `false` (all reads and resource-returning writes),
+    ///   an empty/null response body is rejected instead of synthesized as `{}`.
+    /// - When `allow_empty` is `true` (explicit empty-acknowledgement endpoints
+    ///   such as `DELETE /buckets/{bucket}` or `POST /account/mfa:disable`), an
+    ///   empty body returns `{}`.
+    /// - Pending `Operation` receipts (`done == false`) are returned verbatim so
+    ///   callers can inspect `name` and follow up via `admin_get_operation`.
+    /// - Completed `Operation` receipts (`done == true`) fail if `metadata.state`
+    ///   is not `SUCCEEDED` or if `response.failed`/`response.unconfirmed` is
+    ///   non-zero.
+    pub(crate) async fn admin_request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        allow_empty: bool,
+    ) -> Result<Value> {
         let bytes = encode_json_body(body)?;
         let (parts, raw) = self
             .send_signed(
@@ -155,44 +170,69 @@ impl AdminClient {
             .await?;
         let answer = Self::parse_json_answer(&parts, &raw).with_context(|| {
             if method == "GET" {
-                "Invalid Admin V5 response"
+                "Invalid Admin API response"
             } else {
                 "The write outcome is unknown. Inspect the resource before retrying."
             }
         })?;
         if answer.is_null() {
+            ensure!(allow_empty, "Missing response from Admin API");
             return Ok(json!({}));
         }
         ensure!(
             answer["error"].is_null() && answer.get("accepted") != Some(&Value::Bool(false)),
-            "Admin V5 operation was not successful"
+            "Admin API operation was not successful"
+        );
+        if answer["done"] == true {
+            ensure!(
+                answer["metadata"]["state"]
+                    .as_str()
+                    .is_none_or(|s| s == "SUCCEEDED"),
+                "Admin API operation did not succeed. Inspect its status before retrying."
+            );
+            for counter in ["failed", "unconfirmed"] {
+                if let Some(value) = answer["response"].get(counter) {
+                    ensure!(
+                        value == 0 || value == "0",
+                        "Admin API operation reported {counter} changes. Inspect the result before retrying."
+                    );
+                }
+            }
+        }
+        Ok(answer)
+    }
+
+    /// Read a specific `Operation` receipt (`GET /rustfs/admin/v5/operations/{id}`),
+    /// validating its identity and preserving terminal failed receipts (including
+    /// `error` details) so callers can inspect why an operation failed.
+    pub(crate) async fn admin_get_operation(&self, id: &str) -> Result<Value> {
+        let encoded = segment(id)?;
+        let expected_name = format!("operations/{id}");
+        let (parts, raw) = self
+            .send_signed(
+                "GET",
+                &format!("{PREFIX}operations/{encoded}"),
+                "application/json",
+                &[],
+                Vec::new(),
+            )
+            .await?;
+        let answer = Self::parse_json_answer(&parts, &raw).context("Invalid Admin API response")?;
+        ensure!(
+            answer["name"] == expected_name && answer["done"].is_boolean(),
+            "Unexpected operation receipt"
         );
         Ok(answer)
     }
 
-    /// Direct `GET /rustfs/admin/v5/{path}`.
-    pub(crate) async fn v5_get(&self, path: &str) -> Result<Value> {
-        self.v5_raw("GET", path, None).await
+    /// Direct `GET /rustfs/admin/v5/{path}` (requires a JSON resource body).
+    pub(crate) async fn admin_get(&self, path: &str) -> Result<Value> {
+        self.admin_request("GET", path, None, false).await
     }
 
-    /// Direct `POST /rustfs/admin/v5/{path}` with a JSON body.
-    pub(crate) async fn v5_post(&self, path: &str, body: &Value) -> Result<Value> {
-        self.v5_raw("POST", path, Some(body)).await
-    }
-
-    /// Direct `PUT /rustfs/admin/v5/{path}` with a JSON body.
-    pub(crate) async fn v5_put(&self, path: &str, body: &Value) -> Result<Value> {
-        self.v5_raw("PUT", path, Some(body)).await
-    }
-
-    /// Direct `PATCH /rustfs/admin/v5/{path}` with a JSON body.
-    pub(crate) async fn v5_patch(&self, path: &str, body: &Value) -> Result<Value> {
-        self.v5_raw("PATCH", path, Some(body)).await
-    }
-
-    /// Direct `DELETE /rustfs/admin/v5/{path}`.
-    pub(crate) async fn v5_delete(&self, path: &str) -> Result<Value> {
-        self.v5_raw("DELETE", path, None).await
+    /// Direct `POST /rustfs/admin/v5/{path}` with a JSON body (requires a JSON response).
+    pub(crate) async fn admin_post(&self, path: &str, body: &Value) -> Result<Value> {
+        self.admin_request("POST", path, Some(body), false).await
     }
 
     async fn v5(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {

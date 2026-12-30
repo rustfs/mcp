@@ -13,7 +13,7 @@
 // limitations under the License.
 
 mod accelerate;
-mod admin_v5;
+mod admin;
 #[cfg(test)]
 mod admin_v5_tests;
 mod download_mode;
@@ -208,10 +208,10 @@ fn append_copy_source_version(
 }
 
 impl RustfsMcpServer {
-    /// Combined tool router merging the core S3/Admin router with the native
-    /// Admin V5 tool submodules.
+    /// Combined tool router merging the core S3/Admin router with the modular
+    /// Admin API tool submodules.
     pub(crate) fn tool_router() -> ToolRouter<Self> {
-        Self::core_tool_router() + Self::admin_v5_tool_router()
+        Self::core_tool_router() + Self::admin_tool_router()
     }
 }
 
@@ -7694,7 +7694,7 @@ impl RustfsMcpServer {
 
     async fn admin_v5_get(&self, path: &str) -> anyhow::Result<serde_json::Value> {
         let admin = self.admin()?;
-        admin.v5_get(path).await
+        admin.admin_get(path).await
     }
 
     async fn admin_v5_post(
@@ -7703,7 +7703,7 @@ impl RustfsMcpServer {
         body: &serde_json::Value,
     ) -> anyhow::Result<serde_json::Value> {
         let admin = self.admin()?;
-        admin.v5_post(path, body).await
+        admin.admin_post(path, body).await
     }
 
     async fn admin_put(
@@ -11526,13 +11526,13 @@ impl RustfsMcpServer {
         }
         let mut path = "topLocks".to_owned();
         if let Some(count) = req.count {
-            path = crate::admin_client::AdminClient::v5_query(&path, "count", &count.to_string());
+            crate::admin_client::AdminClient::push_query(&mut path, "count", &count.to_string());
         }
         let admin = match self.admin() {
             Ok(a) => a,
             Err(e) => return Self::admin_error("Failed to list the top locks", e),
         };
-        let value = match admin.v5_get(&path).await {
+        let value = match admin.admin_get(&path).await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to list the top locks", e),
         };
@@ -12307,7 +12307,7 @@ impl RustfsMcpServer {
             Ok(a) => a,
             Err(e) => return Self::admin_error("Failed to read the background heal status", e),
         };
-        let value = match admin.v5_get("backgroundHeal").await {
+        let value = match admin.admin_get("backgroundHeal").await {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to read the background heal status", e),
         };
@@ -12323,27 +12323,27 @@ impl RustfsMcpServer {
                 value
                     .get("state")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("?")
+                    .unwrap_or("unknown")
                     .to_string(),
             ),
             (
                 "Queue length",
-                Self::admin_number(&value, "queueLength", "0"),
+                Self::admin_number(&value, "queueLength", "unknown"),
             ),
             (
                 "Active tasks",
-                Self::admin_number(&value, "activeTasks", "0"),
+                Self::admin_number(&value, "activeTasks", "unknown"),
             ),
             (
                 "Healed items",
-                Self::admin_number(&value, "healedItems", "0"),
+                Self::admin_number(&value, "healedItems", "unknown"),
             ),
             (
                 "Partial",
                 value
                     .get("partial")
                     .map(|v| v.to_string())
-                    .unwrap_or_else(|| "?".into()),
+                    .unwrap_or_else(|| "unknown".into()),
             ),
             (
                 "Coverage",
@@ -12356,10 +12356,10 @@ impl RustfsMcpServer {
             ),
         ];
         let mut text = Self::admin_json_answer("Background heal status read!", fields, &value);
-        if value.get("clusterStatusComplete") == Some(&serde_json::Value::Bool(false)) {
+        if value.get("partial") == Some(&serde_json::Value::Bool(true)) {
             text.push_str(
-                "\nℹ️ **Note:** Some nodes did not answer, so this is a partial view: a \
-                 node that stays unreachable may still be healing.",
+                "\nℹ️ **Note:** Some nodes did not answer, so this is a partial view: \
+                 omitted counters are unknown and an unreachable node may still be healing.",
             );
         }
         text
@@ -12830,20 +12830,34 @@ impl RustfsMcpServer {
             Ok(v) => v,
             Err(e) => return Self::admin_error("Failed to start the rebalance", e),
         };
-        let fields = vec![(
-            "Rebalance ID",
-            value
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("?")
-                .to_string(),
-        )];
-        let mut text = Self::admin_json_answer("Rebalance started!", fields, &value);
+        let mut fields = Vec::new();
+        if let Some(op) = value.get("name").and_then(|v| v.as_str()) {
+            fields.push(("Operation", op.to_string()));
+        }
+        if let Some(done) = value.get("done").and_then(|v| v.as_bool()) {
+            fields.push(("Done", done.to_string()));
+        }
+        if let Some(state) = value.pointer("/metadata/state").and_then(|v| v.as_str()) {
+            fields.push(("State", state.to_string()));
+        }
+        if let Some(id) = value
+            .pointer("/response/id")
+            .or_else(|| value.get("id"))
+            .and_then(|v| v.as_str())
+        {
+            fields.push(("Rebalance ID", id.to_string()));
+        }
+        let title = if value["done"] == false {
+            "Rebalance start submitted (pending)!"
+        } else {
+            "Rebalance started!"
+        };
+        let mut text = Self::admin_json_answer(title, fields, &value);
         text.push_str(
             "\nℹ️ **Note:** The rebalance runs in the background and moves data between \
-             pools for as long as it takes; watch admin_rebalance_status and stop it with \
-             admin_rebalance_stop when needed. The backend refuses to start while a \
-             decommission is running.",
+             pools for as long as it takes; follow up with admin_get_operation (using the \
+             Operation name above) or admin_rebalance_status, and stop it with \
+             admin_rebalance_stop when needed.",
         );
         text
     }
@@ -12975,7 +12989,7 @@ impl RustfsMcpServer {
                 Ok(a) => a,
                 Err(e) => return Self::admin_error("Failed to read the pool status", e),
             };
-            match admin.v5_get(&format!("pools/{pool}")).await {
+            match admin.admin_get(&format!("pools/{pool}")).await {
                 Ok(row) => serde_json::json!({"pool": row}),
                 Err(e) => return Self::admin_error("Failed to read the pool status", e),
             }
@@ -17167,9 +17181,7 @@ impl RustfsMcpServer {
                 );
             }
             let value = match admin
-                .v5_get(&format!(
-                    "operations/repair-site-replication-{operation_id}"
-                ))
+                .admin_get_operation(&format!("repair-site-replication-{operation_id}"))
                 .await
             {
                 Ok(v) => v,
@@ -17196,9 +17208,9 @@ impl RustfsMcpServer {
         }
         let mut path = "siteReplication/repairStatus".to_owned();
         if let Some(site) = req.site.as_deref().filter(|s| !s.is_empty()) {
-            path = crate::admin_client::AdminClient::v5_query(&path, "site", site);
+            crate::admin_client::AdminClient::push_query(&mut path, "site", site);
         }
-        let value = match admin.v5_get(&path).await {
+        let value = match admin.admin_get(&path).await {
             Ok(v) => v,
             Err(e) => {
                 return Self::admin_error("Failed to read site replication repair status", e);

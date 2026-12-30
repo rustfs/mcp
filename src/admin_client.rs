@@ -63,6 +63,12 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// (up to 30 s each) inside a collection window of up to a minute, so the
 /// connector must outwait the longest quiet stretch a stream can have.
 const CONNECTOR_QUIET_TIMEOUT: Duration = Duration::from_secs(90);
+/// How long a discovered `STRICT_PATH_SEGMENTS` capability stays cached on a
+/// long-lived [`AdminClient`] before it is refreshed from `GET /rustfs/admin/v5/apiCapabilities`.
+/// The cache is also invalidated immediately if an escaped-slash request receives
+/// `403 Forbidden` or a transport error (e.g. during a rolling upgrade or rollback).
+const CAPABILITIES_CACHE_TTL: Duration = Duration::from_secs(300);
+
 /// The biggest admin answer buffered in memory (JSON, text, and error bodies).
 const MAX_BODY: usize = 8 * 1024 * 1024;
 
@@ -244,9 +250,11 @@ pub struct AdminClient {
     connector: Arc<Connector>,
     identity: Identity,
     region: String,
-    /// Cached `STRICT_PATH_SEGMENTS` capability discovered once from
-    /// `GET /rustfs/admin/v5/apiCapabilities`. Errors are never cached.
-    strict_path_segments: Arc<tokio::sync::OnceCell<bool>>,
+    /// TTL-cached `STRICT_PATH_SEGMENTS` capability discovered from
+    /// `GET /rustfs/admin/v5/apiCapabilities`. Errors are never cached, and
+    /// `403 Forbidden` or transport failures on escaped-slash requests
+    /// invalidate the cache so long-lived clients adapt to rolling upgrades.
+    strict_path_segments: Arc<std::sync::RwLock<Option<(bool, Instant)>>>,
 }
 
 impl AdminClient {
@@ -337,7 +345,7 @@ impl AdminClient {
             )
             .into(),
             region: config.region.clone(),
-            strict_path_segments: Arc::new(tokio::sync::OnceCell::new()),
+            strict_path_segments: Arc::new(std::sync::RwLock::new(None)),
         })
     }
 
@@ -375,8 +383,15 @@ impl AdminClient {
         })
     }
 
+    fn invalidate_capabilities(&self) {
+        if let Ok(mut guard) = self.strict_path_segments.write() {
+            *guard = None;
+        }
+    }
+
     // Only an escaped slash distinguishes the two Admin V5 path modes. Discover
-    // the listener's mode before dispatch, under the original request deadline.
+    // the listener's mode before dispatch, under the original request deadline,
+    // caching the verified boolean for `CAPABILITIES_CACHE_TTL`.
     async fn prepare_target(&self, path: &str, deadline: Instant) -> Result<RequestTarget> {
         let mut target = self.request_target(path)?;
         let route = path.split_once('?').map_or(path, |(route, _)| route);
@@ -388,46 +403,56 @@ impl AdminClient {
         {
             return Ok(target);
         }
-        let strict = *self
+        let cached = self
             .strict_path_segments
-            .get_or_try_init(|| async {
-                let discovery = self.request_target("/rustfs/admin/v5/apiCapabilities")?;
-                let (parts, body) = self
-                    .send_signed_response(
-                        "GET",
-                        discovery,
-                        "application/json",
-                        &[],
-                        Vec::new(),
-                        deadline,
-                    )
-                    .await?;
-                let body = Self::read_body(body, deadline).await?;
-                if parts.status != http::StatusCode::OK {
-                    return Err(Self::status_error(&parts, &body));
-                }
-                let offer = Self::parse_json_answer(&parts, &body)?;
-                let unique_strings = |value: &Value| {
-                    value.as_array().is_some_and(|items| {
-                        let mut seen = std::collections::HashSet::new();
-                        items.iter().all(|item| {
-                            item.as_str()
-                                .is_some_and(|s| !s.is_empty() && s.trim() == s && seen.insert(s))
-                        })
+            .read()
+            .ok()
+            .and_then(|g| *g)
+            .filter(|(_, fetched_at)| fetched_at.elapsed() < CAPABILITIES_CACHE_TTL)
+            .map(|(strict, _)| strict);
+        let strict = if let Some(strict) = cached {
+            strict
+        } else {
+            let discovery = self.request_target("/rustfs/admin/v5/apiCapabilities")?;
+            let (parts, body) = self
+                .send_signed_response(
+                    "GET",
+                    discovery,
+                    "application/json",
+                    &[],
+                    Vec::new(),
+                    deadline,
+                )
+                .await?;
+            let body = Self::read_body(body, deadline).await?;
+            if parts.status != http::StatusCode::OK {
+                return Err(Self::status_error(&parts, &body));
+            }
+            let offer = Self::parse_json_answer(&parts, &body)?;
+            let unique_strings = |value: &Value| {
+                value.as_array().is_some_and(|items| {
+                    let mut seen = std::collections::HashSet::new();
+                    items.iter().all(|item| {
+                        item.as_str()
+                            .is_some_and(|s| !s.is_empty() && s.trim() == s && seen.insert(s))
                     })
-                };
-                anyhow::ensure!(
-                    offer["name"] == "apiCapabilities"
-                        && offer["apiVersion"] == "v5"
-                        && unique_strings(&offer["methods"])
-                        && offer.get("features").is_none_or(unique_strings),
-                    "Invalid Admin V5 capabilities. The requested operation was not sent."
-                );
-                Ok(offer["features"].as_array().is_some_and(|features| {
-                    features.iter().any(|name| name == "STRICT_PATH_SEGMENTS")
-                }))
-            })
-            .await?;
+                })
+            };
+            anyhow::ensure!(
+                offer["name"] == "apiCapabilities"
+                    && offer["apiVersion"] == "v5"
+                    && unique_strings(&offer["methods"])
+                    && offer.get("features").is_none_or(unique_strings),
+                "Invalid Admin V5 capabilities. The requested operation was not sent."
+            );
+            let discovered = offer["features"]
+                .as_array()
+                .is_some_and(|features| features.iter().any(|name| name == "STRICT_PATH_SEGMENTS"));
+            if let Ok(mut guard) = self.strict_path_segments.write() {
+                *guard = Some((discovered, Instant::now()));
+            }
+            discovered
+        };
         if strict {
             target.admin_signing_path = Some(admin_v5_signing_target(&target.uri, true));
         }
@@ -535,6 +560,12 @@ impl AdminClient {
                 error
             }
         };
+        let has_escaped_slash = path_and_query
+            .split_once('?')
+            .map_or(path_and_query, |(route, _)| route)
+            .as_bytes()
+            .windows(3)
+            .any(|part| part.eq_ignore_ascii_case(b"%2F"));
         let (parts, body) = self
             .send_signed_response(
                 method,
@@ -545,9 +576,17 @@ impl AdminClient {
                 deadline,
             )
             .await
-            .map_err(failure)?;
+            .map_err(|err| {
+                if has_escaped_slash {
+                    self.invalidate_capabilities();
+                }
+                failure(err)
+            })?;
         let body = Self::read_body(body, deadline).await.map_err(failure)?;
         if !parts.status.is_success() {
+            if has_escaped_slash && parts.status == http::StatusCode::FORBIDDEN {
+                self.invalidate_capabilities();
+            }
             if path_and_query.starts_with("/iceberg/v1/") && !parts.status.is_redirection() {
                 let excerpt = String::from_utf8_lossy(&body)
                     .chars()

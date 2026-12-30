@@ -19,9 +19,9 @@ use super::{
 use crate::admin_client::AdminClient;
 use crate::server::RustfsMcpServer;
 use crate::server::requests::{
-    AdminBucketNameV5Request, AdminCheckVectorKeysRequest, AdminClearBucketSettingRequest,
+    AdminBucketNameRequest, AdminCheckVectorKeysRequest, AdminClearBucketSettingRequest,
     AdminCreateIntegrityJobRequest, AdminCreateObjectDeletionRequest,
-    AdminCreateObjectTransferRequest, AdminDeleteBucketV5Request, AdminGetBucketSettingsRequest,
+    AdminCreateObjectTransferRequest, AdminDeleteBucketRequest, AdminGetBucketSettingsRequest,
     AdminGetKvOverviewRequest, AdminGetLegacyReplicaMetadataRequest,
     AdminInspectObjectMetadataRequest, AdminListObjectEntriesRequest, AdminModifyObjectTagsRequest,
     AdminProvisionBucketRequest, AdminQueryVectorsByKeyRequest,
@@ -36,7 +36,7 @@ use crate::server::requests::{
 use rmcp::{handler::server::wrapper::Parameters, tool, tool_router};
 use serde_json::{Map, Value, json};
 
-#[tool_router(router = admin_v5_buckets_objects_router, vis = "pub(super)")]
+#[tool_router(router = admin_buckets_objects_router, vis = "pub(super)")]
 impl RustfsMcpServer {
     #[tool(
         description = "Admin V5: provision a bucket with versioning, Object Lock, optional retention and initial quota atomically (POST /buckets:provision). Requires --enable-admin",
@@ -54,9 +54,11 @@ impl RustfsMcpServer {
         insert_opt_val(&mut body, "retention", req.retention);
         insert_opt_val(&mut body, "quota", req.quota);
         body.insert("requestId".into(), Value::String(request_id));
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             "buckets:provision",
-            &Value::Object(body),
+            Some(&Value::Object(body)),
+            false,
             "Bucket provisioning submitted",
             "Failed to provision bucket",
             vec![("Bucket", req.bucket_name)],
@@ -77,9 +79,11 @@ impl RustfsMcpServer {
             Err(e) => return Self::admin_error("Failed to resume bucket provisioning", e),
         };
         let request_id = request_id_or_new(req.request_id);
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             &format!("bucketSetups/{id}:resume"),
-            &json!({"etag": req.etag, "requestId": request_id}),
+            Some(&json!({"etag": req.etag, "requestId": request_id})),
+            false,
             "Bucket provisioning resume submitted",
             "Failed to resume bucket provisioning",
             vec![("Setup", req.setup_id)],
@@ -93,16 +97,19 @@ impl RustfsMcpServer {
     )]
     pub async fn admin_delete_bucket(
         &self,
-        Parameters(req): Parameters<AdminDeleteBucketV5Request>,
+        Parameters(req): Parameters<AdminDeleteBucketRequest>,
     ) -> String {
-        let bucket = match AdminClient::v5_segment(&req.bucket_name) {
+        let bucket = match AdminClient::segment(&req.bucket_name) {
             Ok(b) => b,
             Err(e) => return Self::admin_error("Failed to delete bucket", e),
         };
-        let mut path = AdminClient::v5_query(&format!("buckets/{bucket}"), "etag", &req.etag);
+        let mut path = AdminClient::query(&format!("buckets/{bucket}"), "etag", &req.etag);
         append_query_opt(&mut path, "requestId", req.request_id.as_deref());
-        self.v5_delete_answer(
+        self.admin_call(
+            "DELETE",
             &path,
+            None,
+            true,
             "Bucket deleted",
             "Failed to delete bucket",
             vec![("Bucket", req.bucket_name)],
@@ -118,15 +125,18 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminGetBucketSettingsRequest>,
     ) -> String {
-        let bucket = match AdminClient::v5_segment(&req.bucket_name) {
+        let bucket = match AdminClient::segment(&req.bucket_name) {
             Ok(b) => b,
             Err(e) => return Self::admin_error("Failed to get bucket settings", e),
         };
         let mut path = format!("buckets/{bucket}/settings");
         append_query_opt(&mut path, "view", req.view.as_deref());
         append_query_opt(&mut path, "sections", req.sections.as_deref());
-        self.v5_get_answer(
+        self.admin_call(
+            "GET",
             &path,
+            None,
+            false,
             "Bucket settings retrieved",
             "Failed to get bucket settings",
             vec![("Bucket", req.bucket_name)],
@@ -142,19 +152,21 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminUpdateBucketSettingsRequest>,
     ) -> String {
-        let bucket = match AdminClient::v5_segment(&req.bucket_name) {
+        let bucket = match AdminClient::segment(&req.bucket_name) {
             Ok(b) => b,
             Err(e) => return Self::admin_error("Failed to update bucket settings", e),
         };
-        let mut path = AdminClient::v5_query(
+        let mut path = AdminClient::query(
             &format!("buckets/{bucket}/settings"),
             "updateMask",
             &req.update_mask,
         );
         append_query_opt(&mut path, "requestId", req.request_id.as_deref());
-        self.v5_patch_answer(
+        self.admin_call(
+            "PATCH",
             &path,
-            &req.body,
+            Some(&req.body),
+            false,
             "Bucket settings updated",
             "Failed to update bucket settings",
             vec![("Bucket", req.bucket_name)],
@@ -170,13 +182,15 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminClearBucketSettingRequest>,
     ) -> String {
-        let bucket = match AdminClient::v5_segment(&req.bucket_name) {
+        let bucket = match AdminClient::segment(&req.bucket_name) {
             Ok(b) => b,
             Err(e) => return Self::admin_error("Failed to clear bucket setting", e),
         };
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             &format!("buckets/{bucket}/settings:clear"),
-            &req.body,
+            Some(&req.body),
+            false,
             "Bucket setting cleared",
             "Failed to clear bucket setting",
             vec![("Bucket", req.bucket_name)],
@@ -190,14 +204,17 @@ impl RustfsMcpServer {
     )]
     pub async fn admin_get_bucket_lifecycle(
         &self,
-        Parameters(req): Parameters<AdminBucketNameV5Request>,
+        Parameters(req): Parameters<AdminBucketNameRequest>,
     ) -> String {
-        let bucket = match AdminClient::v5_segment(&req.bucket_name) {
+        let bucket = match AdminClient::segment(&req.bucket_name) {
             Ok(b) => b,
             Err(e) => return Self::admin_error("Failed to get bucket lifecycle", e),
         };
-        self.v5_get_answer(
+        self.admin_call(
+            "GET",
             &format!("buckets/{bucket}/lifecycle"),
+            None,
+            false,
             "Bucket lifecycle retrieved",
             "Failed to get bucket lifecycle",
             vec![("Bucket", req.bucket_name)],
@@ -213,7 +230,7 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminSaveBucketLifecycleRuleRequest>,
     ) -> String {
-        let bucket = match AdminClient::v5_segment(&req.bucket_name) {
+        let bucket = match AdminClient::segment(&req.bucket_name) {
             Ok(b) => b,
             Err(e) => return Self::admin_error("Failed to save lifecycle rule", e),
         };
@@ -224,9 +241,11 @@ impl RustfsMcpServer {
         body.insert("etag".into(), Value::String(req.etag));
         body.insert("rule".into(), req.rule);
         insert_opt_str(&mut body, "requestId", req.request_id);
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             &format!("buckets/{bucket}/lifecycle:saveRule"),
-            &Value::Object(body),
+            Some(&Value::Object(body)),
+            false,
             "Bucket lifecycle rule saved",
             "Failed to save lifecycle rule",
             vec![("Bucket", req.bucket_name)],
@@ -242,7 +261,7 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminRemoveBucketLifecycleRuleRequest>,
     ) -> String {
-        let bucket = match AdminClient::v5_segment(&req.bucket_name) {
+        let bucket = match AdminClient::segment(&req.bucket_name) {
             Ok(b) => b,
             Err(e) => return Self::admin_error("Failed to remove lifecycle rule", e),
         };
@@ -251,9 +270,11 @@ impl RustfsMcpServer {
         body.insert("ruleId".into(), Value::String(req.rule_id.clone()));
         body.insert("etag".into(), Value::String(req.etag));
         insert_opt_str(&mut body, "requestId", req.request_id);
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             &format!("buckets/{bucket}/lifecycle:removeRule"),
-            &Value::Object(body),
+            Some(&Value::Object(body)),
+            false,
             "Bucket lifecycle rule removed",
             "Failed to remove lifecycle rule",
             vec![("Bucket", req.bucket_name), ("Rule ID", req.rule_id)],
@@ -267,14 +288,17 @@ impl RustfsMcpServer {
     )]
     pub async fn admin_get_bucket_notifications(
         &self,
-        Parameters(req): Parameters<AdminBucketNameV5Request>,
+        Parameters(req): Parameters<AdminBucketNameRequest>,
     ) -> String {
-        let bucket = match AdminClient::v5_segment(&req.bucket_name) {
+        let bucket = match AdminClient::segment(&req.bucket_name) {
             Ok(b) => b,
             Err(e) => return Self::admin_error("Failed to get bucket notifications", e),
         };
-        self.v5_get_answer(
+        self.admin_call(
+            "GET",
             &format!("buckets/{bucket}/notifications"),
+            None,
+            false,
             "Bucket notifications retrieved",
             "Failed to get bucket notifications",
             vec![("Bucket", req.bucket_name)],
@@ -290,7 +314,7 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminSaveBucketNotificationRuleRequest>,
     ) -> String {
-        let bucket = match AdminClient::v5_segment(&req.bucket_name) {
+        let bucket = match AdminClient::segment(&req.bucket_name) {
             Ok(b) => b,
             Err(e) => return Self::admin_error("Failed to save notification rule", e),
         };
@@ -299,9 +323,11 @@ impl RustfsMcpServer {
         insert_opt_str(&mut body, "ruleId", req.rule_id);
         body.insert("etag".into(), Value::String(req.etag));
         body.insert("rule".into(), req.rule);
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             &format!("buckets/{bucket}/notifications:saveRule"),
-            &Value::Object(body),
+            Some(&Value::Object(body)),
+            false,
             "Bucket notification rule saved",
             "Failed to save notification rule",
             vec![("Bucket", req.bucket_name)],
@@ -317,13 +343,15 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminRemoveBucketNotificationRuleRequest>,
     ) -> String {
-        let bucket = match AdminClient::v5_segment(&req.bucket_name) {
+        let bucket = match AdminClient::segment(&req.bucket_name) {
             Ok(b) => b,
             Err(e) => return Self::admin_error("Failed to remove notification rule", e),
         };
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             &format!("buckets/{bucket}/notifications:removeRule"),
-            &json!({"ruleId": req.rule_id, "etag": req.etag}),
+            Some(&json!({"ruleId": req.rule_id, "etag": req.etag})),
+            false,
             "Bucket notification rule removed",
             "Failed to remove notification rule",
             vec![("Bucket", req.bucket_name), ("Rule ID", req.rule_id)],
@@ -337,14 +365,17 @@ impl RustfsMcpServer {
     )]
     pub async fn admin_get_bucket_replication(
         &self,
-        Parameters(req): Parameters<AdminBucketNameV5Request>,
+        Parameters(req): Parameters<AdminBucketNameRequest>,
     ) -> String {
-        let bucket = match AdminClient::v5_segment(&req.bucket_name) {
+        let bucket = match AdminClient::segment(&req.bucket_name) {
             Ok(b) => b,
             Err(e) => return Self::admin_error("Failed to get bucket replication", e),
         };
-        self.v5_get_answer(
+        self.admin_call(
+            "GET",
             &format!("buckets/{bucket}/replication"),
+            None,
+            false,
             "Bucket replication retrieved",
             "Failed to get bucket replication",
             vec![("Bucket", req.bucket_name)],
@@ -360,7 +391,7 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminSaveBucketReplicationRuleRequest>,
     ) -> String {
-        let bucket = match AdminClient::v5_segment(&req.bucket_name) {
+        let bucket = match AdminClient::segment(&req.bucket_name) {
             Ok(b) => b,
             Err(e) => return Self::admin_error("Failed to save replication rule", e),
         };
@@ -372,9 +403,11 @@ impl RustfsMcpServer {
         insert_opt_str(&mut body, "ruleId", req.rule_id);
         body.insert("rule".into(), req.rule);
         body.insert("destination".into(), req.destination);
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             &format!("buckets/{bucket}/replication:saveRule"),
-            &Value::Object(body),
+            Some(&Value::Object(body)),
+            false,
             "Bucket replication rule save submitted",
             "Failed to save replication rule",
             vec![("Bucket", req.bucket_name)],
@@ -390,7 +423,7 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminRemoveBucketReplicationRuleRequest>,
     ) -> String {
-        let bucket = match AdminClient::v5_segment(&req.bucket_name) {
+        let bucket = match AdminClient::segment(&req.bucket_name) {
             Ok(b) => b,
             Err(e) => return Self::admin_error("Failed to remove replication rule", e),
         };
@@ -398,9 +431,11 @@ impl RustfsMcpServer {
         body.insert("ruleId".into(), Value::String(req.rule_id.clone()));
         body.insert("etag".into(), Value::String(req.etag));
         insert_opt_str(&mut body, "requestId", req.request_id);
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             &format!("buckets/{bucket}/replication:removeRule"),
-            &Value::Object(body),
+            Some(&Value::Object(body)),
+            false,
             "Bucket replication rule removed",
             "Failed to remove replication rule",
             vec![("Bucket", req.bucket_name), ("Rule ID", req.rule_id)],
@@ -416,7 +451,7 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminCreateIntegrityJobRequest>,
     ) -> String {
-        let bucket = match AdminClient::v5_segment(&req.bucket_name) {
+        let bucket = match AdminClient::segment(&req.bucket_name) {
             Ok(b) => b,
             Err(e) => return Self::admin_error("Failed to create integrity job", e),
         };
@@ -426,9 +461,11 @@ impl RustfsMcpServer {
         body.insert("mode".into(), Value::String(req.mode.clone()));
         insert_opt_str(&mut body, "prefix", req.prefix);
         insert_opt_str(&mut body, "versionId", req.version_id);
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             &path,
-            &Value::Object(body),
+            Some(&Value::Object(body)),
+            false,
             "Integrity job created",
             "Failed to create integrity job",
             vec![("Bucket", req.bucket_name), ("Mode", req.mode)],
@@ -444,14 +481,17 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminGetKvOverviewRequest>,
     ) -> String {
-        let bucket = match AdminClient::v5_segment(&req.bucket_name) {
+        let bucket = match AdminClient::segment(&req.bucket_name) {
             Ok(b) => b,
             Err(e) => return Self::admin_error("Failed to get KV overview", e),
         };
         let mut path = format!("buckets/{bucket}/kvOverview");
         append_query_bool(&mut path, "includeSample", req.include_sample);
-        self.v5_get_answer(
+        self.admin_call(
+            "GET",
             &path,
+            None,
+            false,
             "KV overview retrieved",
             "Failed to get KV overview",
             vec![("Bucket", req.bucket_name)],
@@ -467,13 +507,15 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminVerifyKvEntryReadRequest>,
     ) -> String {
-        let bucket = match AdminClient::v5_segment(&req.bucket_name) {
+        let bucket = match AdminClient::segment(&req.bucket_name) {
             Ok(b) => b,
             Err(e) => return Self::admin_error("Failed to verify KV entry read", e),
         };
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             &format!("buckets/{bucket}/kvEntries:verifyRead"),
-            &json!({"key": req.key, "bindingEtag": req.binding_etag}),
+            Some(&json!({"key": req.key, "bindingEtag": req.binding_etag})),
+            false,
             "KV entry read verified",
             "Failed to verify KV entry read",
             vec![("Bucket", req.bucket_name), ("Key", req.key)],
@@ -489,7 +531,7 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminListObjectEntriesRequest>,
     ) -> String {
-        let bucket = match AdminClient::v5_segment(&req.bucket_name) {
+        let bucket = match AdminClient::segment(&req.bucket_name) {
             Ok(b) => b,
             Err(e) => return Self::admin_error("Failed to list object entries", e),
         };
@@ -500,8 +542,11 @@ impl RustfsMcpServer {
         append_query_opt(&mut path, "search", req.search.as_deref());
         append_query_u32(&mut path, "pageSize", req.page_size);
         append_query_opt(&mut path, "pageToken", req.page_token.as_deref());
-        self.v5_get_answer(
+        self.admin_call(
+            "GET",
             &path,
+            None,
+            false,
             "Object entries listed",
             "Failed to list object entries",
             vec![("Bucket", req.bucket_name)],
@@ -517,7 +562,7 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminSearchObjectVersionsRequest>,
     ) -> String {
-        let bucket = match AdminClient::v5_segment(&req.bucket_name) {
+        let bucket = match AdminClient::segment(&req.bucket_name) {
             Ok(b) => b,
             Err(e) => return Self::admin_error("Failed to search object versions", e),
         };
@@ -527,9 +572,11 @@ impl RustfsMcpServer {
             body.insert("pageSize".into(), json!(size));
         }
         insert_opt_str(&mut body, "pageToken", req.page_token);
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             &format!("buckets/{bucket}/objectVersions:search"),
-            &Value::Object(body),
+            Some(&Value::Object(body)),
+            false,
             "Object versions listed",
             "Failed to search object versions",
             vec![("Bucket", req.bucket_name), ("Object", req.object)],
@@ -545,16 +592,18 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminInspectObjectMetadataRequest>,
     ) -> String {
-        let bucket = match AdminClient::v5_segment(&req.bucket_name) {
+        let bucket = match AdminClient::segment(&req.bucket_name) {
             Ok(b) => b,
             Err(e) => return Self::admin_error("Failed to inspect object", e),
         };
         let mut body = Map::new();
         body.insert("object".into(), Value::String(req.object.clone()));
         insert_opt_str(&mut body, "versionId", req.version_id);
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             &format!("buckets/{bucket}/objects:inspect"),
-            &Value::Object(body),
+            Some(&Value::Object(body)),
+            false,
             "Object inspected",
             "Failed to inspect object",
             vec![("Bucket", req.bucket_name), ("Object", req.object)],
@@ -570,7 +619,7 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminModifyObjectTagsRequest>,
     ) -> String {
-        let bucket = match AdminClient::v5_segment(&req.bucket_name) {
+        let bucket = match AdminClient::segment(&req.bucket_name) {
             Ok(b) => b,
             Err(e) => return Self::admin_error("Failed to modify object tags", e),
         };
@@ -585,9 +634,11 @@ impl RustfsMcpServer {
             body.insert("remove".into(), json!(remove));
         }
         insert_opt_str(&mut body, "requestId", req.request_id);
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             &format!("buckets/{bucket}/objects:modifyTags"),
-            &Value::Object(body),
+            Some(&Value::Object(body)),
+            false,
             "Object tags modified",
             "Failed to modify object tags",
             vec![("Bucket", req.bucket_name), ("Object", req.object)],
@@ -603,19 +654,21 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminCreateObjectDeletionRequest>,
     ) -> String {
-        let bucket = match AdminClient::v5_segment(&req.bucket_name) {
+        let bucket = match AdminClient::segment(&req.bucket_name) {
             Ok(b) => b,
             Err(e) => return Self::admin_error("Failed to create object deletion", e),
         };
         let request_id = request_id_or_new(req.request_id);
-        let path = AdminClient::v5_query(
+        let path = AdminClient::query(
             &format!("buckets/{bucket}/objectDeletions"),
             "requestId",
             &request_id,
         );
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             &path,
-            &req.body,
+            Some(&req.body),
+            false,
             "Object deletion submitted",
             "Failed to create object deletion",
             vec![("Bucket", req.bucket_name), ("Request ID", request_id)],
@@ -632,7 +685,7 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminCreateObjectTransferRequest>,
     ) -> String {
         let request_id = request_id_or_new(req.request_id);
-        let path = AdminClient::v5_query("objectTransfers", "requestId", &request_id);
+        let path = AdminClient::query("objectTransfers", "requestId", &request_id);
         let mut source = Map::new();
         source.insert("bucket".into(), Value::String(req.source_bucket.clone()));
         source.insert("object".into(), Value::String(req.source_object.clone()));
@@ -649,9 +702,11 @@ impl RustfsMcpServer {
             "expectedSourceContentEtag",
             req.expected_source_content_etag,
         );
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             &path,
-            &Value::Object(body),
+            Some(&Value::Object(body)),
+            false,
             "Object transfer submitted",
             "Failed to create object transfer",
             vec![
@@ -677,10 +732,13 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminGetLegacyReplicaMetadataRequest>,
     ) -> String {
-        let mut path = AdminClient::v5_query("legacyReplicaMetadata", "bucket", &req.bucket_name);
+        let mut path = AdminClient::query("legacyReplicaMetadata", "bucket", &req.bucket_name);
         append_query_opt(&mut path, "prefix", req.prefix.as_deref());
-        self.v5_get_answer(
+        self.admin_call(
+            "GET",
             &path,
+            None,
+            false,
             "Legacy replica metadata plan retrieved",
             "Failed to get legacy replica metadata",
             vec![("Bucket", req.bucket_name)],
@@ -701,9 +759,11 @@ impl RustfsMcpServer {
         body.insert("etag".into(), Value::String(req.etag));
         body.insert("validateOnly".into(), Value::Bool(req.validate_only));
         insert_opt_str(&mut body, "requestId", req.request_id);
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             "legacyReplicaMetadata:repair",
-            &Value::Object(body),
+            Some(&Value::Object(body)),
+            false,
             "Legacy replica metadata repair submitted",
             "Failed to repair legacy replica metadata",
             vec![("Plan ID", req.plan_id)],
@@ -719,7 +779,7 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminRepairReplicaMetadataRequest>,
     ) -> String {
-        let bucket = match AdminClient::v5_segment(&req.bucket_name) {
+        let bucket = match AdminClient::segment(&req.bucket_name) {
             Ok(b) => b,
             Err(e) => return Self::admin_error("Failed to repair replica metadata", e),
         };
@@ -730,9 +790,11 @@ impl RustfsMcpServer {
         body.insert("metadata".into(), req.metadata);
         body.insert("reason".into(), Value::String(req.reason));
         insert_opt_str(&mut body, "requestId", req.request_id);
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             &format!("buckets/{bucket}:repairReplicaMetadata"),
-            &Value::Object(body),
+            Some(&Value::Object(body)),
+            false,
             "Replica metadata repair submitted",
             "Failed to repair replica metadata",
             vec![("Bucket", req.bucket_name), ("Object", req.object)],
@@ -748,7 +810,7 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminRepairReplicaTagsRequest>,
     ) -> String {
-        let bucket = match AdminClient::v5_segment(&req.bucket_name) {
+        let bucket = match AdminClient::segment(&req.bucket_name) {
             Ok(b) => b,
             Err(e) => return Self::admin_error("Failed to repair replica tags", e),
         };
@@ -758,9 +820,11 @@ impl RustfsMcpServer {
         body.insert("expectedDigest".into(), Value::String(req.expected_digest));
         body.insert("tags".into(), json!(req.tags));
         insert_opt_str(&mut body, "requestId", req.request_id);
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             &format!("buckets/{bucket}:repairReplicaTags"),
-            &Value::Object(body),
+            Some(&Value::Object(body)),
+            false,
             "Replica tags repair submitted",
             "Failed to repair replica tags",
             vec![("Bucket", req.bucket_name), ("Object", req.object)],
@@ -776,17 +840,19 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminCheckVectorKeysRequest>,
     ) -> String {
-        let bucket = match AdminClient::v5_segment(&req.vector_bucket_name) {
+        let bucket = match AdminClient::segment(&req.vector_bucket_name) {
             Ok(b) => b,
             Err(e) => return Self::admin_error("Failed to check vector keys", e),
         };
-        let index = match AdminClient::v5_segment(&req.index_name) {
+        let index = match AdminClient::segment(&req.index_name) {
             Ok(i) => i,
             Err(e) => return Self::admin_error("Failed to check vector keys", e),
         };
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             &format!("vectorBuckets/{bucket}/indexes/{index}/vectors:checkKeys"),
-            &json!({"keys": req.keys}),
+            Some(&json!({"keys": req.keys})),
+            false,
             "Vector keys checked",
             "Failed to check vector keys",
             vec![
@@ -805,11 +871,11 @@ impl RustfsMcpServer {
         &self,
         Parameters(req): Parameters<AdminQueryVectorsByKeyRequest>,
     ) -> String {
-        let bucket = match AdminClient::v5_segment(&req.vector_bucket_name) {
+        let bucket = match AdminClient::segment(&req.vector_bucket_name) {
             Ok(b) => b,
             Err(e) => return Self::admin_error("Failed to query vectors by key", e),
         };
-        let index = match AdminClient::v5_segment(&req.index_name) {
+        let index = match AdminClient::segment(&req.index_name) {
             Ok(i) => i,
             Err(e) => return Self::admin_error("Failed to query vectors by key", e),
         };
@@ -825,9 +891,11 @@ impl RustfsMcpServer {
             body.insert("pageSize".into(), json!(v));
         }
         insert_opt_str(&mut body, "pageToken", req.page_token);
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             &format!("vectorBuckets/{bucket}/indexes/{index}/vectors:queryByKey"),
-            &Value::Object(body),
+            Some(&Value::Object(body)),
+            false,
             "Vector query by key completed",
             "Failed to query vectors by key",
             vec![

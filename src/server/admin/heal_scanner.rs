@@ -18,14 +18,14 @@ use crate::server::RustfsMcpServer;
 use crate::server::requests::{
     AdminAcceptHealUnverifiedRiskRequest, AdminCancelHealJobRequest,
     AdminDiscardDeleteResidueRequest, AdminGetDeleteResidueRequest, AdminGetHealJobRequest,
-    AdminGetHealSummaryRequest, AdminHealResponsibilityActionV5Request,
+    AdminGetHealSummaryRequest, AdminHealResponsibilityActionRequest,
     AdminInspectDeleteResidueRequest, AdminListDeleteResiduesRequest,
     AdminListNodeHealResponsibilitiesRequest, AdminUpdateScannerConfigRequest,
 };
 use rmcp::{handler::server::wrapper::Parameters, tool, tool_router};
 use serde_json::{Map, Value, json};
 
-#[tool_router(router = admin_v5_heal_scanner_router, vis = "pub(super)")]
+#[tool_router(router = admin_heal_scanner_router, vis = "pub(super)")]
 impl RustfsMcpServer {
     #[tool(
         description = "Admin V5: inspect cluster heal summary and pending/unreachable counts (GET /healSummary). Requires --enable-admin",
@@ -37,8 +37,11 @@ impl RustfsMcpServer {
     ) -> String {
         let mut path = "healSummary".to_owned();
         append_query_opt(&mut path, "view", req.view.as_deref());
-        self.v5_get_answer(
+        self.admin_call(
+            "GET",
             &path,
+            None,
+            false,
             "Heal summary retrieved",
             "Failed to get heal summary",
             vec![],
@@ -61,8 +64,11 @@ impl RustfsMcpServer {
         let mut path = format!("healJobs/{id}");
         append_query_u32(&mut path, "pageSize", req.page_size);
         append_query_opt(&mut path, "pageToken", req.page_token.as_deref());
-        self.v5_get_answer(
+        self.admin_call(
+            "GET",
             &path,
+            None,
+            false,
             "Heal job retrieved",
             "Failed to get heal job",
             vec![("Job", req.job_id)],
@@ -85,9 +91,11 @@ impl RustfsMcpServer {
         let mut body = Map::new();
         body.insert("etag".into(), Value::String(req.etag));
         insert_opt_str(&mut body, "requestId", req.request_id);
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             &format!("healJobs/{id}:cancel"),
-            &Value::Object(body),
+            Some(&Value::Object(body)),
+            false,
             "Heal job cancellation requested",
             "Failed to cancel heal job",
             vec![("Job", req.job_id)],
@@ -111,8 +119,11 @@ impl RustfsMcpServer {
         append_query_opt(&mut path, "filter", req.filter.as_deref());
         append_query_u32(&mut path, "pageSize", req.page_size);
         append_query_opt(&mut path, "pageToken", req.page_token.as_deref());
-        self.v5_get_answer(
+        self.admin_call(
+            "GET",
             &path,
+            None,
+            false,
             "Node heal responsibilities listed",
             "Failed to list node heal responsibilities",
             vec![("Node", req.node)],
@@ -126,7 +137,7 @@ impl RustfsMcpServer {
     )]
     pub async fn admin_refresh_heal_responsibility(
         &self,
-        Parameters(req): Parameters<AdminHealResponsibilityActionV5Request>,
+        Parameters(req): Parameters<AdminHealResponsibilityActionRequest>,
     ) -> String {
         self.heal_responsibility_action(
             req,
@@ -143,7 +154,7 @@ impl RustfsMcpServer {
     )]
     pub async fn admin_recheck_heal_responsibility(
         &self,
-        Parameters(req): Parameters<AdminHealResponsibilityActionV5Request>,
+        Parameters(req): Parameters<AdminHealResponsibilityActionRequest>,
     ) -> String {
         self.heal_responsibility_action(
             req,
@@ -156,7 +167,7 @@ impl RustfsMcpServer {
 
     async fn heal_responsibility_action(
         &self,
-        req: AdminHealResponsibilityActionV5Request,
+        req: AdminHealResponsibilityActionRequest,
         action: &str,
         ok_title: &str,
         err_label: &str,
@@ -175,9 +186,11 @@ impl RustfsMcpServer {
             Value::String(req.expected_bucket_incarnation_id),
         );
         insert_opt_str(&mut body, "requestId", req.request_id);
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             &format!("healResponsibilities/{id}:{action}"),
-            &Value::Object(body),
+            Some(&Value::Object(body)),
+            false,
             ok_title,
             err_label,
             vec![("Responsibility", req.responsibility_id)],
@@ -222,9 +235,11 @@ impl RustfsMcpServer {
         body.insert("reason".into(), Value::String(req.reason));
         body.insert("reference".into(), Value::String(req.reference));
         insert_opt_str(&mut body, "requestId", req.request_id);
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             &format!("healResponsibilities/{id}:acceptUnverifiedRisk"),
-            &Value::Object(body),
+            Some(&Value::Object(body)),
+            false,
             "Heal unverified risk accepted",
             "Failed to accept heal unverified risk",
             vec![("Responsibility", req.responsibility_id)],
@@ -241,12 +256,15 @@ impl RustfsMcpServer {
         Parameters(req): Parameters<AdminInspectDeleteResidueRequest>,
     ) -> String {
         let mut path = "deleteResidueInspection".to_owned();
-        path = AdminClient::v5_query(&path, "bucket", &req.bucket_name);
-        path = AdminClient::v5_query(&path, "object", &req.object);
-        path = AdminClient::v5_query(&path, "pool", &req.pool.to_string());
-        path = AdminClient::v5_query(&path, "set", &req.set.to_string());
-        self.v5_get_answer(
+        AdminClient::push_query(&mut path, "bucket", &req.bucket_name);
+        AdminClient::push_query(&mut path, "object", &req.object);
+        AdminClient::push_query(&mut path, "pool", &req.pool.to_string());
+        AdminClient::push_query(&mut path, "set", &req.set.to_string());
+        self.admin_call(
+            "GET",
             &path,
+            None,
+            false,
             "Delete residue inspected",
             "Failed to inspect delete residue",
             vec![("Bucket", req.bucket_name), ("Object", req.object)],
@@ -270,8 +288,11 @@ impl RustfsMcpServer {
         append_query_opt(&mut path, "pageToken", req.page_token.as_deref());
         append_query_opt(&mut path, "cursor", req.cursor.as_deref());
         append_query_u32(&mut path, "limit", req.limit);
-        self.v5_get_answer(
+        self.admin_call(
+            "GET",
             &path,
+            None,
+            false,
             "Delete residues listed",
             "Failed to list delete residues",
             vec![],
@@ -291,8 +312,11 @@ impl RustfsMcpServer {
             Ok(id) => id,
             Err(e) => return Self::admin_error("Failed to get delete residue", e),
         };
-        self.v5_get_answer(
+        self.admin_call(
+            "GET",
             &format!("deleteResidues/{id}"),
+            None,
+            false,
             "Delete residue retrieved",
             "Failed to get delete residue",
             vec![("Residue", req.residue_id)],
@@ -320,9 +344,11 @@ impl RustfsMcpServer {
             Value::String(req.expected_fingerprint),
         );
         insert_opt_str(&mut body, "requestId", req.request_id);
-        self.v5_post_answer(
+        self.admin_call(
+            "POST",
             &path,
-            &Value::Object(body),
+            Some(&Value::Object(body)),
+            false,
             "Delete residue discarded",
             "Failed to discard delete residue",
             vec![("Residue", req.residue_id)],
@@ -335,8 +361,11 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true, idempotent_hint = true)
     )]
     pub async fn admin_get_scanner_config(&self) -> String {
-        self.v5_get_answer(
+        self.admin_call(
+            "GET",
             "scanner/config",
+            None,
+            false,
             "Scanner configuration retrieved",
             "Failed to get scanner config",
             vec![],
@@ -369,9 +398,11 @@ impl RustfsMcpServer {
             "disk_io_budget_bytes_per_sec",
             req.disk_io_budget_bytes_per_sec,
         );
-        self.v5_put_answer(
+        self.admin_call(
+            "PUT",
             "scanner/config",
-            &Value::Object(body),
+            Some(&Value::Object(body)),
+            false,
             "Scanner configuration updated",
             "Failed to update scanner config",
             vec![],
@@ -384,8 +415,11 @@ impl RustfsMcpServer {
         annotations(read_only_hint = true, idempotent_hint = true)
     )]
     pub async fn admin_get_scanner_progress(&self) -> String {
-        self.v5_get_answer(
+        self.admin_call(
+            "GET",
             "scanner/progress",
+            None,
+            false,
             "Scanner progress retrieved",
             "Failed to get scanner progress",
             vec![],

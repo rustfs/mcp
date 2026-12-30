@@ -676,7 +676,7 @@ async fn v5_heal_delete_residues_scanner_config_and_site_tools_routes() {
         .await
         .starts_with('❌')
     );
-    let resp_act = || AdminHealResponsibilityActionV5Request {
+    let resp_act = || AdminHealResponsibilityActionRequest {
         responsibility_id: "r1".into(),
         expected_revision: "1".into(),
         expected_bucket_incarnation_id: "inc-1".into(),
@@ -966,7 +966,7 @@ async fn v5_buckets_objects_kv_legacy_repair_and_vectors_routes() {
         .starts_with('❌')
     );
     assert!(
-        !srv.admin_delete_bucket(Parameters(AdminDeleteBucketV5Request {
+        !srv.admin_delete_bucket(Parameters(AdminDeleteBucketRequest {
             bucket_name: "b1".into(),
             etag: "e1".into(),
             request_id: None,
@@ -1002,7 +1002,7 @@ async fn v5_buckets_objects_kv_legacy_repair_and_vectors_routes() {
         .starts_with('❌')
     );
     assert!(
-        !srv.admin_get_bucket_lifecycle(Parameters(AdminBucketNameV5Request {
+        !srv.admin_get_bucket_lifecycle(Parameters(AdminBucketNameRequest {
             bucket_name: "b1".into(),
         }))
         .await
@@ -1035,7 +1035,7 @@ async fn v5_buckets_objects_kv_legacy_repair_and_vectors_routes() {
         .starts_with('❌')
     );
     assert!(
-        !srv.admin_get_bucket_notifications(Parameters(AdminBucketNameV5Request {
+        !srv.admin_get_bucket_notifications(Parameters(AdminBucketNameRequest {
             bucket_name: "b1".into(),
         }))
         .await
@@ -1066,7 +1066,7 @@ async fn v5_buckets_objects_kv_legacy_repair_and_vectors_routes() {
         .starts_with('❌')
     );
     assert!(
-        !srv.admin_get_bucket_replication(Parameters(AdminBucketNameV5Request {
+        !srv.admin_get_bucket_replication(Parameters(AdminBucketNameRequest {
             bucket_name: "b1".into(),
         }))
         .await
@@ -1265,4 +1265,292 @@ async fn v5_buckets_objects_kv_legacy_repair_and_vectors_routes() {
         .starts_with('❌')
     );
     assert_eq!(admin.requests().len(), 30);
+}
+
+#[tokio::test]
+async fn admin_read_rejects_empty_body_and_operation_receipts_stay_honest() {
+    // 1. Missing read body must be rejected (never synthesized as `{}`).
+    let empty_read = FakeS3::start(|_| Answer::ok(""));
+    let srv = server(&empty_read, &empty_read).await;
+    let out = srv.admin_get_server_license().await;
+    assert!(
+        out.starts_with('❌') && out.contains("Missing response"),
+        "{out}"
+    );
+    assert_eq!(empty_read.requests().len(), 1);
+
+    // 2. Pending rebalance receipt reports pending + operation name, no auto-retry.
+    let pending = FakeS3::start(|r| {
+        assert_eq!(r.target, "/rustfs/admin/v5/cluster:startRebalance");
+        Answer::ok(
+            r#"{"name":"operations/rebalance-1","done":false,"metadata":{"state":"RUNNING"}}"#,
+        )
+    });
+    let srv = server(&pending, &pending).await;
+    let out = srv.admin_rebalance_start().await;
+    assert!(
+        out.contains("Rebalance start submitted (pending)!")
+            && out.contains("operations/rebalance-1")
+            && out.contains("**Done:** false"),
+        "{out}"
+    );
+    assert_eq!(pending.requests().len(), 1);
+
+    // 3. Terminal failed operation receipt is preserved by admin_get_operation.
+    let failed_op = FakeS3::start(|r| {
+        assert_eq!(r.target, "/rustfs/admin/v5/operations/op-fail");
+        Answer::ok(
+            r#"{"name":"operations/op-fail","done":true,"metadata":{"state":"FAILED"},"error":{"code":500,"status":"INTERNAL","message":"disk full"}}"#,
+        )
+    });
+    let srv = server(&failed_op, &failed_op).await;
+    let out = srv
+        .admin_get_operation(Parameters(AdminOperationIdRequest {
+            operation_id: "op-fail".into(),
+        }))
+        .await;
+    assert!(
+        out.contains("Operation retrieved (failed)")
+            && out.contains("operations/op-fail")
+            && out.contains("disk full"),
+        "{out}"
+    );
+
+    // 4. Mismatched operation receipt name is rejected.
+    let mismatch = FakeS3::start(|_| {
+        Answer::ok(r#"{"name":"operations/other","done":true,"metadata":{"state":"SUCCEEDED"}}"#)
+    });
+    let srv = server(&mismatch, &mismatch).await;
+    let out = srv
+        .admin_get_operation(Parameters(AdminOperationIdRequest {
+            operation_id: "expected".into(),
+        }))
+        .await;
+    assert!(out.starts_with('❌'), "{out}");
+
+    // 5. Completed mutation with non-zero failed counter is rejected with no retry.
+    let partial_mut = FakeS3::start(|_| {
+        Answer::ok(
+            r#"{"name":"operations/b1","done":true,"metadata":{"state":"SUCCEEDED"},"response":{"failed":1,"unconfirmed":0}}"#,
+        )
+    });
+    let srv = server(&partial_mut, &partial_mut).await;
+    let out = srv
+        .admin_batch_delete_users(Parameters(AdminBatchIamRequest {
+            requests: vec![json!({"name":"users/u1","etag":"\"e1\""})],
+            request_id: Some("r1".into()),
+        }))
+        .await;
+    assert!(out.starts_with('❌') && out.contains("failed"), "{out}");
+    assert_eq!(partial_mut.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn background_heal_renders_complete_and_partial_omitted_counters_honestly() {
+    let complete = FakeS3::start(|r| {
+        assert_eq!(r.target, "/rustfs/admin/v5/backgroundHeal");
+        Answer::ok(
+            r#"{"name":"backgroundHeal","state":"IDLE","partial":false,"queueLength":"0","activeTasks":"0","healedItems":"42","coverage":{"expected":"4","responded":"4","unknown":"0"}}"#,
+        )
+    });
+    let srv = server(&complete, &complete).await;
+    let out = srv.admin_background_heal_status().await;
+    assert!(
+        out.contains("**Queue length:** 0")
+            && out.contains("**Healed items:** 42")
+            && out.contains("**Partial:** false")
+            && !out.contains("partial view"),
+        "{out}"
+    );
+
+    let partial = FakeS3::start(|r| {
+        assert_eq!(r.target, "/rustfs/admin/v5/backgroundHeal");
+        Answer::ok(
+            r#"{"name":"backgroundHeal","state":"DEGRADED","partial":true,"coverage":{"expected":"4","responded":"2","unknown":"2"}}"#,
+        )
+    });
+    let srv = server(&partial, &partial).await;
+    let out = srv.admin_background_heal_status().await;
+    assert!(
+        out.contains("**Queue length:** unknown")
+            && out.contains("**Active tasks:** unknown")
+            && out.contains("**Healed items:** unknown")
+            && out.contains("**Partial:** true")
+            && out.contains("partial view"),
+        "{out}"
+    );
+}
+
+#[tokio::test]
+async fn capability_cache_invalidates_and_refreshes_across_rolling_upgrade() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let phase = Arc::new(AtomicUsize::new(0));
+    let phase_srv = Arc::clone(&phase);
+    let endpoint = FakeS3::start(move |r| {
+        let p = phase_srv.load(Ordering::SeqCst);
+        if r.target == "/rustfs/admin/v5/apiCapabilities" {
+            let body = if p == 0 {
+                r#"{"name":"apiCapabilities","apiVersion":"v5","methods":["GetKmsKey"],"features":[]}"#
+            } else {
+                r#"{"name":"apiCapabilities","apiVersion":"v5","methods":["GetKmsKey"],"features":["STRICT_PATH_SEGMENTS"]}"#
+            };
+            return Answer::ok(body);
+        }
+        if p == 1 {
+            // Simulate backend rolled over to STRICT_PATH_SEGMENTS and rejects
+            // the legacy-signed request with 403.
+            phase_srv.store(2, Ordering::SeqCst);
+            return Answer::with_headers(
+                403,
+                r#"{"error":{"code":403,"status":"PERMISSION_DENIED"}}"#,
+                [("Content-Type", "application/json")],
+            );
+        }
+        Answer::ok(r#"{"name":"kmsKeys/a%2Fb","state":"ENABLED"}"#)
+    });
+    let srv = server(&endpoint, &endpoint).await;
+
+    // Call 1: discovers apiCapabilities (non-strict) and caches it.
+    let out1 = srv
+        .admin_get_kms_key(Parameters(AdminKmsGetKeyRequest {
+            key_id: "a/b".into(),
+            include_impact: None,
+        }))
+        .await;
+    assert!(!out1.starts_with('❌'), "{out1}");
+    assert_eq!(
+        endpoint
+            .requests()
+            .iter()
+            .filter(|r| r.target == "/rustfs/admin/v5/apiCapabilities")
+            .count(),
+        1
+    );
+
+    // Call 2: hits cache (no second apiCapabilities call).
+    let out2 = srv
+        .admin_get_kms_key(Parameters(AdminKmsGetKeyRequest {
+            key_id: "a/b".into(),
+            include_impact: None,
+        }))
+        .await;
+    assert!(!out2.starts_with('❌'), "{out2}");
+    assert_eq!(
+        endpoint
+            .requests()
+            .iter()
+            .filter(|r| r.target == "/rustfs/admin/v5/apiCapabilities")
+            .count(),
+        1
+    );
+
+    // Backend rolls over -> Call 3 receives 403 -> invalidates cache (no auto-retry).
+    phase.store(1, Ordering::SeqCst);
+    let out3 = srv
+        .admin_get_kms_key(Parameters(AdminKmsGetKeyRequest {
+            key_id: "a/b".into(),
+            include_impact: None,
+        }))
+        .await;
+    assert!(out3.starts_with('❌'), "{out3}");
+
+    // Call 4: re-discovers apiCapabilities (now STRICT_PATH_SEGMENTS) and succeeds.
+    let out4 = srv
+        .admin_get_kms_key(Parameters(AdminKmsGetKeyRequest {
+            key_id: "a/b".into(),
+            include_impact: None,
+        }))
+        .await;
+    assert!(!out4.starts_with('❌'), "{out4}");
+    assert_eq!(
+        endpoint
+            .requests()
+            .iter()
+            .filter(|r| r.target == "/rustfs/admin/v5/apiCapabilities")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn new_admin_tools_enforce_read_only_credentials_and_bucket_allowlist_guards() {
+    use super::guard::ToolGuard;
+    use rmcp::model::CallToolRequestParams;
+
+    let call = |name: &'static str, args: serde_json::Value| -> CallToolRequestParams {
+        serde_json::from_value(json!({"name": name, "arguments": args})).unwrap()
+    };
+
+    let readonly = ToolGuard::new(true, true, Vec::new(), Vec::new());
+    assert!(
+        readonly
+            .check_request(&call("admin_get_operation", json!({"operation_id":"op-1"})))
+            .is_ok()
+    );
+    assert!(
+        readonly
+            .check_request(&call("admin_get_heal_summary", json!({})))
+            .is_ok()
+    );
+    assert!(
+        readonly
+            .check_request(&call("admin_get_api_capabilities", json!({})))
+            .is_ok()
+    );
+    assert!(
+        readonly
+            .check_request(&call(
+                "admin_freeze_node",
+                json!({"node":"n1","etag":"e1","reason":"m"})
+            ))
+            .is_err()
+    );
+    assert!(
+        readonly
+            .check_request(&call("admin_enroll_account_mfa", json!({})))
+            .is_err()
+    );
+
+    let restricted = ToolGuard::new(false, true, vec!["allowed-b".into()], Vec::new());
+    // Bucket-scoped tools allow listed buckets and reject others.
+    assert!(
+        restricted
+            .check_request(&call(
+                "admin_provision_bucket",
+                json!({"bucket_name":"allowed-b","versioning":true,"object_lock":false})
+            ))
+            .is_ok()
+    );
+    assert!(
+        restricted
+            .check_request(&call(
+                "admin_provision_bucket",
+                json!({"bucket_name":"other-b","versioning":true,"object_lock":false})
+            ))
+            .is_err()
+    );
+    // Cluster-wide, credential-managing, and vector tools are refused under --allowed-buckets.
+    assert!(
+        restricted
+            .check_request(&call(
+                "admin_freeze_node",
+                json!({"node":"n1","etag":"e1","reason":"m"})
+            ))
+            .is_err()
+    );
+    assert!(
+        restricted
+            .check_request(&call("admin_enroll_account_mfa", json!({})))
+            .is_err()
+    );
+    assert!(
+        restricted
+            .check_request(&call(
+                "admin_check_vector_keys",
+                json!({"vector_bucket_name":"vb","index_name":"i","keys":["k"]})
+            ))
+            .is_err()
+    );
 }
