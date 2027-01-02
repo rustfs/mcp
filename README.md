@@ -305,7 +305,28 @@ Command-line arguments take precedence over environment variables. Run `rustfs-m
 | `--denied-tools` | `RUSTFS_MCP_DENIED_TOOLS` | No | — | Comma-separated tool names to hide from the tool list and refuse on call (e.g. `admin_add_user,presigned_url`), useful for turning individual tools off in read-write mode. Entries are trimmed and deduplicated and keep their case (tool names are snake_case); names that match no registered tool are ignored, and the list applies on top of `--read-only` (either one that hits hides and refuses a tool). |
 | `--admin-endpoint-url` | `RUSTFS_MCP_ADMIN_ENDPOINT_URL` | With `--enable-admin` | — | RustFS Admin V5 listener. Use HTTPS or a loopback IP. S3 operations stay on `--endpoint-url`. |
 | `--enable-admin` | `RUSTFS_MCP_ENABLE_ADMIN` | No | `false` | Serve the RustFS admin API tools (`admin_*`) over the dedicated management listener; they need admin-grade credentials and are hidden by default |
+| `--transport` | `RUSTFS_MCP_TRANSPORT` | No | `stdio` | MCP transport to serve: `stdio` or `http` (stateless Streamable HTTP on `/mcp` with `GET /healthz`) |
+| `--http-addr` | `RUSTFS_MCP_HTTP_ADDR` | No | `127.0.0.1:8080` | Socket address to bind when `--transport http` is selected |
 | `--log-level` | `RUST_LOG` | No | `rustfs_mcp=info` | Tracing filter (logs write to `stderr` so `stdout` stays clean for MCP stdio) |
+
+#### Streamable HTTP Transport
+
+To run as a stateless Streamable HTTP MCP server instead of `stdio`:
+
+```bash
+rustfs-mcp \
+  --transport http \
+  --http-addr 127.0.0.1:8080 \
+  --endpoint-url http://localhost:9000 \
+  --access-key-id your_access_key \
+  --secret-access-key your_secret_key
+```
+
+- **MCP endpoint:** `POST /mcp` (stateless Streamable HTTP; returns JSON responses directly and falls back to SSE when notifications are emitted).
+- **Health check:** `GET /healthz` returns `200 OK` with body `ok\n`.
+- **Host/Origin validation & shutdown:** Binds to loopback (`127.0.0.1:8080`) and enforces loopback `Host` (`localhost`, `127.0.0.1`, `::1`) and `Origin` validation (`http://` and `https://` loopback origins on any port) by default for DNS-rebinding and cross-origin protection; handles `SIGINT`/`SIGTERM` gracefully.
+
+> **Security warning:** HTTP mode provides **no built-in client authentication or TLS**, and `Host`/`Origin` validation is not authentication. Keep it bound to loopback for local use, or place it behind a trusted network boundary or authenticated TLS-terminating reverse proxy before binding to a non-loopback address.
 
 ### Example Prompts to Try
 

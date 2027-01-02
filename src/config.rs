@@ -13,8 +13,33 @@
 // limitations under the License.
 
 use anyhow::Result;
-use clap::Parser;
+use clap::{Parser, ValueEnum};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use tracing::info;
+
+/// Transport used to serve the MCP protocol.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum TransportMode {
+    /// Serve MCP over standard input and output.
+    #[default]
+    Stdio,
+    /// Serve stateless Streamable HTTP MCP on `/mcp` with `GET /healthz`.
+    Http,
+}
+
+impl std::fmt::Display for TransportMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TransportMode::Stdio => f.write_str("stdio"),
+            TransportMode::Http => f.write_str("http"),
+        }
+    }
+}
+
+/// Default bind address for `--transport http`.
+pub const fn default_http_addr() -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080)
+}
 
 /// Configuration for `rustfs-mcp`.
 #[derive(Parser, Clone)]
@@ -141,6 +166,25 @@ pub struct Config {
         help = "Comma-separated tool names to hide from the tool list and refuse on call (e.g. admin_add_user,presigned_url); unknown names are ignored, and the list applies on top of --read-only"
     )]
     pub denied_tools: Vec<String>,
+
+    /// MCP transport to serve
+    #[arg(
+        long = "transport",
+        env = "RUSTFS_MCP_TRANSPORT",
+        value_enum,
+        default_value_t = TransportMode::Stdio,
+        help = "MCP transport to serve: stdio (default) or http (stateless Streamable HTTP on /mcp with GET /healthz)"
+    )]
+    pub transport: TransportMode,
+
+    /// Bind address for the HTTP transport
+    #[arg(
+        long = "http-addr",
+        env = "RUSTFS_MCP_HTTP_ADDR",
+        default_value_t = default_http_addr(),
+        help = "Socket address to bind when --transport http is selected"
+    )]
+    pub http_addr: SocketAddr,
 }
 
 impl Config {
@@ -275,6 +319,10 @@ impl Config {
             denied_tools.join(", ")
         };
         info!("  Denied Tools: {}", denied_tools_display);
+        info!("  Transport: {}", self.transport);
+        if self.transport == TransportMode::Http {
+            info!("  HTTP Bind Address: {}", self.http_addr);
+        }
         info!("  Log Level: {}", self.log_level);
     }
 }
@@ -331,6 +379,8 @@ impl std::fmt::Debug for Config {
             .field("enable_admin", &self.enable_admin)
             .field("allowed_buckets", &self.allowed_buckets)
             .field("denied_tools", &self.denied_tools)
+            .field("transport", &self.transport)
+            .field("http_addr", &self.http_addr)
             .finish()
     }
 }
@@ -350,6 +400,8 @@ impl Default for Config {
             enable_admin: false,
             allowed_buckets: Vec::new(),
             denied_tools: Vec::new(),
+            transport: TransportMode::Stdio,
+            http_addr: default_http_addr(),
         }
     }
 }
@@ -415,6 +467,65 @@ mod tests {
         assert!(!config.read_only);
         assert!(config.allowed_buckets.is_empty());
         assert!(config.denied_tools.is_empty());
+        assert_eq!(config.transport, TransportMode::Stdio);
+        assert_eq!(config.http_addr, default_http_addr());
+    }
+
+    #[test]
+    fn test_config_transport_defaults_and_http_parsing() {
+        let default_cli = Config::try_parse_from([
+            "rustfs-mcp",
+            "--access-key-id",
+            "AKIAEXAMPLE",
+            "--secret-access-key",
+            "SECRETEXAMPLE",
+        ])
+        .unwrap();
+        assert_eq!(default_cli.transport, TransportMode::Stdio);
+        assert_eq!(
+            default_cli.http_addr,
+            "127.0.0.1:8080".parse::<SocketAddr>().unwrap()
+        );
+
+        let http_cli = Config::try_parse_from([
+            "rustfs-mcp",
+            "--access-key-id",
+            "AKIAEXAMPLE",
+            "--secret-access-key",
+            "SECRETEXAMPLE",
+            "--transport",
+            "http",
+            "--http-addr",
+            "127.0.0.1:9090",
+        ])
+        .unwrap();
+        assert_eq!(http_cli.transport, TransportMode::Http);
+        assert_eq!(
+            http_cli.http_addr,
+            "127.0.0.1:9090".parse::<SocketAddr>().unwrap()
+        );
+
+        let invalid = Config::try_parse_from([
+            "rustfs-mcp",
+            "--access-key-id",
+            "AKIAEXAMPLE",
+            "--secret-access-key",
+            "SECRETEXAMPLE",
+            "--transport",
+            "sse",
+        ]);
+        assert!(invalid.is_err());
+
+        let invalid_addr = Config::try_parse_from([
+            "rustfs-mcp",
+            "--access-key-id",
+            "AKIAEXAMPLE",
+            "--secret-access-key",
+            "SECRETEXAMPLE",
+            "--http-addr",
+            "not-a-socket-addr",
+        ]);
+        assert!(invalid_addr.is_err());
     }
 
     #[test]

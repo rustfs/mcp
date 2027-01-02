@@ -33,6 +33,7 @@ pub mod admin_client;
 
 /// Command-line and environment configuration parsing/validation.
 pub mod config;
+mod http_server;
 /// S3 client wrapper and operation/result data types.
 pub mod s3_client;
 /// MCP server and tool handlers.
@@ -40,8 +41,8 @@ pub mod server;
 /// S3 Vectors client wrapper (vector buckets, indexes, vectors).
 pub mod vector_client;
 
-/// Runtime configuration for the server.
-pub use config::Config;
+/// Runtime configuration and transport selection for the server.
+pub use config::{Config, TransportMode};
 /// Bucket metadata and async S3 client wrapper.
 pub use s3_client::{BucketInfo, S3Client};
 /// MCP service implementation.
@@ -60,18 +61,36 @@ pub async fn run_server_with_config(config: Config) -> Result<()> {
         .validate()
         .context("Configuration validation failed")?;
 
+    serve_with_config(config).await
+}
+
+/// Start the MCP server assuming [`Config::validate`] has already succeeded.
+#[doc(hidden)]
+pub async fn run_server_with_validated_config(config: Config) -> Result<()> {
+    info!("Starting RustFS MCP Server with provided configuration");
+    serve_with_config(config).await
+}
+
+async fn serve_with_config(config: Config) -> Result<()> {
+    let transport = config.transport;
+    let http_addr = config.http_addr;
     let server = RustfsMcpServer::new(config).await?;
 
-    info!("Running MCP server with stdio transport");
-
-    // Run the server with stdio
-    server
-        .serve((stdin(), stdout()))
-        .await
-        .context("Failed to serve MCP server")?
-        .waiting()
-        .await
-        .context("Error while waiting for server shutdown")?;
+    match transport {
+        TransportMode::Stdio => {
+            info!("Running MCP server with stdio transport");
+            server
+                .serve((stdin(), stdout()))
+                .await
+                .context("Failed to serve MCP server")?
+                .waiting()
+                .await
+                .context("Error while waiting for server shutdown")?;
+        }
+        TransportMode::Http => {
+            http_server::serve_http(server, http_addr).await?;
+        }
+    }
 
     Ok(())
 }
